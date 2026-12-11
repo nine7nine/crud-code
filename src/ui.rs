@@ -44,7 +44,7 @@ const CLIENT_COMMANDS: &[(&str, &str)] = &[
     ("clear", "Start a new session, keeping project memory"),
     ("resume", "Resume or fork an earlier conversation"),
     ("rename", "Rename the current conversation"),
-    ("rewind", "Go back to an earlier prompt and edit it"),
+    ("rewind", "Go back to before an earlier prompt: the conversation, the code, or both"),
     ("branch", "Fork the conversation into a new session"),
     ("copy", "Copy Claude's last response to the clipboard"),
     ("export", "Export the conversation to Markdown"),
@@ -75,6 +75,8 @@ enum ChoiceKind {
     Model,
     Effort,
     Rewind,
+    /// Rewind's second step: the conversation, the code, or both.
+    RewindHow,
 }
 
 enum Overlay {
@@ -256,6 +258,8 @@ pub struct Pane {
     pub handoff: Option<HandoffAsk>,
     /// Claude's questions (a pending AskUserQuestion), answered in the prompt panel.
     ask: Option<ask::Ask>,
+    /// /rewind's target: the prompt's message id and its text.
+    rewind_to: Option<(String, String)>,
     /// "Send to work" mode (`/work` alone): the next message goes to a work tab. The text names
     /// where ("work · CMMC (tab 2)"; empty until main says).
     pub to_work: Option<String>,
@@ -516,6 +520,7 @@ impl Pane {
             id: NEXT_TAB.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             handoff: None,
             ask: None,
+            rewind_to: None,
             to_work: None,
             s,
             ed: Editor::new(),
@@ -598,6 +603,16 @@ impl Pane {
         });
         for j in finished {
             self.job_done(j);
+            changed = true;
+        }
+        // A rewound conversation: its blocks went, and the prompt is back to edit.
+        if let Some(t) = self.s.prefill.take() {
+            self.cache.clear();
+            self.expanded.clear();
+            self.sel = Selection::default();
+            self.scroll = 0;
+            self.ed.set(&t);
+            self.menu = None;
             changed = true;
         }
         changed
@@ -1670,6 +1685,13 @@ impl Pane {
     }
 
     fn draw_overlay(&mut self, g: &mut Grid, box_top: i32, hdr: i32, w: i32) {
+        // Rewind's choices fill in what the files would do when the engine answers.
+        if matches!(&self.overlay, Some(Overlay::Choice { kind: ChoiceKind::RewindHow, .. })) {
+            let fresh = self.rewind_items();
+            if let Some(Overlay::Choice { items, .. }) = &mut self.overlay {
+                *items = fresh;
+            }
+        }
         let Some(ov) = &self.overlay else { return };
         match ov {
             Overlay::Quit { sel } => {
@@ -2650,12 +2672,13 @@ impl Pane {
                 }
             }
             "/rewind" => {
-                let h: Vec<String> = self.s.blocks.iter().filter(|b| b.kind == Kind::User && !b.queued).map(|b| b.text.clone()).collect();
+                // Each earlier prompt; its value is its message id ("text:…" when it has none).
+                let h: Vec<(String, String)> = self.s.blocks.iter().filter(|b| b.kind == Kind::User && !b.queued).map(|b| (b.text.clone(), b.uuid.clone().unwrap_or_else(|| format!("text:{}", b.text)))).collect();
                 if h.is_empty() {
                     self.note(Kind::Sys, "nothing to rewind to yet");
                 } else {
-                    let items = h.iter().rev().take(50).map(|t| (t.clone(), t.clone())).collect();
-                    self.overlay = Some(Overlay::Choice { kind: ChoiceKind::Rewind, title: "rewind".into(), items, sel: 0 });
+                    let items = h.into_iter().rev().take(50).collect();
+                    self.overlay = Some(Overlay::Choice { kind: ChoiceKind::Rewind, title: "rewind to before which prompt?".into(), items, sel: 0 });
                 }
             }
             "/mcp" => {
@@ -2808,11 +2831,53 @@ impl Pane {
             ChoiceKind::Model => self.s.set_model(&value),
             ChoiceKind::Effort => self.s.set_effort(&value),
             ChoiceKind::Rewind => {
-                self.ed.set(&value);
-                self.menu = None;
+                let label = items.get(sel).map(|(l, _)| l.clone()).unwrap_or_default();
+                if let Some(text) = value.strip_prefix("text:") {
+                    // From before message ids were kept: only its text comes back.
+                    self.ed.set(text);
+                    self.menu = None;
+                    self.note(Kind::Sys, "That prompt is from before rewinding was possible here: its text is back in the box, but Claude still sees the conversation.");
+                } else if self.s.busy {
+                    self.note(Kind::Sys, "Stop the turn first (Esc), then rewind.");
+                } else {
+                    self.s.rewind_preview(&value);
+                    self.rewind_to = Some((value, label.clone()));
+                    let one: String = label.lines().next().unwrap_or("").chars().take(60).collect();
+                    self.overlay = Some(Overlay::Choice { kind: ChoiceKind::RewindHow, title: format!("rewind to before “{one}”"), items: self.rewind_items(), sel: 0 });
+                }
+            }
+            ChoiceKind::RewindHow => {
+                if let Some((uuid, _)) = self.rewind_to.take() {
+                    match value.as_str() {
+                        "both" => self.s.rewind(&uuid, true, true),
+                        "conv" => self.s.rewind(&uuid, true, false),
+                        "code" => self.s.rewind(&uuid, false, true),
+                        _ => {}
+                    }
+                }
             }
         }
         self.scroll = 0;
+    }
+
+    /// Rewind's choices, with what putting the files back would do once the engine has said.
+    fn rewind_items(&self) -> Vec<(String, String)> {
+        let info = self.s.rewind_info.as_ref().filter(|i| self.rewind_to.as_ref().is_some_and(|(u, _)| *u == i.uuid));
+        let files = match info {
+            Some(i) if i.problem.is_some() => format!(" · the files can't go back: {}", i.problem.as_deref().unwrap_or("")),
+            Some(i) => match &i.files {
+                None => " · checking the files…".to_string(),
+                Some(f) if f.is_empty() => " · no files changed since".to_string(),
+                Some(f) => format!(" · {} file{} (+{} −{})", f.len(), if f.len() == 1 { "" } else { "s" }, i.insertions, i.deletions),
+            },
+            None => " · checking the files…".to_string(),
+        };
+        vec![
+            (format!("The conversation and the code{files}"), "both".into()),
+            ("The conversation only (the files stay as they are)".into(), "conv".into()),
+            (format!("The code only{files}"), "code".into()),
+            ("Never mind".into(), String::new()),
+        ]
     }
 
     fn resume_pick(&mut self, idx: usize, fork: bool) {

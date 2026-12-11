@@ -74,7 +74,8 @@ struct Args {
     send: Option<String>,
     /// -c: continue the most recent session here.
     cont: bool,
-    /// Snapshot test hook: type this into the input (opens menus) before the snapshot.
+    /// Snapshot test hook: type this into the input (opens menus) before the snapshot; a newline
+    /// presses Enter.
     type_: Option<String>,
     /// Start on the launcher (folder and account picker) rather than a tab.
     pick: bool,
@@ -346,9 +347,16 @@ fn main() {
                         st.text(&t);
                     }
                     None => {
-                        if let Some(p) = app.panes.first_mut() {
-                            let fx = p.text(&t);
-                            app.effects(fx, 0);
+                        // Each newline is Enter.
+                        for (k, part) in t.split('\n').enumerate() {
+                            if k > 0 {
+                                let fx = app.panes[0].key(Key::Enter, keys::Mods::default());
+                                app.effects(fx, 0);
+                            }
+                            if !part.is_empty() {
+                                let fx = app.panes[0].text(part);
+                                app.effects(fx, 0);
+                            }
                         }
                     }
                 }

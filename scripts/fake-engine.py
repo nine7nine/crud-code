@@ -6,7 +6,10 @@ picks a scene by its first word:
   ask    two questions (a single choice with a preview, and a multi-select)
   ask1   one question
   tasks  a background shell task that keeps running, then a hook's output
+  edit   an edit to a file (so /rewind has code to put back)
   (else) a short reply
+
+It also answers /rewind's requests (rewind_files, rewind_conversation) as the real one does.
 
 It answers every control request (initialize, usage, context, …) with an empty success. It
 reads and writes nothing but stdin and stdout.
@@ -99,6 +102,7 @@ def tasks():
 
 def main():
     pending = {}
+    prompts = {}
     out({"type": "system", "subtype": "init", "session_id": SESSION, "model": "claude-fake-1", "cwd": ".",
          "permissionMode": "default", "mcp_servers": [], "tools": [], "slash_commands": []})
     for line in sys.stdin:
@@ -113,6 +117,13 @@ def main():
                 ok(m["request_id"], {"commands": [], "models": [], "account": {}, "claude_code_version": "fake"})
             elif sub == "get_task_output":
                 ok(m["request_id"], {"output": "running 12 tests\ntest result: ok. 12 passed\n", "total_bytes": 44, "truncated": False})
+            elif sub == "rewind_files" and m["request"].get("dry_run"):
+                ok(m["request_id"], {"canRewind": True, "filesChanged": ["src/cache.rs", "src/main.rs"], "insertions": 12, "deletions": 3})
+            elif sub == "rewind_files":
+                ok(m["request_id"], {"canRewind": True, "skippedLinks": 0})
+            elif sub == "rewind_conversation":
+                u = m["request"].get("target_message_uuid")
+                ok(m["request_id"], {"rewound": True, "targetMessageUuid": u, "prefillText": prompts.get(u, ""), "removedUserMessageUuids": [u]})
             elif sub == "stop_task":
                 ok(m["request_id"])
                 system("task_notification", task_id=m["request"].get("task_id"), status="stopped", summary="stopped", output_file="")
@@ -127,6 +138,8 @@ def main():
         elif t == "user":
             c = m.get("message", {}).get("content")
             text = c if isinstance(c, str) else " ".join(p.get("text", "") for p in c if isinstance(p, dict))
+            if m.get("uuid"):
+                prompts[m["uuid"]] = text
             word = (text.split() or [""])[0].lower()
             if word == "ask":
                 ask(QUESTIONS, pending)
@@ -134,6 +147,12 @@ def main():
                 ask(QUESTIONS[:1], pending)
             elif word == "tasks":
                 tasks()
+            elif word == "edit":
+                tid = "toolu_fake_" + uuid.uuid4().hex[:8]
+                assistant([{"type": "tool_use", "id": tid, "name": "Edit", "input": {"file_path": "src/cache.rs", "old_string": "let ttl = 60;", "new_string": "let ttl = 300;"}}])
+                out({"type": "user", "session_id": SESSION, "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tid, "content": "The file was updated."}]}})
+                assistant([{"type": "text", "text": "Raised the cache TTL to five minutes."}])
+                result("done")
             else:
                 assistant([{"type": "text", "text": "ok"}])
                 result("ok")

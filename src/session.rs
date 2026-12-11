@@ -43,11 +43,14 @@ pub struct Block {
     /// Edit calls: the file line where `old_string` starts, read when the call arrived (before
     /// the edit lands), so the diff shows real line numbers.
     pub line: Option<i64>,
+    /// A prompt's message id (ours when typed here; the transcript's when resumed): what a rewind
+    /// names.
+    pub uuid: Option<String>,
 }
 
 impl Block {
     pub fn new(kind: Kind, text: impl Into<String>) -> Block {
-        Block { kind, text: text.into(), tool_use_id: None, tool: None, input: None, parent: None, is_error: false, queued: false, line: None }
+        Block { kind, text: text.into(), tool_use_id: None, tool: None, input: None, parent: None, is_error: false, queued: false, line: None, uuid: None }
     }
 }
 
@@ -132,6 +135,21 @@ enum Req {
     Model(String),
     /// get_settings: effective settings and which file set each.
     Settings,
+    /// rewind_files for the prompt `uuid` (`dry`: only what would change).
+    RewindFiles { uuid: String, dry: bool },
+    RewindConversation { uuid: String },
+}
+
+/// What putting the files back before a prompt would do (rewind_files' dry run).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RewindInfo {
+    pub uuid: String,
+    /// None until the engine answers.
+    pub files: Option<Vec<String>>,
+    pub insertions: u64,
+    pub deletions: u64,
+    /// Why the files can't go back (no checkpoint from then), if they can't.
+    pub problem: Option<String>,
 }
 
 pub struct Session {
@@ -158,6 +176,7 @@ pub struct Session {
     seen_tools: HashSet<String>,
     tool_names: HashMap<String, String>,
     /// Messages waiting for the running turn: (text, images, their block, tag).
+    /// Messages typed during a turn: (text, images, their block, handoff tag).
     queue: VecDeque<(String, Vec<Image>, usize, u64)>,
 
     // Turn state.
@@ -185,6 +204,10 @@ pub struct Session {
     pub attention: bool,
     /// What it was, for a desktop notification: (headline, detail). Taken by the window.
     pub notice: Option<(String, String)>,
+    /// /rewind: what putting the files back would do, for the prompt being rewound to.
+    pub rewind_info: Option<RewindInfo>,
+    /// Text for the input box (a rewound prompt), taken by the view.
+    pub prefill: Option<String>,
     /// The engine's context breakdown (get_context_usage), for /context and the memory panel.
     pub context_detail: Option<Value>,
     /// The engine's settings (get_settings: `effective`, `sources`, `applied`), for the settings page.
@@ -249,6 +272,8 @@ impl Session {
             seven_day: None,
             attention: false,
             notice: None,
+            rewind_info: None,
+            prefill: None,
             context_detail: None,
             settings_detail: None,
             version: 0,
@@ -284,6 +309,8 @@ impl Session {
             Req::Status => ("status", None),
             Req::Settings => ("settings", None),
             Req::Model(m) => ("model", Some(m.clone())),
+            Req::RewindFiles { .. } => ("rewind-files", None),
+            Req::RewindConversation { .. } => ("rewind", None),
         };
         let id = self.id(what);
         let v = match (&r, msg) {
@@ -291,6 +318,8 @@ impl Session {
             (Req::Usage { .. }, _) => protocol::query(&id, "get_usage"),
             (Req::Context { .. }, _) => protocol::query(&id, "get_context_usage"),
             (Req::Settings, _) => protocol::query(&id, "get_settings"),
+            (Req::RewindFiles { uuid, dry }, _) => protocol::rewind_files(&id, uuid, *dry),
+            (Req::RewindConversation { uuid }, _) => protocol::rewind_conversation(&id, uuid),
             _ => protocol::query(&id, "get_status"),
         };
         if self.send(&v) {
@@ -324,6 +353,41 @@ impl Session {
     fn reply(&mut self, request_id: &str, body: Value) {
         let Some(r) = self.pending.remove(request_id) else { return };
         match r {
+            Req::RewindFiles { uuid, dry: true } => {
+                let files: Vec<String> = body.get("filesChanged").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect()).unwrap_or_default();
+                let can = body.get("canRewind").and_then(Value::as_bool).unwrap_or(false);
+                let problem = (!can).then(|| body.get("error").and_then(Value::as_str).unwrap_or("there's no checkpoint of the files from then").to_string());
+                let n = |k: &str| body.get(k).and_then(Value::as_u64).unwrap_or(0);
+                self.rewind_info = Some(RewindInfo { uuid, files: Some(files), insertions: n("insertions"), deletions: n("deletions"), problem });
+            }
+            Req::RewindFiles { uuid, dry: false } => {
+                if body.get("canRewind").and_then(Value::as_bool) == Some(false) {
+                    let why = body.get("error").and_then(Value::as_str).unwrap_or("there's no checkpoint of the files from then");
+                    self.note(Kind::Error, format!("The files couldn't go back: {why}"));
+                } else {
+                    let n = self.rewind_info.as_ref().filter(|i| i.uuid == uuid).and_then(|i| i.files.as_ref()).map(Vec::len);
+                    self.note(Kind::Sys, match n {
+                        Some(0) => "⎿ No files had changed since then.".to_string(),
+                        Some(1) => "⎿ 1 file is back to how it was before that prompt.".to_string(),
+                        Some(k) => format!("⎿ {k} files are back to how they were before that prompt."),
+                        None => "⎿ The files are back to how they were before that prompt.".to_string(),
+                    });
+                }
+            }
+            Req::RewindConversation { uuid } => {
+                if body.get("rewound").and_then(Value::as_bool) != Some(true) {
+                    self.note(Kind::Error, "The conversation couldn't be rewound.");
+                    return;
+                }
+                if let Some(at) = self.blocks.iter().position(|b| b.kind == Kind::User && b.uuid.as_deref() == Some(uuid.as_str())) {
+                    self.blocks.truncate(at);
+                    self.cur_text = None;
+                    self.cur_think = None;
+                    self.reindex();
+                }
+                self.prefill = body.get("prefillText").and_then(Value::as_str).map(String::from);
+                self.note(Kind::Sys, "⎿ Rewound: Claude no longer sees that prompt or anything after it. It's back in the box to edit.");
+            }
             Req::Usage { show } => {
                 let rl = &body["rate_limits"];
                 let win = |k: &str| -> Option<Window> {
@@ -630,9 +694,14 @@ impl Session {
             }
             Msg::ControlError { request_id, error } => {
                 // Our background queries failing (an older engine) isn't worth a red line.
-                let quiet = matches!(self.pending.remove(&request_id), Some(Req::Usage { show: false } | Req::Context { show: false } | Req::Settings));
-                if !quiet {
-                    self.note(Kind::Error, format!("engine: {error}"));
+                match self.pending.remove(&request_id) {
+                    Some(Req::Usage { show: false } | Req::Context { show: false } | Req::Settings) => {}
+                    Some(Req::RewindFiles { uuid, dry: true }) => {
+                        self.rewind_info = Some(RewindInfo { uuid, files: Some(Vec::new()), problem: Some(error), ..Default::default() });
+                    }
+                    Some(Req::RewindFiles { .. }) => self.note(Kind::Error, format!("The files couldn't go back: {error}")),
+                    Some(Req::RewindConversation { .. }) => self.note(Kind::Error, format!("The conversation couldn't be rewound: {error}")),
+                    _ => self.note(Kind::Error, format!("engine: {error}")),
                 }
             }
             Msg::ControlReply { request_id, body } => self.reply(&request_id, body),
@@ -772,7 +841,8 @@ impl Session {
                         b.queued = false;
                     }
                     self.cur_tag = tag;
-                    self.dispatch(&text, &images);
+                    let uuid = self.blocks.get(block).and_then(|b| b.uuid.clone()).unwrap_or_default();
+                    self.dispatch(&text, &images, &uuid);
                 } else if long {
                     self.attention = true;
                     let last = self.blocks.iter().rev().take_while(|b| b.kind != Kind::User).find(|b| b.kind == Kind::Assistant).map(|b| b.text.clone()).unwrap_or_default();
@@ -847,6 +917,7 @@ impl Session {
     /// `submit`, marking the turn so its end shows up in `tagged_done` (a handoff's task).
     pub fn submit_tagged(&mut self, text: &str, images: Vec<Image>, tag: u64) {
         let mut b = Block::new(Kind::User, text);
+        b.uuid = Some(protocol::new_uuid());
         if !images.is_empty() {
             b.text.push_str(&format!("{}[{} image{}]", if text.is_empty() { "" } else { "  " }, images.len(), if images.len() > 1 { "s" } else { "" }));
         }
@@ -856,17 +927,18 @@ impl Session {
             self.queue.push_back((text.to_string(), images, i, tag));
             return;
         }
+        let uuid = b.uuid.clone().unwrap_or_default();
         self.push(b);
         self.cur_tag = tag;
-        self.dispatch(text, &images);
+        self.dispatch(text, &images, &uuid);
     }
 
-    fn dispatch(&mut self, text: &str, images: &[Image]) {
+    fn dispatch(&mut self, text: &str, images: &[Image], uuid: &str) {
         if !self.alive {
             self.note(Kind::Error, "no engine running (Ctrl+Shift+R restarts it)");
             return;
         }
-        let msg = protocol::user_message(text, images);
+        let msg = protocol::user_message(text, images, uuid);
         self.send(&msg);
         self.in_flight += 1;
         // A command the engine runs itself replies with no stream events, just the message. (Not
@@ -946,6 +1018,23 @@ impl Session {
         self.send(&msg);
         self.status = if opt == last { "denied".into() } else { "responding".into() };
         self.version += 1;
+    }
+
+    /// /rewind, first step: ask what putting the files back before prompt `uuid` would change.
+    pub fn rewind_preview(&mut self, uuid: &str) {
+        self.rewind_info = Some(RewindInfo { uuid: uuid.to_string(), ..Default::default() });
+        self.request(Req::RewindFiles { uuid: uuid.to_string(), dry: true });
+    }
+
+    /// /rewind: put the files back, take the conversation back, or both, to before prompt `uuid`.
+    pub fn rewind(&mut self, uuid: &str, conversation: bool, code: bool) {
+        // The conversation first: its reply cuts the transcript, so the files' note lands after.
+        if conversation {
+            self.request(Req::RewindConversation { uuid: uuid.to_string() });
+        }
+        if code {
+            self.request(Req::RewindFiles { uuid: uuid.to_string(), dry: false });
+        }
     }
 
     /// Answer the pending request by running the tool on `input` (Claude's questions, answered).

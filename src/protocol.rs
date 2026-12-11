@@ -75,15 +75,53 @@ pub struct Image {
     pub data: String,
 }
 
-pub fn user_message(text: &str, images: &[Image]) -> Value {
-    if images.is_empty() {
-        return json!({"type": "user", "message": {"role": "user", "content": text}});
+/// A prompt. `uuid` is ours: the engine stores the message under it, and rewinds name it.
+pub fn user_message(text: &str, images: &[Image], uuid: &str) -> Value {
+    let content = if images.is_empty() {
+        json!(text)
+    } else {
+        let mut parts = vec![json!({"type": "text", "text": text})];
+        for im in images {
+            parts.push(json!({"type": "image", "source": {"type": "base64", "media_type": im.media_type, "data": im.data}}));
+        }
+        Value::Array(parts)
+    };
+    let mut m = json!({"type": "user", "message": {"role": "user", "content": content}});
+    if !uuid.is_empty() {
+        m["uuid"] = json!(uuid);
     }
-    let mut content = vec![json!({"type": "text", "text": text})];
-    for im in images {
-        content.push(json!({"type": "image", "source": {"type": "base64", "media_type": im.media_type, "data": im.data}}));
+    m
+}
+
+/// A random (version 4) UUID.
+pub fn new_uuid() -> String {
+    let mut b = [0u8; 16];
+    let got = unsafe { libc::getrandom(b.as_mut_ptr().cast(), b.len(), 0) };
+    if got != 16 {
+        // No getrandom: the time and a counter are unique enough for message ids.
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0) as u64;
+        b[..8].copy_from_slice(&t.to_le_bytes());
+        b[8..].copy_from_slice(&N.fetch_add(1, std::sync::atomic::Ordering::Relaxed).to_le_bytes());
     }
-    json!({"type": "user", "message": {"role": "user", "content": content}})
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
+}
+
+/// Put files back as they were before the prompt `uuid` (`dry_run`: just say what would change).
+pub fn rewind_files(id: &str, uuid: &str, dry_run: bool) -> Value {
+    let mut r = json!({"subtype": "rewind_files", "user_message_id": uuid});
+    if dry_run {
+        r["dry_run"] = json!(true);
+    }
+    control(id, r)
+}
+
+/// Drop the prompt `uuid` and everything after it from the conversation.
+pub fn rewind_conversation(id: &str, uuid: &str) -> Value {
+    control(id, json!({"subtype": "rewind_conversation", "target_message_uuid": uuid}))
 }
 
 fn respond(rid: &str, body: Value) -> Value {
@@ -474,9 +512,13 @@ mod tests {
         let v: Value = serde_json::from_str(r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"Denied by user","is_error":true,"tool_use_id":"t1"}]},"parent_tool_use_id":null}"#).unwrap();
         let Msg::ToolResults { results, parent } = parse(v) else { panic!() };
         assert!(results[0].is_error && results[0].text == "Denied by user" && parent.is_none());
-        let m = user_message("hi", &[Image { media_type: "image/png".into(), data: "AAAA".into() }]);
+        let m = user_message("hi", &[Image { media_type: "image/png".into(), data: "AAAA".into() }], "");
         assert_eq!(m["message"]["content"][1]["source"]["data"], "AAAA");
-        assert_eq!(user_message("hi", &[])["message"]["content"], "hi");
+        assert_eq!(user_message("hi", &[], "")["message"]["content"], "hi");
+        assert_eq!(user_message("hi", &[], "u-1")["uuid"], "u-1");
+        let u = new_uuid();
+        assert_eq!((u.len(), &u[14..15]), (36, "4"));
+        assert_ne!(u, new_uuid());
         let d = deny("r1", "Denied by user");
         assert_eq!(d["response"]["response"]["behavior"], "deny");
         let a = allow("r1", &json!({"command": "ls"}), &[json!({"type": "setMode", "mode": "plan"})]);

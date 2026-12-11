@@ -282,28 +282,90 @@ fn prompt_text(c: &Value) -> Option<String> {
 
 // ----------------------------------------------------------------------------- loading ---
 
-/// A stored transcript as the blocks a live session would have produced.
+/// A string field's value from a JSON line without parsing it: the first `"key":"…"` at or after
+/// byte `from` (`last`: the last one). Message text escapes its quotes, so only real keys match.
+fn raw_field(line: &[u8], key: &str, last: bool) -> Option<String> {
+    let pat = format!("\"{key}\":\"");
+    let p = pat.as_bytes();
+    let at = if last { line.windows(p.len()).rposition(|w| w == p)? } else { find(line, p)? };
+    let start = at + p.len();
+    let end = start + line[start..].iter().position(|&c| c == b'"')?;
+    String::from_utf8(line[start..end].to_vec()).ok()
+}
+
+/// The messages on a rewound conversation's live branch: from its newest message back to the
+/// first. None when the chain doesn't hold together (then everything is shown, as before).
+fn live_branch(parents: &HashMap<String, Option<String>>, leaf: &str) -> Option<HashSet<String>> {
+    let mut on = HashSet::new();
+    let mut cur = leaf.to_string();
+    loop {
+        if !on.insert(cur.clone()) {
+            return None; // a cycle
+        }
+        match parents.get(&cur)? {
+            Some(p) => cur = p.clone(),
+            None => return Some(on),
+        }
+    }
+}
+
+/// A stored transcript as the blocks a live session would have produced. After a rewind the file
+/// keeps the dropped messages: only the conversation's live branch is shown.
 pub fn load(path: &Path) -> Vec<Block> {
     let mut l = Loader::default();
     let Ok(f) = File::open(path) else { return l.blocks };
     let mut r = BufReader::with_capacity(1 << 20, f);
     let mut line = Vec::new();
+    // Lines that become blocks, each with its message id; every message's parent; the newest
+    // message, or the one a rewind went back to.
+    let mut kept: Vec<Vec<u8>> = Vec::new();
+    let mut parents: HashMap<String, Option<String>> = HashMap::new();
+    let mut leaf: Option<String> = None;
+    let mut rewound = false;
     loop {
         line.clear();
         match r.read_until(b'\n', &mut line) {
             Ok(0) | Err(_) => break,
             Ok(_) => {}
         }
-        // Metadata (most of the bytes) never becomes blocks, nor do attachments other than
-        // prompts typed mid-turn (file contents, reminders, listings).
+        // Metadata (most of the bytes) never becomes blocks. A rewind's marker names where the
+        // conversation now ends.
         if line.starts_with(b"{\"type\":\"") && !line.starts_with(b"{\"type\":\"user\"") && !line.starts_with(b"{\"type\":\"assistant\"") {
+            if line.starts_with(b"{\"type\":\"last-prompt\"")
+                && find(&line, b"\"rewound\":true").is_some()
+                && let Some(to) = raw_field(&line, "leafUuid", false)
+            {
+                leaf = Some(to);
+                rewound = true;
+            }
             continue;
         }
+        // Conversation entries lead with their parent; their own id comes after the message.
+        if let Some(id) = raw_field(&line, "uuid", true) {
+            let parent = if line.starts_with(b"{\"parentUuid\":null") { raw_field(&line, "logicalParentUuid", false) } else { raw_field(&line[..line.len().min(80)], "parentUuid", false) };
+            parents.insert(id.clone(), parent);
+            // A subagent's messages are their own chain, never the conversation's end.
+            if find(&line[..line.len().min(160)], b"\"isSidechain\":true").is_none() {
+                leaf = Some(id);
+            }
+        }
+        // Attachments other than prompts typed mid-turn (file contents, reminders, listings)
+        // never become blocks.
         let head = &line[..line.len().min(512)];
         if find(head, b"\"attachment\":{\"type\":\"").is_some() && find(head, b"\"attachment\":{\"type\":\"queued_command\"").is_none() {
             continue;
         }
+        kept.push(std::mem::take(&mut line));
+    }
+    let branch = if rewound { leaf.as_deref().and_then(|lf| live_branch(&parents, lf)) } else { None };
+    for line in kept {
         if let Ok(v) = serde_json::from_slice::<Value>(&line) {
+            if let Some(on) = &branch
+                && let Some(id) = v.get("uuid").and_then(Value::as_str)
+                && !on.contains(id)
+            {
+                continue;
+            }
             l.entry(&v);
         }
     }
@@ -319,6 +381,8 @@ struct Loader {
     /// Prompts recorded as queued (typed mid-turn): the same text as a later user entry is the
     /// same message.
     queued: HashSet<String>,
+    /// The message id of the user entry being read (a prompt's block keeps it, for /rewind).
+    uuid: Option<String>,
 }
 
 impl Loader {
@@ -331,6 +395,7 @@ impl Loader {
     }
 
     fn entry(&mut self, v: &Value) {
+        self.uuid = None;
         if flag(v, "isSidechain") {
             return;
         }
@@ -352,6 +417,7 @@ impl Loader {
         if flag(v, "isMeta") || flag(v, "isCompactSummary") {
             return;
         }
+        self.uuid = v.get("uuid").and_then(Value::as_str).map(String::from);
         // Background-task notices and messages from other agents aren't the user's.
         if let Some(kind) = v.get("origin").and_then(|o| o.get("kind")).and_then(Value::as_str)
             && kind != "human"
@@ -449,7 +515,9 @@ impl Loader {
         if images > 0 {
             t.push_str(&format!("{}[{} image{}]", if text.is_empty() { "" } else { "  " }, images, if images > 1 { "s" } else { "" }));
         }
-        self.push(Block::new(Kind::User, t));
+        let mut b = Block::new(Kind::User, t);
+        b.uuid = self.uuid.take();
+        self.push(b);
     }
 
     fn assistant(&mut self, v: &Value) {
@@ -835,6 +903,34 @@ mod tests {
     }
     fn queued(prompt: Value) -> String {
         format!(r#"{{"parentUuid":"u","isSidechain":false,"attachment":{{"type":"queued_command","prompt":{prompt},"source_uuid":"x","commandMode":"prompt","humanTurn":true}},"type":"attachment","uuid":"q"}}"#)
+    }
+
+    #[test]
+    fn a_rewound_transcript_shows_only_the_live_branch() {
+        let dir = std::env::temp_dir().join(format!("crud-rewind-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.jsonl");
+        let u = |id: &str, parent: &str, text: &str| json!({"parentUuid": if parent.is_empty() { Value::Null } else { json!(parent) }, "isSidechain": false, "type": "user", "message": {"role": "user", "content": text}, "uuid": id}).to_string();
+        let a = |id: &str, parent: &str, text: &str| json!({"parentUuid": parent, "isSidechain": false, "type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}, "uuid": id}).to_string();
+        let lines = [
+            u("u1", "", "first"),
+            a("a1", "u1", "one"),
+            u("u2", "a1", "second"),
+            a("a2", "u2", "two"),
+            r#"{"type":"last-prompt","lastPrompt":"second","leafUuid":"a1","explicit":true,"rewound":true,"cutUuid":"u2","sessionId":"s"}"#.to_string(),
+            u("u3", "a1", "third, after the rewind"),
+            a("a3", "u3", "three"),
+        ];
+        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+        let texts: Vec<String> = load(&path).iter().map(|b| b.text.clone()).collect();
+        assert_eq!(texts, ["first", "one", "third, after the rewind", "three"]);
+        let blocks = load(&path);
+        assert_eq!(blocks[0].uuid.as_deref(), Some("u1"));
+        assert_eq!(blocks[1].uuid, None);
+        // Rewound and nothing after: it ends where the rewind went back to.
+        std::fs::write(&path, lines[..5].join("\n") + "\n").unwrap();
+        assert_eq!(load(&path).iter().map(|b| b.text.as_str()).collect::<Vec<_>>(), ["first", "one"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

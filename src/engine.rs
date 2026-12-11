@@ -111,6 +111,8 @@ impl Engine {
         for k in SCRUBBED_ENV {
             cmd.env_remove(k);
         }
+        // Checkpoints of the files Claude edits, so /rewind can put them back (as the CLI does).
+        cmd.env("CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING", "1");
         for (k, v) in &o.env {
             cmd.env(k, v);
         }
