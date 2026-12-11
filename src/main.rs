@@ -5,32 +5,43 @@
 //! grid (grid.rs) the way the C version drew into a notcurses plane, so it keeps crud-cli's look;
 //! the window around it (chrome.rs, theme.rs) is the app's own.
 //!
-//! Phase 1 (this): the window, the grid renderer, fonts, chrome and input, on a test screen.
+//! Phase 2 (this): real sessions. Each tab runs an engine under its account; the view is plain
+//! until Phase 3 ports the full UI.
 //!
-//!   crud-cli [--theme <preset>] [--font <family>] [--font-size <pt>] [--snapshot <out.png>]
-//!   CRUD_SHADOW=0: no KWin window shadow.
+//!   crud-cli [dir] [--account <name>] [--resume <id>] [--model <m>] [--claude-bin <path>]
+//!            [--theme <preset>] [--font <family>] [--font-size <pt>] [--snapshot <out.png>]
+//!   CRUD_SHADOW=0: no KWin window shadow.  Accounts: ~/.config/crud-cli/config.json (config.rs).
 
 mod chrome;
-mod demo;
+mod config;
+mod engine;
 mod fonts;
 mod grid;
 mod input;
+mod protocol;
 mod render;
+mod session;
 mod shadow;
 mod sprites;
 mod theme;
+mod view;
 
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sdl3::event::{Event, WindowEvent};
 
-use chrome::{Account, Button, Chrome, Hit, HitGeom, SharedGeom, Tab};
+use chrome::{Button, Chrome, Hit, HitGeom, SharedGeom, Tab};
+use config::Config;
 use fonts::Fonts;
 use grid::Grid;
 use input::{Input, Key};
 use render::{Renderer, Theme};
+use session::Session;
 use theme::Appearance;
+use view::Editor;
 
 /// Space between the window's edges and the grid, in logical pixels.
 const PAD_X: f32 = 14.0;
@@ -42,10 +53,19 @@ struct Args {
     font_pt: f32,
     snapshot: Option<String>,
     size: (u32, u32),
+    dir: Option<PathBuf>,
+    account: Option<String>,
+    resume: Option<String>,
+    model: Option<String>,
+    claude_bin: Option<String>,
+    /// Snapshot test hook: send this message first and snapshot once the turn ends or asks.
+    send: Option<String>,
 }
 
+const USAGE: &str = "usage: crud-cli [dir] [--account <name>] [--resume <id>] [--model <m>] [--claude-bin <path>]\n                [--theme <preset>] [--font <family>] [--font-size <pt>] [--size WxH] [--snapshot <out.png>]";
+
 fn args() -> Args {
-    let mut a = Args { theme: "crud-cli".into(), font: "Hack".into(), font_pt: 12.0, snapshot: None, size: (1180, 820) };
+    let mut a = Args { theme: "crud-cli".into(), font: "Hack".into(), font_pt: 12.0, snapshot: None, size: (1180, 820), dir: None, account: None, resume: None, model: None, claude_bin: None, send: None };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -58,12 +78,18 @@ fn args() -> Args {
                     a.size = (w.parse().unwrap_or(a.size.0), h.parse().unwrap_or(a.size.1));
                 }
             }
+            "--account" => a.account = it.next(),
+            "--resume" | "-r" => a.resume = it.next(),
+            "--model" => a.model = it.next(),
+            "--claude-bin" => a.claude_bin = it.next(),
+            "--send" => a.send = it.next(),
             "-h" | "--help" => {
-                eprintln!("usage: crud-cli [--theme <preset>] [--font <family>] [--font-size <pt>] [--size WxH] [--snapshot <out.png>]");
+                eprintln!("{USAGE}");
                 eprintln!("themes: {}", theme::PRESETS.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", "));
                 std::process::exit(0);
             }
-            _ => {}
+            d if !d.starts_with('-') && a.dir.is_none() => a.dir = Some(PathBuf::from(d)),
+            other => eprintln!("crud-cli: ignoring {other}"),
         }
     }
     a
@@ -123,22 +149,52 @@ fn main() {
         let g = geom.clone();
         let _ = window.set_hit_test(move |p| chrome::hit_test(&g, p.x, p.y));
     }
+
+    // Engines wake the loop with one SDL event; `pending` keeps a burst of output to one event.
+    let events = sdl.event().expect("SDL events");
+    let wake_type = unsafe { events.register_events(1) }.expect("SDL user event")[0];
+    let pending = Arc::new(AtomicBool::new(false));
+    let waker: engine::Waker = {
+        let sender = events.event_sender();
+        let pending = pending.clone();
+        Arc::new(move || {
+            if !pending.swap(true, Ordering::AcqRel) {
+                let _ = sender.push_event(Event::User { timestamp: 0, window_id: 0, type_: wake_type, code: 0, data1: std::ptr::null_mut(), data2: std::ptr::null_mut() });
+            }
+        })
+    };
+
+    let cfg = Config::load();
+    let cwd = a.dir.clone().map(|d| std::fs::canonicalize(&d).unwrap_or(d)).or_else(|| std::env::current_dir().ok()).unwrap_or_else(config::home);
+    let account = match a.account.as_deref() {
+        Some(n) => cfg.account(n).cloned().unwrap_or_else(|| {
+            eprintln!("crud-cli: no account \"{n}\" (have: {})", cfg.accounts.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", "));
+            std::process::exit(2);
+        }),
+        None => cfg.account_for(&cwd).clone(),
+    };
+    let bin = a.claude_bin.clone().or_else(|| std::env::var("CRUD_CLAUDE_BIN").ok()).or_else(|| cfg.claude_bin.clone()).unwrap_or_else(|| "claude".into());
+    let mut first = Session::new(account, cwd, bin.clone(), waker.clone());
+    first.opts.model = a.model.clone();
+    first.start(a.resume.clone(), false);
+
     let mut app = App {
         quit: false,
         dirty: true,
-        demo: demo::Demo { input: String::new(), sent: Vec::new() },
-        tabs: vec![
-            Tab { title: "crud-cli".into(), account: Account::Personal, attention: false },
-            Tab { title: "VICINITY".into(), account: Account::Work, attention: true },
-        ],
+        panes: vec![Pane { s: first, ed: Editor::default(), scroll: 0 }],
         current: 0,
         chrome: Chrome::from_system(),
         maximized: false,
+        focused: true,
         scale,
         density: window.pixel_density().max(0.5),
         fonts,
         font: a.font.clone(),
         font_pt: a.font_pt,
+        cfg,
+        bin,
+        waker,
+        wake_type,
     };
     let mut grid = Grid::new(1, 1);
 
@@ -146,14 +202,37 @@ fn main() {
         video.text_input().start(&window);
     }
     let mut pump = sdl.event_pump().expect("event pump");
+    let snap_deadline = Instant::now() + Duration::from_secs(if a.send.is_some() { 120 } else { 8 });
+    let mut sent = false;
     while !app.quit {
+        // Spinners tick while a turn runs; otherwise sleep until something happens.
+        let busy = app.panes.iter().any(|p| p.s.busy);
         if !app.dirty {
-            if let Some(ev) = pump.wait_event_timeout(Duration::from_millis(250)) {
-                app.handle(ev, &mut window, keyboard.mod_state());
+            let wait = if busy { 100 } else { 500 };
+            if let Some(ev) = pump.wait_event_timeout(Duration::from_millis(wait)) {
+                app.handle(ev, &mut window, keyboard.mod_state(), &pending);
+            } else if busy {
+                app.dirty = true;
             }
         }
         while let Some(ev) = pump.poll_event() {
-            app.handle(ev, &mut window, keyboard.mod_state());
+            app.handle(ev, &mut window, keyboard.mod_state(), &pending);
+        }
+        if a.snapshot.is_some() {
+            // Snapshots wait for the engine's handshake, so the header shows real data, and with
+            // --send for the turn to end or stop on a question.
+            let ready = app.panes.iter().all(|p| p.s.init.is_some() || !p.s.alive);
+            if ready && !sent && let Some(t) = &a.send {
+                app.panes[0].s.submit(t, Vec::new());
+                sent = true;
+            }
+            let done = a.send.is_none() || (sent && app.panes.iter().all(|p| !p.s.busy || p.s.perm.is_some()));
+            if !(ready && done) && Instant::now() < snap_deadline {
+                // Nothing is drawn until then: wait on events rather than spin.
+                app.dirty = false;
+                continue;
+            }
+            app.dirty = true;
         }
         if !app.dirty || app.quit {
             continue;
@@ -163,12 +242,15 @@ fn main() {
         if a.snapshot.is_some() {
             r.offscreen(pw, ph);
         }
+        let tabs: Vec<Tab> = app.panes.iter().map(|p| Tab { title: p.s.title(), account: p.s.account.name.clone(), work: p.s.account.is_work(), attention: p.s.attention }).collect();
+        let now = Instant::now();
         loop {
             r.begin(pw, ph);
-            app.chrome.draw(&mut r, &mut app.fonts, &palette, pw as f32, ph as f32, app.scale, app.maximized, &app.tabs, app.current);
+            app.chrome.draw(&mut r, &mut app.fonts, &palette, pw as f32, ph as f32, app.scale, app.maximized, &tabs, app.current);
             let (gx, gy, rows, cols) = layout(pw as f32, ph as f32, app.scale, &app.fonts.m);
             grid.resize(rows, cols);
-            demo::draw(&mut grid, &app.demo, app.tabs[app.current].account.label());
+            let p = &mut app.panes[app.current];
+            view::draw(&mut grid, &p.s, &p.ed, &mut p.scroll, now);
             r.grid(&grid, &mut app.fonts, gx, gy, &grid_theme);
             if !app.fonts.overflowed {
                 break;
@@ -189,30 +271,51 @@ fn main() {
     }
 }
 
-/// The app's state (Phase 1: the test screen and the tabs).
+/// A tab: its session, its input and how far it's scrolled.
+struct Pane {
+    s: Session,
+    ed: Editor,
+    /// Rows scrolled up from the bottom.
+    scroll: usize,
+}
+
 struct App {
     quit: bool,
     dirty: bool,
-    demo: demo::Demo,
-    tabs: Vec<Tab>,
+    panes: Vec<Pane>,
     current: usize,
     chrome: Chrome,
     maximized: bool,
+    focused: bool,
     scale: f32,
     density: f32,
     fonts: Fonts,
     font: String,
     font_pt: f32,
+    cfg: Config,
+    bin: String,
+    waker: engine::Waker,
+    wake_type: u32,
 }
 
 impl App {
-    fn handle(&mut self, ev: Event, window: &mut sdl3::video::Window, mods: sdl3::keyboard::Mod) {
+    fn handle(&mut self, ev: Event, window: &mut sdl3::video::Window, mods: sdl3::keyboard::Mod, pending: &AtomicBool) {
         match &ev {
             Event::Quit { .. } => self.quit = true,
+            Event::User { type_, .. } if *type_ == self.wake_type => {
+                pending.store(false, Ordering::Release);
+                self.pump_engines(window);
+                return;
+            }
             Event::Window { win_event, .. } => {
                 match win_event {
                     WindowEvent::Maximized => self.maximized = true,
                     WindowEvent::Restored => self.maximized = false,
+                    WindowEvent::FocusGained => {
+                        self.focused = true;
+                        self.panes[self.current].s.attention = false;
+                    }
+                    WindowEvent::FocusLost => self.focused = false,
                     WindowEvent::DisplayChanged(..) | WindowEvent::PixelSizeChanged(..) | WindowEvent::Resized(..) => {
                         let s = window.display_scale().max(0.5);
                         self.density = window.pixel_density().max(0.5);
@@ -229,21 +332,81 @@ impl App {
         }
         let Some(inp) = input::translate(&ev, self.density, mods) else { return };
         self.dirty = true;
+        let cur = self.current;
+        let p = &mut self.panes[cur];
         match inp {
             Input::Key(Key::Char('q'), m) if m.ctrl => self.quit = true,
-            Input::Key(Key::Char('t'), m) if m.ctrl => self.new_tab(),
+            // Ctrl+T: a new tab like this one; Ctrl+Shift+T: the same folder on the other account.
+            Input::Key(Key::Char('t'), m) if m.ctrl => {
+                let account = if m.shift { self.cfg.other(&p.s.account.name).clone() } else { p.s.account.clone() };
+                let cwd = p.s.cwd.clone();
+                self.new_tab(account, cwd);
+            }
+            Input::Key(Key::Char('w'), m) if m.ctrl => self.close_tab(cur),
+            Input::Key(Key::Char('r'), m) if m.ctrl && !p.s.alive => {
+                p.s.restart();
+                p.s.note(session::Kind::Sys, "engine restarted");
+            }
             Input::Key(Key::Tab, m) if m.ctrl => {
-                let n = self.tabs.len();
-                self.current = if m.shift { (self.current + n - 1) % n } else { (self.current + 1) % n };
-                self.tabs[self.current].attention = false;
+                let n = self.panes.len();
+                self.switch(if m.shift { (cur + n - 1) % n } else { (cur + 1) % n });
             }
-            Input::Key(Key::Backspace, _) => {
-                self.demo.input.pop();
+            Input::Key(Key::Tab, m) if m.shift => p.s.cycle_mode(),
+            // The permission prompt takes the keys while it's up.
+            Input::Key(k, _) if p.s.perm.is_some() && p.ed.text.is_empty() && matches!(k, Key::Up | Key::Down | Key::Enter | Key::Esc) => {
+                let n = p.s.perm_options().len();
+                match k {
+                    Key::Up => p.s.perm_sel = (p.s.perm_sel + n - 1) % n,
+                    Key::Down => p.s.perm_sel = (p.s.perm_sel + 1) % n,
+                    Key::Enter => {
+                        let sel = p.s.perm_sel;
+                        p.s.answer(sel);
+                    }
+                    _ => p.s.answer(n - 1),
+                }
             }
-            Input::Key(Key::Enter, _) if !self.demo.input.is_empty() => {
-                self.demo.sent.push(std::mem::take(&mut self.demo.input));
+            Input::Text(t) if p.s.perm.is_some() && p.ed.text.is_empty() && t.len() == 1 && t.as_bytes()[0].is_ascii_digit() => {
+                let n = p.s.perm_options().len();
+                let d = (t.as_bytes()[0] - b'0') as usize;
+                if (1..=n).contains(&d) {
+                    p.s.answer(d - 1);
+                }
             }
-            Input::Text(t) => self.demo.input.push_str(&t),
+            Input::Key(Key::Esc, _) if p.s.busy => p.s.interrupt(),
+            Input::Key(Key::Char('c'), m) if m.ctrl => {
+                if !p.ed.text.is_empty() {
+                    p.ed.take();
+                } else if p.s.busy {
+                    p.s.interrupt();
+                }
+            }
+            Input::Key(Key::Enter, m) if m.shift || m.alt => p.ed.insert("\n"),
+            Input::Key(Key::Enter, _) => {
+                let text = p.ed.text.trim().to_string();
+                if text.is_empty() {
+                    return;
+                }
+                p.ed.take();
+                p.scroll = 0;
+                match text.as_str() {
+                    "/quit" | "/exit" => self.quit = true,
+                    t if t.starts_with('/') && p.s.client_command(t) => {}
+                    t => p.s.submit(t, Vec::new()),
+                }
+            }
+            Input::Key(Key::Backspace, _) => p.ed.backspace(),
+            Input::Key(Key::Del, _) => p.ed.delete(),
+            Input::Key(Key::Left, _) => p.ed.left(),
+            Input::Key(Key::Right, _) => p.ed.right(),
+            Input::Key(Key::Home, _) => p.ed.home(),
+            Input::Key(Key::End, _) => p.ed.end(),
+            Input::Key(Key::PgUp, _) => p.scroll += 10,
+            Input::Key(Key::PgDown, _) => p.scroll = p.scroll.saturating_sub(10),
+            Input::Wheel { lines, .. } => {
+                let l = lines.round() as i64;
+                p.scroll = (p.scroll as i64 + l * 3).max(0) as usize;
+            }
+            Input::Text(t) => p.ed.insert(&t),
             Input::Motion { x, y, .. } => self.chrome.hover = self.chrome.hit(x, y),
             Input::Press { x, y, button: 1, .. } => match self.chrome.hit(x, y) {
                 Some(Hit::Button(Button::Close)) => self.quit = true,
@@ -257,21 +420,64 @@ impl App {
                         window.maximize();
                     }
                 }
-                Some(Hit::Tab(i)) => {
-                    self.current = i;
-                    self.tabs[i].attention = false;
+                Some(Hit::Tab(i)) => self.switch(i),
+                Some(Hit::NewTab) => {
+                    let (account, cwd) = (p.s.account.clone(), p.s.cwd.clone());
+                    self.new_tab(account, cwd);
                 }
-                Some(Hit::NewTab) => self.new_tab(),
                 None => {}
             },
+            Input::Press { x, y, button: 2, .. } => {
+                if let Some(Hit::Tab(i)) = self.chrome.hit(x, y) {
+                    self.close_tab(i);
+                }
+            }
             _ => {}
         }
     }
 
-    fn new_tab(&mut self) {
-        let account = if self.tabs.len() % 2 == 0 { Account::Personal } else { Account::Work };
-        self.tabs.push(Tab { title: format!("session {}", self.tabs.len() + 1), account, attention: false });
-        self.current = self.tabs.len() - 1;
+    /// Take in what every engine said; flash the window when a tab wants the user and they're
+    /// elsewhere.
+    fn pump_engines(&mut self, window: &mut sdl3::video::Window) {
+        let mut wants = false;
+        for (i, p) in self.panes.iter_mut().enumerate() {
+            let was = p.s.attention;
+            if p.s.pump() {
+                self.dirty = true;
+            }
+            if i == self.current && self.focused {
+                p.s.attention = false;
+            } else if p.s.attention && !was {
+                wants = true;
+            }
+        }
+        if wants {
+            let _ = window.flash(sdl3::video::FlashOperation::UntilFocused);
+        }
+    }
+
+    fn switch(&mut self, i: usize) {
+        self.current = i.min(self.panes.len() - 1);
+        self.panes[self.current].s.attention = false;
+    }
+
+    fn new_tab(&mut self, account: config::Account, cwd: PathBuf) {
+        let mut s = Session::new(account, cwd, self.bin.clone(), self.waker.clone());
+        s.start(None, false);
+        self.panes.push(Pane { s, ed: Editor::default(), scroll: 0 });
+        self.current = self.panes.len() - 1;
+    }
+
+    /// Close a tab (its engine is killed with it); the last tab closing quits.
+    fn close_tab(&mut self, i: usize) {
+        if self.panes.len() == 1 {
+            self.quit = true;
+            return;
+        }
+        self.panes.remove(i);
+        if self.current >= self.panes.len() || self.current > i {
+            self.current = self.current.saturating_sub(1).min(self.panes.len() - 1);
+        }
     }
 }
 

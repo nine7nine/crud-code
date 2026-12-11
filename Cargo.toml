@@ -26,6 +26,8 @@ ab_glyph = "0.2.32"
 png = "0.17"
 unicode-width = "0.2"
 libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 # Window shadows on KWin (shadow.rs): org_kde_kwin_shadow on SDL's own wl_display/wl_surface.
 wayland-client = { version = "0.31", features = ["system"] }
 wayland-protocols-plasma = { version = "0.3", features = ["client"] }

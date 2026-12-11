@@ -1,0 +1,409 @@
+//! The engine's wire protocol (stream-json in and out, plus control requests), in one place.
+//!
+//! Verified against Claude Code 2.1.345 by probing (see the tests for the captured shapes). The
+//! permission route (`--permission-prompt-tool stdio`, `control_request/can_use_tool`) is not in
+//! the CLI reference; it is what the Agent SDK speaks. Anything unrecognised parses to `Other` and
+//! is ignored, so a newer engine degrades instead of breaking.
+
+use serde_json::{Value, json};
+
+// ------------------------------------------------------------------------------- outgoing ---
+
+pub fn control(id: &str, request: Value) -> Value {
+    json!({"type": "control_request", "request_id": id, "request": request})
+}
+
+pub fn initialize(id: &str) -> Value {
+    control(id, json!({"subtype": "initialize", "hooks": {}}))
+}
+
+pub fn interrupt(id: &str) -> Value {
+    control(id, json!({"subtype": "interrupt"}))
+}
+
+pub fn set_permission_mode(id: &str, mode: &str) -> Value {
+    control(id, json!({"subtype": "set_permission_mode", "mode": mode}))
+}
+
+/// An image for a user message (base64, as the Messages API takes it).
+#[derive(Clone, Debug)]
+pub struct Image {
+    pub media_type: String,
+    pub data: String,
+}
+
+pub fn user_message(text: &str, images: &[Image]) -> Value {
+    if images.is_empty() {
+        return json!({"type": "user", "message": {"role": "user", "content": text}});
+    }
+    let mut content = vec![json!({"type": "text", "text": text})];
+    for im in images {
+        content.push(json!({"type": "image", "source": {"type": "base64", "media_type": im.media_type, "data": im.data}}));
+    }
+    json!({"type": "user", "message": {"role": "user", "content": content}})
+}
+
+fn respond(rid: &str, body: Value) -> Value {
+    json!({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": body}})
+}
+
+/// Allow a tool call (with its input as asked, or edited), optionally applying permission updates.
+pub fn allow(rid: &str, input: &Value, updates: &[Value]) -> Value {
+    let mut body = json!({"behavior": "allow", "updatedInput": input});
+    if !updates.is_empty() {
+        body["updatedPermissions"] = Value::Array(updates.to_vec());
+    }
+    respond(rid, body)
+}
+
+pub fn deny(rid: &str, message: &str) -> Value {
+    respond(rid, json!({"behavior": "deny", "message": message}))
+}
+
+// ------------------------------------------------------------------------------- incoming ---
+
+fn s(v: &Value, k: &str) -> Option<String> {
+    v.get(k).and_then(Value::as_str).map(String::from)
+}
+
+fn n(v: &Value, k: &str) -> f64 {
+    v.get(k).and_then(Value::as_f64).unwrap_or(0.0)
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ModelInfo {
+    /// What `--model` takes ("default", "opus", "sonnet[1m]", …).
+    pub value: String,
+    /// The model id it currently means.
+    pub resolved: String,
+    pub display: String,
+    pub description: String,
+    pub efforts: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AccountInfo {
+    pub email: String,
+    pub organization: String,
+    pub plan: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct InitReply {
+    pub version: String,
+    pub account: AccountInfo,
+    pub models: Vec<ModelInfo>,
+    /// (name, description)
+    pub commands: Vec<(String, String)>,
+    pub agents: Vec<(String, String)>,
+    pub permission_mode: Option<String>,
+    pub output_style: Option<String>,
+    pub fast_mode: Option<String>,
+    pub capabilities: Vec<String>,
+}
+
+/// A plan usage window from `rate_limit_event`: how much is used (0..1) and when it resets.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Window {
+    pub used: f64,
+    pub resets_at: i64,
+}
+
+/// One "Yes, and …" option the engine offers with a permission request.
+#[derive(Clone, Debug)]
+pub struct Suggestion {
+    pub raw: Value,
+    pub label: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct PermissionRequest {
+    pub request_id: String,
+    pub tool: String,
+    pub input: Value,
+    pub description: String,
+    pub reason: String,
+    pub suggestions: Vec<Suggestion>,
+    pub tool_use_id: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct ToolResult {
+    pub tool_use_id: String,
+    pub text: String,
+    pub is_error: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum Msg {
+    InitReply(InitReply),
+    ControlError { request_id: String, error: String },
+    ControlOk { request_id: String },
+    Init { session_id: String, model: String, cwd: String, permission_mode: Option<String>, mcp_servers: Value },
+    Status(String),
+    MessageStart { parent: Option<String> },
+    TextDelta { text: String, parent: Option<String> },
+    ThinkingDelta { text: String, parent: Option<String> },
+    /// Tokens in context after an API call (input incl. cache, plus output).
+    ContextTokens(u64),
+    /// A complete assistant message's content blocks (text, thinking, tool_use).
+    Assistant { content: Vec<Value>, parent: Option<String> },
+    ToolResults { results: Vec<ToolResult>, parent: Option<String> },
+    Permission(PermissionRequest),
+    Result { cost: f64, duration_ms: f64, is_error: bool, subtype: String, text: String, context_window: Option<u64>, session_id: String },
+    RateLimit { five_hour: Option<Window>, seven_day: Option<Window> },
+    ThinkingTokens(f64),
+    /// Any other `system` message (api_retry, compact_boundary, hook events, …).
+    System { subtype: String, raw: Value },
+    Other(Value),
+}
+
+/// A human label for one permission suggestion.
+pub fn suggestion_label(o: &Value) -> String {
+    match o.get("type").and_then(Value::as_str).unwrap_or("") {
+        "setMode" => match o.get("mode").and_then(Value::as_str).unwrap_or("") {
+            "acceptEdits" => "Yes, and accept all edits this session".into(),
+            "plan" => "Yes, and switch to plan mode".into(),
+            "bypassPermissions" => "Yes, and bypass permissions this session".into(),
+            m => format!("Yes, and set mode: {m}"),
+        },
+        "addRules" | "replaceRules" => {
+            // Current shape: rules: [{toolName, ruleContent}]; older engines put them at the top.
+            let rules: Vec<Value> = o.get("rules").and_then(Value::as_array).cloned().unwrap_or_else(|| vec![o.clone()]);
+            let names: Vec<String> = rules
+                .iter()
+                .map(|r| match (s(r, "toolName"), s(r, "ruleContent")) {
+                    (Some(t), Some(c)) => format!("{t}({c})"),
+                    (Some(t), None) => t,
+                    _ => "this".into(),
+                })
+                .collect();
+            let scope = match o.get("destination").and_then(Value::as_str) {
+                Some("session") => " this session",
+                Some("localSettings") => " in this project (local)",
+                Some("projectSettings") => " in this project",
+                Some("userSettings") => " everywhere",
+                _ => "",
+            };
+            let verb = if o.get("behavior").and_then(Value::as_str) == Some("deny") { "deny" } else { "allow" };
+            format!("Yes, and always {verb} {}{scope}", names.join(", "))
+        }
+        "addDirectories" => {
+            let dirs: Vec<String> = o.get("directories").and_then(Value::as_array).map(|a| a.iter().filter_map(|d| d.as_str().map(String::from)).collect()).unwrap_or_default();
+            format!("Yes, and add {} to allowed dirs", if dirs.is_empty() { "the directory".into() } else { dirs.join(", ") })
+        }
+        t => format!("Yes, and apply: {}", if t.is_empty() { "suggestion" } else { t }),
+    }
+}
+
+fn parent(v: &Value) -> Option<String> {
+    s(v, "parent_tool_use_id")
+}
+
+fn window(v: Option<&Value>) -> Option<Window> {
+    let v = v?;
+    Some(Window { used: n(v, "utilization"), resets_at: v.get("resetsAt").and_then(Value::as_i64).unwrap_or(0) })
+}
+
+fn tool_result_text(c: Option<&Value>) -> String {
+    match c {
+        Some(Value::String(t)) => t.clone(),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .map(|p| match p.get("type").and_then(Value::as_str) {
+                Some("text") => s(p, "text").unwrap_or_default(),
+                Some("image") => "[image]".into(),
+                Some(t) => format!("[{t}]"),
+                None => String::new(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+pub fn parse(v: Value) -> Msg {
+    let ty = v.get("type").and_then(Value::as_str).unwrap_or("");
+    match ty {
+        "stream_event" => {
+            let e = &v["event"];
+            let p = parent(&v);
+            match e.get("type").and_then(Value::as_str).unwrap_or("") {
+                "message_start" => Msg::MessageStart { parent: p },
+                "content_block_delta" => {
+                    let d = &e["delta"];
+                    match d.get("type").and_then(Value::as_str).unwrap_or("") {
+                        "text_delta" => Msg::TextDelta { text: s(d, "text").unwrap_or_default(), parent: p },
+                        "thinking_delta" => Msg::ThinkingDelta { text: s(d, "thinking").unwrap_or_default(), parent: p },
+                        _ => Msg::Other(v),
+                    }
+                }
+                "message_delta" if p.is_none() => {
+                    let u = &e["usage"];
+                    let t = n(u, "input_tokens") + n(u, "cache_creation_input_tokens") + n(u, "cache_read_input_tokens") + n(u, "output_tokens");
+                    if t > 0.0 { Msg::ContextTokens(t as u64) } else { Msg::Other(v) }
+                }
+                _ => Msg::Other(v),
+            }
+        }
+        "assistant" => Msg::Assistant { content: v["message"]["content"].as_array().cloned().unwrap_or_default(), parent: parent(&v) },
+        "user" => {
+            let results = v["message"]["content"]
+                .as_array()
+                .map(|c| {
+                    c.iter()
+                        .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
+                        .map(|b| ToolResult { tool_use_id: s(b, "tool_use_id").unwrap_or_default(), text: tool_result_text(b.get("content")), is_error: b.get("is_error").and_then(Value::as_bool).unwrap_or(false) })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            if results.is_empty() { Msg::Other(v) } else { Msg::ToolResults { results, parent: parent(&v) } }
+        }
+        "control_request" => {
+            let r = &v["request"];
+            if r.get("subtype").and_then(Value::as_str) != Some("can_use_tool") {
+                return Msg::Other(v);
+            }
+            let suggestions = r
+                .get("permission_suggestions")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().map(|o| Suggestion { raw: o.clone(), label: suggestion_label(o) }).collect())
+                .unwrap_or_default();
+            Msg::Permission(PermissionRequest {
+                request_id: s(&v, "request_id").unwrap_or_default(),
+                tool: s(r, "tool_name").unwrap_or_else(|| "tool".into()),
+                input: r.get("input").cloned().unwrap_or_else(|| json!({})),
+                description: s(r, "description").unwrap_or_default(),
+                reason: s(r, "decision_reason").unwrap_or_default(),
+                suggestions,
+                tool_use_id: s(r, "tool_use_id").unwrap_or_default(),
+            })
+        }
+        "control_response" => {
+            let r = &v["response"];
+            let rid = s(r, "request_id").unwrap_or_default();
+            if r.get("subtype").and_then(Value::as_str) == Some("error") {
+                return Msg::ControlError { request_id: rid, error: s(r, "error").unwrap_or_default() };
+            }
+            let b = &r["response"];
+            if b.get("commands").is_some() || b.get("claude_code_version").is_some() {
+                let acc = &b["account"];
+                let list = |k: &str| -> Vec<(String, String)> { b.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(|c| Some((s(c, "name")?, s(c, "description").unwrap_or_default()))).collect()).unwrap_or_default() };
+                return Msg::InitReply(InitReply {
+                    version: s(b, "claude_code_version").unwrap_or_default(),
+                    account: AccountInfo { email: s(acc, "email").unwrap_or_default(), organization: s(acc, "organization").unwrap_or_default(), plan: s(acc, "subscriptionType").unwrap_or_default() },
+                    models: b
+                        .get("models")
+                        .and_then(Value::as_array)
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|m| {
+                                    Some(ModelInfo {
+                                        value: s(m, "value")?,
+                                        resolved: s(m, "resolvedModel").unwrap_or_default(),
+                                        display: s(m, "displayName").unwrap_or_default(),
+                                        description: s(m, "description").unwrap_or_default(),
+                                        efforts: m.get("supportedEffortLevels").and_then(Value::as_array).map(|e| e.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    commands: list("commands"),
+                    agents: list("agents"),
+                    permission_mode: s(b, "current_permission_mode"),
+                    output_style: s(b, "output_style"),
+                    fast_mode: s(b, "fast_mode_state"),
+                    capabilities: b.get("capabilities").and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
+                });
+            }
+            Msg::ControlOk { request_id: rid }
+        }
+        "result" => {
+            let context_window = v.get("modelUsage").and_then(Value::as_object).and_then(|m| m.values().filter_map(|u| u.get("contextWindow").and_then(Value::as_u64)).max());
+            Msg::Result {
+                cost: n(&v, "total_cost_usd"),
+                duration_ms: n(&v, "duration_ms"),
+                is_error: v.get("is_error").and_then(Value::as_bool).unwrap_or(false),
+                subtype: s(&v, "subtype").unwrap_or_default(),
+                text: s(&v, "result").unwrap_or_default(),
+                context_window,
+                session_id: s(&v, "session_id").unwrap_or_default(),
+            }
+        }
+        "rate_limit_event" => {
+            let w = &v["rate_limit_info"]["unifiedWindows"];
+            Msg::RateLimit { five_hour: window(w.get("five_hour")), seven_day: window(w.get("seven_day")) }
+        }
+        "system" => {
+            let sub = s(&v, "subtype").unwrap_or_default();
+            match sub.as_str() {
+                "init" => Msg::Init {
+                    session_id: s(&v, "session_id").unwrap_or_default(),
+                    model: s(&v, "model").unwrap_or_default(),
+                    cwd: s(&v, "cwd").unwrap_or_default(),
+                    permission_mode: s(&v, "permissionMode"),
+                    mcp_servers: v.get("mcp_servers").cloned().unwrap_or(Value::Null),
+                },
+                "status" => Msg::Status(s(&v, "status").unwrap_or_default()),
+                "thinking_tokens" => Msg::ThinkingTokens(n(&v, "estimated_tokens")),
+                _ => Msg::System { subtype: sub, raw: v },
+            }
+        }
+        _ => Msg::Other(v),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_permission_request_parses_with_its_current_suggestion_shape() {
+        // Captured from 2.1.345.
+        let v: Value = serde_json::from_str(r#"{"type":"control_request","request_id":"6fff","request":{"subtype":"can_use_tool","tool_name":"Bash","display_name":"Bash","input":{"command":"curl -sI https://example.com -o /dev/null","description":"Send HEAD request"},"description":"Send HEAD request","permission_suggestions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"curl -sI https://example.com -o /dev/null"}],"behavior":"allow","destination":"localSettings"}],"decision_reason":"This command requires approval","decision_reason_type":"other","tool_use_id":"toolu_01"}}"#).unwrap();
+        let Msg::Permission(p) = parse(v) else { panic!("not a permission request") };
+        assert_eq!(p.tool, "Bash");
+        assert_eq!(p.reason, "This command requires approval");
+        assert_eq!(p.suggestions.len(), 1);
+        assert_eq!(p.suggestions[0].label, "Yes, and always allow Bash(curl -sI https://example.com -o /dev/null) in this project (local)");
+    }
+
+    #[test]
+    fn the_older_flat_rule_shape_still_labels() {
+        let o = json!({"type": "addRules", "toolName": "Bash", "ruleContent": "ls:*"});
+        assert_eq!(suggestion_label(&o), "Yes, and always allow Bash(ls:*)");
+        assert_eq!(suggestion_label(&json!({"type": "setMode", "mode": "acceptEdits"})), "Yes, and accept all edits this session");
+    }
+
+    #[test]
+    fn rate_limits_carry_both_windows() {
+        let v: Value = serde_json::from_str(r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1797028800,"rateLimitType":"five_hour","unifiedWindows":{"five_hour":{"utilization":0.07,"resetsAt":1797028800,"status":"allowed"},"seven_day":{"utilization":0.68,"resetsAt":1797087600,"status":"allowed"}}}}"#).unwrap();
+        let Msg::RateLimit { five_hour, seven_day } = parse(v) else { panic!() };
+        assert_eq!(five_hour, Some(Window { used: 0.07, resets_at: 1797028800 }));
+        assert_eq!(seven_day.map(|w| w.used), Some(0.68));
+    }
+
+    #[test]
+    fn results_report_the_context_window() {
+        let v: Value = serde_json::from_str(r#"{"type":"result","subtype":"success","is_error":false,"duration_ms":1825,"result":"done","session_id":"s1","total_cost_usd":0.0047,"modelUsage":{"claude-haiku-5-5":{"contextWindow":1000000}}}"#).unwrap();
+        let Msg::Result { context_window, cost, text, .. } = parse(v) else { panic!() };
+        assert_eq!(context_window, Some(1_000_000));
+        assert!((cost - 0.0047).abs() < 1e-9);
+        assert_eq!(text, "done");
+    }
+
+    #[test]
+    fn tool_results_and_messages_round_trip() {
+        let v: Value = serde_json::from_str(r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"Denied by user","is_error":true,"tool_use_id":"t1"}]},"parent_tool_use_id":null}"#).unwrap();
+        let Msg::ToolResults { results, parent } = parse(v) else { panic!() };
+        assert!(results[0].is_error && results[0].text == "Denied by user" && parent.is_none());
+        let m = user_message("hi", &[Image { media_type: "image/png".into(), data: "AAAA".into() }]);
+        assert_eq!(m["message"]["content"][1]["source"]["data"], "AAAA");
+        assert_eq!(user_message("hi", &[])["message"]["content"], "hi");
+        let d = deny("r1", "Denied by user");
+        assert_eq!(d["response"]["response"]["behavior"], "deny");
+        let a = allow("r1", &json!({"command": "ls"}), &[json!({"type": "setMode", "mode": "plan"})]);
+        assert_eq!(a["response"]["response"]["updatedPermissions"][0]["mode"], "plan");
+    }
+}

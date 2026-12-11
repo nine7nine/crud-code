@@ -39,24 +39,13 @@ pub enum Button {
     Maximize,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Account {
-    Personal,
-    Work,
-}
-
-impl Account {
-    pub fn label(self) -> &'static str {
-        match self {
-            Account::Personal => "personal",
-            Account::Work => "work",
-        }
-    }
-}
-
+/// What the bar shows for one tab.
 pub struct Tab {
     pub title: String,
-    pub account: Account,
+    /// The account's name ("personal", "work", …).
+    pub account: String,
+    /// Marked in the work colour rather than the accent.
+    pub work: bool,
     /// Something happened in it while it wasn't the current tab.
     pub attention: bool,
 }
@@ -157,7 +146,7 @@ impl Chrome {
         let pill_h = bar_h - 12.0 * scale;
         let (py0, py1) = (cy - pill_h / 2.0, cy + pill_h / 2.0);
         for (i, t) in tabs.iter().enumerate() {
-            let label = format!("{} · {}", t.account.label(), t.title);
+            let label = format!("{} · {}", t.account, t.title);
             let dot = 8.0 * scale;
             let text_w = fonts.ui_width(&label, i == current);
             let tw = (TAB_PAD * 2.0 * scale + dot + 8.0 * scale + text_w).min(TAB_MAX_W * scale);
@@ -171,10 +160,7 @@ impl Chrome {
             } else if hovered {
                 r.rounded(rect.x0, rect.y0, rect.x1, rect.y1, pill_h / 2.0, rgba(p.bars_fg, 0.05));
             }
-            let mark = match t.account {
-                Account::Personal => p.accent,
-                Account::Work => WORK_COLOUR,
-            };
+            let mark = if t.work { WORK_COLOUR } else { p.accent };
             let tx = x + TAB_PAD * scale;
             r.circle(tx + dot / 2.0, cy, dot / 2.0, rgba(mark, 1.0));
             let fg_a = if i == current { 1.0 } else if t.attention { 0.95 } else { 0.62 };

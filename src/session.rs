@@ -1,0 +1,676 @@
+//! A session: one tab's conversation, its engine and everything the engine has told us.
+//!
+//! All the per-conversation state the C version kept in globals lives here, so any number of
+//! sessions (on any account) run side by side. The session turns protocol messages into
+//! transcript blocks and status; the view draws it; nothing here knows about the window.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
+use std::time::Instant;
+
+use serde_json::Value;
+
+use crate::config::Account;
+use crate::engine::{Engine, Ev, SpawnOpts, Waker};
+use crate::protocol::{self, Image, InitReply, Msg, PermissionRequest, Window};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    User,
+    Assistant,
+    Thinking,
+    Tool,
+    Result,
+    /// crud-cli's own notes (model changed, engine restarted, …).
+    Sys,
+    Error,
+}
+
+#[derive(Clone, Debug)]
+pub struct Block {
+    pub kind: Kind,
+    pub text: String,
+    /// The tool use it belongs to (tool blocks and their results).
+    pub tool_use_id: Option<String>,
+    pub tool: Option<String>,
+    /// The tool's input (tool blocks), for the view to render (diffs, checklists, …).
+    pub input: Option<Value>,
+    /// Set when a subagent did it: the subagent's Task tool use.
+    pub parent: Option<String>,
+    pub is_error: bool,
+    /// A user message typed while a turn was running, not sent yet.
+    pub queued: bool,
+}
+
+impl Block {
+    fn new(kind: Kind, text: impl Into<String>) -> Block {
+        Block { kind, text: text.into(), tool_use_id: None, tool: None, input: None, parent: None, is_error: false, queued: false }
+    }
+}
+
+/// The permission modes Shift+Tab cycles through (bypass only when started with it).
+pub const MODES: [&str; 3] = ["default", "acceptEdits", "plan"];
+
+pub fn mode_label(m: &str) -> &'static str {
+    match m {
+        "acceptEdits" => "accept edits on",
+        "plan" => "plan mode on",
+        "bypassPermissions" => "bypass permissions on",
+        "auto" => "auto mode on",
+        _ => "ask each time",
+    }
+}
+
+pub struct Session {
+    pub account: Account,
+    pub cwd: PathBuf,
+    pub opts: SpawnOpts,
+    engine: Option<Engine>,
+    wake: Waker,
+    pub alive: bool,
+
+    // What the engine reports about itself.
+    pub init: Option<InitReply>,
+    pub session_id: String,
+    /// The model id in use (from system/init, else resolved from the init reply).
+    pub model: String,
+    pub permission_mode: String,
+    pub mcp_servers: Value,
+
+    // The conversation.
+    pub blocks: Vec<Block>,
+    cur_text: Option<usize>,
+    cur_think: Option<usize>,
+    streamed: bool,
+    seen_tools: HashSet<String>,
+    tool_names: HashMap<String, String>,
+    queue: VecDeque<(String, Vec<Image>, usize)>,
+
+    // Turn state.
+    /// A turn is running as far as the user is concerned (spinner on, new messages queue).
+    pub busy: bool,
+    /// Messages sent whose `result` hasn't come back. An interrupted turn still ends with one,
+    /// possibly after the next message went out, so `busy` alone can't tell whose result it is.
+    in_flight: u32,
+    pub status: String,
+    pub turn_started: Option<Instant>,
+    pub turn_bytes: usize,
+    pub think_est: f64,
+    pub perm: Option<PermissionRequest>,
+    pub perm_sel: usize,
+
+    // Usage, as the engine reports it (no tokens read, no usage endpoint).
+    pub context_tokens: u64,
+    pub context_window: Option<u64>,
+    pub cost: f64,
+    pub duration_ms: f64,
+    pub five_hour: Option<Window>,
+    pub seven_day: Option<Window>,
+
+    /// Something happened that the user should look at (a question, a finished turn).
+    pub attention: bool,
+    /// Bumped on every change, for the view's caches.
+    pub version: u64,
+    next_id: u64,
+}
+
+impl Session {
+    pub fn new(account: Account, cwd: PathBuf, bin: String, wake: Waker) -> Session {
+        let opts = SpawnOpts { bin, config_dir: account.config_dir.clone(), cwd: cwd.clone(), permission_mode: "default".into(), ..Default::default() };
+        Session {
+            account,
+            cwd,
+            opts,
+            engine: None,
+            wake,
+            alive: false,
+            init: None,
+            session_id: String::new(),
+            model: String::new(),
+            permission_mode: "default".into(),
+            mcp_servers: Value::Null,
+            blocks: Vec::new(),
+            cur_text: None,
+            cur_think: None,
+            streamed: false,
+            seen_tools: HashSet::new(),
+            tool_names: HashMap::new(),
+            queue: VecDeque::new(),
+            busy: false,
+            in_flight: 0,
+            status: "starting".into(),
+            turn_started: None,
+            turn_bytes: 0,
+            think_est: 0.0,
+            perm: None,
+            perm_sel: 0,
+            context_tokens: 0,
+            context_window: None,
+            cost: 0.0,
+            duration_ms: 0.0,
+            five_hour: None,
+            seven_day: None,
+            attention: false,
+            version: 0,
+            next_id: 0,
+        }
+    }
+
+    fn id(&mut self, what: &str) -> String {
+        self.next_id += 1;
+        format!("crud-cli-{what}-{}", self.next_id)
+    }
+
+    fn send(&mut self, v: &serde_json::Value) -> bool {
+        match self.engine.as_mut() {
+            Some(e) => e.send(v),
+            None => false,
+        }
+    }
+
+    fn push(&mut self, b: Block) -> usize {
+        self.blocks.push(b);
+        self.version += 1;
+        self.blocks.len() - 1
+    }
+
+    pub fn note(&mut self, kind: Kind, text: impl Into<String>) {
+        self.push(Block::new(kind, text));
+    }
+
+    /// (Re)start the engine: kills the old one, optionally resuming (or forking) a stored session.
+    pub fn start(&mut self, resume: Option<String>, fork: bool) {
+        self.engine = None;
+        self.opts.resume = resume;
+        self.opts.fork = fork;
+        self.opts.permission_mode = self.permission_mode.clone();
+        self.busy = false;
+        self.in_flight = 0;
+        self.perm = None;
+        self.cur_text = None;
+        self.cur_think = None;
+        self.queue.clear();
+        for b in &mut self.blocks {
+            b.queued = false;
+        }
+        match Engine::spawn(&self.opts, self.wake.clone()) {
+            Ok(e) => {
+                self.engine = Some(e);
+                self.alive = true;
+                self.status = "starting".into();
+                let id = self.id("init");
+                self.send(&protocol::initialize(&id));
+            }
+            Err(e) => {
+                self.alive = false;
+                self.status = "no engine".into();
+                self.note(Kind::Error, format!("couldn't start {}: {e}", self.opts.bin));
+            }
+        }
+        self.version += 1;
+    }
+
+    /// Restart on the same conversation (after changing the model, effort, …).
+    pub fn restart(&mut self) {
+        let id = (!self.session_id.is_empty()).then(|| self.session_id.clone());
+        self.start(id, false);
+    }
+
+    /// Handle everything the engine has sent. True if anything changed.
+    pub fn pump(&mut self) -> bool {
+        let Some(e) = self.engine.as_ref() else { return false };
+        let evs = e.drain();
+        if evs.is_empty() {
+            return false;
+        }
+        for ev in evs {
+            match ev {
+                Ev::Line(v) => self.apply(protocol::parse(v)),
+                Ev::Junk(_) => {}
+                Ev::Closed => self.engine_closed(),
+            }
+        }
+        self.version += 1;
+        true
+    }
+
+    fn engine_closed(&mut self) {
+        let Some(mut e) = self.engine.take() else { return };
+        // stdout closes just before the exit; give it a moment to be reaped.
+        let mut code = e.exit_code();
+        for _ in 0..20 {
+            if code.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            code = e.exit_code();
+        }
+        let tail = e.stderr_tail();
+        drop(e);
+        self.alive = false;
+        self.busy = false;
+        self.perm = None;
+        self.status = "engine exited".into();
+        let why = tail.iter().rev().find(|l| !l.trim().is_empty()).cloned().unwrap_or_default();
+        let code = code.map(|c| format!(" (exit {c})")).unwrap_or_default();
+        self.note(Kind::Error, format!("the engine stopped{code}{}{why}", if why.is_empty() { "" } else { ": " }));
+    }
+
+    fn apply(&mut self, m: Msg) {
+        match m {
+            Msg::InitReply(r) => {
+                if let Some(pm) = &r.permission_mode {
+                    self.permission_mode = pm.clone();
+                }
+                if self.model.is_empty() {
+                    let want = self.opts.model.clone().unwrap_or_else(|| "default".into());
+                    if let Some(mi) = r.models.iter().find(|mi| mi.value == want) {
+                        self.model = mi.resolved.clone();
+                    } else if want != "default" {
+                        self.model = want;
+                    }
+                }
+                self.init = Some(r);
+                if !self.busy {
+                    self.status = "idle".into();
+                }
+            }
+            Msg::ControlError { error, .. } => self.note(Kind::Error, format!("engine: {error}")),
+            Msg::ControlOk { .. } => {}
+            Msg::Init { session_id, model, permission_mode, mcp_servers, .. } => {
+                self.session_id = session_id;
+                if !model.is_empty() {
+                    self.model = model;
+                }
+                if let Some(pm) = permission_mode {
+                    self.permission_mode = pm;
+                }
+                self.mcp_servers = mcp_servers;
+            }
+            Msg::Status(s) => {
+                if !s.is_empty() {
+                    self.status = s;
+                }
+            }
+            Msg::MessageStart { parent: None } => {
+                self.cur_text = None;
+                self.cur_think = None;
+                self.streamed = false;
+                self.status = "responding".into();
+            }
+            Msg::MessageStart { .. } => {}
+            Msg::TextDelta { text, parent: None } => {
+                self.turn_bytes += text.len();
+                self.streamed = true;
+                let i = match self.cur_text {
+                    Some(i) => i,
+                    None => {
+                        let i = self.push(Block::new(Kind::Assistant, ""));
+                        self.cur_text = Some(i);
+                        i
+                    }
+                };
+                self.blocks[i].text.push_str(&text);
+            }
+            Msg::ThinkingDelta { text, parent: None } => {
+                self.turn_bytes += text.len();
+                self.streamed = true;
+                let i = match self.cur_think {
+                    Some(i) => i,
+                    None => {
+                        let i = self.push(Block::new(Kind::Thinking, ""));
+                        self.cur_think = Some(i);
+                        i
+                    }
+                };
+                self.blocks[i].text.push_str(&text);
+            }
+            Msg::TextDelta { .. } | Msg::ThinkingDelta { .. } => {}
+            Msg::ContextTokens(t) => self.context_tokens = t,
+            Msg::Assistant { content, parent } => self.assistant(content, parent),
+            Msg::ToolResults { results, parent } => {
+                for r in results {
+                    let tool = self.tool_names.get(&r.tool_use_id).cloned();
+                    let mut b = Block::new(Kind::Result, r.text);
+                    b.is_error = r.is_error;
+                    b.tool = tool;
+                    b.tool_use_id = Some(r.tool_use_id);
+                    b.parent = parent.clone();
+                    self.push(b);
+                }
+            }
+            Msg::Permission(p) => {
+                if p.tool == "ExitPlanMode"
+                    && let Some(plan) = p.input.get("plan").and_then(Value::as_str)
+                {
+                    self.push(Block::new(Kind::Assistant, format!("Plan\n\n{plan}")));
+                }
+                self.status = if p.tool == "ExitPlanMode" { "plan ready".into() } else { "permission?".into() };
+                self.perm = Some(p);
+                self.perm_sel = 0;
+                self.attention = true;
+            }
+            Msg::Result { cost, duration_ms, is_error, subtype, text, context_window, session_id } => {
+                self.cost += cost;
+                self.duration_ms += duration_ms;
+                if context_window.is_some() {
+                    self.context_window = context_window;
+                }
+                if !session_id.is_empty() {
+                    self.session_id = session_id;
+                }
+                if is_error && !text.is_empty() {
+                    self.note(Kind::Error, text);
+                } else if is_error && subtype != "success" && subtype != "error_during_execution" {
+                    self.note(Kind::Error, format!("turn ended: {subtype}"));
+                }
+                self.in_flight = self.in_flight.saturating_sub(1);
+                if self.in_flight > 0 {
+                    // An interrupted turn's result; the message sent after it is still running.
+                    return;
+                }
+                self.busy = false;
+                self.perm = None;
+                self.cur_text = None;
+                self.cur_think = None;
+                self.status = "idle".into();
+                let long = self.turn_started.is_some_and(|t| t.elapsed().as_secs() >= 8);
+                self.turn_started = None;
+                if let Some((text, images, block)) = self.queue.pop_front() {
+                    if let Some(b) = self.blocks.get_mut(block) {
+                        b.queued = false;
+                    }
+                    self.dispatch(&text, &images);
+                } else if long {
+                    self.attention = true;
+                }
+            }
+            Msg::RateLimit { five_hour, seven_day } => {
+                if five_hour.is_some() {
+                    self.five_hour = five_hour;
+                }
+                if seven_day.is_some() {
+                    self.seven_day = seven_day;
+                }
+            }
+            Msg::ThinkingTokens(t) => self.think_est = t,
+            Msg::System { subtype, raw } => match subtype.as_str() {
+                "compact_boundary" => self.note(Kind::Sys, "↯ context compacted"),
+                "api_retry" => {
+                    let n = raw.get("attempt").and_then(Value::as_u64).unwrap_or(0);
+                    self.status = if n > 0 { format!("retrying ({n})") } else { "retrying".into() };
+                }
+                _ => {}
+            },
+            Msg::Other(_) => {}
+        }
+    }
+
+    fn assistant(&mut self, content: Vec<Value>, parent: Option<String>) {
+        for c in content {
+            match c.get("type").and_then(Value::as_str).unwrap_or("") {
+                "tool_use" => {
+                    let id = c.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+                    if !id.is_empty() && !self.seen_tools.insert(id.clone()) {
+                        continue;
+                    }
+                    let name = c.get("name").and_then(Value::as_str).unwrap_or("tool").to_string();
+                    self.tool_names.insert(id.clone(), name.clone());
+                    let mut b = Block::new(Kind::Tool, name.clone());
+                    b.tool = Some(name);
+                    b.tool_use_id = Some(id);
+                    b.input = c.get("input").cloned();
+                    b.parent = parent.clone();
+                    self.push(b);
+                    if parent.is_none() {
+                        self.status = "tool".into();
+                        // Text after a tool call starts a new block.
+                        self.cur_text = None;
+                        self.cur_think = None;
+                    }
+                }
+                // Streamed text was already shown; a message that wasn't streamed shows whole.
+                "text" if parent.is_none() && !self.streamed => {
+                    if let Some(t) = c.get("text").and_then(Value::as_str).filter(|t| !t.is_empty()) {
+                        self.push(Block::new(Kind::Assistant, t));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------ user actions ---
+
+    /// Send a message, or queue it until the running turn ends.
+    pub fn submit(&mut self, text: &str, images: Vec<Image>) {
+        let mut b = Block::new(Kind::User, text);
+        if !images.is_empty() {
+            b.text.push_str(&format!("{}[{} image{}]", if text.is_empty() { "" } else { "  " }, images.len(), if images.len() > 1 { "s" } else { "" }));
+        }
+        if self.busy {
+            b.queued = true;
+            let i = self.push(b);
+            self.queue.push_back((text.to_string(), images, i));
+            return;
+        }
+        self.push(b);
+        self.dispatch(text, &images);
+    }
+
+    fn dispatch(&mut self, text: &str, images: &[Image]) {
+        if !self.alive {
+            self.note(Kind::Error, "no engine running (Ctrl+R restarts it)");
+            return;
+        }
+        let msg = protocol::user_message(text, images);
+        self.send(&msg);
+        self.in_flight += 1;
+        self.busy = true;
+        self.turn_started = Some(Instant::now());
+        self.turn_bytes = 0;
+        self.think_est = 0.0;
+        self.status = "requesting".into();
+    }
+
+    /// Stop the running turn; the engine keeps what was done so far.
+    pub fn interrupt(&mut self) {
+        let id = self.id("int");
+        self.send(&protocol::interrupt(&id));
+        if self.busy {
+            self.note(Kind::Sys, "⎿ interrupted");
+        }
+        self.busy = false;
+        self.perm = None;
+        self.cur_text = None;
+        self.cur_think = None;
+        self.status = "interrupted".into();
+        self.version += 1;
+    }
+
+    pub fn set_mode(&mut self, mode: &str) {
+        self.permission_mode = mode.to_string();
+        let id = self.id("mode");
+        self.send(&protocol::set_permission_mode(&id, mode));
+        self.version += 1;
+    }
+
+    /// Shift+Tab: default → acceptEdits → plan → default.
+    pub fn cycle_mode(&mut self) {
+        let i = MODES.iter().position(|m| *m == self.permission_mode).map(|i| (i + 1) % MODES.len()).unwrap_or(0);
+        self.set_mode(MODES[i]);
+    }
+
+    /// The permission prompt's options: Yes, each suggestion, No.
+    pub fn perm_options(&self) -> Vec<String> {
+        let Some(p) = &self.perm else { return Vec::new() };
+        let mut v = vec![if p.tool == "ExitPlanMode" { "Yes, start working".to_string() } else { "Yes".to_string() }];
+        v.extend(p.suggestions.iter().map(|s| s.label.clone()));
+        v.push(if p.tool == "ExitPlanMode" { "No, keep planning".into() } else { "No, and tell Claude what to do differently".into() });
+        v
+    }
+
+    /// Answer the permission prompt with option `opt` (0 Yes, 1..=n a suggestion, n+1 No).
+    pub fn answer(&mut self, opt: usize) {
+        let Some(p) = self.perm.take() else { return };
+        let last = p.suggestions.len() + 1;
+        let opt = opt.min(last);
+        let msg = if opt == last {
+            protocol::deny(&p.request_id, "Denied by user")
+        } else if opt == 0 {
+            protocol::allow(&p.request_id, &p.input, &[])
+        } else {
+            let s = &p.suggestions[opt - 1].raw;
+            if let Some(m) = s.get("mode").and_then(Value::as_str) {
+                self.permission_mode = m.to_string();
+            }
+            protocol::allow(&p.request_id, &p.input, std::slice::from_ref(s))
+        };
+        self.send(&msg);
+        self.status = if opt == last { "denied".into() } else { "responding".into() };
+        self.version += 1;
+    }
+
+    /// Change the model (restarts the engine on the same conversation).
+    pub fn set_model(&mut self, value: &str) {
+        self.opts.model = (value != "default").then(|| value.to_string());
+        self.model = self.init.as_ref().and_then(|r| r.models.iter().find(|m| m.value == value)).map(|m| m.resolved.clone()).unwrap_or_else(|| value.to_string());
+        self.restart();
+        self.note(Kind::Sys, format!("✦ model → {value}"));
+    }
+
+    pub fn set_effort(&mut self, level: &str) {
+        self.opts.effort = Some(level.to_string());
+        self.restart();
+        self.note(Kind::Sys, format!("✦ effort → {level}"));
+    }
+
+    /// The commands crud-cli runs itself (true if `text` was one); the rest go to the engine,
+    /// which runs its own (/compact, /context, skills, …). Phase 3 adds the pickers and the rest.
+    pub fn client_command(&mut self, text: &str) -> bool {
+        let (cmd, arg) = match text.split_once(char::is_whitespace) {
+            Some((c, a)) => (c, a.trim()),
+            None => (text, ""),
+        };
+        let models: Vec<(String, String)> = self.init.as_ref().map(|r| r.models.iter().map(|m| (m.value.clone(), m.display.clone())).collect()).unwrap_or_default();
+        match cmd {
+            "/model" if arg.is_empty() => {
+                let list: Vec<String> = models.iter().map(|(v, d)| format!("  {v:<14} {d}")).collect();
+                self.note(Kind::Sys, format!("models (/model <name>):\n{}", list.join("\n")));
+            }
+            "/model" => {
+                if models.iter().any(|(v, _)| v == arg) || arg.starts_with("claude-") {
+                    self.set_model(arg);
+                } else {
+                    self.note(Kind::Error, format!("no model \"{arg}\" (/model lists them)"));
+                }
+            }
+            "/effort" => {
+                let levels: Vec<String> = self
+                    .init
+                    .as_ref()
+                    .and_then(|r| {
+                        let want = self.opts.model.clone().unwrap_or_else(|| "default".into());
+                        r.models.iter().find(|m| m.value == want || m.resolved == self.model).map(|m| m.efforts.clone())
+                    })
+                    .unwrap_or_default();
+                if arg.is_empty() || !levels.iter().any(|l| l == arg) {
+                    let msg = if levels.is_empty() { "this model has no effort levels".to_string() } else { format!("effort levels: {}", levels.join(", ")) };
+                    self.note(if arg.is_empty() { Kind::Sys } else { Kind::Error }, msg);
+                } else {
+                    self.set_effort(arg);
+                }
+            }
+            "/clear" => {
+                self.blocks.clear();
+                self.session_id.clear();
+                self.context_tokens = 0;
+                self.seen_tools.clear();
+                self.tool_names.clear();
+                self.start(None, false);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// A short title for the tab: the folder's name.
+    pub fn title(&self) -> String {
+        self.cwd.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "/".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::Arc;
+
+    fn session() -> Session {
+        Session::new(Account { name: "personal".into(), config_dir: None }, "/tmp".into(), "claude".into(), Arc::new(|| {}))
+    }
+
+    fn feed(s: &mut Session, v: Value) {
+        s.apply(protocol::parse(v));
+    }
+
+    #[test]
+    fn a_turn_streams_into_blocks_and_ends_idle() {
+        let mut s = session();
+        s.busy = true;
+        feed(&mut s, json!({"type":"stream_event","event":{"type":"message_start","message":{}},"parent_tool_use_id":null}));
+        feed(&mut s, json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hel"}},"parent_tool_use_id":null}));
+        feed(&mut s, json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"lo"}},"parent_tool_use_id":null}));
+        // The complete message repeats the streamed text; it must not show twice.
+        feed(&mut s, json!({"type":"assistant","message":{"content":[{"type":"text","text":"Hello"}]},"parent_tool_use_id":null}));
+        feed(&mut s, json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]},"parent_tool_use_id":null}));
+        feed(&mut s, json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]},"parent_tool_use_id":null}));
+        feed(&mut s, json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"a\nb","is_error":false}]},"parent_tool_use_id":null}));
+        feed(&mut s, json!({"type":"result","subtype":"success","is_error":false,"result":"Hello","session_id":"s1","total_cost_usd":0.01,"duration_ms":10}));
+        let kinds: Vec<Kind> = s.blocks.iter().map(|b| b.kind).collect();
+        assert_eq!(kinds, [Kind::Assistant, Kind::Tool, Kind::Result]);
+        assert_eq!(s.blocks[0].text, "Hello");
+        assert_eq!(s.blocks[2].tool.as_deref(), Some("Bash"));
+        assert!(!s.busy);
+        assert_eq!(s.session_id, "s1");
+    }
+
+    #[test]
+    fn permission_options_are_yes_suggestions_no() {
+        let mut s = session();
+        feed(&mut s, json!({"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"curl x"},"permission_suggestions":[{"type":"setMode","mode":"acceptEdits","destination":"session"}]}}));
+        assert_eq!(s.perm_options(), ["Yes", "Yes, and accept all edits this session", "No, and tell Claude what to do differently"]);
+        assert!(s.attention);
+        s.answer(1);
+        assert!(s.perm.is_none());
+        assert_eq!(s.permission_mode, "acceptEdits");
+    }
+
+    #[test]
+    fn an_interrupted_turns_late_result_does_not_end_the_next_turn() {
+        let mut s = session();
+        s.alive = true;
+        s.submit("count to 200", Vec::new());
+        s.interrupt();
+        assert!(!s.busy, "input unlocks at once");
+        s.submit("second", Vec::new());
+        // Captured order from 2.1.345: the aborted turn's result arrives after "second" was sent.
+        feed(&mut s, json!({"type":"result","subtype":"error_during_execution","is_error":true,"terminal_reason":"aborted_streaming","session_id":"s1"}));
+        assert!(s.busy, "the second turn is still running");
+        feed(&mut s, json!({"type":"result","subtype":"success","is_error":false,"result":"second","session_id":"s1"}));
+        assert!(!s.busy);
+        assert!(!s.blocks.iter().any(|b| b.kind == Kind::Error));
+    }
+
+    #[test]
+    fn messages_typed_during_a_turn_wait_for_it() {
+        let mut s = session();
+        s.alive = true;
+        s.submit("first", Vec::new());
+        s.submit("next", Vec::new());
+        assert!(s.blocks[1].queued);
+        feed(&mut s, json!({"type":"result","subtype":"success","is_error":false,"session_id":"s1"}));
+        assert!(!s.blocks[1].queued);
+        assert!(s.busy, "the queued message starts the next turn");
+    }
+}

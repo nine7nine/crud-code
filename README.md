@@ -12,6 +12,12 @@ mouse selection, vim editing, and session resume/rename.
 > in Rust (repo root: `scripts/sdl.sh fetch` once, then `cargo build`), with a tab per session and
 > personal + work accounts side by side. The C/notcurses version described below now lives in
 > `legacy/` (`make -C legacy`) until the Rust one does everything it does.
+>
+> Accounts are Claude Code logins, one config directory each (`CLAUDE_CONFIG_DIR`): personal is
+> `~/.claude`, work is `~/.claude-work` if it exists (log it in with
+> `CLAUDE_CONFIG_DIR=~/.claude-work claude auth login`). `~/.config/crud-cli/config.json` can name
+> others and map folders to accounts; see `src/config.rs`. Ctrl+T opens a tab like the current one,
+> Ctrl+Shift+T the same folder on the other account.
 
 ## Requirements
 

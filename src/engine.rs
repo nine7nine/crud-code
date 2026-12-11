@@ -1,0 +1,220 @@
+//! One `claude` engine: the official binary, headless over stream-json, as a child process.
+//!
+//! Each tab owns one. It runs under its account's config directory (`CLAUDE_CONFIG_DIR`) with an
+//! environment cleaned of anything that would override that login (an API key or OAuth token in
+//! the environment wins over the stored login). It dies with crud-cli (PR_SET_PDEATHSIG) and is
+//! killed when its tab goes. A reader thread turns its stdout into JSON values and wakes the UI;
+//! stderr is kept (the last lines) to explain a failed start.
+
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Mutex};
+
+use serde_json::Value;
+
+/// Wakes the UI thread (pushes an SDL event); called from reader threads.
+pub type Waker = Arc<dyn Fn() + Send + Sync>;
+
+/// Environment variables that would override an account's stored login.
+pub const SCRUBBED_ENV: &[&str] = &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"];
+
+#[derive(Clone, Debug, Default)]
+pub struct SpawnOpts {
+    pub bin: String,
+    /// The account's config directory; None: Claude Code's default.
+    pub config_dir: Option<PathBuf>,
+    pub cwd: PathBuf,
+    pub permission_mode: String,
+    pub resume: Option<String>,
+    pub fork: bool,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub agent: Option<String>,
+    pub add_dirs: Vec<String>,
+}
+
+impl SpawnOpts {
+    /// The engine's arguments (after the binary).
+    pub fn args(&self) -> Vec<String> {
+        let mut a: Vec<String> = ["-p", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json", "--include-partial-messages"].map(String::from).to_vec();
+        a.push("--permission-mode".into());
+        a.push(if self.permission_mode.is_empty() { "default".into() } else { self.permission_mode.clone() });
+        a.push("--permission-prompt-tool".into());
+        a.push("stdio".into());
+        if let Some(id) = self.resume.as_deref().filter(|s| !s.is_empty()) {
+            a.push("--resume".into());
+            a.push(id.into());
+            if self.fork {
+                a.push("--fork-session".into());
+            }
+        }
+        for (flag, v) in [("--model", &self.model), ("--effort", &self.effort), ("--agent", &self.agent)] {
+            if let Some(v) = v.as_deref().filter(|s| !s.is_empty()) {
+                a.push(flag.into());
+                a.push(v.into());
+            }
+        }
+        for d in &self.add_dirs {
+            a.push("--add-dir".into());
+            a.push(d.clone());
+        }
+        a
+    }
+}
+
+pub enum Ev {
+    Line(Value),
+    /// A line that wasn't JSON (kept for diagnostics).
+    Junk(String),
+    /// stdout closed: the engine exited (or is about to).
+    Closed,
+}
+
+pub struct Engine {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    rx: Receiver<Ev>,
+    stderr: Arc<Mutex<VecDeque<String>>>,
+    pub pid: u32,
+}
+
+impl Engine {
+    pub fn spawn(o: &SpawnOpts, wake: Waker) -> std::io::Result<Engine> {
+        let mut cmd = Command::new(&o.bin);
+        cmd.args(o.args()).current_dir(&o.cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        for k in SCRUBBED_ENV {
+            cmd.env_remove(k);
+        }
+        match &o.config_dir {
+            Some(d) => cmd.env("CLAUDE_CONFIG_DIR", d),
+            None => cmd.env_remove("CLAUDE_CONFIG_DIR"),
+        };
+        // The engine dies the moment crud-cli does, however it goes.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn()?;
+        let pid = child.id();
+        let stdout = child.stdout.take().expect("piped stdout");
+        let stderr_pipe = child.stderr.take().expect("piped stderr");
+        let (tx, rx) = channel();
+        // CRUD_TRACE=<file>: append everything the engine says (it includes the conversation).
+        let mut trace = std::env::var_os("CRUD_TRACE").and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
+        {
+            let wake = wake.clone();
+            std::thread::Builder::new().name(format!("engine-{pid}")).spawn(move || {
+                let reader = BufReader::with_capacity(1 << 16, stdout);
+                for line in reader.lines() {
+                    let Ok(line) = line else { break };
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    if let Some(t) = trace.as_mut() {
+                        let _ = writeln!(t, "{line}");
+                    }
+                    let ev = match serde_json::from_str::<Value>(&line) {
+                        Ok(v) => Ev::Line(v),
+                        Err(_) => Ev::Junk(line),
+                    };
+                    if tx.send(ev).is_err() {
+                        return;
+                    }
+                    wake();
+                }
+                let _ = tx.send(Ev::Closed);
+                wake();
+            })?;
+        }
+        let stderr = Arc::new(Mutex::new(VecDeque::new()));
+        {
+            let keep = stderr.clone();
+            std::thread::Builder::new().name(format!("engine-{pid}-err")).spawn(move || {
+                for line in BufReader::new(stderr_pipe).lines() {
+                    let Ok(line) = line else { break };
+                    if let Ok(mut k) = keep.lock() {
+                        if k.len() == 40 {
+                            k.pop_front();
+                        }
+                        k.push_back(line);
+                    }
+                }
+            })?;
+        }
+        let stdin = child.stdin.take();
+        Ok(Engine { child, stdin, rx, stderr, pid })
+    }
+
+    /// Write one message (a JSON line). False once the engine's stdin is gone.
+    pub fn send(&mut self, v: &Value) -> bool {
+        let Some(w) = self.stdin.as_mut() else { return false };
+        let mut line = v.to_string();
+        line.push('\n');
+        if w.write_all(line.as_bytes()).and_then(|_| w.flush()).is_err() {
+            self.stdin = None;
+            return false;
+        }
+        true
+    }
+
+    /// Everything the engine has said since the last call.
+    pub fn drain(&self) -> Vec<Ev> {
+        self.rx.try_iter().collect()
+    }
+
+    /// The exit status, once it has exited.
+    pub fn exit_code(&mut self) -> Option<i32> {
+        self.child.try_wait().ok().flatten().map(|s| s.code().unwrap_or(-1))
+    }
+
+    pub fn stderr_tail(&self) -> Vec<String> {
+        self.stderr.lock().map(|k| k.iter().cloned().collect()).unwrap_or_default()
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        // Close stdin first (a clean EOF), then make sure: kill the exact child we started, reap it.
+        self.stdin = None;
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn args_carry_the_session_settings() {
+        let o = SpawnOpts {
+            bin: "claude".into(),
+            permission_mode: "plan".into(),
+            resume: Some("abc".into()),
+            fork: true,
+            model: Some("opus".into()),
+            effort: Some("high".into()),
+            add_dirs: vec!["/a".into(), "/b".into()],
+            ..Default::default()
+        };
+        let a = o.args().join(" ");
+        assert!(a.starts_with("-p --verbose --input-format stream-json --output-format stream-json --include-partial-messages"));
+        assert!(a.contains("--permission-mode plan --permission-prompt-tool stdio"));
+        assert!(a.contains("--resume abc --fork-session"));
+        assert!(a.contains("--model opus --effort high"));
+        assert!(a.ends_with("--add-dir /a --add-dir /b"));
+    }
+
+    #[test]
+    fn a_fresh_session_defaults_to_asking() {
+        let a = SpawnOpts::default().args().join(" ");
+        assert!(a.contains("--permission-mode default"));
+        assert!(!a.contains("--resume"));
+    }
+}
