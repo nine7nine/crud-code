@@ -1212,6 +1212,19 @@ fn markdown(o: &mut Out, text: &str, base: Sty) {
             continue;
         }
         if let Some(f) = fence_open(line) {
+            // A diff (Claude's ```diff, /diff) is drawn like git diff's: red and green rows, each
+            // highlighted in its file's language.
+            if f.lang == Lang::Diff {
+                let mut body = Vec::new();
+                let mut j = i + 1;
+                while j < lines.len() && !fence_closes(lines[j], &f) {
+                    body.push(strip_indent(lines[j], f.indent));
+                    j += 1;
+                }
+                shell_diff(o, &body, true);
+                i = j + 1;
+                continue;
+            }
             fence = Some(f);
             hl = HlState::default();
             i += 1;
@@ -2513,6 +2526,21 @@ mod tests {
         assert_eq!(span_of(&lines[1..2], "# note").fg, HL_COMMENT);
         assert_eq!(span_of(&lines[2..3], "\"hi\"").fg, HL_STR);
         assert!(lines[1].spans[1..].iter().all(|s| s.bg == Some(COL_CODEBG)));
+    }
+
+    #[test]
+    fn diff_fences_get_coloured_rows_highlighted_in_their_files_language() {
+        let b = block(Kind::Assistant, "The change:\n```diff\ndiff --git a/x.rs b/x.rs\n--- a/x.rs\n+++ b/x.rs\n@@ -1,2 +1,2 @@\n fn main() {\n-    let x = 1;\n+    let x = 2;\n```\nok");
+        let lines = block_lines(&b, 60, false);
+        let t = texts(&lines);
+        let at = |s: &str| t.iter().position(|l| l.contains(s)).unwrap();
+        let (del, add) = (at("x = 1"), at("x = 2"));
+        assert!(lines[del].spans.iter().any(|s| s.bg == Some(DEL_BG)));
+        assert!(lines[add].spans.iter().any(|s| s.bg == Some(ADD_BG)));
+        // The code keeps its syntax colours on the coloured row.
+        assert_eq!(span_of(&lines[add..add + 1], "let").fg, HL_KW);
+        assert_eq!(span_of(&lines[at("fn main")..at("fn main") + 1], "fn").fg, HL_KW);
+        assert!(t.last().unwrap().contains("ok"));
     }
 
     #[test]

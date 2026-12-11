@@ -58,7 +58,7 @@ const CLIENT_COMMANDS: &[(&str, &str)] = &[
     ("agents", "Show available agents"),
     ("memory", "Show memory files and how to add to them"),
     ("diff", "Show uncommitted changes (git)"),
-    ("work", "Hand a task to a work tab; its answer comes back here"),
+    ("work", "Send a message to your work tab; its reply comes back here"),
     ("config", "Open settings (accounts, models, permissions, handoffs…)"),
     ("help", "Show keys and commands"),
     ("quit", "End this session"),
@@ -243,6 +243,9 @@ pub struct Pane {
     pub s: Session,
     /// A handoff waiting on the user here.
     pub handoff: Option<HandoffAsk>,
+    /// "Send to work" mode (`/work` alone): the next message goes to a work tab. The text names
+    /// where ("work · CMMC (tab 2)"; empty until main says).
+    pub to_work: Option<String>,
     pub ed: Editor,
     scroll: usize,
     expand: bool,
@@ -499,6 +502,7 @@ impl Pane {
         Pane {
             id: NEXT_TAB.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             handoff: None,
+            to_work: None,
             s,
             ed: Editor::new(),
             scroll: 0,
@@ -530,6 +534,11 @@ impl Pane {
     /// Lay every block out again (the theme changed how they look).
     pub fn relayout(&mut self) {
         self.cache.clear();
+    }
+
+    fn send_to_work(&mut self, text: &str, fx: &mut Fx) {
+        self.s.push(Block::new(Kind::User, format!("⇄ to work: {text}")));
+        fx.work_task = Some(text.to_string());
     }
 
     /// Text for Claude to get with the next message (like a `!cmd`'s output).
@@ -805,6 +814,7 @@ impl Pane {
         let r_status = above - 1;
         let body = ((if r_status >= 0 { r_status } else { above }) - hdr).max(0);
         let (bord, modecol) = match self.s.permission_mode.as_str() {
+            _ if self.to_work.is_some() => (0x8a6fd0, 0xc3a6ff),
             "acceptEdits" => (0x4f8458, COL_OK),
             "plan" => (0x5d77a8, 0x82aaff),
             "bypassPermissions" => (0x8a4a5a, COL_ERR),
@@ -967,6 +977,13 @@ impl Pane {
         // ---- input box ----
         if bx == 1 {
             g.panel(outline(box_top, 0, box_bot, w, 0x1b1f29, bord));
+            if let Some(dest) = &self.to_work {
+                let label = if dest.is_empty() { " ⇄ to work ".to_string() } else { format!(" ⇄ to {dest} ") };
+                g.set_bg(0x1b1f29);
+                g.set_fg(0xc3a6ff);
+                g.put_cols_yx(box_top, 3, w - 6, &label);
+                g.set_bg_default();
+            }
         }
         self.geo.in_top = i_top;
         self.geo.in_bot = i_bot;
@@ -1307,7 +1324,23 @@ impl Pane {
             ("esc", COL_WORK),
             (" deny", COL_HINT),
         ];
-        let segs: &[(&str, u32)] = if s.perm.is_some() { &permseg } else { &norm };
+        let workseg: [(&str, u32); 8] = [
+            ("⇄ ", 0xc3a6ff),
+            ("type what work should do", 0xc3a6ff),
+            ("    ", 0),
+            ("enter", COL_OK),
+            (" send to work", COL_HINT),
+            ("   ", 0),
+            ("esc", COL_WORK),
+            (" cancel", COL_HINT),
+        ];
+        let segs: &[(&str, u32)] = if s.perm.is_some() {
+            &permseg
+        } else if self.to_work.is_some() {
+            &workseg
+        } else {
+            &norm
+        };
         let mut fx = 1;
         for (t, c) in segs {
             let len = str_width(t);
@@ -1941,6 +1974,8 @@ impl Pane {
                         self.ed.clear();
                         self.images.clear();
                         self.menu = None;
+                    } else if self.to_work.take().is_some() {
+                        self.note(Kind::Sys, "⇄ not sending to work");
                     } else if self.last_esc.is_some_and(|t| t.elapsed() < Duration::from_millis(600)) {
                         // Esc Esc on an empty prompt: rewind, as the official CLI.
                         self.last_esc = None;
@@ -2253,6 +2288,11 @@ impl Pane {
             self.overlay = Some(Overlay::Quit { sel: 0 });
             return;
         }
+        if self.to_work.is_some() && !text.starts_with('/') && !text.trim().is_empty() {
+            self.to_work = None;
+            self.send_to_work(text.trim(), fx);
+            return;
+        }
         if let Some(cmd) = text.strip_prefix('!').filter(|c| !c.trim().is_empty()) {
             self.run_bang(cmd.trim().to_string());
             return;
@@ -2542,12 +2582,13 @@ impl Pane {
             "/help" => self.note(Kind::Sys, HELP),
             "/work" => {
                 if self.s.account.is_work() {
-                    self.note(Kind::Sys, "this is a work tab: /work sends a task from a personal tab to a work one");
+                    self.note(Kind::Sys, "This is a work tab already. /work is for personal tabs: it sends a message from there to here.");
                 } else if arg.is_empty() {
-                    self.note(Kind::Sys, "/work <task> — hands the task to a work tab (you pick which when several are open); its answer is shown here, and you choose whether Claude gets it. Claude in this tab can also do it for you: just ask it to have your work session do something.");
+                    // Send-to-work mode; main checks there's somewhere to send and says where.
+                    self.to_work = Some(String::new());
+                    fx.work_task = Some(String::new());
                 } else {
-                    self.s.push(Block::new(Kind::User, format!("/work {arg}")));
-                    fx.work_task = Some(arg.to_string());
+                    self.send_to_work(arg, fx);
                 }
             }
             // /config key=value is the engine's; bare /config (and /settings) is the page.
@@ -2623,7 +2664,7 @@ const HELP: &str = "crud-cli — keys & modes
   ctrl+shift+r restart this tab's engine
   /            commands   ·   @   files   ·   !cmd   run a shell command   ·   #note   add to ./CLAUDE.md
   /resume [name]  reopen a session   ·   /rename name   ·   /branch   ·   /clear
-  /work <task>    (personal tabs) hand a task to a work tab; its answer comes back here
+  /work           (personal tabs) send a message to your work tab; its reply comes back here
   /model · /effort · /plan · /vim · /context · /usage · /cost · /status · /export · /diff
   start: crud-cli [dir] [--account work] [-c | -r <name|id>]";
 
@@ -2659,6 +2700,34 @@ mod tests {
 
     fn screen(g: &Grid, rows: i32, cols: i32) -> Vec<String> {
         (0..rows).map(|y| (0..cols).map(|x| g.cell(y, x).ch).collect::<String>().trim_end().to_string()).collect()
+    }
+
+    #[test]
+    fn slash_work_alone_sends_the_next_message_to_work_and_esc_cancels() {
+        let account = crate::config::Account { name: "personal".into(), config_dir: Some("/nonexistent".into()), work: false };
+        let s = Session::new(account, "/tmp".into(), "true".into(), std::sync::Arc::new(|| {}));
+        let mut p = Pane::bare(s, std::sync::Arc::new(|| {}));
+        let none = Mods::default();
+        let typed = |p: &mut Pane, t: &str| {
+            p.ed.set(t);
+            p.key(Key::Enter, Mods::default())
+        };
+        // /work alone: the mode, and main is asked where it'd go.
+        let fx = typed(&mut p, "/work");
+        assert_eq!(fx.work_task.as_deref(), Some(""));
+        assert!(p.to_work.is_some());
+        // The next message goes to work, not to Claude.
+        let fx = typed(&mut p, "what's left on the checklist?");
+        assert_eq!(fx.work_task.as_deref(), Some("what's left on the checklist?"));
+        assert!(p.to_work.is_none());
+        assert!(p.s.blocks.last().unwrap().text.contains("to work: what's left"));
+        // Esc on an empty box leaves the mode; the next message is Claude's again.
+        typed(&mut p, "/work");
+        p.key(Key::Esc, none);
+        assert!(p.to_work.is_none());
+        // /work with the message right after it still sends at once.
+        let fx = typed(&mut p, "/work run the tests");
+        assert_eq!(fx.work_task.as_deref(), Some("run the tests"));
     }
 
     #[test]

@@ -845,8 +845,12 @@ impl App {
         if let Some(task) = fx.work_task
             && let Some(from) = self.panes.get(tab).map(|p| p.id)
         {
-            let open = self.handoffs.user_task(&self.cfg, &mut self.panes, &self.mru, from, task);
-            self.open_for_handoffs(open);
+            if task.is_empty() {
+                self.handoffs.where_to(&self.cfg, &mut self.panes, &self.mru, from);
+            } else {
+                let open = self.handoffs.user_task(&self.cfg, &mut self.panes, &self.mru, from, task);
+                self.open_for_handoffs(open);
+            }
         }
         if fx.close {
             self.close_tab(tab);

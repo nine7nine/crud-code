@@ -200,6 +200,35 @@ impl Handoffs {
         self.list.iter().find(|h| h.id == id)
     }
 
+    /// `/work` alone in personal tab `from`: say where its next message would go, in the tab's
+    /// input box, or why it can't go anywhere.
+    pub fn where_to(&self, cfg: &Config, panes: &mut [Pane], mru: &[u64], from: u64) {
+        let res = Self::targets(cfg, panes, mru, None);
+        let Some(p) = panes.iter().position(|p| p.id == from) else { return };
+        match res {
+            Ok((targets, _)) => {
+                let dest = match targets.as_slice() {
+                    [Target::Tab(id, a, _)] => match panes.iter().position(|q| q.id == *id) {
+                        Some(i) => format!("{} · {} (tab {})", a.name, panes[i].s.title(), i + 1),
+                        None => a.name.clone(),
+                    },
+                    [Target::Folder(a, f)] => format!("a new {} tab in {}", a.name, tilde(f)),
+                    _ => "work (you'll pick the tab)".into(),
+                };
+                panes[p].s.note(Kind::Sys, format!("⇄ Type what you want your work session to do, in plain words, and press Enter. It goes to **{dest}**, and the reply comes back here. Esc cancels."));
+                panes[p].to_work = Some(dest);
+            }
+            Err(_) if !cfg.accounts.iter().any(|a| a.is_work()) => {
+                panes[p].to_work = None;
+                panes[p].s.note(Kind::Error, "There's no work account set up in crud-cli yet (Settings → Accounts).");
+            }
+            Err(_) => {
+                panes[p].to_work = None;
+                panes[p].s.note(Kind::Error, "There's no work tab open to send to. Open one with + (choose its folder and the work account), then type /work here again.");
+            }
+        }
+    }
+
     /// `/work <task>` from personal tab `from`. Straight to the work tab when there's one place
     /// to go; otherwise the user picks. Returns tabs to open (see `pump`).
     pub fn user_task(&mut self, cfg: &Config, panes: &mut [Pane], mru: &[u64], from: u64, task: String) -> Vec<(Account, PathBuf, u64)> {
