@@ -6,7 +6,7 @@
 //! - **The `ask_work` tool** Claude has in personal tabs: the user approves the task (and picks
 //!   the work tab) before it goes, and work's answer before it becomes the tool's result.
 //!
-//! Every step is written to an audit log (`~/.local/state/crud-cli/handoffs.jsonl`). Only personal
+//! Every step is written to an audit log (`~/.local/state/crud-code/handoffs.jsonl`). Only personal
 //! tabs can send; a work tab has no way to reach personal. A task runs only in a work tab the user
 //! opened or a folder mapped to a work account, never in a personal folder.
 
@@ -65,7 +65,7 @@ pub struct Handoffs {
 }
 
 fn state_dir() -> PathBuf {
-    std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).unwrap_or_else(|| config::home().join(".local/state")).join("crud-cli")
+    config::state_dir()
 }
 
 pub fn audit_path() -> PathBuf {
@@ -143,7 +143,7 @@ impl Handoffs {
     /// one Claude named, which must be one of those (never a personal folder).
     fn targets(cfg: &Config, panes: &[Pane], mru: &[u64], folder: Option<&str>) -> Result<(Vec<Target>, usize), String> {
         if !cfg.accounts.iter().any(|a| a.is_work()) {
-            return Err("crud-cli has no work account configured, so there is no work session to hand this to.".into());
+            return Err("Crud-Code has no work account configured, so there is no work session to hand this to.".into());
         }
         let mut tabs: Vec<&Pane> = mru.iter().rev().filter_map(|id| panes.iter().find(|p| p.id == *id && p.s.account.is_work())).collect();
         for p in panes.iter().filter(|p| p.s.account.is_work()) {
@@ -220,7 +220,7 @@ impl Handoffs {
             }
             Err(_) if !cfg.accounts.iter().any(|a| a.is_work()) => {
                 panes[p].to_work = None;
-                panes[p].s.note(Kind::Error, "There's no work account set up in crud-cli yet (Settings → Accounts).");
+                panes[p].s.note(Kind::Error, "There's no work account set up in Crud-Code yet (Settings → Accounts).");
             }
             Err(_) => {
                 panes[p].to_work = None;
@@ -472,7 +472,7 @@ impl Handoffs {
         let to_where = to_at.map(|i| format!("{} · {}, tab {}", panes[i].s.account.name, panes[i].s.title(), i + 1)).unwrap_or_default();
         if let Some(w) = pane_by_id(panes, to) {
             w.s.note(Kind::Sys, format!("⇄ task from your personal tab ({from_where}); its answer goes back there"));
-            w.s.submit_tagged(&format!("[Handed over from my personal Claude Code session via crud-cli. Reply with the complete answer; it is returned to that session.]\n\n{task}"), Vec::new(), id);
+            w.s.submit_tagged(&format!("[Handed over from my personal Claude Code session via Crud-Code. Reply with the complete answer; it is returned to that session.]\n\n{task}"), Vec::new(), id);
         }
         if let Some(h) = self.list.iter_mut().find(|h| h.id == id)
             && let Some(w) = panes.iter().find(|p| p.id == to)

@@ -21,7 +21,7 @@ pub enum Kind {
     Thinking,
     Tool,
     Result,
-    /// crud-cli's own notes (model changed, engine restarted, …).
+    /// Crud-Code's own notes (model changed, engine restarted, …).
     Sys,
     Error,
 }
@@ -67,7 +67,7 @@ pub fn mode_label(m: &str) -> &'static str {
     }
 }
 
-/// The in-process MCP server crud-cli gives personal engines (its tools are `mcp__crud__*`).
+/// The in-process MCP server Crud-Code gives personal engines (its tools are `mcp__crud__*`).
 pub const HANDOFF_SERVER: &str = "crud";
 
 /// A call to the `ask_work` tool, waiting on the window: approval, then a work tab's answer.
@@ -82,7 +82,7 @@ pub struct McpCall {
 fn ask_work_tool() -> Value {
     serde_json::json!({
         "name": "ask_work",
-        "description": "Hand a task to the user's WORK Claude Code session (a separate account, with access to the user's work repositories; it runs as a normal turn in a work tab of crud-cli) and get its final answer back. The user approves the task before it is sent, and approves (or trims, or withholds) the answer before you see it. The work session cannot see this conversation: put everything it needs in `task`. Use it for things only the work side can do or see; don't send personal data that the work side doesn't need.",
+        "description": "Hand a task to the user's WORK Claude Code session (a separate account, with access to the user's work repositories; it runs as a normal turn in a work tab of Crud-Code) and get its final answer back. The user approves the task before it is sent, and approves (or trims, or withholds) the answer before you see it. The work session cannot see this conversation: put everything it needs in `task`. Use it for things only the work side can do or see; don't send personal data that the work side doesn't need.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -236,7 +236,7 @@ impl Session {
 
     fn id(&mut self, what: &str) -> String {
         self.next_id += 1;
-        format!("crud-cli-{what}-{}", self.next_id)
+        format!("crud-code-{what}-{}", self.next_id)
     }
 
     fn send(&mut self, v: &serde_json::Value) -> bool {
@@ -342,7 +342,7 @@ impl Session {
                         m.push_str(&format!("\n  {label:<18} {value}"));
                     }
                 }
-                m.push_str(&format!("\n  {:<18} {} ({})", "crud-cli account", self.account.name, crate::config::tilde(&self.account.dir())));
+                m.push_str(&format!("\n  {:<18} {} ({})", "Crud-Code account", self.account.name, crate::config::tilde(&self.account.dir())));
                 self.note(Kind::Sys, m);
             }
             Req::Settings => self.settings_detail = Some(body),
@@ -525,7 +525,7 @@ impl Session {
             ("initialize", _) => reply(serde_json::json!({
                 "protocolVersion": m["params"].get("protocolVersion").cloned().unwrap_or_else(|| "2025-06-18".into()),
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "crud-cli", "version": env!("CARGO_PKG_VERSION")}
+                "serverInfo": {"name": "crud-code", "version": env!("CARGO_PKG_VERSION")}
             })),
             ("tools/list", _) => reply(serde_json::json!({"tools": [ask_work_tool()]})),
             ("tools/call", Some(rpc_id)) => {
@@ -678,7 +678,7 @@ impl Session {
                 }
             }
             Msg::Mcp { request_id, server, message } => self.mcp(request_id, server, message),
-            // crud-cli's own tools are gated by crud-cli (the handoff prompt), whatever the mode.
+            // Crud-Code's own tools are gated by Crud-Code (the handoff prompt), whatever the mode.
             Msg::Permission(p) if self.handoff_tool && p.tool.starts_with("mcp__crud__") => {
                 self.send(&protocol::allow(&p.request_id, &p.input, &[]));
             }

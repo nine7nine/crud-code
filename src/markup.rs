@@ -66,7 +66,7 @@ const DEL_GUT: u32 = 0xff9bb8;
 const NUM_FG: u32 = 0x8c8c8c;
 const CODE_FG: u32 = 0xe6e6e6;
 
-// Syntax colours (crud-cli's palette; keywords pink, types teal, as the official CLI).
+// Syntax colours (Crud-Code's palette; keywords pink, types teal, as the official CLI).
 const HL_KW: u32 = 0xe48fd0;
 const HL_TYPE: u32 = 0x6fd3b8;
 const HL_FN: u32 = 0x82aaff;
@@ -1189,7 +1189,7 @@ fn table(o: &mut Out, rows: &[Vec<String>], align: &[Align], base: Sty) {
     }
 }
 
-/// A markdown text (assistant, thinking, crud-cli's notes) in `base` style.
+/// A markdown text (assistant, thinking, Crud-Code's notes) in `base` style.
 fn markdown(o: &mut Out, text: &str, base: Sty) {
     let text = sanitize(text);
     let lines: Vec<&str> = text.split('\n').collect();

@@ -37,7 +37,7 @@ pub(crate) const COL_WORK: u32 = crate::chrome::WORK_COLOUR;
 /// The work colour, dimmed (borders).
 pub(crate) const COL_WORK_DIM: u32 = 0x8f6a3e;
 
-/// The commands crud-cli runs itself, for the / palette (the engine's own are added from its
+/// The commands Crud-Code runs itself, for the / palette (the engine's own are added from its
 /// init reply).
 const CLIENT_COMMANDS: &[(&str, &str)] = &[
     ("clear", "Start a new session, keeping project memory"),
@@ -1684,7 +1684,7 @@ impl Pane {
         }
     }
 
-    /// Every command for the palette: crud-cli's, then the engine's.
+    /// Every command for the palette: Crud-Code's, then the engine's.
     fn commands(&self) -> Vec<(String, String)> {
         let mut v: Vec<(String, String)> = CLIENT_COMMANDS.iter().map(|(n, d)| (n.to_string(), d.to_string())).collect();
         if let Some(r) = &self.s.init {
@@ -2380,7 +2380,7 @@ impl Pane {
 
     // --------------------------------------------------------------------------- commands ---
 
-    /// crud-cli's own commands; false sends the line to the engine.
+    /// Crud-Code's own commands; false sends the line to the engine.
     fn command(&mut self, line: &str, fx: &mut Fx) -> bool {
         let line = line.trim();
         let (cmd, arg) = match line.split_once(char::is_whitespace) {
@@ -2655,7 +2655,7 @@ impl Pane {
     }
 }
 
-const HELP: &str = "crud-cli — keys & modes
+const HELP: &str = "Crud-Code — keys & modes
   enter        send    ·   shift+enter / \\+enter   newline
   esc          stop the turn / clear the draft   ·   esc esc   rewind
   shift+tab    cycle permission mode (default · accept-edits · plan)
@@ -2671,7 +2671,7 @@ const HELP: &str = "crud-cli — keys & modes
   /resume [name]  reopen a session   ·   /rename name   ·   /branch   ·   /clear
   /work           (personal tabs) send a message to your work tab; its reply comes back here
   /model · /effort · /plan · /vim · /context · /usage · /cost · /status · /export · /diff
-  start: crud-cli [dir] [--account work] [-c | -r <name|id>]";
+  start: crud-code [dir] [--account work] [-c | -r <name|id>]";
 
 #[cfg(test)]
 mod tests {

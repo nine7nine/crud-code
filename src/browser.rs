@@ -1,4 +1,4 @@
-//! crud-cli's own folder browser: the launcher's "Browse…" (Ctrl+O). Modeled on CodeName's file
+//! Crud-Code's own folder browser: the launcher's "Browse…" (Ctrl+O). Modeled on CodeName's file
 //! chooser and drawn desktop-style (desk.rs); no desktop dialog is ever called (no portal, KDE,
 //! GTK or zenity).
 //!

@@ -4,7 +4,7 @@
 //! colours, and dividers and surfaces are shades of the background, so any choice stays coherent.
 //!
 //! The theme dresses the window (glass, title bar, tabs, buttons), and through a [`ColourMap`] the
-//! conversation: crud-cli's palette (ui.rs, markup.rs) is drawn as is for its own themes, as the
+//! conversation: Crud-Code's palette (ui.rs, markup.rs) is drawn as is for its own themes, as the
 //! stock Claude Code CLI's colours for "Claude Code", and turned light for light backgrounds.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,11 +18,11 @@ pub struct Appearance {
 
 pub const MIN_OPACITY: u8 = 40;
 
-/// Named starting points; the first is the default (crud-cli's own blue). Then the stock Claude
+/// Named starting points; the first is the default (Crud-Code's own blue). Then the stock Claude
 /// Code look, then AzVPNlx's presets, in its order.
 pub const PRESETS: &[(&str, Appearance)] = &[
     // The background is Chiguiro's (the terminal's glass colour, solid).
-    ("crud-cli", Appearance { background: 0x111617, bars: 0x111617, accent: 0x7d9bff, opacity: 100 }),
+    ("Crud-Code", Appearance { background: 0x111617, bars: 0x111617, accent: 0x7d9bff, opacity: 100 }),
     ("Claude Code", Appearance { background: 0x141414, bars: 0x0c0c0c, accent: 0xd77757, opacity: 100 }),
     ("Dark glass", Appearance { background: 0x1d1e25, bars: 0x141519, accent: 0x3584e4, opacity: 92 }),
     ("Midnight", Appearance { background: 0x1b2b4a, bars: 0x111a2c, accent: 0x62a0ea, opacity: 92 }),
@@ -34,11 +34,11 @@ pub const PRESETS: &[(&str, Appearance)] = &[
 /// How the conversation's colours follow the theme.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Content {
-    /// crud-cli's own palette.
+    /// Crud-Code's own palette.
     Own,
     /// The stock Claude Code CLI's dark theme.
     ClaudeCode,
-    /// crud-cli's palette made light (a light background).
+    /// Crud-Code's palette made light (a light background).
     Light,
 }
 
@@ -54,14 +54,14 @@ impl Content {
     }
 }
 
-/// The conversation's colours for a theme: crud-cli's palette in, the theme's out — separately for
+/// The conversation's colours for a theme: Crud-Code's palette in, the theme's out — separately for
 /// text (`fg`) and fills (`bg`), since one colour can be both (a diff gutter's text and an error).
 pub struct ColourMap {
     content: Content,
     memo: std::cell::RefCell<std::collections::HashMap<(u32, bool), u32>>,
 }
 
-/// Claude Code's dark theme, slot by slot: crud-cli's colour → the CLI's (its theme's claude,
+/// Claude Code's dark theme, slot by slot: Crud-Code's colour → the CLI's (its theme's claude,
 /// success, error, warning, inactive, subtle, promptBorder, diffAdded/diffRemoved…).
 const CLAUDE_CODE: &[(u32, u32)] = &[
     (0x7d9bff, 0xd77757), // brand → claude orange
@@ -123,7 +123,7 @@ fn claude_code(c: u32) -> u32 {
     if let Some((_, v)) = CLAUDE_CODE.iter().find(|(k, _)| *k == c) {
         return *v;
     }
-    // crud-cli's blue-grey surfaces and lines: the same lightness in neutral grey.
+    // Crud-Code's blue-grey surfaces and lines: the same lightness in neutral grey.
     let (h, s, l) = to_hsl(c);
     if s > 0.06 && (0.52..0.80).contains(&h) && l < 0.42 {
         return from_hsl(0.0, 0.0, l);
@@ -154,6 +154,8 @@ impl Default for Appearance {
 impl Appearance {
     /// A preset by name (case-insensitive).
     pub fn named(name: &str) -> Option<Appearance> {
+        // The default theme was "crud-cli" before the app was Crud-Code.
+        let name = if name.eq_ignore_ascii_case("crud-cli") { PRESETS[0].0 } else { name };
         PRESETS.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, a)| *a)
     }
 }

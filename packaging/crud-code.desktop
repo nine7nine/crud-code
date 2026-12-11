@@ -1,19 +1,19 @@
 [Desktop Entry]
 Type=Application
-Name=crud-cli
+Name=Crud-Code
 GenericName=Claude Code
 Comment=Claude Code sessions for your personal and work accounts, in tabs
-Exec=crud-cli --pick
+Exec=crud-code --pick
 Icon=utilities-terminal
 Terminal=false
 Categories=Development;
-StartupWMClass=crud-cli
+StartupWMClass=crud-code
 Actions=personal;work;
 
 [Desktop Action personal]
 Name=New personal tab
-Exec=crud-cli --pick --account personal
+Exec=crud-code --pick --account personal
 
 [Desktop Action work]
 Name=New work tab
-Exec=crud-cli --pick --account work
+Exec=crud-code --pick --account work

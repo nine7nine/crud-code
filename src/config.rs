@@ -1,4 +1,4 @@
-//! Accounts and where they apply. `~/.config/crud-cli/config.json` (all of it optional):
+//! Accounts and where they apply. `~/.config/crud-code/config.json` (all of it optional):
 //!
 //! ```json
 //! {
@@ -185,8 +185,48 @@ pub fn tilde(p: &Path) -> String {
     }
 }
 
+/// The app's folder names (Crud-Code was crud-cli; `migrate` copies the old folders over).
+const APP: &str = "crud-code";
+const OLD_APP: &str = "crud-cli";
+
+fn config_base() -> PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home().join(".config"))
+}
+
+fn state_base() -> PathBuf {
+    std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home().join(".local/state"))
+}
+
 pub fn config_path() -> PathBuf {
-    std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".config")).join("crud-cli/config.json")
+    config_base().join(APP).join("config.json")
+}
+
+/// Where the app keeps its recents and the handoff audit log.
+pub fn state_dir() -> PathBuf {
+    state_base().join(APP)
+}
+
+/// The first start as Crud-Code copies crud-cli's config and state folders over (their files,
+/// permissions kept). The old folders stay where they are.
+pub fn migrate() {
+    for base in [config_base(), state_base()] {
+        let (old, new) = (base.join(OLD_APP), base.join(APP));
+        if new.exists() || !old.is_dir() {
+            continue;
+        }
+        let copied = std::fs::create_dir_all(&new).and_then(|_| {
+            for e in std::fs::read_dir(&old)?.flatten() {
+                if e.file_type().is_ok_and(|t| t.is_file()) {
+                    std::fs::copy(e.path(), new.join(e.file_name()))?;
+                }
+            }
+            Ok(())
+        });
+        match copied {
+            Ok(()) => eprintln!("crud-code: copied {} to {} (the old folder is left as it was)", tilde(&old), tilde(&new)),
+            Err(e) => eprintln!("crud-code: couldn't copy {} to {}: {e}", tilde(&old), tilde(&new)),
+        }
+    }
 }
 
 impl Config {
@@ -200,7 +240,7 @@ impl Config {
             .and_then(|s| match serde_json::from_str(&s) {
                 Ok(r) => Some(r),
                 Err(e) => {
-                    eprintln!("crud-cli: {}: {e}", path.display());
+                    eprintln!("crud-code: {}: {e}", path.display());
                     None
                 }
             })

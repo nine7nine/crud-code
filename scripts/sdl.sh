@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Our SDL tree (CodeName's notes/sdl-vendoring.md; crud-cli keeps the same tree and patch): upstream at a pinned release in third_party/SDL (gitignored)
+# Our SDL tree (CodeName's notes/sdl-vendoring.md; Crud-Code keeps the same tree and patch): upstream at a pinned release in third_party/SDL (gitignored)
 # plus our changes, kept as one patch (patches/sdl-codename.patch, CodeName's verbatim: copy it over to stay in step). Cargo builds it through
 # third_party/sdl3-src; this script only provisions and records the tree.
 #

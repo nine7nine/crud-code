@@ -17,7 +17,7 @@ pub fn initialize(id: &str) -> Value {
     initialize_with(id, &[])
 }
 
-/// The handshake, naming the MCP servers crud-cli serves in-process (`--mcp-config` declares them
+/// The handshake, naming the MCP servers Crud-Code serves in-process (`--mcp-config` declares them
 /// as `{"type": "sdk"}`); their JSON-RPC arrives as `mcp_message` control requests.
 pub fn initialize_with(id: &str, sdk_servers: &[&str]) -> Value {
     let mut r = json!({"subtype": "initialize", "hooks": {}});
@@ -187,7 +187,7 @@ pub enum Msg {
     ControlReply { request_id: String, body: Value },
     /// Output of a command the engine ran itself (`<local-command-stdout>` in a user message).
     LocalOutput(String),
-    /// JSON-RPC for an MCP server crud-cli serves in-process.
+    /// JSON-RPC for an MCP server Crud-Code serves in-process.
     Mcp { request_id: String, server: String, message: Value },
     Init { session_id: String, model: String, cwd: String, permission_mode: Option<String>, mcp_servers: Value },
     Status(String),

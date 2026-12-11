@@ -8,7 +8,7 @@
 //! Claude Code key back to its default, Esc closes. Everything is clickable too, the wheel scrolls
 //! and the pointer hovers.
 //!
-//! Writes are narrow and careful (`save`): only crud-cli's config.json and an account's
+//! Writes are narrow and careful (`save`): only Crud-Code's config.json and an account's
 //! settings.json are ever edited, one key at a time (read the file, change that key, keep every
 //! other key in its order), the result is validated, the old file is copied to `<file>.bak`, and the
 //! new one goes in atomically (a temp file renamed over it, keeping the old file's permissions).
@@ -50,7 +50,7 @@ pub struct Live {
 pub struct SetFx {
     /// Close the page.
     pub close: bool,
-    /// crud-cli's config.json changed: reload it.
+    /// Crud-Code's config.json changed: reload it.
     pub config_changed: bool,
     /// These accounts' settings changed: tabs on them re-read their engine's settings, and offer a
     /// restart where a change only applies to a new engine.
@@ -89,7 +89,7 @@ impl SetFx {
 /// Where everything the page reads and writes lives. Injectable: tests point it all at temp dirs.
 #[derive(Clone, Debug)]
 struct Paths {
-    /// crud-cli's config.json.
+    /// Crud-Code's config.json.
     config: PathBuf,
     /// The home folder: an account with no config_dir is `<home>/.claude` (and `<home>/.claude.json`).
     home: PathBuf,
@@ -104,9 +104,8 @@ struct Paths {
 impl Paths {
     fn system(cfg: &Config) -> Paths {
         let home = config::home();
-        let state = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home.join(".local/state"));
         let bin = std::env::var("CRUD_CLAUDE_BIN").ok().filter(|s| !s.is_empty()).or_else(|| cfg.claude_bin.clone()).unwrap_or_else(|| "claude".into());
-        Paths { config: config::config_path(), home, audit: state.join("crud-cli/handoffs.jsonl"), bin, checks: true }
+        Paths { config: config::config_path(), home, audit: config::state_dir().join("handoffs.jsonl"), bin, checks: true }
     }
 }
 
@@ -488,7 +487,7 @@ pub struct Settings {
     auth_gen: HashMap<String, u64>,
     /// Each account's settings.json (by index into `cfg.accounts`).
     user: Vec<UserFile>,
-    /// crud-cli's config.json as JSON (None: no file yet; Some(Err): unreadable).
+    /// Crud-Code's config.json as JSON (None: no file yet; Some(Err): unreadable).
     raw: Option<Result<Value, String>>,
     /// The folder mappings as written (key, account).
     folders: Vec<(String, String)>,
@@ -555,7 +554,7 @@ impl Settings {
             for k in [Key::Right, Key::Enter] {
                 if let Some(Some(r)) = it.next() {
                     if !safe {
-                        eprintln!("crud-cli: CRUD_SETTINGS_PAGE: not pressing keys; the config and accounts aren't in {}", tmp.display());
+                        eprintln!("crud-code: CRUD_SETTINGS_PAGE: not pressing keys; the config and accounts aren't in {}", tmp.display());
                         break;
                     }
                     for _ in 0..r {
@@ -757,7 +756,7 @@ impl Settings {
         }
     }
 
-    /// A key of crud-cli's config.json as written (None: not set, or no file).
+    /// A key of Crud-Code's config.json as written (None: not set, or no file).
     fn raw_get(&self, path: &[&str]) -> Option<&Value> {
         match &self.raw {
             Some(Ok(v)) => get_path(v, path),
@@ -887,7 +886,7 @@ impl Settings {
     fn confirm_text(&self, a: &Act) -> (String, String) {
         let name = |i: &usize| self.cfg.accounts.get(*i).map(|a| a.name.clone()).unwrap_or_default();
         match a {
-            Act::Remove(i) => (format!("Remove {} from crud-cli? Its folder and login stay.", name(i)), "Yes, remove".into()),
+            Act::Remove(i) => (format!("Remove {} from Crud-Code? Its folder and login stay.", name(i)), "Yes, remove".into()),
             Act::Logout(i) => (format!("Log {} out of Claude Code?", name(i)), "Yes, log out".into()),
             Act::RestoreBak(i) => {
                 let f = self.files.get(*i).map(|f| self.tilde(&f.path)).unwrap_or_default();
@@ -933,7 +932,7 @@ impl Settings {
             if n > 1 {
                 b.push(Widget::Button { label: "Remove".into(), act: Act::Remove(i), tone: Tone::Danger });
             }
-            v.push(Row::control("", "Log in / Log out open a terminal running `claude auth` for this account. Remove only takes it out of crud-cli.", b).indent(2));
+            v.push(Row::control("", "Log in / Log out open a terminal running `claude auth` for this account. Remove only takes it out of Crud-Code.", b).indent(2));
             v.push(Row::gap());
         }
         v.push(Row::heading("Add an account"));
@@ -949,8 +948,8 @@ impl Settings {
                 Err(e) => (e, COL_WARN),
             }
         };
-        v.push(Row::control("", "Adds it to crud-cli's config.json. Nothing is created on disk until you log in.", vec![Widget::Button { label: "Add account".into(), act: Act::AddAccount, tone: Tone::Primary }]).note(check.0, check.1).after());
-        v.push(Row::hint("Removing an account only takes it out of crud-cli: its folder, settings and login stay where they are."));
+        v.push(Row::control("", "Adds it to Crud-Code's config.json. Nothing is created on disk until you log in.", vec![Widget::Button { label: "Add account".into(), act: Act::AddAccount, tone: Tone::Primary }]).note(check.0, check.1).after());
+        v.push(Row::hint("Removing an account only takes it out of Crud-Code: its folder, settings and login stay where they are."));
         v
     }
 
@@ -1164,7 +1163,7 @@ impl Settings {
         }
         let mut help = key.help.to_string();
         if key.path == ["permissions", "defaultMode"] && file.as_ref().and_then(Value::as_str) == Some("bypassPermissions") {
-            help = "bypassPermissions skips every prompt. It can only be changed back here; crud-cli never offers it.".into();
+            help = "bypassPermissions skips every prompt. It can only be changed back here; Crud-Code never offers it.".into();
         }
         Row::control(key.label, help, vec![widget]).note(note, col)
     }
@@ -1264,7 +1263,7 @@ impl Settings {
         log.style = if log.widgets.is_empty() { Style::Info } else { Style::Control };
         v.push(log);
         v.push(Row::gap());
-        v.push(Row::control("", "Everything above lives in crud-cli's config.json.", vec![Widget::button("Open config.json", Act::OpenConfig)]));
+        v.push(Row::control("", "Everything above lives in Crud-Code's config.json.", vec![Widget::button("Open config.json", Act::OpenConfig)]));
         v
     }
 
@@ -1301,7 +1300,7 @@ impl Settings {
                 }
                 match f.account.and_then(|a| self.cfg.accounts.get(a)) {
                     Some(a) => v.push(Row::heading(format!("{} · {}", a.name, self.tilde(&self.acct_dir(a))))),
-                    None => v.push(Row::heading("crud-cli")),
+                    None => v.push(Row::heading("Crud-Code")),
                 }
                 last = Some(f.account);
             }
@@ -1333,11 +1332,11 @@ impl Settings {
                 note.push("valid JSON".into());
             }
             let help = match f.kind {
-                FileKind::Config => "crud-cli's accounts, folders, handoffs and appearance.",
+                FileKind::Config => "Crud-Code's accounts, folders, handoffs and appearance.",
                 FileKind::Settings => "This account's Claude Code settings (the Claude Code page edits it).",
                 FileKind::Memory => "This account's memory: instructions every session on it reads.",
                 FileKind::Local => "Local overrides of this account's settings.",
-                FileKind::Main => "Claude Code's own state (MCP servers, projects). crud-cli never writes it; edit it only with Claude Code closed.",
+                FileKind::Main => "Claude Code's own state (MCP servers, projects). Crud-Code never writes it; edit it only with Claude Code closed.",
             };
             note.insert(0, self.tilde(&f.path));
             v.push(Row::control(f.label.clone(), help, b).note(note.join(" · "), col).tint(if f.kind == FileKind::Main { COL_DIM } else { COL_OV_ITEM }));
@@ -1975,7 +1974,7 @@ impl Settings {
                 self.sandbox_path(ro, None, Some(t))
             }
             Act::Theme(i) => {
-                let name = PRESETS.get(i).map(|(n, _)| *n).unwrap_or("crud-cli");
+                let name = PRESETS.get(i).map(|(n, _)| *n).unwrap_or("Crud-Code");
                 self.edit_config(&format!("theme {name}"), |m, _| {
                     m.insert("theme".into(), json!(name));
                     Ok(())
@@ -2049,16 +2048,16 @@ impl Settings {
         }
     }
 
-    // -------------------------------------------------------- crud-cli's config ---
+    // -------------------------------------------------------- Crud-Code's config ---
 
-    /// Change crud-cli's config.json with `f` (creating it from the effective config first if
+    /// Change Crud-Code's config.json with `f` (creating it from the effective config first if
     /// there is none), validate, back up and write it.
     fn edit_config(&mut self, what: &str, f: impl FnOnce(&mut Map<String, Value>, &Config) -> Result<(), String>) -> SetFx {
         let path = self.paths.config.clone();
         let (mut root, orig) = match fs::read_to_string(&path) {
             Ok(s) => match serde_json::from_str::<Value>(&s) {
                 Ok(v) if v.is_object() => (v, Some(s)),
-                _ => return self.fail("crud-cli's config.json isn't valid JSON, so nothing was changed. Fix it first (Files → Open)."),
+                _ => return self.fail("Crud-Code's config.json isn't valid JSON, so nothing was changed. Fix it first (Files → Open)."),
             },
             Err(e) if e.kind() == ErrorKind::NotFound => (seed_config(&self.cfg, &self.paths.home), None),
             Err(e) => return self.fail(format!("can't read {}: {e}", self.tilde(&path))),
@@ -2155,7 +2154,7 @@ impl Settings {
     fn remove_account(&mut self, i: usize) -> SetFx {
         let Some(name) = self.cfg.accounts.get(i).map(|a| a.name.clone()) else { return SetFx::default() };
         if self.cfg.accounts.len() < 2 {
-            return self.fail("crud-cli needs at least one account.");
+            return self.fail("Crud-Code needs at least one account.");
         }
         let home = self.paths.home.clone();
         let n2 = name.clone();
@@ -2174,7 +2173,7 @@ impl Settings {
         if fx.config_changed {
             self.auth.remove(&name);
             self.focus[self.sec] = (0, 0);
-            self.say(format!("Removed {name} from crud-cli; its folder and login are untouched."), COL_OK);
+            self.say(format!("Removed {name} from Crud-Code; its folder and login are untouched."), COL_OK);
         }
         fx
     }
@@ -2387,7 +2386,7 @@ impl Settings {
 
     // -------------------------------------------------------------------- files ---
 
-    /// The files this page may write: crud-cli's config.json, and an account's settings.json,
+    /// The files this page may write: Crud-Code's config.json, and an account's settings.json,
     /// settings.local.json or CLAUDE.md (the last two only by restoring a .bak).
     fn writable(&self, p: &Path) -> bool {
         let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -2400,7 +2399,7 @@ impl Settings {
     /// Back up `path` to `path.bak` and write `text` over it atomically.
     fn save(&self, path: &Path, text: &str) -> Result<(), String> {
         if !self.writable(path) {
-            return Err(format!("{}: not a file crud-cli writes", self.tilde(path)));
+            return Err(format!("{}: not a file Crud-Code writes", self.tilde(path)));
         }
         let target = resolve(path);
         if target.exists() {
@@ -2413,7 +2412,7 @@ impl Settings {
     fn restore(&mut self, fi: usize) -> SetFx {
         let Some(f) = self.files.get(fi).cloned() else { return SetFx::default() };
         if f.kind == FileKind::Main || !self.writable(&f.path) {
-            return self.fail("crud-cli doesn't write that file.");
+            return self.fail("Crud-Code doesn't write that file.");
         }
         let target = resolve(&f.path);
         let bak = bak_of(&target);
@@ -3221,7 +3220,7 @@ fn row_sub(r: &Row) -> (String, u32) {
     (parts.join(" · "), r.note_col.filter(|_| !r.note.is_empty()).unwrap_or(COL_DIM))
 }
 
-/// crud-cli's grid colours, in the page's theme.
+/// Crud-Code's grid colours, in the page's theme.
 fn tone(c: u32, l: &Look) -> u32 {
     match c {
         COL_ERR => l.err,
@@ -3444,7 +3443,7 @@ fn seed_accounts(cfg: &Config, home: &Path) -> Value {
     Value::Object(accounts)
 }
 
-/// A config.json for a first write: the configuration crud-cli is running on, spelled out.
+/// A config.json for a first write: the configuration Crud-Code is running on, spelled out.
 fn seed_config(cfg: &Config, home: &Path) -> Value {
     json!({ "default_account": cfg.default_account, "accounts": seed_accounts(cfg, home) })
 }
@@ -3499,7 +3498,7 @@ fn resolve(p: &Path) -> PathBuf {
 fn write_atomic(target: &Path, data: &[u8]) -> std::io::Result<()> {
     let dir = target.parent().ok_or_else(|| std::io::Error::other("no parent folder"))?;
     let name = target.file_name().ok_or_else(|| std::io::Error::other("no file name"))?.to_string_lossy().into_owned();
-    let tmp = dir.join(format!(".{name}.crud-cli-{}.tmp", std::process::id()));
+    let tmp = dir.join(format!(".{name}.crud-code-{}.tmp", std::process::id()));
     let perms = fs::metadata(target).ok().map(|m| m.permissions());
     let _ = fs::remove_file(&tmp);
     let res = (|| {
@@ -3615,7 +3614,7 @@ fn auth_script(bin: &str, dir: Option<&Path>, what: &str, name: &str) -> String 
         Some(d) => s.push_str(&format!(" export CLAUDE_CONFIG_DIR={};", sh_quote(&d.to_string_lossy()))),
         None => s.push_str(" unset CLAUDE_CONFIG_DIR;"),
     }
-    s.push_str(&format!(" echo {}; echo; {} auth {what}; echo; printf '%s' {}; read _", sh_quote(&format!("crud-cli: {what} for the {name} account")), sh_quote(bin), sh_quote("Done. Press Enter to close this window. ")));
+    s.push_str(&format!(" echo {}; echo; {} auth {what}; echo; printf '%s' {}; read _", sh_quote(&format!("Crud-Code: {what} for the {name} account")), sh_quote(bin), sh_quote("Done. Press Enter to close this window. ")));
     s
 }
 
@@ -3624,7 +3623,7 @@ fn auth_script(bin: &str, dir: Option<&Path>, what: &str, name: &str) -> String 
 /// as a file (there's no keyring in there).
 fn github_script(bwrap: &[String], gh: &Path, name: &str) -> String {
     let lines = [
-        format!("crud-cli: GitHub for {name} tabs"),
+        format!("Crud-Code: GitHub for {name} tabs"),
         String::new(),
         "This runs inside the work sandbox: it can't see or change the GitHub login in your keyring.".into(),
         "Make a fine-grained token at https://github.com/settings/personal-access-tokens/new".into(),
@@ -3698,7 +3697,7 @@ mod tests {
             opacity: None,
             reverse_scroll: false,
         };
-        let paths = Paths { config: t.0.join("xdg/crud-cli/config.json"), home: t.0.join("home"), audit: t.0.join("state/handoffs.jsonl"), bin: "/nonexistent/claude".into(), checks: false };
+        let paths = Paths { config: t.0.join("xdg/crud-code/config.json"), home: t.0.join("home"), audit: t.0.join("state/handoffs.jsonl"), bin: "/nonexistent/claude".into(), checks: false };
         let s = Settings::with_paths(&cfg, Vec::new(), Arc::new(|| {}), paths);
         (t, s)
     }
@@ -4074,7 +4073,7 @@ mod tests {
         let fx = s.mouse(Mouse::Drag, r.x + r.w * 0.5, r.cy());
         let mid = fx.preview_opacity.unwrap();
         assert!(mid > 60 && mid < 80, "{mid}");
-        let cfg = t.0.join("xdg/crud-cli/config.json");
+        let cfg = t.0.join("xdg/crud-code/config.json");
         assert!(!fs::read_to_string(&cfg).unwrap_or_default().contains("opacity"));
         let fx = s.mouse(Mouse::Release, r.x + r.w * 0.5, r.cy());
         assert!(fx.config_changed && fx.preview_opacity.is_none());

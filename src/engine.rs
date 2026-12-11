@@ -2,7 +2,7 @@
 //!
 //! Each tab owns one. It runs under its account's config directory (`CLAUDE_CONFIG_DIR`) with an
 //! environment cleaned of anything that would override that login (an API key or OAuth token in
-//! the environment wins over the stored login). It dies with crud-cli (PR_SET_PDEATHSIG) and is
+//! the environment wins over the stored login). It dies with Crud-Code (PR_SET_PDEATHSIG) and is
 //! killed when its tab goes. A reader thread turns its stdout into JSON values and wakes the UI;
 //! stderr is kept (the last lines) to explain a failed start.
 
@@ -35,7 +35,7 @@ pub struct SpawnOpts {
     pub effort: Option<String>,
     pub agent: Option<String>,
     pub add_dirs: Vec<String>,
-    /// `--mcp-config` JSON (crud-cli's in-process tools).
+    /// `--mcp-config` JSON (Crud-Code's in-process tools).
     pub mcp_config: Option<String>,
     /// Extra environment for the engine.
     pub env: Vec<(String, String)>,
@@ -118,7 +118,7 @@ impl Engine {
             Some(d) => cmd.env("CLAUDE_CONFIG_DIR", d),
             None => cmd.env_remove("CLAUDE_CONFIG_DIR"),
         };
-        // The engine dies the moment crud-cli does, however it goes.
+        // The engine dies the moment Crud-Code does, however it goes.
         unsafe {
             cmd.pre_exec(|| {
                 libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);

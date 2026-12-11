@@ -1,5 +1,5 @@
 [package]
-name = "crud-cli"
+name = "crud-code"
 version = "0.3.0"
 edition = "2024"
 description = "A standalone SDL front-end for the Claude Code CLI (personal + work accounts in one place)"
@@ -7,7 +7,7 @@ license = "MIT"
 publish = false
 
 [[bin]]
-name = "crud-cli"
+name = "crud-code"
 path = "src/main.rs"
 
 [features]

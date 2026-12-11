@@ -1,16 +1,16 @@
-//! crud-cli: a standalone SDL front-end for the Claude Code CLI.
+//! Crud-Code: a standalone SDL front-end for the Claude Code CLI.
 //!
 //! One window, a tab per session, each session the official `claude` engine running headless under
 //! the account the tab belongs to (personal or work). The conversation is drawn into a character
-//! grid (grid.rs) the way the C version drew into a notcurses plane, so it keeps crud-cli's look;
+//! grid (grid.rs) the way the C version drew into a notcurses plane, so it keeps Crud-Code's look;
 //! the window around it (chrome.rs, theme.rs) is the app's own.
 //!
 //! Phase 2 (this): real sessions. Each tab runs an engine under its account; the view is plain
 //! until Phase 3 ports the full UI.
 //!
-//!   crud-cli [dir] [--account <name>] [--resume <id>] [--model <m>] [--claude-bin <path>]
+//!   crud-code [dir] [--account <name>] [--resume <id>] [--model <m>] [--claude-bin <path>]
 //!            [--theme <preset>] [--font <family>] [--font-size <pt>] [--snapshot <out.png>]
-//!   CRUD_SHADOW=0: no KWin window shadow.  Accounts: ~/.config/crud-cli/config.json (config.rs).
+//!   CRUD_SHADOW=0: no KWin window shadow.  Accounts: ~/.config/crud-code/config.json (config.rs).
 
 mod browser;
 mod chrome;
@@ -82,7 +82,7 @@ struct Args {
     settings: bool,
 }
 
-const USAGE: &str = "usage: crud-cli [dir] [--account <name>] [-c | -r <name|id>] [--model <m>] [--pick] [--settings] [--claude-bin <path>]\n                [--theme <preset>] [--font <family>] [--font-size <pt>] [--size WxH] [--snapshot <out.png>]";
+const USAGE: &str = "usage: crud-code [dir] [--account <name>] [-c | -r <name|id>] [--model <m>] [--pick] [--settings] [--claude-bin <path>]\n                [--theme <preset>] [--font <family>] [--font-size <pt>] [--size WxH] [--snapshot <out.png>]";
 
 fn args() -> Args {
     let mut a = Args { theme: String::new(), font: "Hack".into(), font_pt: 0.0, snapshot: None, size: (1180, 820), dir: None, account: None, resume: None, model: None, claude_bin: None, send: None, cont: false, type_: None, pick: false, browse: false, settings: false };
@@ -117,7 +117,7 @@ fn args() -> Args {
                 std::process::exit(0);
             }
             d if !d.starts_with('-') && a.dir.is_none() => a.dir = Some(PathBuf::from(d)),
-            other => eprintln!("crud-cli: ignoring {other}"),
+            other => eprintln!("crud-code: ignoring {other}"),
         }
     }
     a
@@ -136,7 +136,7 @@ fn layout(w: f32, h: f32, scale: f32, m: &fonts::Metrics) -> (f32, f32, i32, i32
 /// The palette and grid colours for theme `name`, `opacity` (percent) overriding its own.
 fn themed(name: &str, opacity: Option<u8>) -> (theme::Palette, Theme) {
     let mut appearance = Appearance::named(name).unwrap_or_else(|| {
-        eprintln!("crud-cli: no theme \"{name}\"; using crud-cli");
+        eprintln!("crud-code: no theme \"{name}\"; using Crud-Code");
         Appearance::default()
     });
     if let Some(o) = opacity {
@@ -150,17 +150,18 @@ fn themed(name: &str, opacity: Option<u8>) -> (theme::Palette, Theme) {
 
 fn main() {
     let mut a = args();
+    config::migrate();
     let cfg = Config::load();
-    // The command line wins; else config.json (the settings page); else crud-cli's own.
+    // The command line wins; else config.json (the settings page); else Crud-Code's own.
     if a.theme.is_empty() {
-        a.theme = cfg.theme.clone().unwrap_or_else(|| "crud-cli".into());
+        a.theme = cfg.theme.clone().unwrap_or_else(|| "Crud-Code".into());
     }
     if a.font_pt <= 0.0 {
         a.font_pt = cfg.font_size.filter(|s| (6.0..=48.0).contains(s)).unwrap_or(12.0);
     }
     let (mut palette, mut grid_theme) = themed(&a.theme, cfg.opacity);
 
-    sdl3::hint::set("SDL_APP_ID", "crud-cli");
+    sdl3::hint::set("SDL_APP_ID", "crud-code");
     // GLVND's libOpenGL rather than libGL (as CodeName).
     sdl3::hint::set("SDL_OPENGL_LIBRARY", "libOpenGL.so.0");
     let sdl = sdl3::init().expect("SDL init");
@@ -172,7 +173,7 @@ fn main() {
     attr.set_context_version(3, 3);
     attr.set_double_buffer(true);
     attr.set_alpha_size(8);
-    let mut b = video.window("crud-cli", a.size.0, a.size.1);
+    let mut b = video.window("Crud-Code", a.size.0, a.size.1);
     b.opengl().resizable().borderless().high_pixel_density();
     if a.snapshot.is_some() {
         b.hidden();
@@ -214,7 +215,7 @@ fn main() {
     let cwd = a.dir.clone().map(|d| std::fs::canonicalize(&d).unwrap_or(d)).or_else(|| std::env::current_dir().ok()).unwrap_or_else(config::home);
     let account = match a.account.as_deref() {
         Some(n) => cfg.account(n).cloned().unwrap_or_else(|| {
-            eprintln!("crud-cli: no account \"{n}\" (have: {})", cfg.accounts.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", "));
+            eprintln!("crud-code: no account \"{n}\" (have: {})", cfg.accounts.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", "));
             std::process::exit(2);
         }),
         None => cfg.account_for(&cwd).clone(),
@@ -323,7 +324,7 @@ fn main() {
             // --send for the turn to end or stop on a question.
             let ready = app.panes.iter().all(|p| p.s.settled() || !p.s.alive) && !matches!(&app.page, Some(Page::Launcher(l)) if !l.settled());
             if ready && !sent && let Some(t) = &a.send {
-                // As if typed and entered, so crud-cli's own commands run too.
+                // As if typed and entered, so Crud-Code's own commands run too.
                 app.panes[0].paste_text(t);
                 let fx = app.panes[0].key(Key::Enter, keys::Mods::default());
                 app.effects(fx, 0);
@@ -369,8 +370,8 @@ fn main() {
         let now = Instant::now();
         // The window's title follows the tab (task switchers, docks).
         let want = match tabs.get(app.current) {
-            Some(t) if app.page.is_none() => format!("{} · {} — crud-cli", t.account, t.title),
-            _ => "crud-cli".to_string(),
+            Some(t) if app.page.is_none() => format!("{} · {} — Crud-Code", t.account, t.title),
+            _ => "Crud-Code".to_string(),
         };
         if want != window.title() {
             let _ = window.set_title(&want);
@@ -381,7 +382,7 @@ fn main() {
             let (gx, gy, rows, cols) = layout(pw as f32, ph as f32, app.scale, &app.fonts.m);
             app.grid_at = (gx, gy);
             grid.resize(rows, cols);
-            // crud-cli's own pages are drawn desktop-style (desk.rs); the conversation is the grid.
+            // Crud-Code's own pages are drawn desktop-style (desk.rs); the conversation is the grid.
             let bar_h = (chrome::BAR_H * app.scale).round() + app.scale.max(1.0).round();
             let area = desk::Rect::new(0.0, bar_h, pw as f32, ph as f32 - bar_h);
             let mut ops: Vec<desk::Op> = Vec::new();
@@ -417,7 +418,7 @@ fn main() {
         if let Some(path) = &a.snapshot {
             let (w, h, px) = r.read_pixels();
             write_png(path, w, h, &px);
-            eprintln!("crud-cli: wrote {path} ({w}x{h}, cell {}x{})", app.fonts.m.cw, app.fonts.m.ch);
+            eprintln!("crud-code: wrote {path} ({w}x{h}, cell {}x{})", app.fonts.m.cw, app.fonts.m.ch);
             return;
         }
         window.gl_swap_window();
@@ -435,7 +436,7 @@ fn prepare(s: &mut Session, cfg: &config::Config) {
     }
     s.blocked = (s.sandbox.is_some() && !sandbox::available()).then(|| {
         format!(
-            "this {} tab should run sandboxed, but bubblewrap (bwrap) isn't installed. Install it, or turn the sandbox off in ~/.config/crud-cli/config.json (\"sandbox\": {{\"{}\": false}}), then Ctrl+Shift+R.",
+            "this {} tab should run sandboxed, but bubblewrap (bwrap) isn't installed. Install it, or turn the sandbox off in ~/.config/crud-code/config.json (\"sandbox\": {{\"{}\": false}}), then Ctrl+Shift+R.",
             s.account.name,
             if s.account.is_work() { "work" } else { "personal_hides_work" }
         )
@@ -849,7 +850,7 @@ impl App {
             self.cfg = Config::load();
             self.bin = keep_bin;
             if !self.theme_fixed {
-                let want = self.cfg.theme.clone().unwrap_or_else(|| "crud-cli".into());
+                let want = self.cfg.theme.clone().unwrap_or_else(|| "Crud-Code".into());
                 if want != self.theme {
                     self.theme = want;
                     self.retheme = true;

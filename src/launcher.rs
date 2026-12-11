@@ -1,7 +1,7 @@
 //! The new-tab launcher: pick a folder and an account, fast. Opened by the + button and Ctrl+T,
-//! and shown at startup when crud-cli is launched from the desktop (no folder given).
+//! and shown at startup when Crud-Code is launched from the desktop (no folder given).
 //!
-//! Folders come from crud-cli's own recents, each account's prompt history (`history.jsonl`'s
+//! Folders come from Crud-Code's own recents, each account's prompt history (`history.jsonl`'s
 //! `project`) and the folder mappings in config.json; typing filters them, a path (`/…`, `~/…`)
 //! lists that directory, Ctrl+O opens the desktop's folder picker. The account follows the folder
 //! mapping (then the account last used there) until Tab picks one.
@@ -22,7 +22,7 @@ use crate::ui::{Mouse, Pointer};
 const RECENT_MAX: usize = 100;
 
 fn state_dir() -> PathBuf {
-    std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).unwrap_or_else(|| config::home().join(".local/state")).join("crud-cli")
+    config::state_dir()
 }
 
 fn recent_path() -> PathBuf {
@@ -33,7 +33,7 @@ fn now_ms() -> i64 {
     SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
-/// crud-cli's recents: [{path, account, at}], newest first.
+/// Crud-Code's recents: [{path, account, at}], newest first.
 fn read_recent() -> Vec<(PathBuf, String, i64)> {
     let Ok(t) = std::fs::read_to_string(recent_path()) else { return Vec::new() };
     let Ok(Value::Array(a)) = serde_json::from_str::<Value>(&t) else { return Vec::new() };
@@ -99,7 +99,7 @@ fn gather(cfg: &Config) -> Vec<Entry> {
             add(PathBuf::from(p), Some(a.name.clone()), at, &mut by);
         }
     }
-    // crud-cli's own recents win ties (they know the account crud-cli used).
+    // Crud-Code's own recents win ties (they know the account Crud-Code used).
     for (p, a, at) in read_recent() {
         add(p, Some(a), at + 1, &mut by);
     }

@@ -178,6 +178,6 @@ pub fn attach(window: *mut sdl3::sys::video::SDL_Window, radius: i32) -> Option<
 
 fn memfd() -> Option<std::os::fd::OwnedFd> {
     use std::os::fd::FromRawFd;
-    let fd = unsafe { libc::memfd_create(c"crud-cli-shadow".as_ptr(), libc::MFD_CLOEXEC) };
+    let fd = unsafe { libc::memfd_create(c"crud-code-shadow".as_ptr(), libc::MFD_CLOEXEC) };
     (fd >= 0).then(|| unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
 }

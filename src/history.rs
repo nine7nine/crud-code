@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use crate::config::Account;
 use crate::session::{Block, Kind};
 
-/// crud-cli's own session names, one `<id> <name>` line each, in the account's project folder.
+/// Crud-Code's own session names, one `<id> <name>` line each, in the account's project folder.
 pub const NAMES_FILE: &str = ".crud-names";
 
 /// One stored session, for the resume picker.

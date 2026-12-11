@@ -1,4 +1,4 @@
-//! The desktop half of crud-cli's look. The conversation is a terminal-style grid; crud-cli's own
+//! The desktop half of Crud-Code's look. The conversation is a terminal-style grid; Crud-Code's own
 //! pages (the new-tab launcher, the folder browser, settings) are drawn like a desktop app, in the
 //! family of the user's W365 (libadwaita): proportional text, boxed-list cards of rows (a title,
 //! a grey line under it, the control at the right), switches, buttons, framed fields.
