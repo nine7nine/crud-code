@@ -94,6 +94,8 @@ pub struct Chrome {
     pub buttons: Vec<Button>,
     pub left: bool,
     pub hover: Option<Hit>,
+    /// A tab being dragged: its index and where its left edge is (it follows the pointer).
+    pub drag: Option<(usize, f32)>,
     /// This frame's clickable rectangles.
     hits: Vec<(Rect, Hit)>,
 }
@@ -101,11 +103,16 @@ pub struct Chrome {
 impl Chrome {
     pub fn from_system() -> Chrome {
         let (left, buttons) = kde_layout().or_else(gnome_layout).unwrap_or((true, vec![Button::Close, Button::Minimize, Button::Maximize]));
-        Chrome { buttons, left, hover: None, hits: Vec::new() }
+        Chrome { buttons, left, hover: None, drag: None, hits: Vec::new() }
     }
 
     pub fn hit(&self, x: f32, y: f32) -> Option<Hit> {
         self.hits.iter().find(|(r, _)| r.contains(x, y)).map(|(_, h)| *h)
+    }
+
+    /// The tabs drawn last frame, in order: each one's (left, right).
+    pub fn tab_slots(&self) -> Vec<(f32, f32)> {
+        self.hits.iter().filter(|(_, h)| matches!(h, Hit::Tab(_))).map(|(r, _)| (r.x0, r.x1)).collect()
     }
 
     /// Draw the glass and the title bar for a `w`×`h` window; record what's clickable.
@@ -165,6 +172,8 @@ impl Chrome {
         let limit = gear.x0 - 8.0 * scale;
         let pill_h = bar_h - 12.0 * scale;
         let (py0, py1) = (cy - pill_h / 2.0, cy + pill_h / 2.0);
+        let first_x = x;
+        let mut lifted: Option<(usize, f32)> = None;
         for (i, t) in tabs.iter().enumerate() {
             let label = format!("{} · {}", t.account, t.title);
             let dot = 8.0 * scale;
@@ -175,40 +184,21 @@ impl Chrome {
                 break;
             }
             let rect = Rect { x0: x, y0: py0, x1: x + tw, y1: py1 };
-            let hovered = self.hover == Some(Hit::Tab(i));
-            if i == current {
-                r.rounded(rect.x0, rect.y0, rect.x1, rect.y1, pill_h / 2.0, rgba(p.bars_fg, 0.10));
-            } else if hovered {
-                r.rounded(rect.x0, rect.y0, rect.x1, rect.y1, pill_h / 2.0, rgba(p.bars_fg, 0.05));
-            }
-            let mark = if t.work { WORK_COLOUR } else { p.accent };
-            let tx = x + TAB_PAD * scale;
-            r.circle(tx + dot / 2.0, cy, dot / 2.0, rgba(mark, 1.0));
-            let fg_a = if i == current { 1.0 } else if t.attention { 0.95 } else { 0.62 };
-            let fg = if t.attention && i != current { p.accent } else { p.bars_fg };
-            r.text(fonts, tx + dot + 8.0 * scale, baseline, &label, i == current, rgba(fg, fg_a));
-            // The × shows on the current tab and under the mouse; it's always there to click.
-            let ccx = rect.x1 - TAB_PAD * scale - 4.0 * scale;
-            let cr = Rect { x0: ccx - 8.0 * scale, y0: cy - 8.0 * scale, x1: ccx + 8.0 * scale, y1: cy + 8.0 * scale };
-            let over_x = self.hover == Some(Hit::CloseTab(i));
-            if i == current || hovered || over_x {
-                if over_x {
-                    r.circle(ccx, cy, 8.0 * scale, rgba(p.bars_fg, 0.14));
-                }
-                let a = if over_x { 0.95 } else { 0.55 };
-                let arm = 3.5 * scale;
-                let th = (1.4 * scale).max(1.0);
-                // Two diagonals from short steps (the renderer draws axis-aligned rects).
-                let steps = (arm * 2.0).ceil() as i32;
-                for k in 0..=steps {
-                    let f = -arm + k as f32 * (2.0 * arm / steps as f32);
-                    r.rect(ccx + f - th / 2.0, cy + f - th / 2.0, ccx + f + th / 2.0, cy + f + th / 2.0, rgba(p.bars_fg, a));
-                    r.rect(ccx + f - th / 2.0, cy - f - th / 2.0, ccx + f + th / 2.0, cy - f + th / 2.0, rgba(p.bars_fg, a));
-                }
-            }
-            self.hits.push((cr, Hit::CloseTab(i)));
             self.hits.push((rect, Hit::Tab(i)));
+            if self.drag.is_some_and(|d| d.0 == i) {
+                // Drawn last, on top, where the pointer has it.
+                lifted = Some((i, tw));
+                x += tw + TAB_GAP * scale;
+                continue;
+            }
+            self.draw_tab(r, fonts, p, scale, rect, t, i, current, cy, baseline, false);
             x += tw + TAB_GAP * scale;
+        }
+        let tabs_end = x - TAB_GAP * scale;
+        if let (Some((i, tw)), Some((_, at))) = (lifted, self.drag) {
+            let x0 = at.clamp(first_x, (tabs_end - tw).max(first_x));
+            let rect = Rect { x0, y0: py0, x1: x0 + tw, y1: py1 };
+            self.draw_tab(r, fonts, p, scale, rect, &tabs[i], i, current, cy, baseline, true);
         }
         // New tab.
         let plus = Rect { x0: x, y0: py0, x1: x + pill_h, y1: py1 };
@@ -221,10 +211,78 @@ impl Chrome {
         self.hits.push((plus, Hit::NewTab));
     }
 
+    /// One tab's pill: its mark, account · title, and × (`lifted`: being dragged).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_tab(&mut self, r: &mut Renderer, fonts: &mut Fonts, p: &Palette, scale: f32, rect: Rect, t: &Tab, i: usize, current: usize, cy: f32, baseline: f32, lifted: bool) {
+        let pill_h = rect.y1 - rect.y0;
+        let x = rect.x0;
+        let label = format!("{} · {}", t.account, t.title);
+        let dot = 8.0 * scale;
+        let hovered = self.hover == Some(Hit::Tab(i)) && self.drag.is_none();
+        if lifted {
+            r.rounded(rect.x0, rect.y0, rect.x1, rect.y1, pill_h / 2.0, rgba(p.bars, 0.96));
+            r.rounded(rect.x0, rect.y0, rect.x1, rect.y1, pill_h / 2.0, rgba(p.bars_fg, 0.16));
+        } else if i == current {
+            r.rounded(rect.x0, rect.y0, rect.x1, rect.y1, pill_h / 2.0, rgba(p.bars_fg, 0.10));
+        } else if hovered {
+            r.rounded(rect.x0, rect.y0, rect.x1, rect.y1, pill_h / 2.0, rgba(p.bars_fg, 0.05));
+        }
+        let mark = if t.work { WORK_COLOUR } else { p.accent };
+        let tx = x + TAB_PAD * scale;
+        r.circle(tx + dot / 2.0, cy, dot / 2.0, rgba(mark, 1.0));
+        let fg_a = if i == current { 1.0 } else if t.attention { 0.95 } else { 0.62 };
+        let fg = if t.attention && i != current { p.accent } else { p.bars_fg };
+        r.text(fonts, tx + dot + 8.0 * scale, baseline, &label, i == current, rgba(fg, fg_a));
+        // The × shows on the current tab and under the mouse; it's always there to click.
+        let ccx = rect.x1 - TAB_PAD * scale - 4.0 * scale;
+        let cr = Rect { x0: ccx - 8.0 * scale, y0: cy - 8.0 * scale, x1: ccx + 8.0 * scale, y1: cy + 8.0 * scale };
+        let over_x = self.hover == Some(Hit::CloseTab(i)) && self.drag.is_none();
+        if i == current || hovered || over_x {
+            if over_x {
+                r.circle(ccx, cy, 8.0 * scale, rgba(p.bars_fg, 0.14));
+            }
+            let a = if over_x { 0.95 } else { 0.55 };
+            let arm = 3.5 * scale;
+            let th = (1.4 * scale).max(1.0);
+            // Two diagonals from short steps (the renderer draws axis-aligned rects).
+            let steps = (arm * 2.0).ceil() as i32;
+            for k in 0..=steps {
+                let f = -arm + k as f32 * (2.0 * arm / steps as f32);
+                r.rect(ccx + f - th / 2.0, cy + f - th / 2.0, ccx + f + th / 2.0, cy + f + th / 2.0, rgba(p.bars_fg, a));
+                r.rect(ccx + f - th / 2.0, cy - f - th / 2.0, ccx + f + th / 2.0, cy - f + th / 2.0, rgba(p.bars_fg, a));
+            }
+        }
+        if !lifted {
+            // Ahead of the tab's own rect, so the × wins.
+            let at = self.hits.iter().position(|h| h.1 == Hit::Tab(i)).unwrap_or(self.hits.len());
+            self.hits.insert(at, (cr, Hit::CloseTab(i)));
+        }
+    }
+
     /// The bar's clickable rectangles, for the hit-test.
     pub fn controls(&self) -> Vec<Rect> {
         self.hits.iter().map(|(r, _)| *r).collect()
     }
+}
+
+/// Where a dragged tab belongs: `slots` are the tabs' (left, right) in order, `i` the dragged one,
+/// `centre` the middle of the dragged pill. It passes a neighbour once its centre crosses the
+/// neighbour's middle.
+pub fn drop_slot(slots: &[(f32, f32)], i: usize, centre: f32) -> usize {
+    let mid = |j: usize| (slots[j].0 + slots[j].1) / 2.0;
+    if i >= slots.len() {
+        return i;
+    }
+    let mut j = i;
+    while j + 1 < slots.len() && centre > mid(j + 1) {
+        j += 1;
+    }
+    if j == i {
+        while j > 0 && centre < mid(j - 1) {
+            j -= 1;
+        }
+    }
+    j
 }
 
 /// SDL hit-test: resize edges, a draggable bar, everything else normal. `p` is in points.
@@ -334,5 +392,25 @@ fn gnome_layout() -> Option<(bool, Vec<Button>)> {
         Some((false, right))
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_dragged_tab_passes_a_neighbour_at_its_middle() {
+        let slots = [(0.0, 100.0), (104.0, 304.0), (308.0, 358.0)];
+        // Tab 0 (100 wide) dragged right: its centre must pass tab 1's middle (204).
+        assert_eq!(drop_slot(&slots, 0, 200.0), 0);
+        assert_eq!(drop_slot(&slots, 0, 210.0), 1);
+        assert_eq!(drop_slot(&slots, 0, 340.0), 2);
+        // Tab 2 dragged left, past both.
+        assert_eq!(drop_slot(&slots, 2, 300.0), 2);
+        assert_eq!(drop_slot(&slots, 2, 190.0), 1);
+        assert_eq!(drop_slot(&slots, 2, 20.0), 0);
+        // A tab that wasn't drawn (the bar ran out of room) stays.
+        assert_eq!(drop_slot(&slots, 5, 20.0), 5);
     }
 }

@@ -263,6 +263,7 @@ fn main() {
         theme_fixed: std::env::args().any(|x| x == "--theme"),
         retheme: false,
         mru: Vec::new(),
+        tab_drag: None,
     };
     if let Some(p) = app.panes.first() {
         app.mru.push(p.id);
@@ -466,6 +467,17 @@ struct App {
     retheme: bool,
     /// Tab ids, least recently shown first (handoffs go to the work tab used last).
     mru: Vec<u64>,
+    /// A tab held by the mouse (dragging it reorders the tabs).
+    tab_drag: Option<TabDrag>,
+}
+
+struct TabDrag {
+    id: u64,
+    /// Where the press was, and how far in from the tab's left edge.
+    press_x: f32,
+    grab: f32,
+    /// It has moved far enough to be a drag (not a click).
+    live: bool,
 }
 
 enum Page {
@@ -519,6 +531,39 @@ impl App {
                 self.toggle_settings();
                 return;
             }
+            // A held tab follows the pointer and changes places with the tabs it passes.
+            Input::Motion { x, held, .. } if self.tab_drag.is_some() => {
+                if !*held {
+                    self.end_tab_drag();
+                    return;
+                }
+                let Some(d) = self.tab_drag.as_mut() else { return };
+                if !d.live && (x - d.press_x).abs() < 6.0 * self.scale {
+                    return;
+                }
+                d.live = true;
+                let (id, left) = (d.id, x - d.grab);
+                let Some(i) = self.panes.iter().position(|p| p.id == id) else {
+                    self.end_tab_drag();
+                    return;
+                };
+                let slots = self.chrome.tab_slots();
+                let mut at = i;
+                if let Some(&(x0, x1)) = slots.get(i) {
+                    at = chrome::drop_slot(&slots, i, left + (x1 - x0) / 2.0);
+                    if at != i {
+                        self.move_tab(i, at);
+                    }
+                }
+                self.chrome.drag = Some((at, left));
+                self.chrome.hover = None;
+                self.set_pointer(ui::Pointer::Hand);
+                return;
+            }
+            Input::Release { button: 1, .. } if self.tab_drag.is_some() => {
+                self.end_tab_drag();
+                return;
+            }
             Input::Motion { x, y, .. } => {
                 self.chrome.hover = self.chrome.hit(*x, *y);
                 if self.chrome.hover.is_some() {
@@ -546,6 +591,9 @@ impl App {
                 Some(Hit::Tab(i)) => {
                     self.page = None;
                     self.switch(i);
+                    // Held, it can be dragged along the bar.
+                    let x0 = self.chrome.tab_slots().get(i).map_or(*x, |s| s.0);
+                    self.tab_drag = Some(TabDrag { id: self.panes[self.current].id, press_x: *x, grab: x - x0, live: false });
                     return;
                 }
                 Some(Hit::CloseTab(i)) => {
@@ -608,6 +656,15 @@ impl App {
             Input::Key(Key::Tab, m) if m.ctrl => {
                 let n = self.panes.len();
                 self.switch(if m.shift { (cur + n - 1) % n } else { (cur + 1) % n });
+                return;
+            }
+            // Ctrl+Shift+PgUp/PgDn: move this tab left or right.
+            Input::Key(k @ (Key::PgUp | Key::PgDown), m) if m.ctrl && m.shift => {
+                let n = self.panes.len();
+                let to = if k == Key::PgUp { cur.checked_sub(1) } else { Some(cur + 1).filter(|&t| t < n) };
+                if let Some(to) = to {
+                    self.move_tab(cur, to);
+                }
                 return;
             }
             Input::Key(Key::PgUp, m) if m.ctrl => {
@@ -960,6 +1017,24 @@ impl App {
         let id = p.id;
         self.panes.push(p);
         id
+    }
+
+    /// Move tab `from` to `to` (the current tab stays current).
+    fn move_tab(&mut self, from: usize, to: usize) {
+        if from >= self.panes.len() || to >= self.panes.len() || from == to {
+            return;
+        }
+        let cur = self.panes[self.current].id;
+        let p = self.panes.remove(from);
+        self.panes.insert(to, p);
+        self.current = self.panes.iter().position(|p| p.id == cur).unwrap_or(0);
+        self.dirty = true;
+    }
+
+    fn end_tab_drag(&mut self) {
+        self.tab_drag = None;
+        self.chrome.drag = None;
+        self.dirty = true;
     }
 
     /// Close a tab (its engine is killed with it); the last tab closing quits.

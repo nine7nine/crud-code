@@ -2661,6 +2661,7 @@ const HELP: &str = "crud-cli — keys & modes
   ctrl+r       search history   ·   ↑/↓   history   ·   pgup/pgdn   scroll
   ctrl+t       new tab here   ·   ctrl+shift+t   same folder, other account
   ctrl+tab     next tab   ·   alt+1…9   tab n   ·   ctrl+shift+w   close tab   ·   ctrl+q   quit
+  ctrl+shift+pgup/pgdn  move this tab left/right (or drag tabs along the bar)
   ctrl+shift+r restart this tab's engine
   /            commands   ·   @   files   ·   !cmd   run a shell command   ·   #note   add to ./CLAUDE.md
   /resume [name]  reopen a session   ·   /rename name   ·   /branch   ·   /clear
