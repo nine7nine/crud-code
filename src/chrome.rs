@@ -189,7 +189,7 @@ impl Chrome {
         let mut lifted: Option<(usize, f32)> = None;
         for (i, t) in tabs.iter().enumerate() {
             let label = t.label();
-            let dot = 8.0 * scale;
+            let dot = 10.0 * scale;
             let text_w = fonts.ui_width(&label, i == current);
             let close_w = 18.0 * scale;
             let tw = (TAB_PAD * 2.0 * scale + dot + 8.0 * scale + text_w + close_w).min(TAB_MAX_W * scale);
@@ -230,7 +230,7 @@ impl Chrome {
         let pill_h = rect.y1 - rect.y0;
         let x = rect.x0;
         let label = t.label();
-        let dot = 8.0 * scale;
+        let dot = 10.0 * scale;
         let hovered = self.hover == Some(Hit::Tab(i)) && self.drag.is_none();
         if lifted {
             r.rounded(rect.x0, rect.y0, rect.x1, rect.y1, pill_h / 2.0, rgba(p.bars, 0.96));
@@ -244,7 +244,7 @@ impl Chrome {
         let tx = x + TAB_PAD * scale;
         if t.scratch {
             // Not kept: the account's colour, hollow.
-            r.ring(tx + dot / 2.0, cy, dot / 2.0, 1.6 * scale, rgba(mark, 1.0));
+            r.ring(tx + dot / 2.0, cy, dot / 2.0, 2.0 * scale, rgba(mark, 1.0));
         } else {
             r.circle(tx + dot / 2.0, cy, dot / 2.0, rgba(mark, 1.0));
         }

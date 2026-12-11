@@ -312,6 +312,7 @@ mod tests {
             opacity: None,
             reverse_scroll: false,
             notifications: true,
+            window_size: None,
         }
     }
 

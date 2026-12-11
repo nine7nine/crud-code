@@ -87,12 +87,14 @@ struct Args {
     browse: bool,
     /// Start with the settings page open.
     settings: bool,
+    /// --size was given (else the config's size).
+    size_given: bool,
 }
 
 const USAGE: &str = "usage: crud-code [dir] [--account <name>] [-c | -r <name|id>] [--model <m>] [--pick] [--scratch] [--settings] [--claude-bin <path>]\n                [--theme <preset>] [--font <family>] [--font-size <pt>] [--size WxH] [--snapshot <out.png>]";
 
 fn args() -> Args {
-    let mut a = Args { theme: String::new(), font: "Hack".into(), font_pt: 0.0, snapshot: None, size: (1180, 820), dir: None, account: None, resume: None, model: None, claude_bin: None, send: None, cont: false, type_: None, pick: false, browse: false, settings: false, scratch: false };
+    let mut a = Args { theme: String::new(), font: "Hack".into(), font_pt: 0.0, snapshot: None, size: config::DEFAULT_WINDOW, dir: None, account: None, resume: None, model: None, claude_bin: None, send: None, cont: false, type_: None, pick: false, browse: false, settings: false, scratch: false, size_given: false };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -101,6 +103,7 @@ fn args() -> Args {
             "--font-size" => a.font_pt = it.next().and_then(|v| v.parse().ok()).unwrap_or(0.0),
             "--snapshot" => a.snapshot = it.next(),
             "--size" => {
+                a.size_given = true;
                 if let Some((w, h)) = it.next().as_deref().and_then(|v| v.split_once('x')) {
                     a.size = (w.parse().unwrap_or(a.size.0), h.parse().unwrap_or(a.size.1));
                 }
@@ -183,7 +186,9 @@ fn main() {
     attr.set_context_version(3, 3);
     attr.set_double_buffer(true);
     attr.set_alpha_size(8);
-    let mut b = video.window("Crud-Code", a.size.0, a.size.1);
+    // --size, else the size set in Settings, else the default.
+    let size = if a.size_given { a.size } else { cfg.window_size.unwrap_or(a.size) };
+    let mut b = video.window("Crud-Code", size.0, size.1);
     b.opengl().resizable().borderless().high_pixel_density();
     if a.snapshot.is_some() {
         b.hidden();
@@ -191,7 +196,7 @@ fn main() {
     let flags = b.window_flags() | sdl3::sys::video::SDL_WINDOW_TRANSPARENT.0 as u32;
     b.set_window_flags(flags);
     let mut window = b.build().expect("window");
-    let _ = window.set_minimum_size(480, 320);
+    let _ = window.set_minimum_size(config::MIN_WINDOW.0, config::MIN_WINDOW.1);
     let gl_ctx = window.gl_create_context().expect("GL context");
     window.gl_make_current(&gl_ctx).expect("GL current");
     let _ = video.gl_set_swap_interval(sdl3::video::SwapInterval::VSync);
@@ -327,6 +332,10 @@ fn main() {
     let mut sent = false;
     let mut typed_at: Option<Instant> = None;
     while !app.quit {
+        // Settings offers this window's size as the one to open at.
+        if let Some(Page::Settings(st)) = &mut app.page {
+            st.window_now = window.size();
+        }
         // No tab and nothing else open (the last tab closed, Settings closed over none): pick one.
         if app.page.is_none() && app.panes.is_empty() {
             app.open_launcher();

@@ -251,6 +251,10 @@ enum Act {
     Opacity,
     ReverseScroll,
     Notifications,
+    /// The window's size when it opens: typed (or Del for the default).
+    WindowSize,
+    /// … or this window's.
+    WindowSizeNow,
     OpenFile(usize),
     RestoreBak(usize),
     Confirm,
@@ -507,6 +511,8 @@ pub struct Settings {
     cc_pick: usize,
     draft: Draft,
     editing: Option<Editing>,
+    /// The window's size now (main keeps it current), for "Use this window's".
+    pub window_now: (u32, u32),
     confirm: Option<Act>,
     status: Option<(String, u32, Instant)>,
     hover: Option<Target>,
@@ -600,6 +606,7 @@ impl Settings {
             cc_pick,
             draft: Draft::default(),
             editing: None,
+            window_now: config::DEFAULT_WINDOW,
             confirm: None,
             status: None,
             hover: None,
@@ -1278,7 +1285,18 @@ impl Settings {
         v.push(Row::control("Opacity", "opacity: how solid the window is. Lower lets the desktop show through. ← → step; Del goes back to the theme's own.", vec![Widget::Slider { value: i32::from(op.unwrap_or(own)), min: i32::from(crate::theme::MIN_OPACITY), max: 100, unit: "%", act: Act::Opacity }]).note(if op.is_none() { format!("The theme's own ({own}%)") } else { format!("The theme's own is {own}%") }, COL_HINT));
         let fs = self.cfg.font_size;
         v.push(Row::control("Font size", "font_size: the text size in points. ←→ step by half a point; Enter types one; Del goes back to 12.", vec![Widget::Stepper { value: fmt_pt(fs.unwrap_or(12.0)), act: Act::FontSize }]).note(if fs.is_none() { "Default" } else { "" }, COL_HINT));
-        v.push(Row::hint("Changes apply right away. The --theme and --font-size flags, when given, win over these."));
+        let (ww, wh) = self.window_now;
+        let size = self.cfg.window_size.map(|(w, h)| format!("{w} × {h}")).unwrap_or_default();
+        let (dw, dh) = config::DEFAULT_WINDOW;
+        v.push(
+            Row::control(
+                "Size when it opens",
+                "window_size: the window's width × height when Crud-Code starts. Type one (1400 × 900), or take this window's. Del goes back to the default.",
+                vec![Widget::field(&size, &format!("{dw} × {dh}"), 14, Act::WindowSize), Widget::button(&format!("Use this window's ({ww} × {wh})"), Act::WindowSizeNow)],
+            )
+            .note(if size.is_empty() { "Default" } else { "" }, COL_HINT),
+        );
+        v.push(Row::hint("Changes apply right away (the size, the next time it opens). The --theme, --font-size and --size flags, when given, win over these."));
         v.push(Row::gap());
         v.push(Row::heading("Mouse"));
         let rev = self.raw_get(&["reverse_scroll"]).and_then(Value::as_bool).unwrap_or(false);
@@ -1601,7 +1619,7 @@ impl Settings {
         let acts: Vec<Act> = rows.get(r).map(|row| row.widgets.iter().map(|w| w.act().clone()).collect()).unwrap_or_default();
         for a in acts {
             match a {
-                Act::Cc(_) | Act::Opacity => return self.run(a, How::Reset),
+                Act::Cc(_) | Act::Opacity | Act::WindowSize => return self.run(a, How::Reset),
                 Act::FontSize => return self.run(a, How::Text(String::new())),
                 Act::FolderRemove(_) => return self.run(a, How::Press),
                 Act::SandboxPath { .. } => return self.run(a, How::Press),
@@ -2020,6 +2038,29 @@ impl Settings {
                     }),
                     None => self.edit_config("opacity: the theme's own", |m, _| {
                         m.shift_remove("opacity");
+                        Ok(())
+                    }),
+                }
+            }
+            Act::WindowSize | Act::WindowSizeNow => {
+                let new = match (&act, how) {
+                    (Act::WindowSizeNow, _) => Some(self.window_now),
+                    (_, How::Reset) => None,
+                    (_, How::Text(t)) if t.trim().is_empty() => None,
+                    (_, How::Text(t)) => match parse_size(&t) {
+                        Some(s) => Some(s),
+                        None => return self.fail("Size: width × height in pixels, e.g. 1400 × 900."),
+                    },
+                    _ => return SetFx::default(),
+                };
+                match new {
+                    Some((w, h)) if !config::window_size_ok(w, h) => self.fail(format!("Size: at least {} × {}.", config::MIN_WINDOW.0, config::MIN_WINDOW.1)),
+                    Some((w, h)) => self.edit_config(&format!("window size {w} × {h}"), |m, _| {
+                        m.insert("window_size".into(), json!([w, h]));
+                        Ok(())
+                    }),
+                    None => self.edit_config("window size default", |m, _| {
+                        m.shift_remove("window_size");
                         Ok(())
                     }),
                 }
@@ -3463,6 +3504,7 @@ fn check_config(v: &Value) -> Result<(), String> {
     is("default_account", Value::is_string)?;
     is("theme", Value::is_string)?;
     is("font_size", Value::is_number)?;
+    is("window_size", |v| v.as_array().is_some_and(|a| a.len() == 2 && a.iter().all(Value::is_u64)))?;
     is("reverse_scroll", Value::is_boolean)?;
     is("notifications", Value::is_boolean)?;
     is("folders", |f| f.as_object().is_some_and(|f| f.values().all(Value::is_string)))?;
@@ -3573,6 +3615,12 @@ fn run_auth_status(bin: &str, dir: Option<&Path>) -> Result<Auth, String> {
 
 use crate::platform::find_terminal;
 
+/// "1400 × 900", "1400x900", "1400 900" → (1400, 900).
+fn parse_size(t: &str) -> Option<(u32, u32)> {
+    let nums: Vec<u32> = t.split(|c: char| !c.is_ascii_digit()).filter(|p| !p.is_empty()).map(|p| p.parse().ok()).collect::<Option<Vec<_>>>()?;
+    (nums.len() == 2).then(|| (nums[0], nums[1]))
+}
+
 fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
@@ -3629,6 +3677,17 @@ fn github_script(bwrap: &[String], gh: &Path, name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_window_size_reads_however_it_is_written() {
+        assert_eq!(parse_size("1400 × 900"), Some((1400, 900)));
+        assert_eq!(parse_size("1400x900"), Some((1400, 900)));
+        assert_eq!(parse_size(" 1400, 900 "), Some((1400, 900)));
+        assert_eq!(parse_size("1400"), None);
+        assert_eq!(parse_size("1 2 3"), None);
+        assert!(config::window_size_ok(1400, 900) && !config::window_size_ok(200, 900));
+    }
+
     use super::*;
     use crate::config::Handoff;
     use std::os::unix::fs::PermissionsExt;
@@ -3668,6 +3727,7 @@ mod tests {
             opacity: None,
             reverse_scroll: false,
             notifications: true,
+            window_size: None,
         };
         let paths = Paths { config: t.0.join("xdg/crud-code/config.json"), home: t.0.join("home"), audit: t.0.join("state/handoffs.jsonl"), bin: "/nonexistent/claude".into(), checks: false };
         let s = Settings::with_paths(&cfg, Vec::new(), Arc::new(|| {}), paths);
@@ -3828,6 +3888,25 @@ mod tests {
         // Relative paths are refused.
         s.draft.folder = "relative/dir".into();
         assert!(!s.run(Act::AddFolder, How::Press).config_changed);
+    }
+
+    #[test]
+    fn the_window_size_is_typed_taken_or_reset() {
+        let (_t, mut s) = setup("winsize");
+        let read = |s: &Settings| -> Value { serde_json::from_str(&fs::read_to_string(&s.paths.config).unwrap()).unwrap() };
+        s.run(Act::WindowSize, How::Text("1400 × 900".into()));
+        assert_eq!(read(&s)["window_size"], json!([1400, 900]));
+        assert_eq!(s.cfg.window_size, Some((1400, 900)));
+        s.window_now = (1024, 700);
+        s.run(Act::WindowSizeNow, How::Press);
+        assert_eq!(read(&s)["window_size"], json!([1024, 700]));
+        // Too small, or not a size: refused, the file as it was.
+        assert!(!s.run(Act::WindowSize, How::Text("100x100".into())).config_changed);
+        assert!(!s.run(Act::WindowSize, How::Text("wide".into())).config_changed);
+        assert_eq!(read(&s)["window_size"], json!([1024, 700]));
+        s.run(Act::WindowSize, How::Reset);
+        assert!(read(&s).get("window_size").is_none());
+        assert!(check_config(&json!({"window_size": [1, "2"]})).is_err());
     }
 
     #[test]
@@ -4084,6 +4163,7 @@ mod tests {
             opacity: None,
             reverse_scroll: false,
             notifications: true,
+            window_size: None,
         };
         let a = cfg.accounts[0].clone();
         let gh = acct.join("gh");
