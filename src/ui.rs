@@ -34,6 +34,8 @@ pub(crate) const COL_ERR: u32 = 0xf38ba8;
 pub(crate) const SEL_BG: u32 = 0x33455f;
 /// The work account's mark (chrome.rs uses the same).
 pub(crate) const COL_WORK: u32 = crate::chrome::WORK_COLOUR;
+/// The work colour, dimmed (borders).
+pub(crate) const COL_WORK_DIM: u32 = 0x8f6a3e;
 
 /// The commands crud-cli runs itself, for the / palette (the engine's own are added from its
 /// init reply).
@@ -814,7 +816,8 @@ impl Pane {
         let r_status = above - 1;
         let body = ((if r_status >= 0 { r_status } else { above }) - hdr).max(0);
         let (bord, modecol) = match self.s.permission_mode.as_str() {
-            _ if self.to_work.is_some() => (0x8a6fd0, 0xc3a6ff),
+            // Sending to work: the work account's colour, as on its tab.
+            _ if self.to_work.is_some() => (COL_WORK_DIM, COL_WORK),
             "acceptEdits" => (0x4f8458, COL_OK),
             "plan" => (0x5d77a8, 0x82aaff),
             "bypassPermissions" => (0x8a4a5a, COL_ERR),
@@ -980,7 +983,7 @@ impl Pane {
             if let Some(dest) = &self.to_work {
                 let label = if dest.is_empty() { " ⇄ to work ".to_string() } else { format!(" ⇄ to {dest} ") };
                 g.set_bg(0x1b1f29);
-                g.set_fg(0xc3a6ff);
+                g.set_fg(COL_WORK);
                 g.put_cols_yx(box_top, 3, w - 6, &label);
                 g.set_bg_default();
             }
@@ -1124,7 +1127,8 @@ impl Pane {
                 question: h.question.clone(),
                 options: h.options.clone(),
                 sel: h.sel,
-                colours: (0x1d1a2c, 0x5a4b8a, 0xc3a6ff, 0x6f5a9e, 0xffffff, 0xd9ccf5),
+                // Work's colour: these all send to it or bring something back.
+                colours: (0x231c15, COL_WORK_DIM, COL_WORK, 0xb7834a, 0x17120b, 0xeedcc4),
                 tall: true,
             });
         }
@@ -1325,8 +1329,8 @@ impl Pane {
             (" deny", COL_HINT),
         ];
         let workseg: [(&str, u32); 8] = [
-            ("⇄ ", 0xc3a6ff),
-            ("type what work should do", 0xc3a6ff),
+            ("⇄ ", COL_WORK),
+            ("type what work should do", COL_WORK),
             ("    ", 0),
             ("enter", COL_OK),
             (" send to work", COL_HINT),
