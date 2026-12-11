@@ -35,6 +35,10 @@ pub struct SpawnOpts {
     pub effort: Option<String>,
     pub agent: Option<String>,
     pub add_dirs: Vec<String>,
+    /// `--mcp-config` JSON (crud-cli's in-process tools).
+    pub mcp_config: Option<String>,
+    /// Extra environment for the engine.
+    pub env: Vec<(String, String)>,
 }
 
 impl SpawnOpts {
@@ -60,6 +64,10 @@ impl SpawnOpts {
                 a.push(flag.into());
                 a.push(v.into());
             }
+        }
+        if let Some(c) = &self.mcp_config {
+            a.push("--mcp-config".into());
+            a.push(c.clone());
         }
         for d in &self.add_dirs {
             a.push("--add-dir".into());
@@ -91,6 +99,9 @@ impl Engine {
         cmd.args(o.args()).current_dir(&o.cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         for k in SCRUBBED_ENV {
             cmd.env_remove(k);
+        }
+        for (k, v) in &o.env {
+            cmd.env(k, v);
         }
         match &o.config_dir {
             Some(d) => cmd.env("CLAUDE_CONFIG_DIR", d),

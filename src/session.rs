@@ -67,6 +67,33 @@ pub fn mode_label(m: &str) -> &'static str {
     }
 }
 
+/// The in-process MCP server crud-cli gives personal engines (its tools are `mcp__crud__*`).
+pub const HANDOFF_SERVER: &str = "crud";
+
+/// A call to the `ask_work` tool, waiting on the window: approval, then a work tab's answer.
+#[derive(Clone, Debug)]
+pub struct McpCall {
+    pub request_id: String,
+    pub rpc_id: Value,
+    pub task: String,
+    pub folder: Option<String>,
+}
+
+fn ask_work_tool() -> Value {
+    serde_json::json!({
+        "name": "ask_work",
+        "description": "Hand a task to the user's WORK Claude Code session (a separate account, with access to the user's work repositories; it runs as a normal turn in a work tab of crud-cli) and get its final answer back. The user approves the task before it is sent, and approves (or trims, or withholds) the answer before you see it. The work session cannot see this conversation: put everything it needs in `task`. Use it for things only the work side can do or see; don't send personal data that the work side doesn't need.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task": {"type": "string", "description": "The complete, self-contained request for the work session."},
+                "folder": {"type": "string", "description": "Optional: the work folder to run it in (absolute or ~/…). Default: the open work tab, else the folder mapped to the work account."}
+            },
+            "required": ["task"]
+        }
+    })
+}
+
 /// What a control request we sent was for, so its reply lands in the right place.
 #[derive(Clone, Debug)]
 enum Req {
@@ -102,7 +129,8 @@ pub struct Session {
     streamed: bool,
     seen_tools: HashSet<String>,
     tool_names: HashMap<String, String>,
-    queue: VecDeque<(String, Vec<Image>, usize)>,
+    /// Messages waiting for the running turn: (text, images, their block, tag).
+    queue: VecDeque<(String, Vec<Image>, usize, u64)>,
 
     // Turn state.
     /// A turn is running as far as the user is concerned (spinner on, new messages queue).
@@ -135,6 +163,16 @@ pub struct Session {
     pub version: u64,
     next_id: u64,
     pending: HashMap<String, Req>,
+    /// Offer the `ask_work` tool (personal tabs, when handoffs are on).
+    pub handoff_tool: bool,
+    /// `ask_work` calls for the window to handle.
+    pub mcp_calls: Vec<McpCall>,
+    /// JSON-RPC ids of calls the engine gave up on (the turn was interrupted).
+    pub mcp_cancelled: Vec<Value>,
+    /// The tag of the turn now running (a handoff's id), 0 for the user's own.
+    cur_tag: u64,
+    /// Tagged turns that ended: (tag, final answer, is_error).
+    pub tagged_done: Vec<(u64, String, bool)>,
 }
 
 impl Session {
@@ -180,6 +218,11 @@ impl Session {
             version: 0,
             next_id: 0,
             pending: HashMap::new(),
+            handoff_tool: false,
+            mcp_calls: Vec::new(),
+            mcp_cancelled: Vec::new(),
+            cur_tag: 0,
+            tagged_done: Vec::new(),
         }
     }
 
@@ -317,6 +360,16 @@ impl Session {
     /// (Re)start the engine: kills the old one, optionally resuming (or forking) a stored session.
     pub fn start(&mut self, resume: Option<String>, fork: bool) {
         self.engine = None;
+        self.end_tagged("the work session's engine restarted before it answered");
+        if self.handoff_tool {
+            self.opts.mcp_config = Some(serde_json::json!({"mcpServers": {HANDOFF_SERVER: {"type": "sdk", "name": HANDOFF_SERVER}}}).to_string());
+            // A handoff waits on a whole work turn: don't let the tool call time out under it.
+            if !self.opts.env.iter().any(|(k, _)| k == "MCP_TOOL_TIMEOUT") {
+                self.opts.env.push(("MCP_TOOL_TIMEOUT".into(), "21600000".into()));
+            }
+        } else {
+            self.opts.mcp_config = None;
+        }
         self.opts.resume = resume;
         self.opts.fork = fork;
         self.opts.permission_mode = self.permission_mode.clone();
@@ -335,7 +388,8 @@ impl Session {
                 self.alive = true;
                 self.status = "starting".into();
                 let id = self.id("init");
-                self.send(&protocol::initialize(&id));
+                let servers: &[&str] = if self.handoff_tool { &[HANDOFF_SERVER] } else { &[] };
+                self.send(&protocol::initialize_with(&id, servers));
                 // Usage and context before the first message, not after it.
                 self.request(Req::Usage { show: false });
                 self.request(Req::Context { show: false });
@@ -420,8 +474,67 @@ impl Session {
         true
     }
 
+    /// A tagged turn (and any queued ones) won't finish: tell whoever is waiting.
+    fn end_tagged(&mut self, why: &str) {
+        if self.cur_tag != 0 {
+            self.tagged_done.push((self.cur_tag, why.to_string(), true));
+            self.cur_tag = 0;
+        }
+        for (_, _, _, tag) in &self.queue {
+            if *tag != 0 {
+                self.tagged_done.push((*tag, why.to_string(), true));
+            }
+        }
+    }
+
+    /// Answer an `ask_work` call.
+    pub fn mcp_result(&mut self, call: &McpCall, text: &str, is_error: bool) {
+        let rpc = serde_json::json!({"jsonrpc": "2.0", "id": call.rpc_id, "result": {"content": [{"type": "text", "text": text}], "isError": is_error}});
+        self.send(&protocol::mcp_reply(&call.request_id, rpc));
+    }
+
+    fn mcp(&mut self, request_id: String, server: String, m: Value) {
+        let method = m.get("method").and_then(Value::as_str).unwrap_or("").to_string();
+        let id = m.get("id").cloned();
+        let reply = |result: Value| serde_json::json!({"jsonrpc": "2.0", "id": id.clone().unwrap_or(Value::Null), "result": result});
+        let rpc = match (method.as_str(), &id) {
+            _ if server != HANDOFF_SERVER || !self.handoff_tool => serde_json::json!({"jsonrpc": "2.0", "id": id.clone().unwrap_or(Value::Null), "error": {"code": -32601, "message": "unknown server"}}),
+            ("initialize", _) => reply(serde_json::json!({
+                "protocolVersion": m["params"].get("protocolVersion").cloned().unwrap_or_else(|| "2025-06-18".into()),
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "crud-cli", "version": env!("CARGO_PKG_VERSION")}
+            })),
+            ("tools/list", _) => reply(serde_json::json!({"tools": [ask_work_tool()]})),
+            ("tools/call", Some(rpc_id)) => {
+                let args = &m["params"]["arguments"];
+                let name = m["params"]["name"].as_str().unwrap_or("");
+                let task = args.get("task").and_then(Value::as_str).unwrap_or("").trim().to_string();
+                if name != "ask_work" || task.is_empty() {
+                    let why = if name != "ask_work" { format!("no tool {name}") } else { "`task` is empty".into() };
+                    reply(serde_json::json!({"content": [{"type": "text", "text": why}], "isError": true}))
+                } else {
+                    let folder = args.get("folder").and_then(Value::as_str).map(str::trim).filter(|f| !f.is_empty()).map(String::from);
+                    self.mcp_calls.push(McpCall { request_id, rpc_id: rpc_id.clone(), task, folder });
+                    self.status = "handoff".into();
+                    self.version += 1;
+                    return;
+                }
+            }
+            ("notifications/cancelled", None) => {
+                if let Some(r) = m["params"].get("requestId") {
+                    self.mcp_cancelled.push(r.clone());
+                }
+                serde_json::json!({"jsonrpc": "2.0", "result": {}})
+            }
+            (_, None) => serde_json::json!({"jsonrpc": "2.0", "result": {}}),
+            (_, Some(_)) => serde_json::json!({"jsonrpc": "2.0", "id": id.clone().unwrap_or(Value::Null), "error": {"code": -32601, "message": format!("no method {method}")}}),
+        };
+        self.send(&protocol::mcp_reply(&request_id, rpc));
+    }
+
     fn engine_closed(&mut self) {
         let Some(mut e) = self.engine.take() else { return };
+        self.end_tagged("the work session's engine stopped before it answered");
         // stdout closes just before the exit; give it a moment to be reaped.
         let mut code = e.exit_code();
         for _ in 0..20 {
@@ -540,6 +653,11 @@ impl Session {
                     self.push(b);
                 }
             }
+            Msg::Mcp { request_id, server, message } => self.mcp(request_id, server, message),
+            // crud-cli's own tools are gated by crud-cli (the handoff prompt), whatever the mode.
+            Msg::Permission(p) if self.handoff_tool && p.tool.starts_with("mcp__crud__") => {
+                self.send(&protocol::allow(&p.request_id, &p.input, &[]));
+            }
             Msg::Permission(p) => {
                 if p.tool == "ExitPlanMode"
                     && let Some(plan) = p.input.get("plan").and_then(Value::as_str)
@@ -561,7 +679,7 @@ impl Session {
                     self.session_id = session_id;
                 }
                 if is_error && !text.is_empty() {
-                    self.note(Kind::Error, text);
+                    self.note(Kind::Error, text.clone());
                 } else if is_error && subtype != "success" && subtype != "error_during_execution" {
                     self.note(Kind::Error, format!("turn ended: {subtype}"));
                 }
@@ -575,12 +693,25 @@ impl Session {
                 self.cur_text = None;
                 self.cur_think = None;
                 self.status = "idle".into();
+                if self.cur_tag != 0 {
+                    // A handoff's turn: its answer is the turn's final text.
+                    let answer = if text.trim().is_empty() {
+                        self.blocks.iter().rev().take_while(|b| b.kind != Kind::User).find(|b| b.kind == Kind::Assistant).map(|b| b.text.clone()).unwrap_or_default()
+                    } else {
+                        text.clone()
+                    };
+                    let failed = is_error || (subtype != "success" && answer.trim().is_empty());
+                    let answer = if failed && answer.trim().is_empty() { format!("the work turn ended without an answer ({subtype})") } else { answer };
+                    self.tagged_done.push((self.cur_tag, answer, failed));
+                    self.cur_tag = 0;
+                }
                 let long = self.turn_started.is_some_and(|t| t.elapsed().as_secs() >= 8);
                 self.turn_started = None;
-                if let Some((text, images, block)) = self.queue.pop_front() {
+                if let Some((text, images, block, tag)) = self.queue.pop_front() {
                     if let Some(b) = self.blocks.get_mut(block) {
                         b.queued = false;
                     }
+                    self.cur_tag = tag;
                     self.dispatch(&text, &images);
                 } else if long {
                     self.attention = true;
@@ -648,6 +779,11 @@ impl Session {
 
     /// Send a message, or queue it until the running turn ends.
     pub fn submit(&mut self, text: &str, images: Vec<Image>) {
+        self.submit_tagged(text, images, 0);
+    }
+
+    /// `submit`, marking the turn so its end shows up in `tagged_done` (a handoff's task).
+    pub fn submit_tagged(&mut self, text: &str, images: Vec<Image>, tag: u64) {
         let mut b = Block::new(Kind::User, text);
         if !images.is_empty() {
             b.text.push_str(&format!("{}[{} image{}]", if text.is_empty() { "" } else { "  " }, images.len(), if images.len() > 1 { "s" } else { "" }));
@@ -655,10 +791,11 @@ impl Session {
         if self.busy {
             b.queued = true;
             let i = self.push(b);
-            self.queue.push_back((text.to_string(), images, i));
+            self.queue.push_back((text.to_string(), images, i, tag));
             return;
         }
         self.push(b);
+        self.cur_tag = tag;
         self.dispatch(text, &images);
     }
 

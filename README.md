@@ -16,10 +16,22 @@ mouse selection, vim editing, and session resume/rename.
 > Accounts are Claude Code logins, one config directory each (`CLAUDE_CONFIG_DIR`): personal is
 > `~/.claude`, work is `~/.claude-work` if it exists (log it in with
 > `CLAUDE_CONFIG_DIR=~/.claude-work claude auth login`). `~/.config/crud-cli/config.json` can name
-> others and map folders to accounts; see `src/config.rs`. Ctrl+T opens a tab like the current one,
-> Ctrl+Shift+T the same folder on the other account.
+> others and map folders to accounts; see `src/config.rs`. Ctrl+T (or +) opens the new-tab
+> launcher: recent folders from both accounts, a filter that also takes a path, a folder browser
+> (Ctrl+O), and the account picked from the folder mapping (Tab overrides it). Started with no
+> folder (from the desktop entry in `packaging/`, or `--pick`), the window opens on the launcher.
+> Ctrl+Shift+T opens the same folder on the other account.
 >
-> The Rust version runs as `crud-cli [dir] [--account <name>] [-c | -r <name|id>] [--model <m>]`.
+> **Handing work to the work account.** A personal tab's Claude has a tool, `ask_work`, that sends a
+> task to a work tab (the open one, or a folder mapped to the work account; never a personal
+> folder) and returns its answer. You approve the task before it leaves and the answer before it
+> comes back (full, first paragraph, or nothing), and every step is logged to
+> `~/.local/state/crud-cli/handoffs.jsonl`. Work tabs have no way to reach personal. Turn it off,
+> or drop either approval, with `"handoff": {"enabled": false, "approve_out": …, "approve_back": …,
+> "returns": "full" | "summary"}` in config.json.
+>
+> The Rust version runs as `crud-cli [dir] [--account <name>] [-c | -r <name|id>] [--model <m>]
+> [--pick] [--settings]`.
 > It has the C version's input, keys, commands, palette and pickers, plus:
 > - Diffs as the official CLI shows them: numbered, with a +/- gutter and syntax colouring.
 > - A preview of the edit, file or plan inside the permission prompt.

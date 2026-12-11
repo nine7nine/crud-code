@@ -147,6 +147,8 @@ pub struct Fx {
     pub close: bool,
     /// Open the settings page (/config, /settings).
     pub settings: bool,
+    /// A handoff prompt was answered: (handoff id, option).
+    pub handoff: Option<(u64, usize)>,
 }
 
 /// Mouse events in cell coordinates.
@@ -169,6 +171,41 @@ enum Job {
     Loaded { blocks: Vec<Block>, what: String, fork: bool },
 }
 
+/// Which way a handoff prompt is asking about.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AskKind {
+    /// A task leaving this (personal) tab for work.
+    Out,
+    /// Work's answer coming back into this tab.
+    Back,
+}
+
+/// A handoff waiting on the user in this tab (set and answered by main.rs).
+#[derive(Clone, Debug)]
+pub struct HandoffAsk {
+    pub id: u64,
+    pub kind: AskKind,
+    pub question: String,
+    /// The task, or work's answer: shown in full above the options.
+    pub body: String,
+    pub options: Vec<String>,
+    pub sel: usize,
+}
+
+/// The prompt over the input: a handoff, or the engine's permission request.
+struct PromptView {
+    key: String,
+    question: String,
+    options: Vec<String>,
+    sel: usize,
+    /// (panel fill, border, question, selected pill, selected text, other options)
+    colours: (u32, u32, u32, u32, u32, u32),
+    /// Lets its preview take most of the screen (a plan, a returned answer).
+    tall: bool,
+}
+
+static NEXT_TAB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// The mouse pointer's shape over a cell.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Pointer {
@@ -184,7 +221,11 @@ struct BashDone {
 }
 
 pub struct Pane {
+    /// Stable for the tab's life (handoffs refer to tabs by it).
+    pub id: u64,
     pub s: Session,
+    /// A handoff waiting on the user here.
+    pub handoff: Option<HandoffAsk>,
     pub ed: Editor,
     scroll: usize,
     expand: bool,
@@ -429,6 +470,8 @@ impl Pane {
 
     fn bare(s: Session, wake: Waker) -> Pane {
         Pane {
+            id: NEXT_TAB.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            handoff: None,
             s,
             ed: Editor::new(),
             scroll: 0,
@@ -627,8 +670,9 @@ impl Pane {
         let i_bot = ib_bot;
         let i_top = (i_bot - in_rows + 1).max(top_rsv + 1);
         let (box_top, box_bot) = (i_top - bx, i_bot + bx);
-        let perm_opts = self.s.perm_options();
-        let perm = self.s.perm.is_some();
+        let prompt = self.prompt_view();
+        let perm_opts: Vec<String> = prompt.as_ref().map(|p| p.options.clone()).unwrap_or_default();
+        let perm = prompt.is_some();
         let spin = if (self.s.busy || !self.bash_jobs.is_empty() || self.status_line.is_some()) && !perm && box_top > top_rsv { 1 } else { 0 };
         let spin_top = box_top - spin;
         let perm_bot = spin_top - 1;
@@ -638,7 +682,7 @@ impl Pane {
             // The preview gets what's left after the options, up to most of the screen for a plan.
             let avail = perm_bot - top_rsv;
             let n = self.perm_preview_lines(w - 6) as i32;
-            let cap = if self.s.perm.as_ref().is_some_and(|p| p.tool == "ExitPlanMode") { avail * 3 / 4 } else { avail / 2 };
+            let cap = if prompt.as_ref().is_some_and(|p| p.tall) { avail * 3 / 4 } else { avail / 2 };
             prev_n = n.min(cap - perm_opts.len() as i32 - 3).max(0);
             // The question, the preview, the options, and a row of breathing room.
             perm_rows = perm_opts.len() as i32 + 2 + if prev_n > 0 { prev_n + 1 } else { 0 };
@@ -734,19 +778,15 @@ impl Pane {
 
         // ---- permission box ----
         if perm_rows > 0
-            && let Some(p) = &self.s.perm
+            && let Some(pv) = &prompt
         {
+            let (pfill, pborder, qfg, selbg, selfg, ofg) = pv.colours;
             for rr in perm_top..=perm_bot {
                 clear(g, rr, 0, w);
             }
-            g.panel(frame(perm_top, 0, perm_bot + 1, w, 0x23221a, 0x6b5a26));
-            g.set_fg(0xf2d765);
-            let q = if p.tool == "ExitPlanMode" {
-                "▌ Ready to code? Review the plan above.".to_string()
-            } else {
-                let what = if p.description.is_empty() { perm_what(&p.tool, &p.input) } else { p.description.clone() };
-                format!("▌ Allow {}?  {what}", p.tool)
-            };
+            g.panel(frame(perm_top, 0, perm_bot + 1, w, pfill, pborder));
+            g.set_fg(qfg);
+            let q = pv.question.clone();
             g.set_styles(BOLD);
             g.put_cols_yx(perm_top, 2, w - 4, &q);
             g.set_styles(0);
@@ -787,11 +827,11 @@ impl Pane {
                 }
                 self.geo.click[row as usize] = Some(o);
                 g.set_bg_default();
-                if o == self.s.perm_sel {
-                    g.panel(pill(row, 1, row + 1, w - 1, 0xa3883e));
-                    g.set_fg(0x17130a);
+                if o == pv.sel {
+                    g.panel(pill(row, 1, row + 1, w - 1, selbg));
+                    g.set_fg(selfg);
                 } else {
-                    g.set_fg(0xe7dcb0);
+                    g.set_fg(ofg);
                 }
                 g.put_cols_yx(row, 2, w - 4, &format!(" {}. {label}", o + 1));
             }
@@ -933,34 +973,68 @@ impl Pane {
     }
 
     /// Lay out the pending permission's preview (once per request and width); its line count.
+    /// The prompt to show over the input: a handoff first, else the engine's permission request.
+    fn prompt_view(&self) -> Option<PromptView> {
+        if let Some(h) = &self.handoff {
+            return Some(PromptView {
+                key: format!("handoff-{}-{:?}", h.id, h.kind),
+                question: h.question.clone(),
+                options: h.options.clone(),
+                sel: h.sel,
+                colours: (0x1d1a2c, 0x5a4b8a, 0xc3a6ff, 0x6f5a9e, 0xffffff, 0xd9ccf5),
+                tall: true,
+            });
+        }
+        let p = self.s.perm.as_ref()?;
+        let question = if p.tool == "ExitPlanMode" {
+            "▌ Ready to code? Review the plan above.".to_string()
+        } else {
+            let what = if p.description.is_empty() { perm_what(&p.tool, &p.input) } else { p.description.clone() };
+            format!("▌ Allow {}?  {what}", p.tool)
+        };
+        Some(PromptView {
+            key: p.request_id.clone(),
+            question,
+            options: self.s.perm_options(),
+            sel: self.s.perm_sel,
+            colours: (0x23221a, 0x6b5a26, 0xf2d765, 0xa3883e, 0x17130a, 0xe7dcb0),
+            tall: p.tool == "ExitPlanMode",
+        })
+    }
+
+    /// Lay out the prompt's preview (once per prompt and width); its line count.
     fn perm_preview_lines(&mut self, w: i32) -> usize {
-        let Some(p) = &self.s.perm else {
+        let Some(pv) = self.prompt_view() else {
             self.perm_preview = None;
             return 0;
         };
         if let Some((id, pw, lines)) = &self.perm_preview
-            && *id == p.request_id
+            && *id == pv.key
             && *pw == w
         {
             return lines.len();
         }
-        let shows = matches!(p.tool.as_str(), "Edit" | "MultiEdit" | "Write" | "NotebookEdit" | "ExitPlanMode") || (p.tool == "Bash" && p.input.get("command").and_then(Value::as_str).is_some_and(|c| c.contains('\n') || c.len() > 80));
         let mut lines = Vec::new();
-        if shows {
-            let mut b = Block::new(Kind::Tool, p.tool.clone());
-            b.tool = Some(p.tool.clone());
-            b.input = Some(p.input.clone());
-            if p.tool == "Edit" {
-                b.line = markup::edit_start_line(&p.input);
-            }
-            lines = markup::block_lines(&b, w, true);
-            // The block's own header repeats the question.
-            if lines.len() > 1 {
-                lines.remove(0);
+        if let Some(h) = &self.handoff {
+            lines = markup::block_lines(&Block::new(Kind::Sys, h.body.clone()), w, true);
+        } else if let Some(p) = &self.s.perm {
+            let shows = matches!(p.tool.as_str(), "Edit" | "MultiEdit" | "Write" | "NotebookEdit" | "ExitPlanMode") || (p.tool == "Bash" && p.input.get("command").and_then(Value::as_str).is_some_and(|c| c.contains('\n') || c.len() > 80));
+            if shows {
+                let mut b = Block::new(Kind::Tool, p.tool.clone());
+                b.tool = Some(p.tool.clone());
+                b.input = Some(p.input.clone());
+                if p.tool == "Edit" {
+                    b.line = markup::edit_start_line(&p.input);
+                }
+                lines = markup::block_lines(&b, w, true);
+                // The block's own header repeats the question.
+                if lines.len() > 1 {
+                    lines.remove(0);
+                }
             }
         }
         let n = lines.len();
-        self.perm_preview = Some((p.request_id.clone(), w, lines));
+        self.perm_preview = Some((pv.key, w, lines));
         n
     }
 
@@ -1499,6 +1573,12 @@ impl Pane {
             }
             return fx;
         }
+        if let Some(h) = &mut self.handoff {
+            if let Some(d) = digit.filter(|d| (1..=h.options.len()).contains(d)) {
+                h.sel = d - 1;
+            }
+            return fx;
+        }
         if self.s.perm.is_some() {
             // A number highlights an option; only Enter answers, so stray typing can't grant.
             if let Some(d) = digit.filter(|d| (1..=self.s.perm_options().len()).contains(d)) {
@@ -1516,7 +1596,7 @@ impl Pane {
 
     /// Pasted text.
     pub fn paste_text(&mut self, t: &str) {
-        if self.overlay.is_some() || self.s.perm.is_some() {
+        if self.overlay.is_some() || self.s.perm.is_some() || self.handoff.is_some() {
             return;
         }
         let t = t.replace("\r\n", "\n");
@@ -1602,6 +1682,18 @@ impl Pane {
         if m.ctrl && k == Key::Char('d') {
             if self.ed.is_empty() && self.images.is_empty() {
                 fx.close = true;
+            }
+            return fx;
+        }
+        // A handoff prompt: like the permission prompt, only Enter answers.
+        if let Some(h) = &mut self.handoff {
+            let n = h.options.len().max(1);
+            match k {
+                Key::Up => h.sel = (h.sel + n - 1) % n,
+                Key::Down | Key::Tab => h.sel = (h.sel + 1) % n,
+                Key::Enter => fx.handoff = Some((h.id, h.sel)),
+                Key::Esc => fx.handoff = Some((h.id, n - 1)),
+                _ => {}
             }
             return fx;
         }
@@ -1761,21 +1853,20 @@ impl Pane {
                         None => {
                             if let Some(m) = &mut self.menu {
                                 m.sel = idx;
+                            } else if let Some(h) = &mut self.handoff {
+                                h.sel = idx;
                             } else if self.s.perm.is_some() {
                                 self.s.perm_sel = idx;
                             }
                         }
                     }
                     if clicks >= 2 {
-                        let mut fx2 = Fx::default();
-                        let r = self.key(Key::Enter, Mods::default());
-                        fx2.close = r.close;
-                        return fx2;
+                        return self.key(Key::Enter, Mods::default());
                     }
                     self.sel.on = false;
                     return fx;
                 }
-                if self.overlay.is_some() || self.s.perm.is_some() {
+                if self.overlay.is_some() || self.s.perm.is_some() || self.handoff.is_some() {
                     self.sel.on = false;
                     return fx;
                 }

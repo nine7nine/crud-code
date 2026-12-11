@@ -14,7 +14,22 @@ pub fn control(id: &str, request: Value) -> Value {
 }
 
 pub fn initialize(id: &str) -> Value {
-    control(id, json!({"subtype": "initialize", "hooks": {}}))
+    initialize_with(id, &[])
+}
+
+/// The handshake, naming the MCP servers crud-cli serves in-process (`--mcp-config` declares them
+/// as `{"type": "sdk"}`); their JSON-RPC arrives as `mcp_message` control requests.
+pub fn initialize_with(id: &str, sdk_servers: &[&str]) -> Value {
+    let mut r = json!({"subtype": "initialize", "hooks": {}});
+    if !sdk_servers.is_empty() {
+        r["sdkMcpServers"] = json!(sdk_servers);
+    }
+    control(id, r)
+}
+
+/// Answer an `mcp_message` control request with a JSON-RPC message (or `{}` for a notification).
+pub fn mcp_reply(request_id: &str, rpc: Value) -> Value {
+    json!({"type": "control_response", "response": {"subtype": "success", "request_id": request_id, "response": {"mcp_response": rpc}}})
 }
 
 pub fn interrupt(id: &str) -> Value {
@@ -172,6 +187,8 @@ pub enum Msg {
     ControlReply { request_id: String, body: Value },
     /// Output of a command the engine ran itself (`<local-command-stdout>` in a user message).
     LocalOutput(String),
+    /// JSON-RPC for an MCP server crud-cli serves in-process.
+    Mcp { request_id: String, server: String, message: Value },
     Init { session_id: String, model: String, cwd: String, permission_mode: Option<String>, mcp_servers: Value },
     Status(String),
     MessageStart { parent: Option<String> },
@@ -309,6 +326,9 @@ pub fn parse(v: Value) -> Msg {
         }
         "control_request" => {
             let r = &v["request"];
+            if r.get("subtype").and_then(Value::as_str) == Some("mcp_message") {
+                return Msg::Mcp { request_id: s(&v, "request_id").unwrap_or_default(), server: s(r, "server_name").unwrap_or_default(), message: r.get("message").cloned().unwrap_or(Value::Null) };
+            }
             if r.get("subtype").and_then(Value::as_str) != Some("can_use_tool") {
                 return Msg::Other(v);
             }
@@ -461,5 +481,18 @@ mod tests {
         assert_eq!(d["response"]["response"]["behavior"], "deny");
         let a = allow("r1", &json!({"command": "ls"}), &[json!({"type": "setMode", "mode": "plan"})]);
         assert_eq!(a["response"]["response"]["updatedPermissions"][0]["mode"], "plan");
+    }
+
+    #[test]
+    fn in_process_mcp_messages_round_trip() {
+        let v: Value = serde_json::from_str(r#"{"type":"control_request","request_id":"m7","request":{"subtype":"mcp_message","server_name":"crud","message":{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ask_work","arguments":{"task":"hi"}}}}}"#).unwrap();
+        let Msg::Mcp { request_id, server, message } = parse(v) else { panic!("not an mcp message") };
+        assert_eq!((request_id.as_str(), server.as_str()), ("m7", "crud"));
+        assert_eq!(message["params"]["arguments"]["task"], "hi");
+        let r = mcp_reply("m7", json!({"jsonrpc": "2.0", "id": 3, "result": {}}));
+        assert_eq!(r["response"]["request_id"], "m7");
+        assert_eq!(r["response"]["response"]["mcp_response"]["id"], 3);
+        assert_eq!(initialize_with("i", &["crud"])["request"]["sdkMcpServers"][0], "crud");
+        assert!(initialize("i")["request"].get("sdkMcpServers").is_none());
     }
 }

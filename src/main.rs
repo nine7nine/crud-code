@@ -18,6 +18,7 @@ mod editor;
 mod engine;
 mod fonts;
 mod grid;
+mod handoff;
 mod history;
 mod input;
 mod keys;
@@ -193,10 +194,14 @@ fn main() {
     };
     let bin = a.claude_bin.clone().or_else(|| std::env::var("CRUD_CLAUDE_BIN").ok()).or_else(|| cfg.claude_bin.clone()).unwrap_or_else(|| "claude".into());
     // From the desktop (no folder, started in $HOME) or with --pick: the launcher, no tab yet.
-    let pick = a.pick || (a.dir.is_none() && a.account.is_none() && !a.cont && a.resume.is_none() && cwd == config::home());
+    // (Started from the binary's own folder, as a file manager does, counts as the desktop too.)
+    let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(PathBuf::from));
+    let plain = a.dir.is_none() && a.account.is_none() && !a.cont && a.resume.is_none();
+    let pick = a.pick || (plain && (cwd == config::home() || exe_dir.as_deref() == Some(cwd.as_path())));
     let first_tab = (!pick).then(|| {
         let mut first = Session::new(account, cwd, bin.clone(), waker.clone());
         first.opts.model = a.model.clone();
+        first.handoff_tool = !first.account.is_work() && handoff::available(&cfg);
         first.start(None, false);
         let mut first = Pane::new(first, waker.clone());
         if a.cont || a.resume.is_some() {
@@ -228,9 +233,23 @@ fn main() {
         pointer: None,
         cursor: None,
         page: None,
+        record: a.snapshot.is_none(),
+        handoffs: handoff::Handoffs::new(),
+        mru: Vec::new(),
     };
+    if let Some(p) = app.panes.first() {
+        app.mru.push(p.id);
+    }
+    if app.record
+        && let Some(p) = app.panes.first()
+    {
+        launcher::remember(&p.s.account.name, &p.s.cwd);
+    }
     if no_tab {
         app.open_launcher();
+        if let (Some(n), Some(Page::Launcher(l))) = (&a.account, &mut app.page) {
+            l.prefer(n);
+        }
     }
     if a.settings {
         app.toggle_settings();
@@ -265,7 +284,7 @@ fn main() {
         if a.snapshot.is_some() {
             // Snapshots wait for the engine's handshake, so the header shows real data, and with
             // --send for the turn to end or stop on a question.
-            let ready = app.panes.iter().all(|p| p.s.settled() || !p.s.alive);
+            let ready = app.panes.iter().all(|p| p.s.settled() || !p.s.alive) && !matches!(&app.page, Some(Page::Launcher(l)) if !l.settled());
             if ready && !sent && let Some(t) = &a.send {
                 // As if typed and entered, so crud-cli's own commands run too.
                 app.panes[0].paste_text(t);
@@ -273,9 +292,19 @@ fn main() {
                 app.effects(fx, 0);
                 sent = true;
             }
-            let done = a.send.is_none() || (sent && app.panes.iter().all(|p| !p.animating() || p.s.perm.is_some()));
+            let done = a.send.is_none() || (sent && app.panes.iter().all(|p| !p.animating() || p.s.perm.is_some() || p.handoff.is_some()));
             if ready && done && let Some(t) = a.type_.take() {
-                app.panes[0].text(&t);
+                match app.page.as_mut() {
+                    Some(Page::Launcher(l)) => l.text(&t),
+                    Some(Page::Settings(st)) => {
+                        st.text(&t);
+                    }
+                    None => {
+                        if let Some(p) = app.panes.first_mut() {
+                            p.text(&t);
+                        }
+                    }
+                }
             }
             if !(ready && done) && Instant::now() < snap_deadline {
                 // Nothing is drawn until then: wait on events rather than spin.
@@ -361,6 +390,11 @@ struct App {
     cursor: Option<sdl3::mouse::Cursor>,
     /// A full-window page over the tabs.
     page: Option<Page>,
+    /// Note opened folders in the launcher's recents (not for snapshot test runs).
+    record: bool,
+    handoffs: handoff::Handoffs,
+    /// Tab ids, least recently shown first (handoffs go to the work tab used last).
+    mru: Vec<u64>,
 }
 
 enum Page {
@@ -732,6 +766,10 @@ impl App {
         if fx.settings {
             self.toggle_settings();
         }
+        if let Some((id, choice)) = fx.handoff {
+            let open = self.handoffs.answer(&self.cfg, &mut self.panes, id, choice);
+            self.open_for_handoffs(open);
+        }
         if fx.close {
             self.close_tab(tab);
         }
@@ -760,6 +798,12 @@ impl App {
                 wants = true;
             }
         }
+        // Handoffs: new asks, cancellations, finished work turns.
+        let open = self.handoffs.pump(&self.cfg, &mut self.panes, &self.mru);
+        self.open_for_handoffs(open);
+        if self.panes.iter().enumerate().any(|(i, p)| p.handoff.is_some() && (i != self.current || !self.focused)) {
+            wants = true;
+        }
         if wants {
             let _ = window.flash(sdl3::video::FlashOperation::UntilFocused);
         }
@@ -778,14 +822,47 @@ impl App {
         }
         self.current = i.min(self.panes.len() - 1);
         self.panes[self.current].s.attention = false;
+        let id = self.panes[self.current].id;
+        self.mru.retain(|t| *t != id);
+        self.mru.push(id);
+    }
+
+    /// Open the tabs handoffs need (in the background unless the user asked to see them) and give
+    /// each its task.
+    fn open_for_handoffs(&mut self, open: Vec<(config::Account, PathBuf, u64)>) {
+        for (account, folder, id) in open {
+            let tab = self.spawn_tab(account, folder);
+            self.handoffs.started(id, &mut self.panes, tab);
+            if self.handoffs.switch_to == Some(u64::MAX) {
+                self.handoffs.switch_to = Some(tab);
+            }
+        }
+        if let Some(t) = self.handoffs.switch_to.take()
+            && let Some(i) = self.panes.iter().position(|p| p.id == t)
+        {
+            self.page = None;
+            self.switch(i);
+        }
+        self.dirty = true;
     }
 
     fn new_tab(&mut self, account: config::Account, cwd: PathBuf) {
-        launcher::remember(&account.name, &cwd);
+        if self.record {
+            launcher::remember(&account.name, &cwd);
+        }
+        self.spawn_tab(account, cwd);
+        self.switch(self.panes.len() - 1);
+    }
+
+    /// A new tab (not shown); its id.
+    fn spawn_tab(&mut self, account: config::Account, cwd: PathBuf) -> u64 {
         let mut s = Session::new(account, cwd, self.bin.clone(), self.waker.clone());
+        s.handoff_tool = !s.account.is_work() && handoff::available(&self.cfg);
         s.start(None, false);
-        self.panes.push(Pane::new(s, self.waker.clone()));
-        self.current = self.panes.len() - 1;
+        let p = Pane::new(s, self.waker.clone());
+        let id = p.id;
+        self.panes.push(p);
+        id
     }
 
     /// Close a tab (its engine is killed with it); the last tab closing quits.
@@ -794,10 +871,14 @@ impl App {
             self.quit = true;
             return;
         }
-        self.panes.remove(i);
+        let gone = self.panes.remove(i).id;
+        self.mru.retain(|t| *t != gone);
         if self.current >= self.panes.len() || self.current > i {
             self.current = self.current.saturating_sub(1).min(self.panes.len() - 1);
         }
+        // A handoff waiting on that tab finds out now, not at the next engine event.
+        let open = self.handoffs.pump(&self.cfg, &mut self.panes, &self.mru);
+        self.open_for_handoffs(open);
     }
 }
 
