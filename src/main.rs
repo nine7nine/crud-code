@@ -995,6 +995,9 @@ impl App {
         if let Some(t) = fx.open_link {
             platform::open(std::ffi::OsStr::new(&t));
         }
+        if let Some(arg) = fx.add_dir {
+            self.add_dir(tab, &arg);
+        }
         if let Some((id, choice, show)) = fx.handoff {
             let open = self.handoffs.answer(&self.cfg, &mut self.panes, id, choice, show);
             self.open_for_handoffs(open);
@@ -1134,6 +1137,35 @@ impl App {
             self.page = None;
             self.switch(i);
         }
+        self.dirty = true;
+    }
+
+    /// `/add-dir <path>`: the engine restarts with the folder (and the sandbox lets it in), back
+    /// in the same conversation.
+    fn add_dir(&mut self, tab: usize, arg: &str) {
+        let Some(p) = self.panes.get_mut(tab) else { return };
+        let s = &mut p.s;
+        let raw = config::expand(arg);
+        let raw = if raw.is_absolute() { raw } else { s.cwd.join(raw) };
+        let path = match std::fs::canonicalize(&raw) {
+            Ok(d) if d.is_dir() => d,
+            Ok(_) => return s.note(session::Kind::Error, format!("{} isn't a folder", config::tilde(&raw))),
+            Err(e) => return s.note(session::Kind::Error, format!("can't add {}: {e}", config::tilde(&raw))),
+        };
+        let shown = config::tilde(&path);
+        if path.starts_with(&s.cwd) || s.opts.add_dirs.iter().any(|d| path.starts_with(d)) {
+            return s.note(session::Kind::Sys, format!("Claude can already work in {shown}."));
+        }
+        if let Err(why) = sandbox::may_add(&self.cfg, &s.account, &path) {
+            return s.note(session::Kind::Error, why);
+        }
+        if s.busy {
+            return s.note(session::Kind::Sys, "Claude is still working. /add-dir again once it's done (or after Esc): adding a folder restarts the engine.");
+        }
+        s.opts.add_dirs.push(path.to_string_lossy().into_owned());
+        prepare(s, &self.cfg);
+        s.restart();
+        s.note(session::Kind::Sys, format!("✦ Claude can now read and edit {shown} too, in this tab (it's forgotten when the tab closes)."));
         self.dirty = true;
     }
 

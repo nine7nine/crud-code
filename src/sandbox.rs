@@ -145,6 +145,33 @@ fn existing(v: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
     out
 }
 
+/// Whether `account`'s tabs may be given `path` (/add-dir): a work tab never gets a personal
+/// account's Claude folder or a folder mapped to personal (nor one holding either); a personal tab
+/// that keeps out of work doesn't get a work folder.
+pub fn may_add(cfg: &Config, account: &Account, path: &Path) -> Result<(), String> {
+    let t = |p: &Path| crate::config::tilde(p);
+    if account.is_work() {
+        let inside = |a: &Path| path.starts_with(a) || a.starts_with(path);
+        for a in cfg.accounts.iter().filter(|a| !a.is_work()) {
+            if inside(&a.dir()) {
+                return Err(format!("{} holds the {} account's Claude folder, and work tabs can't reach that.", t(path), a.name));
+            }
+        }
+        for (f, a) in &cfg.folders {
+            if cfg.account(a).is_some_and(|a| !a.is_work()) && inside(f) {
+                return Err(format!("{} is (or holds) {}, a {a} folder, and work tabs can't reach personal folders.", t(path), t(f)));
+            }
+        }
+    } else if cfg.sandbox.personal_hides_work {
+        let mut work: Vec<PathBuf> = cfg.accounts.iter().filter(|a| a.is_work()).map(|a| a.dir()).collect();
+        work.extend(cfg.folders.iter().filter(|(_, a)| cfg.account(a).is_some_and(|a| a.is_work())).map(|(f, _)| f.clone()));
+        if let Some(w) = work.iter().find(|w| path.starts_with(w)) {
+            return Err(format!("{} is in {}, which belongs to work, and personal tabs keep out of work's folders.", t(path), t(w)));
+        }
+    }
+    Ok(())
+}
+
 /// The sandbox for `account`'s engine in `cwd`, if it gets one.
 pub fn policy(cfg: &Config, account: &Account, cwd: &Path, add_dirs: &[String]) -> Option<Policy> {
     policy_in(cfg, account, cwd, add_dirs, &home(), probe_gpg)
@@ -286,6 +313,26 @@ mod tests {
             reverse_scroll: false,
             notifications: true,
         }
+    }
+
+    #[test]
+    fn add_dir_keeps_personal_out_of_work_and_work_out_of_personal() {
+        let home = Path::new("/h");
+        let mut c = cfg(home, Path::new("/h/.claude-work"), Path::new("/data/mine"));
+        c.sandbox.personal_hides_work = true;
+        let (personal, work) = (c.accounts[0].clone(), c.accounts[1].clone());
+        // Work: not a personal folder, nor anything holding one or personal's Claude folder.
+        assert!(may_add(&c, &work, Path::new("/h/job/api")).is_ok());
+        assert!(may_add(&c, &work, Path::new("/srv/shared")).is_ok());
+        assert!(may_add(&c, &work, Path::new("/data/mine/x")).unwrap_err().contains("personal folders"));
+        assert!(may_add(&c, &work, Path::new("/data")).unwrap_err().contains("personal folders"));
+        assert!(may_add(&c, &work, &crate::config::home()).unwrap_err().contains("personal account's Claude folder"));
+        // Personal (keeping out of work): not inside a work folder; a folder above one is fine (it stays hidden).
+        assert!(may_add(&c, &personal, Path::new("/h/job/api")).unwrap_err().contains("belongs to work"));
+        assert!(may_add(&c, &personal, Path::new("/h/.claude-work/projects")).is_err());
+        assert!(may_add(&c, &personal, Path::new("/h")).is_ok());
+        c.sandbox.personal_hides_work = false;
+        assert!(may_add(&c, &personal, Path::new("/h/job/api")).is_ok());
     }
 
     /// Runs `sh -c script` in the policy's sandbox, with $HOME = `home`.

@@ -56,6 +56,7 @@ const CLIENT_COMMANDS: &[(&str, &str)] = &[
     ("vim", "Toggle vim editing mode"),
     ("btw", "Ask a quick side question; the answer doesn't join the conversation"),
     ("keep", "Keep this scratch chat (it's deleted when the tab closes otherwise)"),
+    ("add-dir", "Let Claude work in another folder too, for this tab"),
     ("tasks", "Background tasks: see their output or stop them"),
     ("context", "Show current context usage"),
     ("usage", "Show plan usage and limits"),
@@ -204,6 +205,8 @@ pub struct Fx {
     pub work_task: Option<String>,
     /// A link clicked in the conversation: open it with the desktop's handler.
     pub open_link: Option<String>,
+    /// `/add-dir <path>` (checked against the sandbox's rules by main, which knows them).
+    pub add_dir: Option<String>,
 }
 
 /// Mouse events in cell coordinates.
@@ -3003,6 +3006,18 @@ impl Pane {
             }
             "/usage" | "/stats" => self.s.show_usage(),
             "/context" => self.s.show_context(),
+            "/add-dir" => {
+                if arg.is_empty() {
+                    if self.s.opts.add_dirs.is_empty() {
+                        self.note(Kind::Sys, "Claude works in this tab's folder only. /add-dir <folder> adds another.");
+                    } else {
+                        let list: Vec<String> = self.s.opts.add_dirs.iter().map(|d| tilde(std::path::Path::new(d))).collect();
+                        self.note(Kind::Sys, format!("Besides this tab's folder, Claude works in: {}", list.join(", ")));
+                    }
+                } else {
+                    fx.add_dir = Some(arg.to_string());
+                }
+            }
             "/keep" => {
                 if !self.s.scratch {
                     self.note(Kind::Sys, "This conversation is already kept, like every one that isn't a scratch chat.");
