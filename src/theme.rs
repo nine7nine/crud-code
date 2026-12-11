@@ -21,7 +21,8 @@ pub const MIN_OPACITY: u8 = 40;
 /// Named starting points; the first is the default (crud-cli's own blue). Then the stock Claude
 /// Code look, then AzVPNlx's presets, in its order.
 pub const PRESETS: &[(&str, Appearance)] = &[
-    ("crud-cli", Appearance { background: 0x161b26, bars: 0x10141c, accent: 0x7d9bff, opacity: 94 }),
+    // The background is Chiguiro's (the terminal's glass colour, solid).
+    ("crud-cli", Appearance { background: 0x111617, bars: 0x111617, accent: 0x7d9bff, opacity: 100 }),
     ("Claude Code", Appearance { background: 0x141414, bars: 0x0c0c0c, accent: 0xd77757, opacity: 100 }),
     ("Azure", Appearance { background: 0x68277f, bars: 0x18191f, accent: 0xb06ad0, opacity: 92 }),
     ("Dark glass", Appearance { background: 0x1d1e25, bars: 0x141519, accent: 0x3584e4, opacity: 92 }),
