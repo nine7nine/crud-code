@@ -1,19 +1,39 @@
 //! The settings page (gear button, Ctrl+, or /config): accounts, folders, each account's Claude
-//! Code settings, handoffs, appearance and the raw files. A full-window page over the tabs.
+//! Code settings, work and handoffs, appearance and the raw files. A full-window page over the tabs.
 //!
-//! STUB: the interface main.rs uses. The real page replaces this file.
+//! Left (or along the top, in a small window) the sections; right the section's rows. A row holds
+//! widgets — switches, choice pills, text fields, steppers and buttons — and every one is reachable
+//! from the keyboard: ↑/↓ rows, Tab every stop, ←/→ change a choice (or walk a row of buttons),
+//! Enter/Space toggle or press, typing edits a field (Enter keeps it, Esc drops it), Del puts a
+//! Claude Code key back to its default, Esc closes. Everything is clickable too, the wheel scrolls
+//! and the pointer hovers.
+//!
+//! Writes are narrow and careful (`save`): only crud-cli's config.json and an account's
+//! settings.json are ever edited, one key at a time (read the file, change that key, keep every
+//! other key in its order), the result is validated, the old file is copied to `<file>.bak`, and the
+//! new one goes in atomically (a temp file renamed over it, keeping the old file's permissions).
+//! Restoring a .bak swaps the two, so a restore can itself be undone. Credentials are never read,
+//! `.claude.json` is never written, and no directory is ever created for an account or deleted.
 
-use std::path::PathBuf;
-use std::time::Instant;
+use std::collections::HashMap;
+use std::fs;
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 
-use crate::config::Config;
-use crate::engine::Waker;
-use crate::grid::Grid;
+use crate::config::{self, Account, Config};
+use crate::editor::Editor;
+use crate::engine::{SCRUBBED_ENV, Waker};
+use crate::grid::{BOLD, Grid, Panel, char_width, clip_cols, str_width};
 use crate::keys::{Key, Mods};
 use crate::protocol::InitReply;
-use crate::ui::{Mouse, Pointer};
+use crate::theme::PRESETS;
+use crate::ui::{COL_BRAND, COL_DIM, COL_ERR, COL_HINT, COL_OK, COL_OV_BG, COL_OV_ITEM, COL_OV_SELBG, COL_OV_TITLE, COL_WARN, COL_WORK, Mouse, Pointer, frame, pill};
 
 /// What a running tab knows about its account, for the page (effective settings and where each
 /// came from, the account's plan): one per account that has a tab open.
@@ -39,39 +59,3622 @@ pub struct SetFx {
     pub open: Option<PathBuf>,
 }
 
+impl SetFx {
+    fn and(mut self, b: SetFx) -> SetFx {
+        self.close |= b.close;
+        self.config_changed |= b.config_changed;
+        for n in b.accounts_changed {
+            if !self.accounts_changed.contains(&n) {
+                self.accounts_changed.push(n);
+            }
+        }
+        if b.open.is_some() {
+            self.open = b.open;
+        }
+        self
+    }
+    fn open(p: PathBuf) -> SetFx {
+        SetFx { open: Some(p), ..SetFx::default() }
+    }
+}
+
+// ------------------------------------------------------------------------------ colours ---
+
+/// The focus ring around a widget.
+const FOCUS: u32 = 0x9ab8ff;
+/// The focused row's band.
+const ROW_HI: u32 = 0x252d40;
+const PANEL_BORDER: u32 = 0x3a4a6e;
+const FIELD_BG: u32 = 0x151922;
+const RULE: u32 = 0x2c3448;
+
+// ------------------------------------------------------------------------------- paths ---
+
+/// Where everything the page reads and writes lives. Injectable: tests point it all at temp dirs.
+#[derive(Clone, Debug)]
+struct Paths {
+    /// crud-cli's config.json.
+    config: PathBuf,
+    /// The home folder: an account with no config_dir is `<home>/.claude` (and `<home>/.claude.json`).
+    home: PathBuf,
+    /// The handoff audit log.
+    audit: PathBuf,
+    /// The `claude` binary, for `auth status` and the login terminal.
+    bin: String,
+    /// Run `claude auth status` (off in tests).
+    checks: bool,
+}
+
+impl Paths {
+    fn system(cfg: &Config) -> Paths {
+        let home = config::home();
+        let state = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home.join(".local/state"));
+        let bin = std::env::var("CRUD_CLAUDE_BIN").ok().filter(|s| !s.is_empty()).or_else(|| cfg.claude_bin.clone()).unwrap_or_else(|| "claude".into());
+        Paths { config: config::config_path(), home, audit: state.join("crud-cli/handoffs.jsonl"), bin, checks: true }
+    }
+}
+
+// ---------------------------------------------------------------------------- sections ---
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Sec {
+    Accounts,
+    Folders,
+    Claude,
+    Work,
+    Appearance,
+    Files,
+}
+
+const SECS: [Sec; 6] = [Sec::Accounts, Sec::Folders, Sec::Claude, Sec::Work, Sec::Appearance, Sec::Files];
+
+impl Sec {
+    fn name(self) -> &'static str {
+        match self {
+            Sec::Accounts => "Accounts",
+            Sec::Folders => "Folders",
+            Sec::Claude => "Claude Code",
+            Sec::Work => "Work & handoffs",
+            Sec::Appearance => "Appearance",
+            Sec::Files => "Files",
+        }
+    }
+    /// For the narrow window's strip.
+    fn short(self) -> &'static str {
+        match self {
+            Sec::Claude => "Claude",
+            Sec::Work => "Work",
+            Sec::Appearance => "Look",
+            s => s.name(),
+        }
+    }
+    fn blurb(self) -> &'static str {
+        match self {
+            Sec::Accounts => "Each account is its own Claude Code login: a config folder with its own settings, memory and history.",
+            Sec::Folders => "Which account a new tab opens on, by its folder.",
+            Sec::Claude => "Each account's own settings.json, and what actually applies in its tabs.",
+            Sec::Work => "How the work account is fenced in, and how a personal tab hands it a task.",
+            Sec::Appearance => "The window's look and feel.",
+            Sec::Files => "The files behind these pages. Every write keeps the previous version as .bak.",
+        }
+    }
+}
+
+// --------------------------------------------------------------- the Claude Code keys ---
+
+#[derive(Clone, Copy, Debug)]
+enum Ck {
+    /// A boolean that is `default` when absent; `invert`: the switch shows its opposite (a
+    /// "disable…" key shown as the feature being on). Only a non-default value is written.
+    Bool { default: bool, invert: bool },
+    /// An `env` flag ("1" when set); `invert`: the switch is on while the flag is absent.
+    EnvFlag { invert: bool },
+    /// One of these (value, label); the first value is "" (absent: the default).
+    Choice(&'static [(&'static str, &'static str)]),
+    Model,
+    Effort,
+    /// A whole number of at least `min` (env keys are written as strings).
+    Number { min: i64, placeholder: &'static str },
+    Text { placeholder: &'static str },
+}
+
+struct CcKey {
+    group: &'static str,
+    label: &'static str,
+    path: &'static [&'static str],
+    kind: Ck,
+    help: &'static str,
+}
+
+const MODES: &[(&str, &str)] = &[("", "ask"), ("acceptEdits", "accept edits"), ("plan", "plan"), ("auto", "auto"), ("dontAsk", "don't ask")];
+const CHANNELS: &[(&str, &str)] = &[("", "default"), ("latest", "latest"), ("stable", "stable")];
+/// Effort levels when no tab on the account says which its model takes.
+const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+/// Model choices when no tab on the account lists them.
+const MODEL_ALIASES: &[&str] = &["opus", "sonnet", "haiku"];
+const OTHER: &str = "other…";
+
+/// The curated keys (the desktop settings app's list, where the names check out against the CLI).
+const CC_KEYS: &[CcKey] = &[
+    CcKey { group: "Model & thinking", label: "Model", path: &["model"], kind: Ck::Model, help: "model: the default model for new sessions on this account (other… takes any model id)." },
+    CcKey { group: "Model & thinking", label: "Effort", path: &["effortLevel"], kind: Ck::Effort, help: "effortLevel: how hard the model thinks by default. The biggest lever on token spend." },
+    CcKey { group: "Model & thinking", label: "Max thinking tokens", path: &["env", "MAX_THINKING_TOKENS"], kind: Ck::Number { min: 1, placeholder: "model default" }, help: "env.MAX_THINKING_TOKENS caps extended thinking per turn. Blank: the model's default." },
+    CcKey { group: "Model & thinking", label: "Small/fast model", path: &["env", "ANTHROPIC_SMALL_FAST_MODEL"], kind: Ck::Text { placeholder: "default" }, help: "env.ANTHROPIC_SMALL_FAST_MODEL: the model for background calls (titles, summaries). Blank: default." },
+    CcKey { group: "Permissions", label: "Default mode", path: &["permissions", "defaultMode"], kind: Ck::Choice(MODES), help: "permissions.defaultMode: how new sessions start. auto lets a classifier approve safe actions, so you're asked far less." },
+    CcKey { group: "Context weight", label: "Workflows", path: &["enableWorkflows"], kind: Ck::Bool { default: true, invert: false }, help: "enableWorkflows: multi-agent workflows. Its tool is one of the largest definitions sent with every request." },
+    CcKey { group: "Context weight", label: "claude.ai connectors", path: &["disableClaudeAiConnectors"], kind: Ck::Bool { default: false, invert: true }, help: "disableClaudeAiConnectors: the Gmail/Calendar/Drive connectors from your claude.ai account; each adds tool definitions." },
+    CcKey { group: "Context weight", label: "Todo list", path: &["todoFeatureEnabled"], kind: Ck::Bool { default: true, invert: false }, help: "todoFeatureEnabled: the TodoWrite tool and its task list." },
+    CcKey { group: "Context weight", label: "Artifact tool", path: &["enableArtifact"], kind: Ck::Bool { default: true, invert: false }, help: "enableArtifact: publishing artifacts to claude.ai." },
+    CcKey { group: "Behaviour", label: "Output style", path: &["outputStyle"], kind: Ck::Text { placeholder: "default" }, help: "outputStyle: e.g. Explanatory, Learning, Concise. Blank: the default style." },
+    CcKey { group: "Behaviour", label: "Co-Authored-By in commits", path: &["includeCoAuthoredBy"], kind: Ck::Bool { default: true, invert: false }, help: "includeCoAuthoredBy: add “Co-Authored-By: Claude” to the commits Claude makes." },
+    CcKey { group: "Behaviour", label: "Spinner tips", path: &["spinnerTipsEnabled"], kind: Ck::Bool { default: true, invert: false }, help: "spinnerTipsEnabled: tips under the working spinner." },
+    CcKey { group: "Behaviour", label: "Keep transcripts (days)", path: &["cleanupPeriodDays"], kind: Ck::Number { min: 1, placeholder: "30 (default)" }, help: "cleanupPeriodDays: how long session transcripts (what /resume lists) are kept. Blank: 30 days." },
+    CcKey { group: "Behaviour", label: "Auto-update", path: &["env", "DISABLE_AUTOUPDATER"], kind: Ck::EnvFlag { invert: true }, help: "env.DISABLE_AUTOUPDATER: off stops Claude Code updating itself." },
+    CcKey { group: "Behaviour", label: "Update channel", path: &["autoUpdatesChannel"], kind: Ck::Choice(CHANNELS), help: "autoUpdatesChannel: latest gets releases first; stable waits for them to settle." },
+    CcKey { group: "Behaviour", label: "Telemetry", path: &["env", "DISABLE_TELEMETRY"], kind: Ck::EnvFlag { invert: true }, help: "env.DISABLE_TELEMETRY: off opts this account out of usage telemetry." },
+];
+
+// ------------------------------------------------------------------------ rows/widgets ---
+
+/// What a widget does.
+#[derive(Clone, Debug, PartialEq)]
+enum Act {
+    Login(usize),
+    Logout(usize),
+    MakeDefault(usize),
+    OpenDir(usize),
+    Recheck(usize),
+    Remove(usize),
+    NewName,
+    NewDir,
+    NewRole,
+    AddAccount,
+    DefaultAccount,
+    FolderPath(usize),
+    FolderAccount(usize),
+    FolderRemove(usize),
+    NewFolder,
+    NewFolderAccount,
+    AddFolder,
+    TryFolder,
+    CcAccount,
+    Cc(usize),
+    Plugin(String),
+    OpenSettings,
+    Handoff(&'static str),
+    HandoffReturns,
+    OpenAudit,
+    Sandbox(&'static str),
+    SandboxPath { ro: bool, i: usize },
+    NewSandboxPath { ro: bool },
+    AddSandboxPath { ro: bool },
+    OpenConfig,
+    Theme(usize),
+    FontSize,
+    ReverseScroll,
+    OpenFile(usize),
+    RestoreBak(usize),
+    Confirm,
+    Cancel,
+}
+
+/// How a widget was used.
+#[derive(Clone, Debug, PartialEq)]
+enum How {
+    Press,
+    Toggle(bool),
+    Pick(usize),
+    Text(String),
+    Step(i32),
+    /// Del: back to the default.
+    Reset,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Tone {
+    Normal,
+    Primary,
+    Danger,
+}
+
+#[derive(Clone, Debug)]
+enum Widget {
+    Toggle { on: bool, act: Act },
+    Pills { opts: Vec<String>, sel: Option<usize>, act: Act },
+    /// `width` 0: whatever is left on the line (within reason).
+    Field { value: String, placeholder: String, width: i32, act: Act },
+    Button { label: String, act: Act, tone: Tone },
+    Stepper { value: String, act: Act },
+    Radio { label: String, on: bool, swatch: [u32; 3], act: Act },
+}
+
+impl Widget {
+    fn act(&self) -> &Act {
+        match self {
+            Widget::Toggle { act, .. } | Widget::Pills { act, .. } | Widget::Field { act, .. } | Widget::Button { act, .. } | Widget::Stepper { act, .. } | Widget::Radio { act, .. } => act,
+        }
+    }
+    fn button(label: &str, act: Act) -> Widget {
+        Widget::Button { label: label.into(), act, tone: Tone::Normal }
+    }
+    fn field(value: &str, placeholder: &str, width: i32, act: Act) -> Widget {
+        Widget::Field { value: value.into(), placeholder: placeholder.into(), width, act }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum Style {
+    #[default]
+    Control,
+    Heading,
+    Info,
+    Hint,
+    Gap,
+    /// An account's title line.
+    Card,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Row {
+    style: Style,
+    label: String,
+    tint: Option<u32>,
+    indent: i32,
+    /// Text in the widget column (before any widgets).
+    value: String,
+    value_col: Option<u32>,
+    /// Dim text after the widgets (right-aligned unless `note_after`): where a value came from, a
+    /// size, a state, a question.
+    note: String,
+    note_col: Option<u32>,
+    note_after: bool,
+    /// The footer's line while the row has focus.
+    help: String,
+    widgets: Vec<Widget>,
+    /// Side-by-side values (text, colour).
+    cols: Vec<(String, u32)>,
+}
+
+impl Row {
+    fn heading(t: impl Into<String>) -> Row {
+        Row { style: Style::Heading, label: t.into(), ..Row::default() }
+    }
+    fn gap() -> Row {
+        Row { style: Style::Gap, ..Row::default() }
+    }
+    fn hint(t: impl Into<String>) -> Row {
+        Row { style: Style::Hint, label: t.into(), ..Row::default() }
+    }
+    fn info(label: impl Into<String>, value: impl Into<String>) -> Row {
+        Row { style: Style::Info, label: label.into(), value: value.into(), ..Row::default() }
+    }
+    fn control(label: impl Into<String>, help: impl Into<String>, widgets: Vec<Widget>) -> Row {
+        Row { style: Style::Control, label: label.into(), help: help.into(), widgets, ..Row::default() }
+    }
+    fn note(mut self, t: impl Into<String>, col: u32) -> Row {
+        self.note = t.into();
+        self.note_col = Some(col);
+        self
+    }
+    fn after(mut self) -> Row {
+        self.note_after = true;
+        self
+    }
+    fn indent(mut self, n: i32) -> Row {
+        self.indent = n;
+        self
+    }
+    fn tint(mut self, c: u32) -> Row {
+        self.tint = Some(c);
+        self
+    }
+    fn value_col(mut self, c: u32) -> Row {
+        self.value_col = Some(c);
+        self
+    }
+}
+
+// --------------------------------------------------------------------------- state ---
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Auth {
+    logged_in: bool,
+    method: String,
+    plan: String,
+    email: String,
+    org: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum AuthState {
+    Checking,
+    /// The account's folder doesn't exist (checking would create it).
+    NoDir,
+    Known(Auth),
+    Failed(String),
+    /// A terminal running `claude auth <login|logout>` is open.
+    Terminal(&'static str),
+}
+
+enum Msg {
+    Auth { account: String, seq: u64, res: Result<Auth, String> },
+    Terminal { account: String, res: Result<(), String> },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FileKind {
+    Config,
+    Settings,
+    Memory,
+    Local,
+    /// `.claude.json`: Claude Code's own state. Open only.
+    Main,
+}
+
+#[derive(Clone, Debug)]
+struct FileEntry {
+    kind: FileKind,
+    account: Option<usize>,
+    label: String,
+    path: PathBuf,
+    size: Option<u64>,
+    bak: bool,
+    json_err: Option<String>,
+}
+
+/// An account's settings.json, as read.
+#[derive(Clone, Debug)]
+enum UserFile {
+    NoDir,
+    Missing,
+    Ok(Value),
+    Bad(String),
+}
+
+#[derive(Default)]
+struct Draft {
+    name: String,
+    dir: String,
+    work: bool,
+    folder: String,
+    folder_account: usize,
+    probe: String,
+    allow: String,
+    allow_ro: String,
+}
+
+struct Editing {
+    act: Act,
+    ed: Editor,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Part {
+    Whole,
+    Opt(usize),
+    Prev,
+    Next,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Target {
+    Nav(usize),
+    NavStep(i32),
+    W { row: usize, w: usize, part: Part },
+}
+
+#[derive(Clone, Debug)]
+struct Hit {
+    y: i32,
+    x0: i32,
+    x1: i32,
+    t: Target,
+}
+
+/// Where a row's parts go on screen.
+struct Lay {
+    h: i32,
+    /// Each widget: (line, x, width, compact).
+    ws: Vec<(i32, i32, i32, bool)>,
+    value_x: i32,
+    /// The line the value and the first widgets start on (1 when a long label took line 0).
+    value_dy: i32,
+    /// Columns the label may take.
+    label_room: i32,
+    /// The note: (line, x, width).
+    note: Option<(i32, i32, i32)>,
+    lines: Vec<String>,
+}
+
 pub struct Settings {
-    _cfg: Config,
+    cfg: Config,
+    paths: Paths,
+    live: Vec<Live>,
+    wake: Waker,
+    tx: Sender<Msg>,
+    rx: Receiver<Msg>,
+    auth: HashMap<String, AuthState>,
+    auth_gen: HashMap<String, u64>,
+    /// Each account's settings.json (by index into `cfg.accounts`).
+    user: Vec<UserFile>,
+    /// crud-cli's config.json as JSON (None: no file yet; Some(Err): unreadable).
+    raw: Option<Result<Value, String>>,
+    /// The folder mappings as written (key, account).
+    folders: Vec<(String, String)>,
+    files: Vec<FileEntry>,
+    audit_size: Option<u64>,
+    sec: usize,
+    /// Keyboard focus is on the section list.
+    nav: bool,
+    /// Per section: (row, widget) with focus.
+    focus: [(usize, usize); 6],
+    /// Per section: first line shown.
+    scroll: [i32; 6],
+    /// Bring the focused row into view on the next draw.
+    follow: bool,
+    /// The Claude Code section's account (== accounts.len(): side by side).
+    cc_pick: usize,
+    draft: Draft,
+    editing: Option<Editing>,
+    confirm: Option<Act>,
+    status: Option<(String, u32, Instant)>,
+    hover: Option<Target>,
+    hits: Vec<Hit>,
+    /// The content rows on screen (first, last), and how many lines a page is.
+    body: (i32, i32),
+    /// The field being edited: (y, x of its text, first column shown).
+    field_at: Option<(i32, i32, i32)>,
+    started: Instant,
 }
 
 impl Settings {
-    pub fn new(cfg: &Config, _live: Vec<Live>, _wake: Waker) -> Settings {
-        Settings { _cfg: cfg.clone() }
+    pub fn new(cfg: &Config, live: Vec<Live>, wake: Waker) -> Settings {
+        let mut s = Settings::with_paths(cfg, live, wake, Paths::system(cfg));
+        // Snapshot test hook: CRUD_SETTINGS_PAGE=<section 1-6>[:<rows down>[:<presses of →>[:<of
+        // Enter>]]] opens on a section with the focus that many rows in, then presses keys
+        // (`--settings --snapshot`). Keys can change files: use it with XDG_CONFIG_HOME and
+        // accounts in temp dirs.
+        if let Ok(v) = std::env::var("CRUD_SETTINGS_PAGE") {
+            let mut it = v.split(':').map(|p| p.trim().parse::<usize>().ok());
+            if let Some(Some(n)) = it.next() {
+                s.go_sec(n.saturating_sub(1).min(SECS.len() - 1));
+            }
+            if let Some(Some(d)) = it.next() {
+                s.nav = false;
+                let rows = s.rows();
+                s.clamp_focus(&rows);
+                for _ in 0..d {
+                    s.move_row(&rows, 1);
+                }
+            }
+            for k in [Key::Right, Key::Enter] {
+                if let Some(Some(r)) = it.next() {
+                    for _ in 0..r {
+                        let _ = s.key(k, Mods::default());
+                    }
+                }
+            }
+        }
+        s
     }
+
+    fn with_paths(cfg: &Config, live: Vec<Live>, wake: Waker, paths: Paths) -> Settings {
+        let (tx, rx) = channel();
+        let cc_pick = live.first().and_then(|l| cfg.accounts.iter().position(|a| a.name == l.account)).unwrap_or(0);
+        let mut s = Settings {
+            cfg: cfg.clone(),
+            paths,
+            live,
+            wake,
+            tx,
+            rx,
+            auth: HashMap::new(),
+            auth_gen: HashMap::new(),
+            user: Vec::new(),
+            raw: None,
+            folders: Vec::new(),
+            files: Vec::new(),
+            audit_size: None,
+            sec: 0,
+            nav: true,
+            focus: [(0, 0); 6],
+            scroll: [0; 6],
+            follow: false,
+            cc_pick,
+            draft: Draft::default(),
+            editing: None,
+            confirm: None,
+            status: None,
+            hover: None,
+            hits: Vec::new(),
+            body: (0, 0),
+            field_at: None,
+            started: Instant::now(),
+        };
+        s.reload();
+        for i in 0..s.cfg.accounts.len() {
+            s.check_auth(i);
+        }
+        s
+    }
+
     /// New live data (a tab's engine answered get_settings again).
-    pub fn update_live(&mut self, _live: Vec<Live>) {}
+    pub fn update_live(&mut self, live: Vec<Live>) {
+        let same = live.len() == self.live.len()
+            && live.iter().zip(&self.live).all(|(a, b)| a.account == b.account && a.settings == b.settings && a.init.as_ref().map(|i| (&i.version, i.models.len())) == b.init.as_ref().map(|i| (&i.version, i.models.len())));
+        if same {
+            return;
+        }
+        self.live = live;
+        self.reload();
+    }
+
     /// Background work finished (auth status checks, …). True if anything changed.
     pub fn pump(&mut self) -> bool {
-        false
+        let mut changed = false;
+        while let Ok(m) = self.rx.try_recv() {
+            changed = true;
+            match m {
+                Msg::Auth { account, seq, res } => {
+                    if self.auth_gen.get(&account) == Some(&seq) {
+                        self.auth.insert(account, res.map_or_else(AuthState::Failed, AuthState::Known));
+                    }
+                }
+                Msg::Terminal { account, res } => {
+                    if let Err(e) = res {
+                        self.say(e, COL_ERR);
+                    }
+                    self.auth.remove(&account);
+                    if let Some(i) = self.cfg.accounts.iter().position(|a| a.name == account) {
+                        self.check_auth(i);
+                    }
+                }
+            }
+        }
+        changed
     }
+
     pub fn animating(&self) -> bool {
-        false
+        self.auth.values().any(|s| *s == AuthState::Checking)
     }
-    pub fn draw(&mut self, g: &mut Grid, _now: Instant) {
+
+    // ------------------------------------------------------------------- reading ---
+
+    fn acct_dir(&self, a: &Account) -> PathBuf {
+        a.config_dir.clone().unwrap_or_else(|| self.paths.home.join(".claude"))
+    }
+
+    /// `~/x` for display and for what's written to config.json.
+    fn tilde(&self, p: &Path) -> String {
+        match p.strip_prefix(&self.paths.home) {
+            Ok(rest) if rest.as_os_str().is_empty() => "~".into(),
+            Ok(rest) => format!("~/{}", rest.display()),
+            Err(_) => p.display().to_string(),
+        }
+    }
+
+    fn expand(&self, s: &str) -> PathBuf {
+        match s.strip_prefix("~/") {
+            Some(rest) => self.paths.home.join(rest),
+            None if s == "~" => self.paths.home.clone(),
+            None => PathBuf::from(s),
+        }
+    }
+
+    fn live_for(&self, ai: usize) -> Option<&Live> {
+        let name = &self.cfg.accounts.get(ai)?.name;
+        self.live.iter().find(|l| &l.account == name)
+    }
+
+    fn live_settings(&self, ai: usize) -> Option<&Value> {
+        self.live_for(ai).and_then(|l| l.settings.as_ref())
+    }
+
+    /// Read everything the page shows from disk again.
+    fn reload(&mut self) {
+        self.user = self.cfg.accounts.iter().map(|a| read_user(&self.acct_dir(a))).collect();
+        self.raw = match fs::read_to_string(&self.paths.config) {
+            Ok(s) => Some(serde_json::from_str::<Value>(&s).map_err(|e| format!("not valid JSON ({e})")).and_then(|v| if v.is_object() { Ok(v) } else { Err("not a JSON object".into()) })),
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            Err(e) => Some(Err(e.to_string())),
+        };
+        self.folders = match &self.raw {
+            Some(Ok(v)) => v.get("folders").and_then(Value::as_object).map(|m| m.iter().filter_map(|(k, a)| a.as_str().map(|a| (k.clone(), a.to_string()))).collect()).unwrap_or_default(),
+            _ => self.cfg.folders.iter().map(|(p, a)| (self.tilde(p), a.clone())).collect(),
+        };
+        self.files = self.list_files();
+        self.audit_size = fs::metadata(&self.paths.audit).ok().map(|m| m.len());
+        let n = self.cfg.accounts.len();
+        if self.cc_pick > n || (self.cc_pick == n && n < 2) {
+            self.cc_pick = 0;
+        }
+        if self.draft.folder_account >= n {
+            self.draft.folder_account = 0;
+        }
+    }
+
+    fn list_files(&self) -> Vec<FileEntry> {
+        let entry = |kind: FileKind, account: Option<usize>, label: String, path: PathBuf| {
+            let meta = fs::metadata(&path).ok();
+            let json = matches!(kind, FileKind::Config | FileKind::Settings | FileKind::Local);
+            let json_err = if json && meta.as_ref().is_some_and(|m| m.len() < 8 << 20) {
+                fs::read_to_string(&path).ok().and_then(|s| match serde_json::from_str::<Value>(&s) {
+                    Ok(v) if v.is_object() => None,
+                    Ok(_) => Some("not a JSON object".to_string()),
+                    Err(e) => Some(format!("invalid JSON: line {}", e.line())),
+                })
+            } else {
+                None
+            };
+            FileEntry { kind, account, label, size: meta.map(|m| m.len()), bak: bak_of(&path).is_file(), json_err, path }
+        };
+        let mut v = vec![entry(FileKind::Config, None, "config.json".into(), self.paths.config.clone())];
+        for (i, a) in self.cfg.accounts.iter().enumerate() {
+            let dir = self.acct_dir(a);
+            v.push(entry(FileKind::Settings, Some(i), "settings.json".into(), dir.join("settings.json")));
+            v.push(entry(FileKind::Memory, Some(i), "CLAUDE.md".into(), dir.join("CLAUDE.md")));
+            if dir.join("settings.local.json").exists() {
+                v.push(entry(FileKind::Local, Some(i), "settings.local.json".into(), dir.join("settings.local.json")));
+            }
+            let main = if a.config_dir.is_some() { dir.join(".claude.json") } else { self.paths.home.join(".claude.json") };
+            v.push(entry(FileKind::Main, Some(i), ".claude.json".into(), main));
+        }
+        v
+    }
+
+    fn user_value(&self, ai: usize, path: &[&str]) -> Option<Value> {
+        match self.user.get(ai) {
+            Some(UserFile::Ok(v)) => get_path(v, path).cloned(),
+            _ => None,
+        }
+    }
+
+    /// A key of crud-cli's config.json as written (None: not set, or no file).
+    fn raw_get(&self, path: &[&str]) -> Option<&Value> {
+        match &self.raw {
+            Some(Ok(v)) => get_path(v, path),
+            _ => None,
+        }
+    }
+
+    // -------------------------------------------------------------------- auth ---
+
+    /// Ask `claude auth status` about account `ai`, in the background.
+    fn check_auth(&mut self, ai: usize) {
+        let Some(a) = self.cfg.accounts.get(ai).cloned() else { return };
+        if !self.acct_dir(&a).is_dir() {
+            // Running claude against a missing folder would create it.
+            self.auth.insert(a.name, AuthState::NoDir);
+            return;
+        }
+        if !self.paths.checks {
+            return;
+        }
+        let seq = self.auth_gen.get(&a.name).copied().unwrap_or(0) + 1;
+        self.auth_gen.insert(a.name.clone(), seq);
+        self.auth.insert(a.name.clone(), AuthState::Checking);
+        let (tx, wake, bin) = (self.tx.clone(), self.wake.clone(), self.paths.bin.clone());
+        let spawned = std::thread::Builder::new().name("auth-status".into()).spawn(move || {
+            let res = run_auth_status(&bin, a.config_dir.as_deref());
+            let _ = tx.send(Msg::Auth { account: a.name, seq, res });
+            wake();
+        });
+        if spawned.is_err() {
+            self.say("couldn't start the login check", COL_ERR);
+        }
+    }
+
+    /// Log in or out (`what`) in a terminal; the status is checked again when it closes.
+    fn open_terminal(&mut self, ai: usize, what: &'static str) {
+        let Some(a) = self.cfg.accounts.get(ai).cloned() else { return };
+        let script = auth_script(&self.paths.bin, a.config_dir.as_deref(), what, &a.name);
+        let Some(term) = find_terminal() else {
+            self.say("No terminal found: set $TERMINAL (konsole, kitty, alacritty, foot, gnome-terminal and xterm were tried).", COL_ERR);
+            return;
+        };
+        let argv = terminal_argv(&term, &script);
+        self.auth.insert(a.name.clone(), AuthState::Terminal(what));
+        self.say(format!("{what} for {} is open in {}; this updates when it closes.", a.name, term[0]), COL_DIM);
+        let (tx, wake) = (self.tx.clone(), self.wake.clone());
+        let _ = std::thread::Builder::new().name("auth-terminal".into()).spawn(move || {
+            let mut cmd = Command::new(&argv[0]);
+            cmd.args(&argv[1..]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            for k in SCRUBBED_ENV {
+                cmd.env_remove(k);
+            }
+            let res = cmd.spawn().and_then(|mut c| c.wait()).map(|_| ()).map_err(|e| format!("couldn't open {}: {e}", argv[0]));
+            let _ = tx.send(Msg::Terminal { account: a.name, res });
+            wake();
+        });
+    }
+
+    fn auth_note(&self, a: &Account) -> (String, u32) {
+        const SPIN: [char; 6] = ['✻', '✶', '✷', '✸', '✹', '✺'];
+        match self.auth.get(&a.name) {
+            None => (String::new(), COL_DIM),
+            Some(AuthState::Checking) => (format!("{} checking login…", SPIN[(self.started.elapsed().as_millis() / 200) as usize % SPIN.len()]), COL_DIM),
+            Some(AuthState::NoDir) => ("not set up yet".into(), COL_WARN),
+            Some(AuthState::Terminal(w)) => (format!("{w} open in a terminal…"), COL_WARN),
+            Some(AuthState::Failed(e)) => (format!("couldn't check: {e}"), COL_ERR),
+            Some(AuthState::Known(au)) if au.logged_in => (format!("✓ logged in{}", if au.plan.is_empty() { String::new() } else { format!(" · {}", cap(&au.plan)) }), COL_OK),
+            Some(AuthState::Known(_)) => ("✗ not logged in".into(), COL_ERR),
+        }
+    }
+
+    // -------------------------------------------------------------------- rows ---
+
+    fn rows(&self) -> Vec<Row> {
+        let mut rows = match SECS[self.sec] {
+            Sec::Accounts => self.rows_accounts(),
+            Sec::Folders => self.rows_folders(),
+            Sec::Claude => self.rows_claude(),
+            Sec::Work => self.rows_work(),
+            Sec::Appearance => self.rows_appearance(),
+            Sec::Files => self.rows_files(),
+        };
+        // A pending confirmation takes over the row of the button that asked for it.
+        if let Some(c) = &self.confirm
+            && let Some(r) = rows.iter_mut().find(|r| r.widgets.iter().any(|w| w.act() == c))
+        {
+            let (q, yes) = self.confirm_text(c);
+            r.widgets = vec![Widget::Button { label: yes, act: Act::Confirm, tone: Tone::Danger }, Widget::button("Cancel", Act::Cancel)];
+            r.note = q;
+            r.note_col = Some(COL_WARN);
+            r.note_after = true;
+            r.help = "enter on the first button confirms · esc cancels".into();
+        }
+        rows
+    }
+
+    fn confirm_text(&self, a: &Act) -> (String, String) {
+        let name = |i: &usize| self.cfg.accounts.get(*i).map(|a| a.name.clone()).unwrap_or_default();
+        match a {
+            Act::Remove(i) => (format!("Remove {} from crud-cli? Its folder and login stay.", name(i)), "Yes, remove".into()),
+            Act::Logout(i) => (format!("Log {} out of Claude Code?", name(i)), "Yes, log out".into()),
+            Act::RestoreBak(i) => {
+                let f = self.files.get(*i).map(|f| self.tilde(&f.path)).unwrap_or_default();
+                (format!("Swap {f} with its .bak?"), "Yes, restore".into())
+            }
+            _ => ("Sure?".into(), "Yes".into()),
+        }
+    }
+
+    fn names(&self) -> Vec<String> {
+        self.cfg.accounts.iter().map(|a| a.name.clone()).collect()
+    }
+
+    fn rows_accounts(&self) -> Vec<Row> {
+        let mut v = Vec::new();
+        let n = self.cfg.accounts.len();
+        for (i, a) in self.cfg.accounts.iter().enumerate() {
+            let dir = self.acct_dir(a);
+            let is_default = a.name == self.cfg.default_account;
+            let (state, col) = self.auth_note(a);
+            let role = format!("{}{}", if a.work { "work" } else { "personal" }, if is_default { " · default" } else { "" });
+            v.push(Row { style: Style::Card, label: a.name.clone(), value: role, ..Row::default() }.tint(if a.work { COL_WORK } else { COL_BRAND }).note(state, col));
+            let missing = if dir.is_dir() { "" } else { "  (not there yet: logging in creates it)" };
+            v.push(Row::info("Folder", format!("{}{missing}", self.tilde(&dir))).indent(2));
+            if let Some(AuthState::Known(au)) = self.auth.get(&a.name)
+                && au.logged_in
+            {
+                let parts: Vec<String> = [au.method.clone(), cap(&au.plan), au.org.clone(), au.email.clone()].into_iter().filter(|s| !s.is_empty()).collect();
+                v.push(Row::info("Login", parts.join(" · ")).indent(2));
+            }
+            if let Some(init) = self.live_for(i).and_then(|l| l.init.as_ref()) {
+                let mut parts = vec![format!("Claude Code {}", init.version)];
+                if !init.account.plan.is_empty() {
+                    parts.push(init.account.plan.clone());
+                }
+                if !init.account.organization.is_empty() {
+                    parts.push(init.account.organization.clone());
+                }
+                let models: Vec<&str> = init.models.iter().map(|m| m.value.as_str()).filter(|m| !m.starts_with("claude-") && *m != "default").collect();
+                if !models.is_empty() {
+                    parts.push(format!("models {}", models.join(", ")));
+                }
+                v.push(Row::info("Open tab", parts.join(" · ")).indent(2).value_col(COL_OK));
+            }
+            let logged_in = matches!(self.auth.get(&a.name), Some(AuthState::Known(au)) if au.logged_in);
+            let mut b = vec![Widget::Button { label: "Log in".into(), act: Act::Login(i), tone: if logged_in { Tone::Normal } else { Tone::Primary } }];
+            if logged_in {
+                b.push(Widget::button("Log out", Act::Logout(i)));
+            }
+            if !is_default {
+                b.push(Widget::button("Make default", Act::MakeDefault(i)));
+            }
+            if dir.is_dir() {
+                b.push(Widget::button("Open folder", Act::OpenDir(i)));
+            }
+            b.push(Widget::button("Re-check", Act::Recheck(i)));
+            if n > 1 {
+                b.push(Widget::Button { label: "Remove".into(), act: Act::Remove(i), tone: Tone::Danger });
+            }
+            v.push(Row::control("", "Log in / Log out open a terminal running `claude auth` for this account. Remove only takes it out of crud-cli.", b).indent(2));
+            v.push(Row::gap());
+        }
+        v.push(Row::heading("Add an account"));
+        let ph = if self.draft.name.trim().is_empty() { "~/.claude-<name>".to_string() } else { format!("~/.claude-{}", self.draft.name.trim()) };
+        v.push(Row::control("Name", "A short name: letters, digits, - and _.", vec![Widget::field(&self.draft.name, "e.g. client", 24, Act::NewName)]));
+        v.push(Row::control("Config folder", "Its CLAUDE_CONFIG_DIR. Blank: ~/.claude-<name>. Logging in creates it.", vec![Widget::field(&self.draft.dir, &ph, 0, Act::NewDir)]));
+        v.push(Row::control("Role", "Work accounts are sandboxed and only reached through approved handoffs.", vec![Widget::Pills { opts: vec!["personal".into(), "work".into()], sel: Some(self.draft.work as usize), act: Act::NewRole }]));
+        let check = if self.draft.name.trim().is_empty() {
+            (String::new(), COL_DIM)
+        } else {
+            match self.new_account_check() {
+                Ok((_, _, dir)) => (format!("→ {}{}", self.tilde(&dir), if dir.is_dir() { "" } else { " (log in to set it up)" }), COL_DIM),
+                Err(e) => (e, COL_WARN),
+            }
+        };
+        v.push(Row::control("", "Adds it to crud-cli's config.json. Nothing is created on disk until you log in.", vec![Widget::Button { label: "Add account".into(), act: Act::AddAccount, tone: Tone::Primary }]).note(check.0, check.1).after());
+        v.push(Row::hint("Removing an account only takes it out of crud-cli: its folder, settings and login stay where they are."));
+        v
+    }
+
+    fn rows_folders(&self) -> Vec<Row> {
+        let names = self.names();
+        let mut v = Vec::new();
+        let sel = names.iter().position(|n| *n == self.cfg.default_account);
+        v.push(Row::control("Default account", "default_account: the account for any folder not listed below.", vec![Widget::Pills { opts: names.clone(), sel, act: Act::DefaultAccount }]));
+        v.push(Row::hint("A new tab opens on the account of the longest listed folder that contains it; any other folder opens on the default account."));
+        v.push(Row::gap());
+        v.push(Row::heading(format!("Folders · {}", self.folders.len())));
+        if self.folders.is_empty() {
+            v.push(Row::hint("None yet: every folder opens on the default account."));
+        }
+        for (i, (key, acc)) in self.folders.iter().enumerate() {
+            let mut opts = names.clone();
+            let sel = opts.iter().position(|n| n == acc).unwrap_or_else(|| {
+                opts.push(format!("{acc}?"));
+                opts.len() - 1
+            });
+            let (note, col) = if self.cfg.account(acc).is_none() {
+                (format!("no account {acc}"), COL_ERR)
+            } else if !self.expand(key).is_dir() {
+                ("folder missing".to_string(), COL_WARN)
+            } else {
+                (String::new(), COL_DIM)
+            };
+            v.push(
+                Row::control(
+                    "",
+                    "Enter edits the folder; ←→ picks its account; Del removes the mapping.",
+                    vec![Widget::field(key, "folder", 0, Act::FolderPath(i)), Widget::Pills { opts, sel: Some(sel), act: Act::FolderAccount(i) }, Widget::Button { label: "Remove".into(), act: Act::FolderRemove(i), tone: Tone::Danger }],
+                )
+                .note(note, col)
+                .after(),
+            );
+        }
+        v.push(Row::gap());
+        v.push(Row::heading("Add a folder"));
+        v.push(Row::control(
+            "",
+            "A folder (~/… is fine) and the account its tabs open on.",
+            vec![Widget::field(&self.draft.folder, "~/Github/project", 0, Act::NewFolder), Widget::Pills { opts: names, sel: Some(self.draft.folder_account), act: Act::NewFolderAccount }, Widget::Button { label: "Add".into(), act: Act::AddFolder, tone: Tone::Primary }],
+        ));
+        v.push(Row::gap());
+        v.push(Row::heading("Try a folder"));
+        let probe = self.draft.probe.trim();
+        let (res, col) = if probe.is_empty() {
+            (String::new(), COL_DIM)
+        } else {
+            let p = self.expand(probe);
+            if !p.is_absolute() {
+                ("give a full path (or ~/…)".to_string(), COL_WARN)
+            } else {
+                let a = self.cfg.account_for(&p);
+                let via = self.cfg.folders.iter().find(|(f, _)| p.starts_with(f));
+                (format!("→ {}  {}", a.name, via.map_or("(the default account)".to_string(), |(f, _)| format!("(via {})", self.tilde(f)))), if a.work { COL_WORK } else { COL_BRAND })
+            }
+        };
+        v.push(Row::control("", "Type any folder to see which account a tab there would open on.", vec![Widget::field(&self.draft.probe, "any folder", 0, Act::TryFolder)]).note(res, col).after());
+        v
+    }
+
+    fn rows_claude(&self) -> Vec<Row> {
+        let mut names = self.names();
+        if names.len() > 1 {
+            names.push("side by side".into());
+        }
+        let mut v = vec![Row::control("Account", "Whose settings.json to show and change.", vec![Widget::Pills { opts: names, sel: Some(self.cc_pick), act: Act::CcAccount }])];
+        if self.cc_pick >= self.cfg.accounts.len() {
+            v.extend(self.rows_compare());
+            return v;
+        }
+        let ai = self.cc_pick;
+        let dir = self.acct_dir(&self.cfg.accounts[ai]);
+        let detail = self.live_settings(ai);
+        let (src, col) = if detail.is_some() { ("live: a tab on this account is open", COL_OK) } else { ("from the file: no tab open on this account", COL_DIM) };
+        v.push(Row::info("File", self.tilde(&dir.join("settings.json"))).note(src, col));
+        match &self.user[ai] {
+            UserFile::NoDir => {
+                v.push(Row::hint(format!("{} doesn't exist yet. Log this account in (Accounts) to set it up.", self.tilde(&dir))));
+                return v;
+            }
+            UserFile::Bad(e) => {
+                v.push(Row::control("", "Fix the file first: nothing here writes to a file it can't read.", vec![Widget::button("Open settings.json", Act::OpenSettings)]).note(format!("settings.json is {e}"), COL_ERR).after());
+                return v;
+            }
+            _ => {}
+        }
+        let mut group = "";
+        for (k, key) in CC_KEYS.iter().enumerate() {
+            if key.group != group {
+                v.push(Row::gap());
+                v.push(Row::heading(key.group));
+                group = key.group;
+            }
+            v.push(self.cc_row(ai, k, detail));
+            if key.path == ["permissions", "defaultMode"] {
+                v.push(self.rules_row(ai, detail));
+            }
+        }
+        let plugins = self.plugins(ai);
+        if !plugins.is_empty() {
+            v.push(Row::gap());
+            v.push(Row::heading("Plugins"));
+            for id in plugins {
+                let path = ["enabledPlugins", id.as_str()];
+                let on = self.user_value(ai, &path).or_else(|| detail.and_then(|d| d.get("effective")).and_then(|e| get_path(e, &path)).cloned()).and_then(|v| v.as_bool()).unwrap_or(false);
+                let (note, col) = origin_note(detail, &path, self.user_value(ai, &path).is_some(), |v| if v.as_bool() == Some(true) { "on".into() } else { "off".into() });
+                let short = id.split('@').next().unwrap_or(&id).to_string();
+                v.push(Row::control(short, format!("enabledPlugins.{id}: its skills and agents are described in every request."), vec![Widget::Toggle { on, act: Act::Plugin(id.clone()) }]).note(note, col));
+            }
+        }
+        v.push(Row::gap());
+        v.push(Row::hint("The left column is this account's settings.json; the right says what applies: a project's .claude/settings.json or settings.local.json can override it. Del resets a key to its default."));
+        v
+    }
+
+    /// Plugin ids this account mentions (its file, and what its tab says is in effect).
+    fn plugins(&self, ai: usize) -> Vec<String> {
+        let mut ids: Vec<String> = Vec::new();
+        let mut add = |m: Option<&Value>| {
+            for k in m.and_then(Value::as_object).map(|m| m.keys().cloned().collect::<Vec<_>>()).unwrap_or_default() {
+                if !ids.contains(&k) {
+                    ids.push(k);
+                }
+            }
+        };
+        add(self.user_value(ai, &["enabledPlugins"]).as_ref());
+        add(self.live_settings(ai).and_then(|d| d.get("effective")).and_then(|e| e.get("enabledPlugins")));
+        ids
+    }
+
+    fn model_opts(&self, ai: usize) -> Vec<String> {
+        let mut v = vec!["default".to_string()];
+        match self.live_for(ai).and_then(|l| l.init.as_ref()).filter(|i| !i.models.is_empty()) {
+            Some(init) => v.extend(init.models.iter().map(|m| m.value.clone()).filter(|m| m != "default" && !m.starts_with("claude-"))),
+            None => v.extend(MODEL_ALIASES.iter().map(|s| s.to_string())),
+        }
+        if let Some(cur) = self.user_value(ai, &["model"]).and_then(|v| v.as_str().map(String::from))
+            && !v.contains(&cur)
+        {
+            v.push(cur);
+        }
+        v.push(OTHER.into());
+        v
+    }
+
+    fn effort_opts(&self, ai: usize) -> Vec<String> {
+        let mut v = vec!["default".to_string()];
+        let model = self.user_value(ai, &["model"]).and_then(|v| v.as_str().map(String::from)).unwrap_or_else(|| "default".into());
+        let live = self.live_for(ai).and_then(|l| l.init.as_ref()).and_then(|i| i.models.iter().find(|m| m.value == model).or_else(|| i.models.iter().find(|m| m.value == "default"))).map(|m| m.efforts.clone()).filter(|e| !e.is_empty());
+        match live {
+            Some(e) => v.extend(e),
+            None => v.extend(EFFORTS.iter().map(|s| s.to_string())),
+        }
+        if let Some(cur) = self.user_value(ai, &["effortLevel"]).and_then(|v| v.as_str().map(String::from))
+            && !v.contains(&cur)
+        {
+            v.push(cur);
+        }
+        v
+    }
+
+    fn cc_row(&self, ai: usize, k: usize, detail: Option<&Value>) -> Row {
+        let key = &CC_KEYS[k];
+        let file = self.user_value(ai, key.path);
+        let act = Act::Cc(k);
+        let widget = match key.kind {
+            Ck::Bool { default, invert } => Widget::Toggle { on: file.as_ref().and_then(Value::as_bool).unwrap_or(default) != invert, act },
+            Ck::EnvFlag { invert } => Widget::Toggle { on: file.as_ref().is_some_and(env_truthy) != invert, act },
+            Ck::Choice(opts) => {
+                let cur = file.as_ref().and_then(Value::as_str).unwrap_or("");
+                let mut labels: Vec<String> = opts.iter().map(|(_, l)| l.to_string()).collect();
+                let sel = opts.iter().position(|(v, _)| *v == cur || (v.is_empty() && matches!(cur, "default" | "manual"))).unwrap_or_else(|| {
+                    labels.push(if cur == "bypassPermissions" { "bypass".into() } else { cur.to_string() });
+                    labels.len() - 1
+                });
+                Widget::Pills { opts: labels, sel: Some(sel), act }
+            }
+            Ck::Model => {
+                let opts = self.model_opts(ai);
+                let cur = file.as_ref().and_then(Value::as_str).unwrap_or("default");
+                let sel = opts.iter().position(|o| o == cur);
+                Widget::Pills { opts, sel, act }
+            }
+            Ck::Effort => {
+                let opts = self.effort_opts(ai);
+                let cur = file.as_ref().and_then(Value::as_str).unwrap_or("default");
+                let sel = opts.iter().position(|o| o == cur);
+                Widget::Pills { opts, sel, act }
+            }
+            Ck::Number { placeholder, .. } | Ck::Text { placeholder } => {
+                let live_style = self.live_for(ai).and_then(|l| l.init.as_ref()).and_then(|i| i.output_style.clone()).filter(|s| !s.is_empty() && s != "default");
+                let ph = match live_style {
+                    Some(s) if key.path == ["outputStyle"] => format!("{s} (in use)"),
+                    _ => placeholder.into(),
+                };
+                Widget::field(&file.as_ref().map(plain).unwrap_or_default(), &ph, 20, act)
+            }
+        };
+        let (mut note, col) = origin_note(detail, key.path, file.is_some(), |v| fmt_val(key, Some(v)));
+        // What the engine resolved the model and effort to.
+        let applied = match key.path {
+            ["model"] => detail.and_then(|d| d.pointer("/applied/model")).and_then(Value::as_str),
+            ["effortLevel"] => detail.and_then(|d| d.pointer("/applied/effort")).and_then(Value::as_str),
+            _ => None,
+        };
+        if let Some(a) = applied.filter(|a| !a.is_empty()) {
+            note = format!("{note} → {a}");
+        }
+        let mut help = key.help.to_string();
+        if key.path == ["permissions", "defaultMode"] && file.as_ref().and_then(Value::as_str) == Some("bypassPermissions") {
+            help = "bypassPermissions skips every prompt. It can only be changed back here; crud-cli never offers it.".into();
+        }
+        Row::control(key.label, help, vec![widget]).note(note, col)
+    }
+
+    /// permissions.allow / deny / ask: counts, read-only, and the file.
+    fn rules_row(&self, ai: usize, detail: Option<&Value>) -> Row {
+        let count = |v: Option<&Value>, k: &str| v.and_then(|p| p.get(k)).and_then(Value::as_array).map_or(0, |a| a.len());
+        let mine = self.user_value(ai, &["permissions"]);
+        let mut s = format!("allow {} · deny {} · ask {}", count(mine.as_ref(), "allow"), count(mine.as_ref(), "deny"), count(mine.as_ref(), "ask"));
+        let mut extra = Vec::new();
+        for src in detail.and_then(|d| d.get("sources")).and_then(Value::as_array).cloned().unwrap_or_default() {
+            let name = src.get("source").and_then(Value::as_str).unwrap_or("");
+            if name == "userSettings" {
+                continue;
+            }
+            let p = src.get("settings").and_then(|s| s.get("permissions"));
+            let n = count(p, "allow") + count(p, "deny") + count(p, "ask");
+            if n > 0 {
+                extra.push(format!("+{n} {}", source_word(name)));
+            }
+        }
+        if !extra.is_empty() {
+            s.push_str(&format!(" ({})", extra.join(", ")));
+        }
+        Row { value: s, ..Row::control("Rules", "permissions.allow / deny / ask: read-only here. Edit them in the file, or answer “always allow” in a tab.", vec![Widget::button("Open settings.json", Act::OpenSettings)]) }
+    }
+
+    fn rows_compare(&self) -> Vec<Row> {
+        let mut v = Vec::new();
+        let n = self.cfg.accounts.len();
+        let head: Vec<(String, u32)> = self.cfg.accounts.iter().enumerate().map(|(i, a)| (format!("{}{}", a.name, if self.live_settings(i).is_some() { " (live)" } else { "" }), if a.work { COL_WORK } else { COL_BRAND })).collect();
+        v.push(Row::gap());
+        v.push(Row { style: Style::Info, cols: head, ..Row::default() });
+        let mut group = "";
+        for key in CC_KEYS {
+            if key.group != group {
+                v.push(Row::heading(key.group));
+                group = key.group;
+            }
+            let vals: Vec<String> = (0..n)
+                .map(|i| {
+                    let val = match self.live_settings(i) {
+                        Some(d) => d.get("effective").and_then(|e| get_path(e, key.path)).cloned(),
+                        None => self.user_value(i, key.path),
+                    };
+                    fmt_val(key, val.as_ref())
+                })
+                .collect();
+            let differ = vals.windows(2).any(|w| w[0] != w[1]);
+            v.push(Row { style: Style::Info, label: key.label.into(), cols: vals.into_iter().map(|s| (s, if differ { COL_WARN } else { COL_OV_ITEM })).collect(), ..Row::default() });
+        }
+        v.push(Row::gap());
+        v.push(Row::hint("What applies on each account (from an open tab where there is one, else its settings.json). Differences are highlighted. Pick one account above to change its values."));
+        v
+    }
+
+    fn rows_work(&self) -> Vec<Row> {
+        let h = &self.cfg.handoff;
+        let mut v = vec![Row::heading("Work sandbox")];
+        let b = |path: &[&str], d: bool| self.raw_get(path).and_then(Value::as_bool).unwrap_or(d);
+        v.push(Row::control("Sandbox work tabs", "sandbox.work: run work engines inside a bwrap sandbox that only sees the work folders.", vec![Widget::Toggle { on: b(&["sandbox", "work"], true), act: Act::Sandbox("work") }]));
+        v.push(Row::control("Personal can't see work", "sandbox.personal_hides_work: personal engines get the work account's folder hidden from them.", vec![Widget::Toggle { on: b(&["sandbox", "personal_hides_work"], false), act: Act::Sandbox("personal_hides_work") }]));
+        for (ro, key, title, help) in [(false, "allow", "Extra folders, read-write", "sandbox.allow: folders work engines may read and write, beyond their own."), (true, "allow_ro", "Extra folders, read-only", "sandbox.allow_ro: folders work engines may read but not change.")] {
+            let list: Vec<String> = self.raw_get(&["sandbox", key]).and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+            v.push(Row::info(title, if list.is_empty() { "none" } else { "" }).value_col(COL_DIM));
+            for (i, p) in list.iter().enumerate() {
+                let missing = !self.expand(p).exists();
+                v.push(Row::control("", help, vec![Widget::field(p, "folder", 0, Act::SandboxPath { ro, i }), Widget::Button { label: "Remove".into(), act: Act::SandboxPath { ro, i }, tone: Tone::Danger }]).indent(2).note(if missing { "missing" } else { "" }, COL_WARN).after());
+            }
+            let draft = if ro { &self.draft.allow_ro } else { &self.draft.allow };
+            v.push(Row::control("", help, vec![Widget::field(draft, "add a folder (~/… is fine)", 0, Act::NewSandboxPath { ro }), Widget::button("Add", Act::AddSandboxPath { ro })]).indent(2));
+        }
+        v.push(Row::hint("Sandbox changes apply when a tab's engine restarts (Ctrl+Shift+R) and to new tabs."));
+        v.push(Row::gap());
+        v.push(Row::heading("Handoffs"));
+        v.push(Row::control("Handoffs", "handoff.enabled: offer personal tabs the ask_work tool.", vec![Widget::Toggle { on: h.enabled, act: Act::Handoff("enabled") }]));
+        v.push(Row::control("Ask before a task goes to work", "handoff.approve_out: a permission prompt before anything is sent to the work account.", vec![Widget::Toggle { on: h.approve_out, act: Act::Handoff("approve_out") }]));
+        v.push(Row::control("Ask before the answer comes back", "handoff.approve_back: you see work's answer before it enters the personal conversation.", vec![Widget::Toggle { on: h.approve_back, act: Act::Handoff("approve_back") }]));
+        v.push(Row::control("What comes back", "handoff.returns: work's full answer, or only a summary line.", vec![Widget::Pills { opts: vec!["full answer".into(), "summary".into()], sel: Some(if h.return_full { 0 } else { 1 }), act: Act::HandoffReturns }]));
+        v.push(Row::hint("Personal tabs get an ask_work tool that hands a task to a work tab. Work tabs never get a tool to reach personal."));
+        let (size, col) = match self.audit_size {
+            Some(n) => (fmt_size(n), COL_DIM),
+            None => ("nothing logged yet".into(), COL_HINT),
+        };
+        let mut log = Row::control("Audit log", "Every handoff, both ways, is appended here as one JSON line.", if self.audit_size.is_some() { vec![Widget::button("Open", Act::OpenAudit)] } else { vec![] }).note(size, col);
+        log.value = self.tilde(&self.paths.audit);
+        log.style = if log.widgets.is_empty() { Style::Info } else { Style::Control };
+        v.push(log);
+        v.push(Row::gap());
+        v.push(Row::control("", "Everything above lives in crud-cli's config.json.", vec![Widget::button("Open config.json", Act::OpenConfig)]));
+        v
+    }
+
+    fn rows_appearance(&self) -> Vec<Row> {
+        let mut v = vec![Row::heading("Theme")];
+        let cur = self.cfg.theme.as_deref().and_then(|t| PRESETS.iter().position(|(n, _)| n.eq_ignore_ascii_case(t)));
+        for (i, (name, ap)) in PRESETS.iter().enumerate() {
+            let on = cur.unwrap_or(0) == i;
+            let note = if i == 0 { "default" } else { "" };
+            v.push(Row::control("", "theme: the window's colours (glass, title bar, accent).", vec![Widget::Radio { label: name.to_string(), on, swatch: [ap.background, ap.bars, ap.accent], act: Act::Theme(i) }]).note(note, COL_HINT));
+        }
+        v.push(Row::gap());
+        let fs = self.cfg.font_size;
+        v.push(Row::control("Font size", "font_size: the text size in points. ←→ step by half a point; Enter types one.", vec![Widget::Stepper { value: fmt_pt(fs.unwrap_or(12.0)), act: Act::FontSize }]).note(if fs.is_none() { "default" } else { "" }, COL_HINT));
+        v.push(Row::hint("Theme and font size apply when crud-cli restarts; the --theme and --font-size flags override them."));
+        v.push(Row::gap());
+        v.push(Row::heading("Mouse"));
+        let rev = self.raw_get(&["reverse_scroll"]).and_then(Value::as_bool).unwrap_or(false);
+        v.push(Row::control("Reverse scroll direction", "reverse_scroll: the wheel follows the system's setting (natural scrolling included); this flips it.", vec![Widget::Toggle { on: rev, act: Act::ReverseScroll }]));
+        v
+    }
+
+    fn rows_files(&self) -> Vec<Row> {
+        let mut v = Vec::new();
+        let mut last: Option<Option<usize>> = None;
+        for (i, f) in self.files.iter().enumerate() {
+            if last != Some(f.account) {
+                if last.is_some() {
+                    v.push(Row::gap());
+                }
+                match f.account.and_then(|a| self.cfg.accounts.get(a)) {
+                    Some(a) => v.push(Row::heading(format!("{} · {}", a.name, self.tilde(&self.acct_dir(a))))),
+                    None => v.push(Row::heading("crud-cli")),
+                }
+                last = Some(f.account);
+            }
+            let mut b = Vec::new();
+            let exists = f.size.is_some();
+            if exists {
+                b.push(Widget::button("Open", Act::OpenFile(i)));
+            } else if f.path.parent().is_some_and(Path::is_dir) {
+                b.push(Widget::button("Open folder", Act::OpenFile(i)));
+            }
+            if f.bak && f.kind != FileKind::Main {
+                b.push(Widget::button("Restore .bak", Act::RestoreBak(i)));
+            }
+            let mut note = vec![match f.size {
+                Some(n) => fmt_size(n),
+                None if f.kind == FileKind::Config => "not created yet: the first change here creates it".into(),
+                None => "not there".into(),
+            }];
+            let mut col = COL_DIM;
+            if f.kind == FileKind::Main {
+                note.push("advanced: open only".into());
+            } else if f.bak {
+                note.push(".bak".into());
+            }
+            if let Some(e) = &f.json_err {
+                note.push(e.clone());
+                col = COL_ERR;
+            } else if exists && matches!(f.kind, FileKind::Config | FileKind::Settings | FileKind::Local) {
+                note.push("valid JSON".into());
+            }
+            let help = match f.kind {
+                FileKind::Config => "crud-cli's accounts, folders, handoffs and appearance.",
+                FileKind::Settings => "This account's Claude Code settings (the Claude Code page edits it).",
+                FileKind::Memory => "This account's memory: instructions every session on it reads.",
+                FileKind::Local => "Local overrides of this account's settings.",
+                FileKind::Main => "Claude Code's own state (MCP servers, projects). crud-cli never writes it; edit it only with Claude Code closed.",
+            };
+            v.push(Row::control(f.label.clone(), help, b).note(note.join(" · "), col).tint(if f.kind == FileKind::Main { COL_DIM } else { COL_OV_ITEM }));
+            v.push(Row::info("", self.tilde(&f.path)).indent(2).value_col(COL_HINT));
+        }
+        v.push(Row::gap());
+        v.push(Row::hint("Every write keeps the previous version as <file>.bak. Restoring swaps the file and its .bak, so a restore can be undone the same way."));
+        v
+    }
+
+    // -------------------------------------------------------------------- focus ---
+
+    fn stops(rows: &[Row]) -> Vec<(usize, usize)> {
+        rows.iter().enumerate().flat_map(|(r, row)| (0..row.widgets.len()).map(move |w| (r, w))).collect()
+    }
+
+    fn clamp_focus(&mut self, rows: &[Row]) {
+        let (r, w) = self.focus[self.sec];
+        if !rows.iter().any(|x| !x.widgets.is_empty()) {
+            self.focus[self.sec] = (0, 0);
+            return;
+        }
+        let r = r.min(rows.len() - 1);
+        let r = if !rows[r].widgets.is_empty() {
+            r
+        } else {
+            (r..rows.len()).find(|&i| !rows[i].widgets.is_empty()).or_else(|| (0..r).rev().find(|&i| !rows[i].widgets.is_empty())).unwrap_or(0)
+        };
+        self.focus[self.sec] = (r, w.min(rows[r].widgets.len().saturating_sub(1)));
+    }
+
+    fn focused<'a>(&self, rows: &'a [Row]) -> Option<&'a Widget> {
+        let (r, w) = self.focus[self.sec];
+        rows.get(r).and_then(|row| row.widgets.get(w))
+    }
+
+    fn move_row(&mut self, rows: &[Row], d: i32) {
+        let (r, w) = self.focus[self.sec];
+        let mut i = r as i32 + d;
+        while i >= 0 && (i as usize) < rows.len() {
+            if !rows[i as usize].widgets.is_empty() {
+                self.focus[self.sec] = (i as usize, w.min(rows[i as usize].widgets.len() - 1));
+                break;
+            }
+            i += d;
+        }
+        self.follow = true;
+    }
+
+    fn tab(&mut self, rows: &[Row], d: i32) {
+        let stops = Settings::stops(rows);
+        let cur = stops.iter().position(|s| *s == self.focus[self.sec]);
+        match cur.map(|c| c as i32 + d) {
+            Some(n) if n >= 0 && (n as usize) < stops.len() => self.focus[self.sec] = stops[n as usize],
+            _ => self.nav = true,
+        }
+        self.follow = true;
+    }
+
+    fn go_sec(&mut self, i: usize) {
+        if i < SECS.len() && i != self.sec {
+            self.commit_quietly();
+            self.confirm = None;
+            self.sec = i;
+            self.reload();
+        }
+        self.follow = true;
+    }
+
+    // -------------------------------------------------------------------- input ---
+
+    pub fn key(&mut self, k: Key, m: Mods) -> SetFx {
+        if self.editing.is_some() {
+            return self.edit_key(k, m);
+        }
+        let n = SECS.len();
+        match k {
+            Key::Tab if m.ctrl => {
+                self.go_sec(if m.shift { (self.sec + n - 1) % n } else { (self.sec + 1) % n });
+                return SetFx::default();
+            }
+            Key::PgDown if m.ctrl => {
+                self.go_sec((self.sec + 1) % n);
+                return SetFx::default();
+            }
+            Key::PgUp if m.ctrl => {
+                self.go_sec((self.sec + n - 1) % n);
+                return SetFx::default();
+            }
+            Key::Char(c @ '1'..='9') if m.alt => {
+                self.go_sec(c as usize - '1' as usize);
+                return SetFx::default();
+            }
+            Key::Esc => {
+                if self.confirm.take().is_some() {
+                    return SetFx::default();
+                }
+                return SetFx { close: true, ..SetFx::default() };
+            }
+            _ => {}
+        }
+        let rows = self.rows();
+        self.clamp_focus(&rows);
+        if self.nav {
+            match k {
+                Key::Up => self.go_sec(self.sec.saturating_sub(1)),
+                Key::Down => self.go_sec((self.sec + 1).min(n - 1)),
+                Key::Home | Key::PgUp => self.go_sec(0),
+                Key::End | Key::PgDown => self.go_sec(n - 1),
+                Key::Enter | Key::Right | Key::Tab if !Settings::stops(&rows).is_empty() => {
+                    self.nav = false;
+                    self.follow = true;
+                }
+                _ => {}
+            }
+            return SetFx::default();
+        }
+        let page = (self.body.1 - self.body.0).max(2) / 2;
+        match k {
+            Key::Up => self.move_row(&rows, -1),
+            Key::Down => self.move_row(&rows, 1),
+            Key::PgUp => (0..page).for_each(|_| self.move_row(&rows, -1)),
+            Key::PgDown => (0..page).for_each(|_| self.move_row(&rows, 1)),
+            Key::Home => {
+                self.focus[self.sec] = (0, 0);
+                self.clamp_focus(&rows);
+                self.follow = true;
+            }
+            Key::End => {
+                self.focus[self.sec] = (rows.len().saturating_sub(1), 0);
+                if let Some(&(r, _)) = Settings::stops(&rows).last() {
+                    self.focus[self.sec] = (r, 0);
+                }
+                self.follow = true;
+            }
+            Key::Tab => self.tab(&rows, if m.shift { -1 } else { 1 }),
+            Key::Left | Key::Right => return self.arrow(&rows, if k == Key::Left { -1 } else { 1 }),
+            Key::Enter => return self.activate(&rows),
+            Key::Del => return self.delete(&rows),
+            Key::Backspace => {
+                if let Some(Widget::Field { value, act, .. }) = self.focused(&rows) {
+                    let mut v = value.clone();
+                    v.pop();
+                    self.begin_edit(act.clone(), &v);
+                }
+            }
+            _ => {}
+        }
+        SetFx::default()
+    }
+
+    fn arrow(&mut self, rows: &[Row], d: i32) -> SetFx {
+        let (r, wi) = self.focus[self.sec];
+        let Some(w) = self.focused(rows).cloned() else { return SetFx::default() };
+        let neighbour = |me: &mut Settings| {
+            let n = wi as i32 + d;
+            if n >= 0 && (n as usize) < rows[r].widgets.len() {
+                me.focus[me.sec] = (r, n as usize);
+            } else if d < 0 {
+                me.nav = true;
+            }
+        };
+        match w {
+            Widget::Pills { opts, sel, act } => {
+                let n = sel.map_or(0, |s| s as i32 + d);
+                if n >= 0 && (n as usize) < opts.len() && sel.is_some() {
+                    if opts[n as usize] == OTHER {
+                        // ← and → walk the choices; "other…" asks for typing, so it waits for Enter.
+                        neighbour(self);
+                        return SetFx::default();
+                    }
+                    return self.run(act, How::Pick(n as usize));
+                }
+                if sel.is_none() && !opts.is_empty() {
+                    return self.run(act, How::Pick(0));
+                }
+                neighbour(self);
+            }
+            Widget::Toggle { on, act } => {
+                if on != (d > 0) {
+                    return self.run(act, How::Toggle(d > 0));
+                }
+                neighbour(self);
+            }
+            Widget::Stepper { act, .. } => return self.run(act, How::Step(d)),
+            _ => neighbour(self),
+        }
+        SetFx::default()
+    }
+
+    /// Enter or Space on the focused widget.
+    fn activate(&mut self, rows: &[Row]) -> SetFx {
+        let Some(w) = self.focused(rows).cloned() else { return SetFx::default() };
+        self.use_widget(w, Part::Whole)
+    }
+
+    fn use_widget(&mut self, w: Widget, part: Part) -> SetFx {
+        match w {
+            Widget::Toggle { on, act } => self.run(act, How::Toggle(!on)),
+            Widget::Pills { opts, sel, act } => {
+                let n = opts.len().max(1);
+                let i = match part {
+                    Part::Opt(i) => i,
+                    Part::Prev => sel.map_or(0, |s| (s + n - 1) % n),
+                    _ => sel.map_or(0, |s| (s + 1) % n),
+                };
+                self.run(act, How::Pick(i))
+            }
+            Widget::Field { value, act, .. } => {
+                self.begin_edit(act, &value);
+                SetFx::default()
+            }
+            Widget::Stepper { value, act } => match part {
+                Part::Prev => self.run(act, How::Step(-1)),
+                Part::Next => self.run(act, How::Step(1)),
+                _ => {
+                    self.begin_edit(act, &value);
+                    SetFx::default()
+                }
+            },
+            Widget::Button { act, .. } | Widget::Radio { act, .. } => self.press(act),
+        }
+    }
+
+    /// Del: a Claude Code key back to its default, a folder or sandbox path removed.
+    fn delete(&mut self, rows: &[Row]) -> SetFx {
+        let (r, _) = self.focus[self.sec];
+        let acts: Vec<Act> = rows.get(r).map(|row| row.widgets.iter().map(|w| w.act().clone()).collect()).unwrap_or_default();
+        for a in acts {
+            match a {
+                Act::Cc(_) => return self.run(a, How::Reset),
+                Act::FolderRemove(_) => return self.run(a, How::Press),
+                Act::SandboxPath { .. } => return self.run(a, How::Press),
+                _ => {}
+            }
+        }
+        SetFx::default()
+    }
+
+    pub fn text(&mut self, t: &str) -> SetFx {
+        if let Some(e) = self.editing.as_mut() {
+            e.ed.insert(&one_line(t));
+            return SetFx::default();
+        }
+        let rows = self.rows();
+        self.clamp_focus(&rows);
+        if self.nav {
+            if t == " " {
+                if !Settings::stops(&rows).is_empty() {
+                    self.nav = false;
+                }
+            } else if let Some(c) = t.chars().next().map(|c| c.to_ascii_lowercase())
+                && let Some(i) = SECS.iter().position(|s| s.name().to_ascii_lowercase().starts_with(c))
+            {
+                self.go_sec(i);
+            }
+            return SetFx::default();
+        }
+        if t == " " {
+            return self.activate(&rows);
+        }
+        if let Some(Widget::Field { value, act, .. } | Widget::Stepper { value, act }) = self.focused(&rows).cloned() {
+            self.begin_edit(act, &value);
+            if let Some(e) = self.editing.as_mut() {
+                e.ed.insert(&one_line(t));
+            }
+        }
+        SetFx::default()
+    }
+
+    pub fn paste(&mut self, t: &str) {
+        if self.editing.is_none() {
+            let rows = self.rows();
+            if !self.nav
+                && let Some(Widget::Field { value, act, .. }) = self.focused(&rows).cloned()
+            {
+                self.begin_edit(act, &value);
+            }
+        }
+        if let Some(e) = self.editing.as_mut() {
+            e.ed.paste(&one_line(t));
+        }
+    }
+
+    fn begin_edit(&mut self, act: Act, value: &str) {
+        let mut ed = Editor::new();
+        ed.set(value);
+        self.editing = Some(Editing { act, ed });
+        self.confirm = None;
+    }
+
+    fn edit_key(&mut self, k: Key, m: Mods) -> SetFx {
+        match k {
+            Key::Enter => self.commit_edit(),
+            Key::Esc => {
+                self.editing = None;
+                SetFx::default()
+            }
+            Key::Tab | Key::Up | Key::Down => {
+                let fx = self.commit_edit();
+                let rows = self.rows();
+                self.clamp_focus(&rows);
+                match k {
+                    Key::Tab => self.tab(&rows, if m.shift { -1 } else { 1 }),
+                    Key::Up => self.move_row(&rows, -1),
+                    _ => self.move_row(&rows, 1),
+                }
+                fx
+            }
+            _ => {
+                if let Some(e) = self.editing.as_mut() {
+                    e.ed.key(k, m);
+                }
+                SetFx::default()
+            }
+        }
+    }
+
+    fn commit_edit(&mut self) -> SetFx {
+        let Some(e) = self.editing.take() else { return SetFx::default() };
+        let text = one_line(e.ed.text()).trim().to_string();
+        self.run(e.act, How::Text(text))
+    }
+
+    /// Keep what was typed when leaving a section by mouse or shortcut (drafts only: nothing is
+    /// written to a file behind the user's back).
+    fn commit_quietly(&mut self) {
+        if let Some(e) = &self.editing
+            && matches!(e.act, Act::NewName | Act::NewDir | Act::NewFolder | Act::TryFolder | Act::NewSandboxPath { .. })
+        {
+            let _ = self.commit_edit();
+        }
+        self.editing = None;
+    }
+
+    pub fn mouse(&mut self, ev: Mouse, row: i32, col: i32) -> SetFx {
+        match ev {
+            Mouse::Hover | Mouse::Drag => {
+                self.hover = self.hit(row, col).map(|h| h.t.clone());
+                SetFx::default()
+            }
+            Mouse::Wheel(n) => {
+                if row >= self.body.0 && row <= self.body.1 {
+                    self.scroll[self.sec] = (self.scroll[self.sec] - n * 3).max(0);
+                    self.follow = false;
+                }
+                SetFx::default()
+            }
+            Mouse::Release => SetFx::default(),
+            Mouse::Press { .. } => {
+                let hit = self.hit(row, col).map(|h| h.t.clone());
+                let mut fx = SetFx::default();
+                // A click in the field being edited moves its cursor; anywhere else keeps the edit.
+                if let Some(e) = &self.editing {
+                    let same = match &hit {
+                        Some(Target::W { row, w, .. }) => self.rows().get(*row).and_then(|r| r.widgets.get(*w)).is_some_and(|w| *w.act() == e.act),
+                        _ => false,
+                    };
+                    if same {
+                        self.click_cursor(col);
+                        return fx;
+                    }
+                    fx = self.commit_edit();
+                }
+                match hit {
+                    Some(Target::Nav(i)) => {
+                        self.go_sec(i);
+                        self.nav = true;
+                    }
+                    Some(Target::NavStep(d)) => {
+                        let n = SECS.len() as i32;
+                        self.go_sec(((self.sec as i32 + d + n) % n) as usize);
+                        self.nav = true;
+                    }
+                    Some(Target::W { row, w, part }) => {
+                        let rows = self.rows();
+                        if let Some(wd) = rows.get(row).and_then(|r| r.widgets.get(w)).cloned() {
+                            self.nav = false;
+                            self.focus[self.sec] = (row, w);
+                            fx = fx.and(self.use_widget(wd, part));
+                        }
+                    }
+                    None => {}
+                }
+                fx
+            }
+        }
+    }
+
+    fn click_cursor(&mut self, col: i32) {
+        let Some((_, x, off)) = self.field_at else { return };
+        let Some(e) = self.editing.as_mut() else { return };
+        let want = col - x + off;
+        let text = e.ed.text().to_string();
+        let mut w = 0;
+        let mut at = text.len();
+        for (i, ch) in text.char_indices() {
+            let cw = char_width(ch).max(1);
+            if w + cw > want {
+                at = i;
+                break;
+            }
+            w += cw;
+        }
+        e.ed.set_cursor(at);
+    }
+
+    fn hit(&self, row: i32, col: i32) -> Option<&Hit> {
+        self.hits.iter().rev().find(|h| h.y == row && col >= h.x0 && col < h.x1)
+    }
+
+    pub fn pointer(&self, row: i32, col: i32) -> Pointer {
+        match self.hit(row, col).map(|h| &h.t) {
+            None => Pointer::Arrow,
+            Some(Target::W { row, w, part }) => match self.rows().get(*row).and_then(|r| r.widgets.get(*w)) {
+                Some(Widget::Field { .. }) => Pointer::Text,
+                Some(Widget::Stepper { .. }) if *part == Part::Whole => Pointer::Text,
+                _ => Pointer::Hand,
+            },
+            Some(_) => Pointer::Hand,
+        }
+    }
+
+    // ------------------------------------------------------------------ actions ---
+
+    fn say(&mut self, s: impl Into<String>, col: u32) {
+        self.status = Some((s.into(), col, Instant::now()));
+    }
+
+    fn fail(&mut self, s: impl Into<String>) -> SetFx {
+        self.say(s, COL_ERR);
+        SetFx::default()
+    }
+
+    /// A button: the ones that can't be undone ask first.
+    fn press(&mut self, act: Act) -> SetFx {
+        let risky = matches!(act, Act::Remove(_) | Act::Logout(_) | Act::RestoreBak(_));
+        if risky && self.confirm.as_ref() != Some(&act) {
+            self.confirm = Some(act);
+            let (r, _) = self.focus[self.sec];
+            // Cancel has the focus: Enter twice doesn't remove anything.
+            self.focus[self.sec] = (r, 1);
+            return SetFx::default();
+        }
+        self.run(act, How::Press)
+    }
+
+    fn run(&mut self, act: Act, how: How) -> SetFx {
+        let pick = |how: &How| if let How::Pick(i) = how { Some(*i) } else { None };
+        let text = |how: &How| if let How::Text(t) = how { Some(t.clone()) } else { None };
+        let toggle = |how: &How| if let How::Toggle(b) = how { Some(*b) } else { None };
+        match act {
+            Act::Login(i) => {
+                self.open_terminal(i, "login");
+                SetFx::default()
+            }
+            Act::Logout(i) => {
+                self.open_terminal(i, "logout");
+                SetFx::default()
+            }
+            Act::MakeDefault(i) => self.set_default(i),
+            Act::OpenDir(i) => self.cfg.accounts.get(i).map(|a| SetFx::open(self.acct_dir(a))).unwrap_or_default(),
+            Act::Recheck(i) => {
+                self.check_auth(i);
+                SetFx::default()
+            }
+            Act::Remove(i) => self.remove_account(i),
+            Act::NewName => {
+                if let Some(t) = text(&how) {
+                    self.draft.name = t;
+                }
+                SetFx::default()
+            }
+            Act::NewDir => {
+                if let Some(t) = text(&how) {
+                    self.draft.dir = t;
+                }
+                SetFx::default()
+            }
+            Act::NewRole => {
+                if let Some(i) = pick(&how) {
+                    self.draft.work = i == 1;
+                }
+                SetFx::default()
+            }
+            Act::AddAccount => self.add_account(),
+            Act::DefaultAccount => pick(&how).map(|i| self.set_default(i)).unwrap_or_default(),
+            Act::FolderPath(i) => text(&how).map(|t| self.rename_folder(i, &t)).unwrap_or_default(),
+            Act::FolderAccount(i) => pick(&how).map(|j| self.set_folder_account(i, j)).unwrap_or_default(),
+            Act::FolderRemove(i) => self.remove_folder(i),
+            Act::NewFolder => {
+                if let Some(t) = text(&how) {
+                    self.draft.folder = t;
+                }
+                SetFx::default()
+            }
+            Act::NewFolderAccount => {
+                if let Some(i) = pick(&how) {
+                    self.draft.folder_account = i.min(self.cfg.accounts.len().saturating_sub(1));
+                }
+                SetFx::default()
+            }
+            Act::AddFolder => self.add_folder(),
+            Act::TryFolder => {
+                if let Some(t) = text(&how) {
+                    self.draft.probe = t;
+                }
+                SetFx::default()
+            }
+            Act::CcAccount => {
+                if let Some(i) = pick(&how) {
+                    self.cc_pick = i.min(self.cfg.accounts.len());
+                }
+                SetFx::default()
+            }
+            Act::Cc(k) => self.set_cc(k, how),
+            Act::Plugin(id) => match toggle(&how) {
+                Some(on) => self.write_user(self.cc_pick, &["enabledPlugins", id.as_str()], Some(json!(on)), &format!("plugin {id} {}", if on { "on" } else { "off" })),
+                None => SetFx::default(),
+            },
+            Act::OpenSettings => self.cfg.accounts.get(self.cc_pick).map(|a| self.acct_dir(a)).map(|d| SetFx::open(if d.join("settings.json").is_file() { d.join("settings.json") } else { d })).unwrap_or_default(),
+            Act::Handoff(k) => match toggle(&how) {
+                Some(on) => self.edit_config(&format!("handoff.{k} {}", if on { "on" } else { "off" }), |m, _| {
+                    obj(m, "handoff")?.insert(k.into(), json!(on));
+                    Ok(())
+                }),
+                None => SetFx::default(),
+            },
+            Act::HandoffReturns => match pick(&how) {
+                Some(i) => {
+                    let r = if i == 0 { "full" } else { "summary" };
+                    self.edit_config(&format!("handoff.returns {r}"), |m, _| {
+                        obj(m, "handoff")?.insert("returns".into(), json!(r));
+                        Ok(())
+                    })
+                }
+                None => SetFx::default(),
+            },
+            Act::OpenAudit => SetFx::open(self.paths.audit.clone()),
+            Act::OpenConfig => SetFx::open(if self.paths.config.is_file() { self.paths.config.clone() } else { self.paths.config.parent().map(Path::to_path_buf).unwrap_or_default() }),
+            Act::Sandbox(k) => match toggle(&how) {
+                Some(on) => self.edit_config(&format!("sandbox.{k} {}", if on { "on" } else { "off" }), |m, _| {
+                    obj(m, "sandbox")?.insert(k.into(), json!(on));
+                    Ok(())
+                }),
+                None => SetFx::default(),
+            },
+            Act::SandboxPath { ro, i } => self.sandbox_path(ro, Some(i), text(&how)),
+            Act::NewSandboxPath { ro } => {
+                if let Some(t) = text(&how) {
+                    *(if ro { &mut self.draft.allow_ro } else { &mut self.draft.allow }) = t;
+                }
+                SetFx::default()
+            }
+            Act::AddSandboxPath { ro } => {
+                let t = if ro { self.draft.allow_ro.clone() } else { self.draft.allow.clone() };
+                self.sandbox_path(ro, None, Some(t))
+            }
+            Act::Theme(i) => {
+                let name = PRESETS.get(i).map(|(n, _)| *n).unwrap_or("crud-cli");
+                self.edit_config(&format!("theme {name}"), |m, _| {
+                    m.insert("theme".into(), json!(name));
+                    Ok(())
+                })
+            }
+            Act::FontSize => {
+                let cur = self.cfg.font_size.unwrap_or(12.0);
+                let new = match how {
+                    How::Step(d) => Some(cur + d as f32 * 0.5),
+                    How::Text(t) if t.is_empty() => None,
+                    How::Text(t) => match t.trim_end_matches("pt").trim().parse::<f32>() {
+                        Ok(v) => Some(v),
+                        Err(_) => return self.fail("Font size: a number of points, e.g. 12 or 11.5."),
+                    },
+                    _ => return SetFx::default(),
+                };
+                match new {
+                    Some(v) if !(6.0..=40.0).contains(&v) => self.fail("Font size: between 6 and 40 points."),
+                    Some(v) => self.edit_config(&format!("font size {}", fmt_pt(v)), |m, _| {
+                        m.insert("font_size".into(), if v.fract() == 0.0 { json!(v as i64) } else { json!((v * 2.0).round() / 2.0) });
+                        Ok(())
+                    }),
+                    None => self.edit_config("font size default", |m, _| {
+                        m.shift_remove("font_size");
+                        Ok(())
+                    }),
+                }
+            }
+            Act::ReverseScroll => match toggle(&how) {
+                Some(on) => self.edit_config(&format!("reverse scroll {}", if on { "on" } else { "off" }), |m, _| {
+                    m.insert("reverse_scroll".into(), json!(on));
+                    Ok(())
+                }),
+                None => SetFx::default(),
+            },
+            Act::OpenFile(i) => match self.files.get(i) {
+                Some(f) if f.size.is_some() => SetFx::open(f.path.clone()),
+                Some(f) => f.path.parent().map(|p| SetFx::open(p.to_path_buf())).unwrap_or_default(),
+                None => SetFx::default(),
+            },
+            Act::RestoreBak(i) => self.restore(i),
+            Act::Confirm => match self.confirm.take() {
+                Some(a) => self.run(a, How::Press),
+                None => SetFx::default(),
+            },
+            Act::Cancel => {
+                self.confirm = None;
+                SetFx::default()
+            }
+        }
+    }
+
+    // -------------------------------------------------------- crud-cli's config ---
+
+    /// Change crud-cli's config.json with `f` (creating it from the effective config first if
+    /// there is none), validate, back up and write it.
+    fn edit_config(&mut self, what: &str, f: impl FnOnce(&mut Map<String, Value>, &Config) -> Result<(), String>) -> SetFx {
+        let path = self.paths.config.clone();
+        let (mut root, orig) = match fs::read_to_string(&path) {
+            Ok(s) => match serde_json::from_str::<Value>(&s) {
+                Ok(v) if v.is_object() => (v, Some(s)),
+                _ => return self.fail("crud-cli's config.json isn't valid JSON, so nothing was changed. Fix it first (Files → Open)."),
+            },
+            Err(e) if e.kind() == ErrorKind::NotFound => (seed_config(&self.cfg, &self.paths.home), None),
+            Err(e) => return self.fail(format!("can't read {}: {e}", self.tilde(&path))),
+        };
+        let Some(m) = root.as_object_mut() else { return SetFx::default() };
+        if let Err(e) = f(m, &self.cfg) {
+            return self.fail(e);
+        }
+        let text = pretty(&root, orig.as_deref());
+        if let Err(e) = serde_json::from_str::<Value>(&text).map_err(|e| e.to_string()).and_then(|v| check_config(&v)) {
+            return self.fail(format!("not saved: the result would be invalid ({e})"));
+        }
+        if orig.as_deref() == Some(text.as_str()) {
+            self.say(format!("{what}: already so"), COL_DIM);
+            return SetFx::default();
+        }
+        if let Some(dir) = path.parent()
+            && let Err(e) = fs::create_dir_all(dir)
+        {
+            return self.fail(format!("can't create {}: {e}", self.tilde(dir)));
+        }
+        if let Err(e) = self.save(&path, &text) {
+            return self.fail(e);
+        }
+        self.cfg = Config::load_from(&path);
+        self.reload();
+        let bak = if orig.is_some() { " (previous kept as config.json.bak)" } else { " (created it)" };
+        self.say(format!("Saved {what} to {}{bak}", self.tilde(&path)), COL_OK);
+        SetFx { config_changed: true, ..SetFx::default() }
+    }
+
+    fn set_default(&mut self, i: usize) -> SetFx {
+        let Some(name) = self.cfg.accounts.get(i).map(|a| a.name.clone()) else { return SetFx::default() };
+        let home = self.paths.home.clone();
+        self.edit_config(&format!("default account {name}"), |m, cfg| {
+            accounts_obj(m, cfg, &home)?;
+            m.insert("default_account".into(), json!(name));
+            Ok(())
+        })
+    }
+
+    /// The new account's (name, config_dir as written, folder), or what's wrong with it.
+    fn new_account_check(&self) -> Result<(String, Option<String>, PathBuf), String> {
+        let name = self.draft.name.trim().to_string();
+        if name.is_empty() {
+            return Err("give it a name".into());
+        }
+        if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            return Err("names take letters, digits, - and _".into());
+        }
+        if self.cfg.account(&name).is_some() {
+            return Err(format!("there's already an account called {name}"));
+        }
+        let typed = self.draft.dir.trim();
+        let typed = if typed.is_empty() { format!("~/.claude-{name}") } else { typed.to_string() };
+        let dir = clean(&self.expand(&typed));
+        if !dir.is_absolute() {
+            return Err("the folder needs a full path (or ~/…)".into());
+        }
+        if let Some(a) = self.cfg.accounts.iter().find(|a| self.acct_dir(a) == dir) {
+            return Err(format!("{} is already {}'s folder", self.tilde(&dir), a.name));
+        }
+        if dir.exists() && !dir.is_dir() {
+            return Err(format!("{} is a file", self.tilde(&dir)));
+        }
+        let written = if dir == self.paths.home.join(".claude") { None } else { Some(self.tilde(&dir)) };
+        Ok((name, written, dir))
+    }
+
+    fn add_account(&mut self) -> SetFx {
+        let (name, dir, _) = match self.new_account_check() {
+            Ok(v) => v,
+            Err(e) => return self.fail(e),
+        };
+        let role = if self.draft.work { "work" } else { "personal" };
+        let home = self.paths.home.clone();
+        let n2 = name.clone();
+        let fx = self.edit_config(&format!("account {name}"), move |m, cfg| {
+            accounts_obj(m, cfg, &home)?.insert(n2, json!({ "config_dir": dir, "role": role }));
+            Ok(())
+        });
+        if fx.config_changed {
+            self.draft.name.clear();
+            self.draft.dir.clear();
+            self.draft.work = false;
+            if let Some(i) = self.cfg.accounts.iter().position(|a| a.name == name) {
+                self.check_auth(i);
+            }
+            self.say(format!("Added {name}. Log it in to use it."), COL_OK);
+        }
+        fx
+    }
+
+    fn remove_account(&mut self, i: usize) -> SetFx {
+        let Some(name) = self.cfg.accounts.get(i).map(|a| a.name.clone()) else { return SetFx::default() };
+        if self.cfg.accounts.len() < 2 {
+            return self.fail("crud-cli needs at least one account.");
+        }
+        let home = self.paths.home.clone();
+        let n2 = name.clone();
+        let fx = self.edit_config(&format!("removal of {name}"), move |m, cfg| {
+            accounts_obj(m, cfg, &home)?.shift_remove(&n2);
+            let first = m.get("accounts").and_then(Value::as_object).and_then(|a| a.keys().next().cloned()).ok_or("no accounts would be left")?;
+            let first = if m.get("accounts").and_then(|a| a.get("personal")).is_some() { "personal".to_string() } else { first };
+            if m.get("default_account").and_then(Value::as_str).is_none_or(|d| d == n2) {
+                m.insert("default_account".into(), json!(first));
+            }
+            if let Some(f) = m.get_mut("folders").and_then(Value::as_object_mut) {
+                f.retain(|_, a| a.as_str() != Some(n2.as_str()));
+            }
+            Ok(())
+        });
+        if fx.config_changed {
+            self.auth.remove(&name);
+            self.focus[self.sec] = (0, 0);
+            self.say(format!("Removed {name} from crud-cli; its folder and login are untouched."), COL_OK);
+        }
+        fx
+    }
+
+    /// A folder as written to config.json: full path, `~/` where it can, no trailing slash.
+    fn norm_folder(&self, s: &str) -> Result<String, String> {
+        let s = s.trim();
+        if s.is_empty() {
+            return Err("type a folder first".into());
+        }
+        let p = clean(&self.expand(s));
+        if !p.is_absolute() {
+            return Err("a folder needs a full path (or ~/…)".into());
+        }
+        Ok(self.tilde(&p))
+    }
+
+    fn rename_folder(&mut self, i: usize, typed: &str) -> SetFx {
+        let Some((old, acc)) = self.folders.get(i).cloned() else { return SetFx::default() };
+        let new = match self.norm_folder(typed) {
+            Ok(n) => n,
+            Err(e) => return self.fail(format!("{e} (Remove drops a mapping)")),
+        };
+        if new == old {
+            return SetFx::default();
+        }
+        if self.folders.iter().any(|(k, _)| *k == new) {
+            return self.fail(format!("{new} is already mapped"));
+        }
+        let home = self.paths.home.clone();
+        self.edit_config(&format!("folder {new}"), move |m, cfg| {
+            accounts_obj(m, cfg, &home)?;
+            let f = obj(m, "folders")?;
+            let at = f.keys().position(|k| *k == old).unwrap_or(f.len());
+            f.shift_remove(&old);
+            f.shift_insert(at.min(f.len()), new, json!(acc));
+            Ok(())
+        })
+    }
+
+    fn set_folder_account(&mut self, i: usize, j: usize) -> SetFx {
+        let (Some((key, _)), Some(acc)) = (self.folders.get(i).cloned(), self.cfg.accounts.get(j).map(|a| a.name.clone())) else { return SetFx::default() };
+        let home = self.paths.home.clone();
+        self.edit_config(&format!("{key} → {acc}"), move |m, cfg| {
+            accounts_obj(m, cfg, &home)?;
+            obj(m, "folders")?.insert(key, json!(acc));
+            Ok(())
+        })
+    }
+
+    fn remove_folder(&mut self, i: usize) -> SetFx {
+        let Some((key, _)) = self.folders.get(i).cloned() else { return SetFx::default() };
+        let home = self.paths.home.clone();
+        let k2 = key.clone();
+        self.edit_config(&format!("removal of {key}"), move |m, cfg| {
+            accounts_obj(m, cfg, &home)?;
+            obj(m, "folders")?.shift_remove(&k2);
+            Ok(())
+        })
+    }
+
+    fn add_folder(&mut self) -> SetFx {
+        let key = match self.norm_folder(&self.draft.folder) {
+            Ok(k) => k,
+            Err(e) => return self.fail(e),
+        };
+        let Some(acc) = self.cfg.accounts.get(self.draft.folder_account).map(|a| a.name.clone()) else { return SetFx::default() };
+        let home = self.paths.home.clone();
+        let fx = self.edit_config(&format!("{key} → {acc}"), move |m, cfg| {
+            accounts_obj(m, cfg, &home)?;
+            obj(m, "folders")?.insert(key, json!(acc));
+            Ok(())
+        });
+        if fx.config_changed {
+            self.draft.folder.clear();
+        }
+        fx
+    }
+
+    /// sandbox.allow / allow_ro: change entry `i` to `text` (None or empty: remove it), or add one.
+    fn sandbox_path(&mut self, ro: bool, i: Option<usize>, text: Option<String>) -> SetFx {
+        let key = if ro { "allow_ro" } else { "allow" };
+        let new = match text.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+            Some(t) => match self.norm_folder(t) {
+                Ok(n) => Some(n),
+                Err(e) => return self.fail(e),
+            },
+            None if i.is_none() => return self.fail("type a folder first"),
+            None => None,
+        };
+        let what = match (&new, i) {
+            (Some(n), _) => format!("sandbox.{key} {n}"),
+            (None, _) => format!("sandbox.{key} entry removed"),
+        };
+        let fx = self.edit_config(&what, move |m, _| {
+            let s = obj(m, "sandbox")?;
+            let list = s.entry(key).or_insert_with(|| json!([])).as_array_mut().ok_or(format!("sandbox.{key} isn't a list"))?;
+            match (i, new) {
+                (Some(i), Some(n)) if i < list.len() => list[i] = json!(n),
+                (Some(i), None) if i < list.len() => {
+                    list.remove(i);
+                }
+                (None, Some(n)) if !list.iter().any(|x| x.as_str() == Some(n.as_str())) => list.push(json!(n)),
+                (None, Some(n)) => return Err(format!("{n} is already listed")),
+                _ => {}
+            }
+            Ok(())
+        });
+        if fx.config_changed && i.is_none() {
+            if ro {
+                self.draft.allow_ro.clear();
+            } else {
+                self.draft.allow.clear();
+            }
+        }
+        fx
+    }
+
+    // --------------------------------------------------------- account settings ---
+
+    fn set_cc(&mut self, k: usize, how: How) -> SetFx {
+        let ai = self.cc_pick;
+        if ai >= self.cfg.accounts.len() {
+            return SetFx::default();
+        }
+        let key = &CC_KEYS[k];
+        let new: Option<Value> = match (key.kind, how) {
+            (_, How::Reset) => None,
+            (Ck::Bool { default, invert }, How::Toggle(on)) => {
+                let b = on != invert;
+                (b != default).then(|| json!(b))
+            }
+            (Ck::EnvFlag { invert }, How::Toggle(on)) => (on != invert).then(|| json!("1")),
+            (Ck::Choice(opts), How::Pick(i)) => match opts.get(i) {
+                Some(("", _)) => None,
+                Some((v, _)) => Some(json!(v)),
+                None => return SetFx::default(),
+            },
+            (Ck::Model, How::Pick(i)) => {
+                let opts = self.model_opts(ai);
+                match opts.get(i).map(String::as_str) {
+                    Some(OTHER) => {
+                        let cur = self.user_value(ai, key.path).and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
+                        self.begin_edit(Act::Cc(k), &cur);
+                        return SetFx::default();
+                    }
+                    Some("default") => None,
+                    Some(m) => Some(json!(m)),
+                    None => return SetFx::default(),
+                }
+            }
+            (Ck::Effort, How::Pick(i)) => match self.effort_opts(ai).get(i).map(String::as_str) {
+                Some("default") => None,
+                Some(e) => Some(json!(e)),
+                None => return SetFx::default(),
+            },
+            (Ck::Model | Ck::Text { .. }, How::Text(t)) => (!t.is_empty() && t != "default").then(|| json!(t)),
+            (Ck::Number { min, .. }, How::Text(t)) => {
+                if t.is_empty() {
+                    None
+                } else {
+                    match t.parse::<i64>() {
+                        Ok(n) if n >= min => Some(if key.path[0] == "env" { json!(n.to_string()) } else { json!(n) }),
+                        _ => return self.fail(format!("{}: a whole number, at least {min}", key.label)),
+                    }
+                }
+            }
+            _ => return SetFx::default(),
+        };
+        let what = format!("{} = {}", key.path.join("."), new.as_ref().map(plain).unwrap_or_else(|| "default".into()));
+        self.write_user(ai, key.path, new, &what)
+    }
+
+    /// Set (or with None remove) one key of account `ai`'s settings.json.
+    fn write_user(&mut self, ai: usize, path: &[&str], v: Option<Value>, what: &str) -> SetFx {
+        let Some(a) = self.cfg.accounts.get(ai).cloned() else { return SetFx::default() };
+        let dir = self.acct_dir(&a);
+        if !dir.is_dir() {
+            return self.fail(format!("{} doesn't exist yet: log {} in first.", self.tilde(&dir), a.name));
+        }
+        let file = dir.join("settings.json");
+        let (mut root, orig) = match fs::read_to_string(&file) {
+            Ok(s) if s.trim().is_empty() => (json!({}), Some(s)),
+            Ok(s) => match serde_json::from_str::<Value>(&s) {
+                Ok(v) if v.is_object() => (v, Some(s)),
+                _ => return self.fail(format!("{} isn't valid JSON, so nothing was changed. Fix it first (Files → Open).", self.tilde(&file))),
+            },
+            Err(e) if e.kind() == ErrorKind::NotFound => (json!({}), None),
+            Err(e) => return self.fail(format!("can't read {}: {e}", self.tilde(&file))),
+        };
+        if let Err(e) = set_path(&mut root, path, v) {
+            return self.fail(format!("not saved: {e}"));
+        }
+        let text = pretty(&root, orig.as_deref());
+        if !serde_json::from_str::<Value>(&text).is_ok_and(|v| v.is_object()) {
+            return self.fail("not saved: the result wouldn't be valid JSON");
+        }
+        if orig.as_deref() == Some(text.as_str()) {
+            self.say(format!("{what}: already so"), COL_DIM);
+            return SetFx::default();
+        }
+        if let Err(e) = self.save(&file, &text) {
+            return self.fail(e);
+        }
+        self.reload();
+        let bak = if orig.is_some() { " (previous kept as settings.json.bak)" } else { " (created it)" };
+        self.say(format!("Saved {what} in {}{bak}", self.tilde(&file)), COL_OK);
+        SetFx { accounts_changed: vec![a.name], ..SetFx::default() }
+    }
+
+    // -------------------------------------------------------------------- files ---
+
+    /// The files this page may write: crud-cli's config.json, and an account's settings.json,
+    /// settings.local.json or CLAUDE.md (the last two only by restoring a .bak).
+    fn writable(&self, p: &Path) -> bool {
+        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if !matches!(name, "config.json" | "settings.json" | "settings.local.json" | "CLAUDE.md") {
+            return false;
+        }
+        p == self.paths.config || self.cfg.accounts.iter().any(|a| p == self.acct_dir(a).join(name))
+    }
+
+    /// Back up `path` to `path.bak` and write `text` over it atomically.
+    fn save(&self, path: &Path, text: &str) -> Result<(), String> {
+        if !self.writable(path) {
+            return Err(format!("{}: not a file crud-cli writes", self.tilde(path)));
+        }
+        let target = resolve(path);
+        if target.exists() {
+            fs::copy(&target, bak_of(&target)).map_err(|e| format!("couldn't back up {}: {e}", self.tilde(&target)))?;
+        }
+        write_atomic(&target, text.as_bytes()).map_err(|e| format!("couldn't write {}: {e}", self.tilde(&target)))
+    }
+
+    /// Swap a file with its .bak (after the confirmation).
+    fn restore(&mut self, fi: usize) -> SetFx {
+        let Some(f) = self.files.get(fi).cloned() else { return SetFx::default() };
+        if f.kind == FileKind::Main || !self.writable(&f.path) {
+            return self.fail("crud-cli doesn't write that file.");
+        }
+        let target = resolve(&f.path);
+        let bak = bak_of(&target);
+        let old = match fs::read_to_string(&bak) {
+            Ok(s) => s,
+            Err(e) => return self.fail(format!("can't read {}: {e}", self.tilde(&bak))),
+        };
+        if matches!(f.kind, FileKind::Config | FileKind::Settings | FileKind::Local) {
+            let ok = serde_json::from_str::<Value>(&old).map_err(|e| e.to_string()).and_then(|v| if v.is_object() { Ok(v) } else { Err("not an object".into()) }).and_then(|v| if f.kind == FileKind::Config { check_config(&v) } else { Ok(()) });
+            if let Err(e) = ok {
+                return self.fail(format!("{} isn't usable ({e}); nothing changed.", self.tilde(&bak)));
+            }
+        }
+        let cur = fs::read(&target).ok();
+        if let Err(e) = write_atomic(&target, old.as_bytes()) {
+            return self.fail(format!("couldn't restore {}: {e}", self.tilde(&target)));
+        }
+        if let Some(cur) = cur
+            && let Err(e) = write_atomic(&bak, &cur)
+        {
+            self.say(format!("Restored, but couldn't keep the replaced version: {e}"), COL_WARN);
+        } else {
+            self.say(format!("Restored {} from its .bak (the version it replaced is the .bak now).", self.tilde(&target)), COL_OK);
+        }
+        let mut fx = SetFx::default();
+        match f.kind {
+            FileKind::Config => {
+                self.cfg = Config::load_from(&self.paths.config);
+                fx.config_changed = true;
+            }
+            FileKind::Settings | FileKind::Local => {
+                if let Some(a) = f.account.and_then(|a| self.cfg.accounts.get(a)) {
+                    fx.accounts_changed.push(a.name.clone());
+                }
+            }
+            _ => {}
+        }
+        self.reload();
+        fx
+    }
+
+    // --------------------------------------------------------------------- draw ---
+
+    pub fn draw(&mut self, g: &mut Grid, now: Instant) {
         g.erase();
-        g.set_fg(crate::ui::COL_OV_TITLE);
-        g.put_str_yx(1, 2, "Settings (coming)  ·  esc to close");
+        self.hits.clear();
+        self.field_at = None;
+        let (h, w) = g.dim();
+        if self.status.as_ref().is_some_and(|s| now.saturating_duration_since(s.2) > Duration::from_secs(10)) {
+            self.status = None;
+        }
+        if h < 7 || w < 30 {
+            g.set_fg(COL_DIM);
+            g.put_cols_yx(0, 0, w, "Settings: the window is too small · esc closes");
+            return;
+        }
+        let rows = self.rows();
+        self.clamp_focus(&rows);
+        let sec = SECS[self.sec];
+
+        // ---- title ----
+        g.set_fg(COL_OV_TITLE);
+        g.set_styles(BOLD);
+        g.put_str_yx(0, 1, "Settings");
+        g.set_styles(0);
+        let close = "esc closes";
+        if w > 30 {
+            g.set_fg(COL_DIM);
+            g.put_str_yx(0, w - 1 - str_width(close), close);
+        }
+
+        // ---- sections ----
+        let side = w >= 80 && h >= 12;
+        let nav_w = 19;
+        let (px0, top) = if side { (nav_w, 2) } else { (0, 2) };
+        if side {
+            let gap = if h >= 26 { 2 } else { 1 };
+            for (i, s) in SECS.iter().enumerate() {
+                let y = 2 + i as i32 * gap;
+                if y >= h - 1 {
+                    break;
+                }
+                let sel = i == self.sec;
+                let hov = self.hover == Some(Target::Nav(i));
+                if sel {
+                    g.panel(pill(y, 0, y + 1, nav_w - 1, if self.nav { COL_OV_SELBG } else { 0x2a3550 }));
+                } else if hov {
+                    g.panel(pill(y, 0, y + 1, nav_w - 1, 0x232a3a));
+                }
+                g.set_fg(if sel { 0xffffff } else { COL_OV_ITEM });
+                g.put_cols_yx(y, 2, nav_w - 4, s.name());
+                self.hits.push(Hit { y, x0: 0, x1: nav_w - 1, t: Target::Nav(i) });
+            }
+        } else {
+            self.draw_strip(g, 1, w);
+        }
+
+        // ---- the section's panel ----
+        let pbot = h - 2;
+        g.panel(frame(top, px0, pbot + 1, w, COL_OV_BG, PANEL_BORDER));
+        let cx = px0 + 2;
+        let cw = (w - 2 - cx).max(8);
+        let mut title = sec.name().to_string();
+        if sec == Sec::Claude {
+            if let Some(a) = self.cfg.accounts.get(self.cc_pick) {
+                title.push_str(&format!(" · {}", a.name));
+            } else {
+                title.push_str(" · side by side");
+            }
+        }
+        g.set_fg(0xffffff);
+        g.set_styles(BOLD);
+        g.put_cols_yx(top, cx, cw, &title);
+        g.set_styles(0);
+        let blurb = h >= 20;
+        if blurb {
+            g.set_fg(COL_DIM);
+            g.put_cols_yx(top + 1, cx, cw, &ellipsize(sec.blurb(), cw));
+        }
+        let body_top = top + if blurb { 3 } else { 2 };
+        let body_bot = if h >= 22 { pbot - 1 } else { pbot };
+        self.body = (body_top, body_bot);
+        let vis = (body_bot - body_top + 1).max(1);
+
+        // ---- rows ----
+        let longest = rows.iter().filter(|r| matches!(r.style, Style::Control | Style::Info) && !r.label.is_empty() && (!r.widgets.is_empty() || !r.value.is_empty() || !r.cols.is_empty())).map(|r| str_width(&r.label) + r.indent).max().unwrap_or(10);
+        let lw = (longest + 3).clamp(12, (cw * 2 / 5).max(12));
+        let lays: Vec<Lay> = rows.iter().map(|r| lay(r, cx, cw, lw)).collect();
+        let mut ys = Vec::with_capacity(rows.len());
+        let mut total = 0;
+        for l in &lays {
+            ys.push(total);
+            total += l.h;
+        }
+        let (fr, fw) = self.focus[self.sec];
+        let sc = &mut self.scroll[self.sec];
+        if self.follow && !self.nav && fr < rows.len() {
+            let (y0, y1) = (ys[fr], ys[fr] + lays[fr].h);
+            // Show the heading above a focused row too, where there's one close by.
+            let mut ctx = y0;
+            for back in (fr.saturating_sub(2)..fr).rev() {
+                if rows[back].widgets.is_empty() {
+                    ctx = ys[back];
+                } else {
+                    break;
+                }
+            }
+            if ctx < *sc {
+                *sc = ctx;
+            }
+            if y1 > *sc + vis {
+                *sc = y1 - vis;
+            }
+        }
+        if self.follow && self.nav {
+            *sc = 0;
+        }
+        *sc = (*sc).clamp(0, (total - vis).max(0));
+        let scroll = *sc;
+        self.follow = false;
+        for (ri, (r, l)) in rows.iter().zip(&lays).enumerate() {
+            let y = body_top + ys[ri] - scroll;
+            if y + l.h <= body_top || y > body_bot {
+                continue;
+            }
+            let focused_row = !self.nav && ri == fr;
+            self.draw_row(g, r, l, ri, y, (body_top, body_bot), cx, cw, lw, if focused_row { Some(fw) } else { None });
+        }
+        // A slim scrollbar when there's more than fits.
+        if total > vis && vis >= 3 {
+            let n = vis as f32;
+            let thumb = (n * n / total as f32).max(1.5);
+            let t = body_top as f32 + (n - thumb) * (scroll as f32 / (total - vis) as f32);
+            g.panel(Panel { y0: t + 0.1, x0: w as f32 - 1.45, y1: t + thumb - 0.1, x1: w as f32 - 1.15, fill: 0x4a5570, border: None, shadow: false, radius: 0.15 });
+        }
+
+        // ---- footer ----
+        let fy = h - 1;
+        let keys = self.keys_hint(&rows);
+        let (msg, col) = match &self.status {
+            Some((s, c, _)) => (s.clone(), *c),
+            None if self.nav => ("↑↓ choose a section · enter goes in".to_string(), COL_DIM),
+            None => (rows.get(fr).map(|r| r.help.clone()).unwrap_or_default(), COL_DIM),
+        };
+        let kw = str_width(&keys);
+        let room = w - 2 - if kw + 4 < w / 2 { kw + 3 } else { 0 };
+        g.set_fg(col);
+        g.put_cols_yx(fy, 1, room, &ellipsize(&msg, room));
+        if kw + 4 < w / 2 {
+            g.set_fg(COL_HINT);
+            g.put_str_yx(fy, w - 1 - kw, &keys);
+        }
     }
-    pub fn key(&mut self, k: Key, _m: Mods) -> SetFx {
-        SetFx { close: k == Key::Esc, ..SetFx::default() }
+
+    fn keys_hint(&self, rows: &[Row]) -> String {
+        if self.editing.is_some() {
+            return "enter keeps · esc drops".into();
+        }
+        if self.confirm.is_some() {
+            return "enter · esc cancels".into();
+        }
+        if self.nav {
+            return "↑↓ · enter".into();
+        }
+        match self.focused(rows) {
+            Some(Widget::Toggle { .. }) => "enter toggles",
+            Some(Widget::Pills { .. }) => "←→ choose",
+            Some(Widget::Field { .. }) => "type to edit",
+            Some(Widget::Stepper { .. }) => "←→ step",
+            _ => "enter",
+        }
+        .to_string()
     }
-    pub fn text(&mut self, _t: &str) -> SetFx {
-        SetFx::default()
+
+    /// The narrow window's sections: a strip of names (or ‹ name › when even that won't fit).
+    fn draw_strip(&mut self, g: &mut Grid, y: i32, w: i32) {
+        let full: i32 = SECS.iter().map(|s| str_width(s.short()) + 2).sum();
+        if full <= w - 2 {
+            let mut x = 1;
+            for (i, s) in SECS.iter().enumerate() {
+                let sw = str_width(s.short()) + 2;
+                let sel = i == self.sec;
+                if sel {
+                    g.panel(pill(y, x, y + 1, x + sw, if self.nav { COL_OV_SELBG } else { 0x2a3550 }));
+                } else if self.hover == Some(Target::Nav(i)) {
+                    g.panel(pill(y, x, y + 1, x + sw, 0x232a3a));
+                }
+                g.set_fg(if sel { 0xffffff } else { COL_OV_ITEM });
+                g.put_str_yx(y, x + 1, s.short());
+                self.hits.push(Hit { y, x0: x, x1: x + sw, t: Target::Nav(i) });
+                x += sw;
+            }
+        } else {
+            let name = SECS[self.sec].short();
+            let sw = str_width(name) + 2;
+            g.set_fg(COL_OV_ITEM);
+            g.put_str_yx(y, 1, "‹");
+            g.panel(pill(y, 3, y + 1, 3 + sw, if self.nav { COL_OV_SELBG } else { 0x2a3550 }));
+            g.set_fg(0xffffff);
+            g.put_str_yx(y, 4, name);
+            g.set_fg(COL_OV_ITEM);
+            g.put_str_yx(y, 4 + sw, "›");
+            g.set_fg(COL_DIM);
+            g.put_str_yx(y, 7 + sw, &format!("{}/{}", self.sec + 1, SECS.len()));
+            self.hits.push(Hit { y, x0: 0, x1: 3, t: Target::NavStep(-1) });
+            self.hits.push(Hit { y, x0: 3, x1: 3 + sw, t: Target::Nav(self.sec) });
+            self.hits.push(Hit { y, x0: 3 + sw, x1: 6 + sw, t: Target::NavStep(1) });
+        }
     }
-    pub fn paste(&mut self, _t: &str) {}
-    pub fn mouse(&mut self, _ev: Mouse, _row: i32, _col: i32) -> SetFx {
-        SetFx::default()
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_row(&mut self, g: &mut Grid, r: &Row, l: &Lay, ri: usize, y: i32, clip: (i32, i32), cx: i32, cw: i32, lw: i32, focus: Option<usize>) {
+        let shown = |yy: i32| yy >= clip.0 && yy <= clip.1;
+        let right = cx + cw;
+        let lx = cx + r.indent;
+        if focus.is_some() {
+            let (a, b) = (y.max(clip.0), (y + l.h - 1).min(clip.1));
+            if a <= b {
+                g.panel(Panel { y0: a as f32 + 0.04, x0: cx as f32 - 1.0, y1: b as f32 + 0.96, x1: (right + 1) as f32, fill: ROW_HI, border: None, shadow: false, radius: 0.35 });
+            }
+        }
+        g.set_bg_default();
+        match r.style {
+            Style::Gap => return,
+            Style::Heading => {
+                if shown(y) {
+                    g.set_fg(COL_OV_TITLE);
+                    g.set_styles(BOLD);
+                    let n = g.put_cols_yx(y, lx, right - lx, &r.label);
+                    g.set_styles(0);
+                    g.set_fg(RULE);
+                    for x in lx + n + 1..right {
+                        g.put_str_yx(y, x, "─");
+                    }
+                }
+                return;
+            }
+            Style::Hint => {
+                g.set_fg(COL_DIM);
+                for (i, line) in l.lines.iter().enumerate() {
+                    if shown(y + i as i32) {
+                        g.put_cols_yx(y + i as i32, lx, right - lx, line);
+                    }
+                }
+                return;
+            }
+            _ => {}
+        }
+        // The label.
+        if shown(y) && !r.label.is_empty() {
+            let col = r.tint.unwrap_or(if focus.is_some() { 0xffffff } else { COL_OV_ITEM });
+            g.set_fg(col);
+            if r.style == Style::Card {
+                g.set_styles(BOLD);
+                g.put_cols_yx(y, lx, right - lx, &r.label);
+                g.set_styles(0);
+            } else {
+                let room = if r.cols.is_empty() { l.label_room } else { cx + lw - lx - 2 };
+                g.put_cols_yx(y, lx, room, &ellipsize(&r.label, room));
+            }
+        }
+        // The value.
+        let vy = y + l.value_dy;
+        if shown(vy) && !r.value.is_empty() {
+            let end = match (l.ws.first(), l.note) {
+                (Some(&(dy, x, _, _)), _) if dy == l.value_dy => x - 1,
+                (_, Some((dy, nx, _))) if dy == l.value_dy => nx - 2,
+                _ => right,
+            };
+            g.set_fg(r.value_col.unwrap_or(if r.style == Style::Card { COL_DIM } else { COL_OV_ITEM }));
+            let room = end - l.value_x;
+            if room > 0 {
+                g.put_cols_yx(vy, l.value_x, room, &ellipsize(&r.value, room));
+            }
+        }
+        // Side-by-side columns.
+        if shown(y) && !r.cols.is_empty() {
+            let x0 = cx + lw;
+            let cwid = ((right - x0) / r.cols.len() as i32).max(4);
+            for (i, (t, c)) in r.cols.iter().enumerate() {
+                g.set_fg(*c);
+                g.put_cols_yx(y, x0 + i as i32 * cwid, cwid - 1, &ellipsize(t, cwid - 1));
+            }
+        }
+        // The widgets.
+        for (wi, (wd, &(dy, x, ww, compact))) in r.widgets.iter().zip(&l.ws).enumerate() {
+            if !shown(y + dy) {
+                continue;
+            }
+            self.draw_widget(g, wd, ri, wi, y + dy, x, ww, compact, focus == Some(wi));
+        }
+        // The note.
+        if let Some((dy, x, nw)) = l.note
+            && shown(y + dy)
+        {
+            g.set_bg_default();
+            g.set_fg(r.note_col.unwrap_or(COL_DIM));
+            g.put_cols_yx(y + dy, x, nw, &ellipsize(&r.note, nw));
+        }
     }
-    pub fn pointer(&self, _row: i32, _col: i32) -> Pointer {
-        Pointer::Arrow
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_widget(&mut self, g: &mut Grid, wd: &Widget, ri: usize, wi: usize, y: i32, x: i32, ww: i32, compact: bool, foc: bool) {
+        let hov = |me: &Settings, part: Part| me.hover == Some(Target::W { row: ri, w: wi, part });
+        let yf = y as f32;
+        let ring = |g: &mut Grid| g.panel(Panel { y0: yf + 0.0, x0: x as f32 - 0.4, y1: yf + 1.0, x1: (x + ww) as f32 + 0.4, fill: ROW_HI, border: Some(FOCUS), shadow: false, radius: 0.45 });
+        let hit = |me: &mut Settings, x0: i32, x1: i32, part: Part| me.hits.push(Hit { y, x0, x1, t: Target::W { row: ri, w: wi, part } });
+        let field_like = matches!(wd, Widget::Field { .. }) || (matches!(wd, Widget::Stepper { .. }) && self.editing.as_ref().is_some_and(|e| &e.act == wd.act()));
+        g.set_bg_default();
+        match wd {
+            Widget::Toggle { on, .. } => {
+                let hv = hov(self, Part::Whole);
+                let fill = match (on, hv) {
+                    (true, false) => 0x2f7a4f,
+                    (true, true) => 0x3a8f5e,
+                    (false, false) => 0x2b3242,
+                    (false, true) => 0x374056,
+                };
+                g.panel(Panel { y0: yf + 0.1, x0: x as f32, y1: yf + 0.9, x1: (x + 7) as f32, fill, border: foc.then_some(FOCUS), shadow: false, radius: 0.4 });
+                if *on {
+                    g.set_fg(0xffffff);
+                    g.put_str_yx(y, x + 1, "on");
+                    g.put_str_yx(y, x + 5, "●");
+                } else {
+                    g.set_fg(0x8a93a6);
+                    g.put_str_yx(y, x + 1, "●");
+                    g.put_str_yx(y, x + 3, "off");
+                }
+                hit(self, x, x + 7, Part::Whole);
+            }
+            Widget::Pills { opts, sel, .. } => {
+                if foc {
+                    ring(g);
+                }
+                if compact {
+                    let label = sel.and_then(|i| opts.get(i)).map_or("—", String::as_str);
+                    g.panel(Panel { y0: yf + 0.1, x0: x as f32, y1: yf + 0.9, x1: (x + ww) as f32, fill: if foc { 0x3b6fd0 } else { COL_OV_SELBG }, border: None, shadow: false, radius: 0.4 });
+                    g.set_fg(if hov(self, Part::Prev) { 0xffffff } else { 0xbcd0ff });
+                    g.put_str_yx(y, x + 1, "‹");
+                    g.set_fg(if hov(self, Part::Next) { 0xffffff } else { 0xbcd0ff });
+                    g.put_str_yx(y, x + ww - 2, "›");
+                    g.set_fg(0xffffff);
+                    let room = ww - 6;
+                    let t = ellipsize(label, room);
+                    g.put_cols_yx(y, x + 3 + (room - str_width(&t)) / 2, room, &t);
+                    hit(self, x, x + 2, Part::Prev);
+                    hit(self, x + 2, x + ww - 2, Part::Whole);
+                    hit(self, x + ww - 2, x + ww, Part::Next);
+                } else {
+                    let mut px = x;
+                    for (i, o) in opts.iter().enumerate() {
+                        let ow = str_width(o) + 2;
+                        let s = *sel == Some(i);
+                        let hv = hov(self, Part::Opt(i));
+                        let fill = if s {
+                            if foc { 0x3b6fd0 } else { COL_OV_SELBG }
+                        } else if hv {
+                            0x343e57
+                        } else {
+                            0x242b3b
+                        };
+                        g.panel(Panel { y0: yf + 0.1, x0: px as f32, y1: yf + 0.9, x1: (px + ow) as f32, fill, border: None, shadow: false, radius: 0.4 });
+                        g.set_fg(if s || hv { 0xffffff } else { COL_OV_ITEM });
+                        g.put_cols_yx(y, px + 1, ow - 2, o);
+                        hit(self, px, px + ow, Part::Opt(i));
+                        px += ow + 1;
+                    }
+                }
+            }
+            // A field, or a stepper being typed into.
+            _ if field_like => {
+                let act = wd.act();
+                let edit = self.editing.as_ref().filter(|e| &e.act == act);
+                let border = if edit.is_some() {
+                    COL_BRAND
+                } else if foc {
+                    0x8fa3d0
+                } else if hov(self, Part::Whole) {
+                    0x5b6884
+                } else {
+                    0x3a4458
+                };
+                g.panel(Panel { y0: yf + 0.06, x0: x as f32, y1: yf + 0.94, x1: (x + ww) as f32, fill: FIELD_BG, border: Some(border), shadow: false, radius: 0.3 });
+                let iw = (ww - 2).max(1);
+                if let Some(e) = edit {
+                    let text = e.ed.text();
+                    let cur = e.ed.cursor();
+                    let before = str_width(&text[..cur]);
+                    let off = (before - iw + 1).max(0);
+                    let mut col = 0;
+                    g.set_fg(0xffffff);
+                    for ch in text.chars() {
+                        let cw = char_width(ch).max(1);
+                        if col >= off && col - off + cw <= iw {
+                            g.put_char_yx(y, x + 1 + col - off, ch);
+                        }
+                        col += cw;
+                    }
+                    let cx = x + 1 + before - off;
+                    let under = text[cur..].chars().next().unwrap_or(' ');
+                    g.set_fg(0x10131a);
+                    g.set_bg(0xc7d0e0);
+                    g.put_char_yx(y, cx, under);
+                    g.set_bg_default();
+                    self.field_at = Some((y, x + 1, off));
+                } else {
+                    let (v, ph) = match wd {
+                        Widget::Field { value, placeholder, .. } => (value.as_str(), placeholder.as_str()),
+                        Widget::Stepper { value, .. } => (value.as_str(), ""),
+                        _ => ("", ""),
+                    };
+                    if v.is_empty() {
+                        g.set_fg(COL_HINT);
+                        g.put_cols_yx(y, x + 1, iw, &ellipsize(ph, iw));
+                    } else {
+                        g.set_fg(if foc { 0xffffff } else { COL_OV_ITEM });
+                        g.put_cols_yx(y, x + 1, iw, &ellipsize(v, iw));
+                    }
+                }
+                hit(self, x, x + ww, Part::Whole);
+            }
+            Widget::Stepper { value, .. } => {
+                g.panel(Panel { y0: yf + 0.06, x0: x as f32, y1: yf + 0.94, x1: (x + ww) as f32, fill: FIELD_BG, border: Some(if foc { 0x8fa3d0 } else { 0x3a4458 }), shadow: false, radius: 0.3 });
+                for (part, px, glyph) in [(Part::Prev, x, "−"), (Part::Next, x + ww - 3, "+")] {
+                    if hov(self, part) || foc {
+                        g.panel(Panel { y0: yf + 0.16, x0: px as f32 + 0.3, y1: yf + 0.84, x1: (px + 3) as f32 - 0.3, fill: if hov(self, part) { 0x3d5590 } else { 0x2a3550 }, border: None, shadow: false, radius: 0.3 });
+                    }
+                    g.set_fg(0xffffff);
+                    g.put_str_yx(y, px + 1, glyph);
+                    hit(self, px, px + 3, part);
+                }
+                g.set_fg(if foc { 0xffffff } else { COL_OV_ITEM });
+                let room = ww - 6;
+                g.put_cols_yx(y, x + 3 + (room - str_width(value)).max(0) / 2, room, value);
+                hit(self, x + 3, x + ww - 3, Part::Whole);
+            }
+            Widget::Button { label, tone, .. } => {
+                let hv = hov(self, Part::Whole);
+                let (fill, fg) = match tone {
+                    Tone::Normal => (
+                        if foc {
+                            0x3d5590
+                        } else if hv {
+                            0x34436a
+                        } else {
+                            0x2a3550
+                        },
+                        if foc || hv { 0xffffff } else { COL_OV_ITEM },
+                    ),
+                    Tone::Primary => (
+                        if foc {
+                            0x4a7fd8
+                        } else if hv {
+                            0x3a6cc0
+                        } else {
+                            COL_OV_SELBG
+                        },
+                        0xffffff,
+                    ),
+                    Tone::Danger => (
+                        if foc {
+                            0x7a3446
+                        } else if hv {
+                            0x5e2c3a
+                        } else {
+                            0x41222c
+                        },
+                        if foc || hv { 0xffffff } else { 0xf0a0b4 },
+                    ),
+                };
+                g.panel(Panel { y0: yf + 0.08, x0: x as f32, y1: yf + 0.92, x1: (x + ww) as f32, fill, border: foc.then_some(FOCUS), shadow: false, radius: 0.4 });
+                g.set_fg(fg);
+                g.put_cols_yx(y, x + 1, ww - 2, &ellipsize(label, ww - 2));
+                hit(self, x, x + ww, Part::Whole);
+            }
+            Widget::Radio { label, on, swatch, .. } => {
+                let hv = hov(self, Part::Whole);
+                if foc || hv {
+                    g.panel(Panel { y0: yf + 0.04, x0: x as f32 - 0.4, y1: yf + 0.96, x1: (x + ww) as f32 + 0.4, fill: if hv && !foc { 0x2a3246 } else { ROW_HI }, border: foc.then_some(FOCUS), shadow: false, radius: 0.45 });
+                }
+                g.set_fg(if *on { COL_BRAND } else { COL_DIM });
+                g.put_str_yx(y, x, if *on { "◉" } else { "○" });
+                g.set_fg(if *on { 0xffffff } else { COL_OV_ITEM });
+                let lwid = str_width(label);
+                g.put_cols_yx(y, x + 2, ww - 2, label);
+                let sx = x + 2 + lwid + 1;
+                for (i, c) in swatch.iter().enumerate() {
+                    let x0 = (sx + i as i32 * 2) as f32;
+                    if sx + i as i32 * 2 + 2 <= x + ww {
+                        g.panel(Panel { y0: yf + 0.22, x0: x0 + 0.2, y1: yf + 0.78, x1: x0 + 1.8, fill: *c, border: Some(0x56617c), shadow: false, radius: 0.2 });
+                    }
+                }
+                hit(self, x, x + ww, Part::Whole);
+            }
+            // Drawn by the field arm above.
+            Widget::Field { .. } => {}
+        }
+        g.set_bg_default();
+    }
+}
+
+// -------------------------------------------------------------------------- layout ---
+
+/// The natural width of a widget given `avail` columns, and whether it's drawn compact.
+fn fit(w: &Widget, avail: i32) -> (i32, bool) {
+    match w {
+        Widget::Toggle { .. } => (7, false),
+        Widget::Button { label, .. } => (str_width(label) + 2, false),
+        Widget::Stepper { value, .. } => (str_width(value).max(4) + 8, false),
+        Widget::Radio { label, .. } => (2 + str_width(label) + 1 + 6, false),
+        Widget::Field { width, .. } if *width > 0 => ((*width).min(avail).max(10), false),
+        Widget::Field { .. } => (avail.clamp(10, 44), false),
+        Widget::Pills { opts, .. } => {
+            let full: i32 = opts.iter().map(|o| str_width(o) + 3).sum::<i32>() - 1;
+            if full <= avail { (full, false) } else { (opts.iter().map(|o| str_width(o)).max().unwrap_or(4).min(24) + 6, true) }
+        }
+    }
+}
+
+/// The least a widget can take.
+fn min_w(w: &Widget) -> i32 {
+    match w {
+        Widget::Field { .. } => 10,
+        Widget::Pills { .. } => fit(w, 0).0,
+        _ => fit(w, i32::MAX).0,
+    }
+}
+
+fn lay(r: &Row, cx: i32, cw: i32, lw: i32) -> Lay {
+    let right = cx + cw;
+    let lx = cx + r.indent;
+    let mut l = Lay { h: 1, ws: Vec::new(), value_x: lx, value_dy: 0, label_room: right - lx, note: None, lines: Vec::new() };
+    match r.style {
+        Style::Hint => {
+            l.lines = wrap(&r.label, (right - lx).max(8));
+            l.h = l.lines.len().max(1) as i32;
+            return l;
+        }
+        Style::Gap | Style::Heading => return l,
+        _ => {}
+    }
+    let lab = str_width(&r.label);
+    let widgets: i32 = r.widgets.iter().map(|w| min_w(w) + 1).sum();
+    let mut dy = 0;
+    let mut col = if r.label.is_empty() {
+        lx
+    } else if r.style == Style::Card {
+        lx + lab + 2
+    } else {
+        cx + lw
+    };
+    if !r.label.is_empty() && r.style != Style::Card && (!r.widgets.is_empty() || !r.value.is_empty()) {
+        l.label_room = col - lx - 2;
+        if lab > l.label_room {
+            // A long label: what follows goes after it if it fits there, else on the next line.
+            let need = widgets + if r.value.is_empty() { 0 } else { str_width(&r.value).min(12) + 2 };
+            if lx + lab + 2 + need <= right {
+                col = lx + lab + 2;
+            } else {
+                dy = 1;
+            }
+            l.label_room = (right - lx).min(lab);
+        }
+    }
+    l.value_x = col;
+    l.value_dy = dy;
+    let mut x = col;
+    if !r.value.is_empty() && !r.widgets.is_empty() {
+        x += (str_width(&r.value) + 2).min((right - col - widgets).max((right - col) / 3));
+    }
+    let wrap_x = if r.label.is_empty() { lx } else { col.min(cx + cw / 2) };
+    for (i, w) in r.widgets.iter().enumerate() {
+        let rest: i32 = r.widgets[i + 1..].iter().map(|w| min_w(w) + 1).sum();
+        let mut f = fit(w, right - x - rest);
+        if x + f.0 > right && x > wrap_x {
+            dy += 1;
+            x = wrap_x;
+            f = fit(w, right - x - rest);
+        }
+        let ww = f.0.min(right - x).max(1);
+        l.ws.push((dy, x, ww, f.1));
+        x += ww + 1;
+    }
+    if !r.note.is_empty() {
+        let nw = str_width(&r.note);
+        let end = if !r.widgets.is_empty() {
+            x + 1
+        } else if !r.value.is_empty() {
+            col + str_width(&r.value) + 2
+        } else {
+            col
+        };
+        if end + nw <= right {
+            l.note = Some((dy, if r.note_after { end } else { right - nw }, nw));
+        } else {
+            // On a line of its own, under the value or the widgets.
+            let nx = if r.widgets.is_empty() { col } else { wrap_x };
+            dy += 1;
+            l.note = Some((dy, nx, right - nx));
+        }
+    }
+    l.h = dy + 1;
+    l
+}
+
+/// Word-wrap `s` to `width` columns.
+fn wrap(s: &str, width: i32) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut line = String::new();
+    for word in s.split_whitespace() {
+        let need = str_width(&line) + if line.is_empty() { 0 } else { 1 } + str_width(word);
+        if need > width && !line.is_empty() {
+            out.push(std::mem::take(&mut line));
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        if str_width(word) > width {
+            line.push_str(clip_cols(word, width));
+        } else {
+            line.push_str(word);
+        }
+    }
+    if !line.is_empty() || out.is_empty() {
+        out.push(line);
+    }
+    out
+}
+
+fn ellipsize(s: &str, w: i32) -> String {
+    if str_width(s) <= w {
+        s.to_string()
+    } else if w <= 1 {
+        clip_cols(s, w.max(0)).to_string()
+    } else {
+        format!("{}…", clip_cols(s, w - 1))
+    }
+}
+
+// ------------------------------------------------------------------------- helpers ---
+
+fn cap(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+}
+
+fn fmt_size(n: u64) -> String {
+    if n >= 1 << 20 {
+        format!("{:.1} MB", n as f64 / (1 << 20) as f64)
+    } else if n >= 1024 {
+        format!("{:.1} KB", n as f64 / 1024.0)
+    } else {
+        format!("{n} B")
+    }
+}
+
+fn fmt_pt(v: f32) -> String {
+    if v.fract() == 0.0 { format!("{v:.0} pt") } else { format!("{v:.1} pt") }
+}
+
+/// A JSON value as plain text (strings without quotes).
+fn plain(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        v => v.to_string(),
+    }
+}
+
+fn env_truthy(v: &Value) -> bool {
+    match v {
+        Value::String(s) => !matches!(s.trim().to_ascii_lowercase().as_str(), "" | "0" | "false" | "no" | "off"),
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64() != Some(0.0),
+        _ => false,
+    }
+}
+
+/// A key's value as the page shows it ("default" when absent).
+fn fmt_val(key: &CcKey, v: Option<&Value>) -> String {
+    match key.kind {
+        Ck::Bool { default, invert } => if v.and_then(Value::as_bool).unwrap_or(default) != invert { "on" } else { "off" }.into(),
+        Ck::EnvFlag { invert } => if v.is_some_and(env_truthy) != invert { "on" } else { "off" }.into(),
+        Ck::Choice(opts) => {
+            let cur = v.and_then(Value::as_str).unwrap_or("");
+            match opts.iter().find(|(o, _)| *o == cur || (o.is_empty() && matches!(cur, "default" | "manual"))) {
+                Some((o, l)) if o.is_empty() && *l != "default" => format!("{l} (default)"),
+                Some((_, l)) => l.to_string(),
+                None => cur.to_string(),
+            }
+        }
+        _ => v.map(plain).filter(|s| !s.is_empty()).unwrap_or_else(|| "default".into()),
+    }
+}
+
+fn one_line(s: &str) -> String {
+    s.replace(['\n', '\r', '\t'], " ")
+}
+
+fn get_path<'a>(v: &'a Value, path: &[&str]) -> Option<&'a Value> {
+    path.iter().try_fold(v, |cur, k| cur.get(*k))
+}
+
+fn rank(s: &str) -> u8 {
+    match s {
+        "userSettings" => 1,
+        "projectSettings" => 2,
+        "localSettings" => 3,
+        "flagSettings" => 4,
+        "policySettings" => 5,
+        _ => 0,
+    }
+}
+
+fn source_word(s: &str) -> &str {
+    match s {
+        "userSettings" => "user",
+        "projectSettings" => "project",
+        "localSettings" => "local",
+        "flagSettings" => "flag",
+        "policySettings" => "policy",
+        other => other.strip_suffix("Settings").unwrap_or(other),
+    }
+}
+
+/// Where the value in force comes from, for the note beside a key: the user's own file, a source
+/// that overrides it (project, local, flags, policy), or the default. `file_has`: the account's
+/// settings.json sets it (read fresh, so it's right even before the engine re-reads the file).
+fn origin_note(detail: Option<&Value>, path: &[&str], file_has: bool, fmt: impl Fn(&Value) -> String) -> (String, u32) {
+    let Some(d) = detail else {
+        return if file_has { ("set in the file".into(), COL_DIM) } else { ("default".into(), COL_HINT) };
+    };
+    let mut set: Vec<String> = d.get("sources").and_then(Value::as_array).map(|a| a.iter().filter(|s| s.get("settings").and_then(|st| get_path(st, path)).is_some()).filter_map(|s| s.get("source").and_then(Value::as_str).map(String::from)).filter(|s| s != "userSettings").collect()).unwrap_or_default();
+    set.sort_by_key(|s| rank(s));
+    let eff = d.get("effective").and_then(|e| get_path(e, path));
+    let val = eff.map(&fmt).unwrap_or_else(|| "?".into());
+    match set.last() {
+        Some(top) if rank(top) > 1 => {
+            let col = if top == "policySettings" { COL_ERR } else { COL_WARN };
+            let who = source_word(top);
+            if file_has { (format!("{who} overrides: {val}"), col) } else { (format!("{who}: {val}"), col) }
+        }
+        _ if file_has => ("user".into(), COL_DIM),
+        Some(other) => (format!("{}: {val}", source_word(other)), COL_DIM),
+        None => ("default".into(), COL_HINT),
+    }
+}
+
+fn read_user(dir: &Path) -> UserFile {
+    if !dir.is_dir() {
+        return UserFile::NoDir;
+    }
+    match fs::read_to_string(dir.join("settings.json")) {
+        Err(e) if e.kind() == ErrorKind::NotFound => UserFile::Missing,
+        Err(e) => UserFile::Bad(format!("unreadable ({e})")),
+        Ok(s) if s.trim().is_empty() => UserFile::Ok(json!({})),
+        Ok(s) => match serde_json::from_str::<Value>(&s) {
+            Ok(v) if v.is_object() => UserFile::Ok(v),
+            Ok(_) => UserFile::Bad("not a JSON object".into()),
+            Err(e) => UserFile::Bad(format!("not valid JSON (line {})", e.line())),
+        },
+    }
+}
+
+/// Set (Some) or remove (None) the value at `path`, creating parent objects as needed and
+/// keeping every other key where it was. A parent left empty by a removal goes too.
+fn set_path(root: &mut Value, path: &[&str], v: Option<Value>) -> Result<(), String> {
+    let Some((last, parents)) = path.split_last() else { return Err("no key".into()) };
+    match v {
+        Some(v) => {
+            let mut cur = root;
+            for p in parents {
+                let o = cur.as_object_mut().ok_or_else(|| format!("{} isn't an object", path.join(".")))?;
+                cur = o.entry(p.to_string()).or_insert_with(|| json!({}));
+            }
+            cur.as_object_mut().ok_or_else(|| format!("{} isn't an object", parents.join(".")))?.insert(last.to_string(), v);
+        }
+        None => {
+            remove_path(root, path);
+        }
+    }
+    Ok(())
+}
+
+/// True if something was removed.
+fn remove_path(cur: &mut Value, path: &[&str]) -> bool {
+    let Some(o) = cur.as_object_mut() else { return false };
+    if path.len() == 1 {
+        return o.shift_remove(path[0]).is_some();
+    }
+    let Some(child) = o.get_mut(path[0]) else { return false };
+    let removed = remove_path(child, &path[1..]);
+    if removed && child.as_object().is_some_and(Map::is_empty) {
+        o.shift_remove(path[0]);
+    }
+    removed
+}
+
+/// Two-space JSON (Claude Code's own format), ending in a newline when the original did.
+fn pretty(v: &Value, orig: Option<&str>) -> String {
+    let mut s = serde_json::to_string_pretty(v).unwrap_or_else(|_| "{}".into());
+    if orig.is_none_or(|o| o.ends_with('\n')) {
+        s.push('\n');
+    }
+    s
+}
+
+/// `m[key]` as an object, created if absent.
+fn obj<'a>(m: &'a mut Map<String, Value>, key: &str) -> Result<&'a mut Map<String, Value>, String> {
+    m.entry(key).or_insert_with(|| json!({})).as_object_mut().ok_or_else(|| format!("{key} in config.json isn't an object"))
+}
+
+/// The config's `accounts`, seeded from the accounts in effect if the file has none (so writing
+/// any one key never drops the defaults the app was running on).
+fn accounts_obj<'a>(m: &'a mut Map<String, Value>, cfg: &Config, home: &Path) -> Result<&'a mut Map<String, Value>, String> {
+    if !m.contains_key("accounts") {
+        m.insert("accounts".into(), seed_accounts(cfg, home));
+    }
+    obj(m, "accounts")
+}
+
+fn seed_accounts(cfg: &Config, home: &Path) -> Value {
+    let mut accounts = Map::new();
+    for a in &cfg.accounts {
+        let dir = a.config_dir.as_ref().map(|d| match d.strip_prefix(home) {
+            Ok(rest) => format!("~/{}", rest.display()),
+            Err(_) => d.display().to_string(),
+        });
+        accounts.insert(a.name.clone(), json!({ "config_dir": dir, "role": if a.work { "work" } else { "personal" } }));
+    }
+    Value::Object(accounts)
+}
+
+/// A config.json for a first write: the configuration crud-cli is running on, spelled out.
+fn seed_config(cfg: &Config, home: &Path) -> Value {
+    json!({ "default_account": cfg.default_account, "accounts": seed_accounts(cfg, home) })
+}
+
+/// The shape config.rs reads; a file that fails this would load as the defaults.
+fn check_config(v: &Value) -> Result<(), String> {
+    let m = v.as_object().ok_or("not an object")?;
+    let is = |k: &str, ok: fn(&Value) -> bool| -> Result<(), String> { if m.get(k).is_none_or(|x| x.is_null() || ok(x)) { Ok(()) } else { Err(format!("{k} has the wrong type")) } };
+    is("claude_bin", Value::is_string)?;
+    is("default_account", Value::is_string)?;
+    is("theme", Value::is_string)?;
+    is("font_size", Value::is_number)?;
+    is("reverse_scroll", Value::is_boolean)?;
+    is("folders", |f| f.as_object().is_some_and(|f| f.values().all(Value::is_string)))?;
+    is("accounts", |a| {
+        a.as_object().is_some_and(|a| {
+            !a.is_empty() && a.values().all(|x| x.as_object().is_some_and(|x| x.get("config_dir").is_none_or(|d| d.is_null() || d.is_string()) && x.get("role").is_none_or(|r| r.is_null() || r.is_string())))
+        })
+    })?;
+    is("handoff", |h| {
+        h.as_object().is_some_and(|h| ["enabled", "approve_out", "approve_back"].iter().all(|k| h.get(*k).is_none_or(|x| x.is_null() || x.is_boolean())) && h.get("returns").is_none_or(|r| r.is_null() || r.is_string()))
+    })?;
+    is("sandbox", |s| {
+        s.as_object().is_some_and(|s| {
+            ["work", "personal_hides_work"].iter().all(|k| s.get(*k).is_none_or(|x| x.is_null() || x.is_boolean())) && ["allow", "allow_ro"].iter().all(|k| s.get(*k).is_none_or(|x| x.is_null() || x.as_array().is_some_and(|a| a.iter().all(Value::is_string))))
+        })
+    })?;
+    Ok(())
+}
+
+/// Normalise a path's spelling (no `.`, no trailing slash) without touching the disk.
+fn clean(p: &Path) -> PathBuf {
+    p.components().collect()
+}
+
+fn bak_of(p: &Path) -> PathBuf {
+    let mut s = p.as_os_str().to_owned();
+    s.push(".bak");
+    PathBuf::from(s)
+}
+
+/// A symlinked file is written where it points (a dotfiles checkout keeps its link).
+fn resolve(p: &Path) -> PathBuf {
+    match fs::symlink_metadata(p) {
+        Ok(m) if m.file_type().is_symlink() => fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()),
+        _ => p.to_path_buf(),
+    }
+}
+
+/// Write via a temp file in the same folder, renamed over the target; the target's permissions
+/// carry over.
+fn write_atomic(target: &Path, data: &[u8]) -> std::io::Result<()> {
+    let dir = target.parent().ok_or_else(|| std::io::Error::other("no parent folder"))?;
+    let name = target.file_name().ok_or_else(|| std::io::Error::other("no file name"))?.to_string_lossy().into_owned();
+    let tmp = dir.join(format!(".{name}.crud-cli-{}.tmp", std::process::id()));
+    let perms = fs::metadata(target).ok().map(|m| m.permissions());
+    let _ = fs::remove_file(&tmp);
+    let res = (|| {
+        let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        if let Some(p) = &perms {
+            f.set_permissions(p.clone())?;
+        }
+        f.write_all(data)?;
+        f.sync_all()?;
+        fs::rename(&tmp, target)
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
+}
+
+// -------------------------------------------------------------------- claude auth ---
+
+fn parse_auth(s: &str) -> Result<Auth, String> {
+    let s = &s[s.find('{').unwrap_or(0)..];
+    let v: Value = serde_json::from_str(s.trim()).map_err(|_| "unexpected answer from claude auth status".to_string())?;
+    let st = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    Ok(Auth { logged_in: v.get("loggedIn").and_then(Value::as_bool).unwrap_or(false), method: st("authMethod").replace("none", ""), plan: st("subscriptionType"), email: st("email"), org: st("orgName") })
+}
+
+/// `claude auth status --json` for an account (CLAUDE_CONFIG_DIR only when it has one, and none
+/// of the variables that would override its stored login).
+fn run_auth_status(bin: &str, dir: Option<&Path>) -> Result<Auth, String> {
+    let mut cmd = Command::new(bin);
+    cmd.args(["auth", "status", "--json"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    for k in SCRUBBED_ENV {
+        cmd.env_remove(k);
+    }
+    match dir {
+        Some(d) => cmd.env("CLAUDE_CONFIG_DIR", d),
+        None => cmd.env_remove("CLAUDE_CONFIG_DIR"),
+    };
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("can't run {bin} ({e})"))?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(40)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("no answer from claude auth status".into());
+            }
+        }
+    }
+    let mut out = String::new();
+    if let Some(mut so) = child.stdout.take() {
+        let _ = so.read_to_string(&mut out);
+    }
+    parse_auth(&out)
+}
+
+const TERMINALS: &[&str] = &["konsole", "kitty", "alacritty", "foot", "gnome-terminal", "xterm"];
+
+fn which(prog: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let exe = |p: &Path| fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
+    if prog.contains('/') {
+        let p = PathBuf::from(prog);
+        return exe(&p).then_some(p);
+    }
+    std::env::var_os("PATH").and_then(|path| std::env::split_paths(&path).map(|d| d.join(prog)).find(|p| exe(p)))
+}
+
+/// $TERMINAL (with any arguments it carries), else the first known terminal installed.
+fn find_terminal() -> Option<Vec<String>> {
+    if let Ok(t) = std::env::var("TERMINAL") {
+        let parts: Vec<String> = t.split_whitespace().map(String::from).collect();
+        if parts.first().is_some_and(|p| which(p).is_some()) {
+            return Some(parts);
+        }
+    }
+    TERMINALS.iter().find(|t| which(t).is_some()).map(|t| vec![t.to_string()])
+}
+
+/// The command line that runs `script` in terminal `term` and returns when its window closes.
+fn terminal_argv(term: &[String], script: &str) -> Vec<String> {
+    let prog = Path::new(&term[0]).file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+    let mut v = term.to_vec();
+    let tail: &[&str] = match prog.as_str() {
+        "konsole" => &["--separate", "-e"],
+        "gnome-terminal" => &["--wait", "--"],
+        "kitty" | "foot" => &[],
+        "wezterm" => &["start", "--always-new-process", "--"],
+        _ => &["-e"],
+    };
+    v.extend(tail.iter().map(|s| s.to_string()));
+    v.extend(["sh".to_string(), "-c".to_string(), script.to_string()]);
+    v
+}
+
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// The shell line a login terminal runs: this account's config folder (or none, for the default
+/// one), no variables that would override the stored login, then `claude auth <what>`.
+fn auth_script(bin: &str, dir: Option<&Path>, what: &str, name: &str) -> String {
+    let mut s = format!("unset {};", SCRUBBED_ENV.join(" "));
+    match dir {
+        Some(d) => s.push_str(&format!(" export CLAUDE_CONFIG_DIR={};", sh_quote(&d.to_string_lossy()))),
+        None => s.push_str(" unset CLAUDE_CONFIG_DIR;"),
+    }
+    s.push_str(&format!(" echo {}; echo; {} auth {what}; echo; printf '%s' {}; read _", sh_quote(&format!("crud-cli: {what} for the {name} account")), sh_quote(bin), sh_quote("Done. Press Enter to close this window. ")));
+    s
+}
+
+// ---------------------------------------------------------------------------- tests ---
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Handoff;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
+
+    /// A temp tree, removed when the test ends (pass or fail).
+    struct Tmp(PathBuf);
+    impl Tmp {
+        fn new(tag: &str) -> Tmp {
+            let p = std::env::temp_dir().join(format!("crud-settings-{}-{tag}", std::process::id()));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(&p).unwrap();
+            Tmp(p)
+        }
+    }
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn setup(tag: &str) -> (Tmp, Settings) {
+        let t = Tmp::new(tag);
+        let personal = t.0.join("acct-personal");
+        let work = t.0.join("acct-work");
+        fs::create_dir_all(&personal).unwrap();
+        fs::create_dir_all(&work).unwrap();
+        let cfg = Config {
+            claude_bin: None,
+            accounts: vec![Account { name: "personal".into(), config_dir: Some(personal), work: false }, Account { name: "work".into(), config_dir: Some(work), work: true }],
+            default_account: "personal".into(),
+            folders: Vec::new(),
+            handoff: Handoff::default(),
+            sandbox: crate::config::Sandbox::default(),
+            theme: None,
+            font_size: None,
+            reverse_scroll: false,
+        };
+        let paths = Paths { config: t.0.join("xdg/crud-cli/config.json"), home: t.0.join("home"), audit: t.0.join("state/handoffs.jsonl"), bin: "/nonexistent/claude".into(), checks: false };
+        let s = Settings::with_paths(&cfg, Vec::new(), Arc::new(|| {}), paths);
+        (t, s)
+    }
+
+    fn key_index(path: &[&str]) -> usize {
+        CC_KEYS.iter().position(|k| k.path == path).unwrap()
+    }
+
+    #[test]
+    fn set_path_keeps_order_and_prunes_what_it_emptied() {
+        let mut v: Value = serde_json::from_str(r#"{"b":1,"a":{"x":1},"env":{},"c":3}"#).unwrap();
+        set_path(&mut v, &["permissions", "defaultMode"], Some(json!("auto"))).unwrap();
+        set_path(&mut v, &["a", "y"], Some(json!(2))).unwrap();
+        set_path(&mut v, &["b"], Some(json!(9))).unwrap();
+        assert_eq!(v.to_string(), r#"{"b":9,"a":{"x":1,"y":2},"env":{},"c":3,"permissions":{"defaultMode":"auto"}}"#);
+        set_path(&mut v, &["permissions", "defaultMode"], None).unwrap();
+        // Removing a key that isn't there leaves an already-empty object alone.
+        set_path(&mut v, &["env", "NOPE"], None).unwrap();
+        assert_eq!(v.to_string(), r#"{"b":9,"a":{"x":1,"y":2},"env":{},"c":3}"#);
+        assert!(set_path(&mut json!({"model": "x"}), &["model", "deep"], Some(json!(1))).is_err());
+    }
+
+    #[test]
+    fn a_settings_write_changes_one_key_backs_up_and_keeps_permissions() {
+        let (t, mut s) = setup("write");
+        let file = t.0.join("acct-work/settings.json");
+        let orig = "{\n  \"zeta\": {\"keep\": [1, 2]},\n  \"model\": \"opus\",\n  \"permissions\": {\"allow\": [\"Read\"]},\n  \"alpha\": true\n}\n";
+        fs::write(&file, orig).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        s.reload();
+        s.cc_pick = 1;
+        let fx = s.run(Act::Cc(key_index(&["permissions", "defaultMode"])), How::Pick(3));
+        assert_eq!(fx.accounts_changed, vec!["work".to_string()]);
+        let v: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        let keys: Vec<&String> = v.as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["zeta", "model", "permissions", "alpha"]);
+        assert_eq!(v["permissions"], json!({"allow": ["Read"], "defaultMode": "auto"}));
+        assert_eq!(v["zeta"], json!({"keep": [1, 2]}));
+        assert_eq!(fs::read_to_string(bak_of(&file)).unwrap(), orig);
+        assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        // Back to the default mode: the key goes, the rest of `permissions` stays.
+        s.run(Act::Cc(key_index(&["permissions", "defaultMode"])), How::Pick(0));
+        let v: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(v["permissions"], json!({"allow": ["Read"]}));
+        // Only the personal account's folder was ever looked at for writing personal; work's
+        // folder holds just the file and its backup.
+        let mut names: Vec<String> = fs::read_dir(t.0.join("acct-work")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        assert_eq!(names, ["settings.json", "settings.json.bak"]);
+    }
+
+    #[test]
+    fn toggles_write_only_non_defaults_and_env_values_are_strings() {
+        let (t, mut s) = setup("toggles");
+        let file = t.0.join("acct-personal/settings.json");
+        s.run(Act::Cc(key_index(&["enableWorkflows"])), How::Toggle(false));
+        s.run(Act::Cc(key_index(&["disableClaudeAiConnectors"])), How::Toggle(false));
+        s.run(Act::Cc(key_index(&["env", "MAX_THINKING_TOKENS"])), How::Text("8000".into()));
+        s.run(Act::Cc(key_index(&["env", "DISABLE_TELEMETRY"])), How::Toggle(false));
+        let v: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(v, json!({"enableWorkflows": false, "disableClaudeAiConnectors": true, "env": {"MAX_THINKING_TOKENS": "8000", "DISABLE_TELEMETRY": "1"}}));
+        s.run(Act::Cc(key_index(&["enableWorkflows"])), How::Toggle(true));
+        s.run(Act::Cc(key_index(&["env", "MAX_THINKING_TOKENS"])), How::Reset);
+        s.run(Act::Cc(key_index(&["env", "DISABLE_TELEMETRY"])), How::Toggle(true));
+        let v: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(v, json!({"disableClaudeAiConnectors": true}));
+        // Bad numbers are refused, and transcripts can't be set to vanish.
+        s.run(Act::Cc(key_index(&["cleanupPeriodDays"])), How::Text("0".into()));
+        assert!(!fs::read_to_string(&file).unwrap().contains("cleanupPeriodDays"));
+    }
+
+    #[test]
+    fn a_file_that_isnt_json_is_never_overwritten() {
+        let (t, mut s) = setup("badjson");
+        let file = t.0.join("acct-personal/settings.json");
+        fs::write(&file, "{ \"model\": \"opus\", oops").unwrap();
+        s.reload();
+        let fx = s.run(Act::Cc(key_index(&["model"])), How::Text("sonnet".into()));
+        assert!(fx.accounts_changed.is_empty());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "{ \"model\": \"opus\", oops");
+        assert!(!bak_of(&file).exists());
+        assert!(s.status.as_ref().is_some_and(|st| st.1 == COL_ERR));
+    }
+
+    #[test]
+    fn the_first_config_write_spells_out_the_effective_config() {
+        let (t, mut s) = setup("seed");
+        let fx = s.run(Act::Handoff("approve_back"), How::Toggle(false));
+        assert!(fx.config_changed);
+        let c = Config::load_from(&s.paths.config);
+        assert_eq!(c.accounts, s.cfg.accounts);
+        assert!(c.account("work").unwrap().is_work());
+        assert_eq!(c.default_account, "personal");
+        assert!(!c.handoff.approve_back && c.handoff.approve_out);
+        assert!(!bak_of(&s.paths.config).exists(), "nothing to back up the first time");
+        // A second write keeps a backup and the first key.
+        s.run(Act::HandoffReturns, How::Pick(1));
+        let v: Value = serde_json::from_str(&fs::read_to_string(&s.paths.config).unwrap()).unwrap();
+        assert_eq!(v["handoff"], json!({"approve_back": false, "returns": "summary"}));
+        assert!(bak_of(&s.paths.config).exists());
+        drop(t);
+    }
+
+    #[test]
+    fn accounts_are_added_and_removed_in_the_config_only() {
+        let (t, mut s) = setup("accounts");
+        let client = t.0.join("acct-client");
+        fs::create_dir_all(&client).unwrap();
+        fs::write(client.join("keep.txt"), "x").unwrap();
+        s.draft.name = "client".into();
+        s.draft.dir = client.display().to_string();
+        s.draft.work = true;
+        assert!(s.run(Act::AddAccount, How::Press).config_changed);
+        let c = Config::load_from(&s.paths.config);
+        assert!(c.account("client").is_some_and(|a| a.is_work() && a.config_dir.as_deref() == Some(client.as_path())));
+        assert_eq!(c.accounts.len(), 3);
+        // Duplicate names and folders are refused.
+        s.draft.name = "client".into();
+        assert!(s.new_account_check().is_err());
+        s.draft.name = "other".into();
+        s.draft.dir = client.display().to_string();
+        assert!(s.new_account_check().is_err());
+        // Remove asks first; then the account goes, with its folder mappings, and its folder stays.
+        let i = s.cfg.accounts.iter().position(|a| a.name == "client").unwrap();
+        s.draft.folder = "/srv/client-code".into();
+        s.draft.folder_account = i;
+        s.run(Act::AddFolder, How::Press);
+        assert!(!s.press(Act::Remove(i)).config_changed);
+        assert_eq!(s.confirm, Some(Act::Remove(i)));
+        assert!(s.run(Act::Confirm, How::Press).config_changed);
+        let c = Config::load_from(&s.paths.config);
+        assert!(c.account("client").is_none());
+        assert!(c.folders.is_empty());
+        assert!(client.join("keep.txt").is_file());
+    }
+
+    #[test]
+    fn folders_are_added_renamed_in_place_and_removed() {
+        let (_t, mut s) = setup("folders");
+        for (f, a) in [("/srv/a", 1), ("/srv/b", 0), ("/srv/c", 1)] {
+            s.draft.folder = f.into();
+            s.draft.folder_account = a;
+            assert!(s.run(Act::AddFolder, How::Press).config_changed);
+        }
+        s.run(Act::FolderPath(1), How::Text("/srv/b2/".into()));
+        s.run(Act::FolderAccount(0), How::Pick(0));
+        let v: Value = serde_json::from_str(&fs::read_to_string(&s.paths.config).unwrap()).unwrap();
+        assert_eq!(v["folders"].to_string(), r#"{"/srv/a":"personal","/srv/b2":"personal","/srv/c":"work"}"#);
+        s.run(Act::FolderRemove(0), How::Press);
+        assert_eq!(s.folders.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["/srv/b2", "/srv/c"]);
+        assert_eq!(s.cfg.account_for(Path::new("/srv/c/x")).name, "work");
+        // Relative paths are refused.
+        s.draft.folder = "relative/dir".into();
+        assert!(!s.run(Act::AddFolder, How::Press).config_changed);
+    }
+
+    #[test]
+    fn sandbox_reverse_scroll_theme_and_font_size_keys() {
+        let (_t, mut s) = setup("sandbox");
+        s.run(Act::Sandbox("work"), How::Toggle(false));
+        s.draft.allow = "/srv/shared/".into();
+        s.run(Act::AddSandboxPath { ro: false }, How::Press);
+        s.draft.allow_ro = "/srv/docs".into();
+        s.run(Act::AddSandboxPath { ro: true }, How::Press);
+        s.run(Act::SandboxPath { ro: false, i: 0 }, How::Text("/srv/shared2".into()));
+        s.run(Act::ReverseScroll, How::Toggle(true));
+        s.run(Act::Theme(2), How::Press);
+        s.run(Act::FontSize, How::Step(1));
+        let v: Value = serde_json::from_str(&fs::read_to_string(&s.paths.config).unwrap()).unwrap();
+        assert_eq!(v["sandbox"], json!({"work": false, "allow": ["/srv/shared2"], "allow_ro": ["/srv/docs"]}));
+        assert_eq!(v["reverse_scroll"], json!(true));
+        assert_eq!(v["theme"], json!(PRESETS[2].0));
+        assert_eq!(v["font_size"], json!(12.5));
+        s.run(Act::SandboxPath { ro: true, i: 0 }, How::Press);
+        let v: Value = serde_json::from_str(&fs::read_to_string(&s.paths.config).unwrap()).unwrap();
+        assert_eq!(v["sandbox"]["allow_ro"], json!([]));
+        assert!(check_config(&json!({"sandbox": {"allow": "/x"}})).is_err());
+        assert!(check_config(&json!({"accounts": {}})).is_err());
+        assert!(check_config(&json!({"font_size": "12"})).is_err());
+        assert!(check_config(&v).is_ok());
+    }
+
+    #[test]
+    fn only_known_files_are_writable() {
+        let (t, s) = setup("writable");
+        let p = t.0.join("acct-personal");
+        assert!(s.writable(&p.join("settings.json")));
+        assert!(s.writable(&s.paths.config));
+        assert!(!s.writable(&p.join(".credentials.json")));
+        assert!(!s.writable(&p.join(".claude.json")));
+        assert!(!s.writable(&s.paths.home.join(".claude.json")));
+        assert!(!s.writable(&t.0.join("elsewhere/settings.json")));
+        assert!(s.save(&p.join(".credentials.json"), "{}").is_err());
+        assert!(!p.join(".credentials.json").exists());
+    }
+
+    #[test]
+    fn restoring_a_bak_swaps_it_with_the_file() {
+        let (t, mut s) = setup("restore");
+        let file = t.0.join("acct-personal/settings.json");
+        fs::write(&file, "{\"model\": \"new\"}\n").unwrap();
+        fs::write(bak_of(&file), "{\"model\": \"old\"}\n").unwrap();
+        s.reload();
+        let i = s.files.iter().position(|f| f.path == file).unwrap();
+        assert!(s.files[i].bak);
+        s.press(Act::RestoreBak(i));
+        let fx = s.run(Act::Confirm, How::Press);
+        assert_eq!(fx.accounts_changed, vec!["personal".to_string()]);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "{\"model\": \"old\"}\n");
+        assert_eq!(fs::read_to_string(bak_of(&file)).unwrap(), "{\"model\": \"new\"}\n");
+        // A .bak that isn't JSON is refused.
+        fs::write(bak_of(&file), "nope").unwrap();
+        s.reload();
+        s.run(Act::RestoreBak(i), How::Press);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "{\"model\": \"old\"}\n");
+    }
+
+    #[test]
+    fn the_note_says_when_a_project_file_overrides_the_users() {
+        let d = json!({
+            "effective": {"permissions": {"defaultMode": "plan"}, "model": "opus"},
+            "sources": [
+                {"source": "userSettings", "settings": {"permissions": {"defaultMode": "auto"}, "model": "opus"}},
+                {"source": "projectSettings", "settings": {"permissions": {"defaultMode": "plan"}}}
+            ]
+        });
+        let k = &CC_KEYS[key_index(&["permissions", "defaultMode"])];
+        let (n, c) = origin_note(Some(&d), k.path, true, |v| fmt_val(k, Some(v)));
+        assert_eq!((n.as_str(), c), ("project overrides: plan", COL_WARN));
+        let (n, _) = origin_note(Some(&d), &["model"], true, plain);
+        assert_eq!(n, "user");
+        let (n, _) = origin_note(Some(&d), &["effortLevel"], false, plain);
+        assert_eq!(n, "default");
+        let (n, _) = origin_note(None, &["model"], true, plain);
+        assert_eq!(n, "set in the file");
+    }
+
+    #[test]
+    fn auth_status_and_login_terminal_commands() {
+        let a = parse_auth(r#"{"loggedIn": true, "authMethod": "claude.ai", "subscriptionType": "max", "email": "e@x", "orgName": "Org"}"#).unwrap();
+        assert!(a.logged_in && a.plan == "max" && a.org == "Org");
+        assert!(!parse_auth(r#"{"loggedIn": false, "authMethod": "none"}"#).unwrap().logged_in);
+        assert!(parse_auth("garbage").is_err());
+        let s = auth_script("claude", Some(Path::new("/h/.claude-work")), "login", "work");
+        assert!(s.starts_with(&format!("unset {};", SCRUBBED_ENV.join(" "))));
+        assert!(s.contains("export CLAUDE_CONFIG_DIR='/h/.claude-work';"));
+        assert!(s.contains("'claude' auth login;"));
+        assert!(auth_script("claude", None, "logout", "personal").contains("unset CLAUDE_CONFIG_DIR;"));
+        assert_eq!(sh_quote("it's"), "'it'\\''s'");
+        let argv = |t: &str| terminal_argv(&[t.to_string()], "S").join(" ");
+        assert_eq!(argv("konsole"), "konsole --separate -e sh -c S");
+        assert_eq!(argv("/usr/bin/gnome-terminal"), "/usr/bin/gnome-terminal --wait -- sh -c S");
+        assert_eq!(argv("kitty"), "kitty sh -c S");
+        assert_eq!(argv("xterm"), "xterm -e sh -c S");
+    }
+
+    /// Every section, at a small and a large size: nothing drawn twice over, nothing off the grid.
+    #[test]
+    fn every_section_fits_without_overlap() {
+        let (t, mut s) = setup("draw");
+        fs::write(t.0.join("acct-personal/settings.json"), r#"{"model": "opus", "permissions": {"allow": ["Read"], "defaultMode": "auto"}, "enabledPlugins": {"a@b": true}}"#).unwrap();
+        s.draft.folder = "/srv/x".into();
+        s.run(Act::AddFolder, How::Press);
+        s.reload();
+        for (h, w) in [(17, 53), (20, 60), (40, 115), (8, 30)] {
+            for (sec, name) in SECS.iter().enumerate() {
+                for pick in 0..=2 {
+                    s.sec = sec;
+                    s.cc_pick = pick;
+                    s.nav = false;
+                    let mut g = Grid::new(h, w);
+                    s.draw(&mut g, Instant::now());
+                    for (i, a) in s.hits.iter().enumerate() {
+                        assert!(a.y >= 0 && a.y < h && a.x0 >= 0 && a.x1 <= w && a.x0 < a.x1, "{h}x{w} {name:?} off the grid: {a:?}");
+                        for b in &s.hits[i + 1..] {
+                            assert!(a.y != b.y || a.x1 <= b.x0 || b.x1 <= a.x0, "{h}x{w} {name:?}: {a:?} overlaps {b:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_keyboard_reaches_everything_and_esc_closes() {
+        let (_t, mut s) = setup("keys");
+        let no = Mods::default();
+        for _ in 0..SECS.len() {
+            s.key(Key::Enter, no);
+            for _ in 0..60 {
+                let mut g = Grid::new(24, 100);
+                s.draw(&mut g, Instant::now());
+                s.key(Key::Tab, no);
+            }
+            s.nav = true;
+            s.key(Key::Down, no);
+        }
+        // Typing into a field and Esc drops the edit; Esc again closes.
+        s.go_sec(0);
+        s.nav = false;
+        let rows = s.rows();
+        let name = rows.iter().position(|r| r.widgets.iter().any(|w| *w.act() == Act::NewName)).unwrap();
+        s.focus[0] = (name, 0);
+        s.text("cl");
+        s.text("i");
+        assert_eq!(s.editing.as_ref().map(|e| e.ed.text().to_string()).as_deref(), Some("cli"));
+        assert!(!s.key(Key::Esc, no).close);
+        assert!(s.editing.is_none() && s.draft.name.is_empty());
+        s.text("x");
+        s.key(Key::Enter, no);
+        assert_eq!(s.draft.name, "x");
+        assert!(s.key(Key::Esc, no).close);
+    }
+
+    #[test]
+    fn clicks_toggle_and_the_pointer_matches() {
+        let (t, mut s) = setup("mouse");
+        s.go_sec(2);
+        let mut g = Grid::new(40, 115);
+        s.draw(&mut g, Instant::now());
+        let k = key_index(&["enableWorkflows"]);
+        let rows = s.rows();
+        let ri = rows.iter().position(|r| r.widgets.iter().any(|w| *w.act() == Act::Cc(k))).unwrap();
+        let h = s.hits.iter().find(|h| matches!(h.t, Target::W { row, .. } if row == ri)).unwrap().clone();
+        assert_eq!(s.pointer(h.y, h.x0), Pointer::Hand);
+        let fx = s.mouse(Mouse::Press { clicks: 1 }, h.y, h.x0);
+        assert_eq!(fx.accounts_changed, vec!["personal".to_string()]);
+        assert_eq!(fs::read_to_string(t.0.join("acct-personal/settings.json")).unwrap(), "{\n  \"enableWorkflows\": false\n}\n");
+        let fld = s.hits.iter().find(|h| matches!(&h.t, Target::W { row, w, .. } if matches!(rows.get(*row).and_then(|r| r.widgets.get(*w)), Some(Widget::Field { .. })))).unwrap().clone();
+        assert_eq!(s.pointer(fld.y, fld.x0 + 1), Pointer::Text);
     }
 }
