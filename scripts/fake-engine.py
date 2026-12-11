@@ -163,6 +163,13 @@ def main():
                 ask(QUESTIONS[:1], pending)
             elif word == "tasks":
                 tasks()
+            elif word == "essay":
+                parts = ["## How the cache works", ""]
+                for i in range(1, 31):
+                    parts.append(f"{i}. Step {i}: the request is checked against the cache; a miss goes to the origin." if i % 5 == 0 else f"{i}. Step {i}: nothing interesting happens here.")
+                parts += ["", "That's the whole Cache story."]
+                assistant([{"type": "text", "text": "\n".join(parts)}])
+                result("done")
             elif word == "edit":
                 tid = "toolu_fake_" + uuid.uuid4().hex[:8]
                 assistant([{"type": "tool_use", "id": tid, "name": "Edit", "input": {"file_path": "src/cache.rs", "old_string": "let ttl = 60;", "new_string": "let ttl = 300;"}}])

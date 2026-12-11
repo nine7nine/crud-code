@@ -106,6 +106,16 @@ impl Grid {
         }
     }
 
+    /// Recolour the text of cells already drawn (the current find match).
+    pub fn paint_fg(&mut self, y: i32, x0: i32, x1: i32, fg: u32) {
+        if y < 0 || y >= self.rows {
+            return;
+        }
+        for x in x0.max(0)..x1.min(self.cols) {
+            self.cells[(y * self.cols + x) as usize].fg = Some(fg);
+        }
+    }
+
     /// Every cell blank in the default colors, the cursor home and the pen reset (ncplane_erase).
     pub fn erase(&mut self) {
         self.cells.fill(Cell::BLANK);

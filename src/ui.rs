@@ -116,6 +116,30 @@ impl Selection {
 
 type CacheKey = (usize, bool, bool, i32, bool, bool);
 
+/// Ctrl+F: find in the conversation (what's shown: Ctrl+O shows more).
+#[derive(Default)]
+struct Find {
+    query: String,
+    /// Every match, top to bottom: (view row, first column, end column).
+    hits: Vec<(usize, i32, i32)>,
+    cur: Option<usize>,
+    /// The query `hits` were found for.
+    found_for: Option<String>,
+    /// Bring the current match into view on the next draw.
+    jump: bool,
+    /// Matches to move by (− earlier, + later) once they're found: keys can come before a frame.
+    step: i64,
+}
+
+const FIND_BG: u32 = 0x4a4024;
+const FIND_CUR_BG: u32 = 0xe6c25a;
+const FIND_CUR_FG: u32 = 0x17130a;
+
+/// A character as find compares it (one for one, so columns line up).
+fn fold(c: char) -> char {
+    c.to_lowercase().next().unwrap_or(c)
+}
+
 struct Cached {
     key: CacheKey,
     lines: Vec<Line>,
@@ -297,6 +321,7 @@ pub struct Pane {
     status_line: Option<String>,
     /// The prompt is open in the user's editor (Ctrl+G).
     editing: bool,
+    find: Option<Find>,
     last_esc: Option<Instant>,
     /// What a pending permission would do (the diff, the file, the command), keyed by request
     /// and width.
@@ -552,6 +577,7 @@ impl Pane {
             toast: None,
             status_line: None,
             editing: false,
+            find: None,
             last_esc: None,
             perm_preview: None,
             geo: Geo::default(),
@@ -728,7 +754,7 @@ impl Pane {
     /// out at once: further away, a block keeps its layout for another width (or has none yet)
     /// until the few milliseconds each frame spends catching up. So a resize, or opening a long
     /// transcript, costs what a screenful does — as a terminal's reflow does.
-    fn layout_blocks(&mut self, w: i32, body: usize) {
+    fn layout_blocks(&mut self, w: i32, body: usize, all: bool) {
         let n = self.s.blocks.len();
         if n < self.cache.len() {
             // A new transcript (resume, /clear): block numbers mean other blocks now.
@@ -765,7 +791,8 @@ impl Pane {
             if self.fresh(i, w) {
                 continue;
             }
-            if Instant::now() >= deadline {
+            // (Finding searches everything, so everything is laid out at once.)
+            if Instant::now() >= deadline && !all {
                 self.stale = true;
                 break;
             }
@@ -798,6 +825,65 @@ impl Pane {
         }
     }
 
+    /// Find's matches in the laid-out view, and the scroll that shows the current one.
+    fn find_hits(&mut self, body: usize) {
+        let Some(f) = self.find.as_mut() else { return };
+        let q: Vec<char> = f.query.chars().map(fold).collect();
+        let was = f.cur.and_then(|c| f.hits.get(c).copied());
+        f.hits.clear();
+        if !q.is_empty() {
+            for (vi, v) in self.view.iter().enumerate() {
+                let ViewRef::Line(b, k) = *v else { continue };
+                let Some(line) = self.cache.get(b).and_then(|c| c.as_ref()).and_then(|c| c.lines.get(k)) else { continue };
+                let text = line.text();
+                let chars: Vec<char> = text.chars().collect();
+                if chars.len() < q.len() {
+                    continue;
+                }
+                let mut col = Vec::with_capacity(chars.len() + 1);
+                let mut x = 0;
+                for c in &chars {
+                    col.push(x);
+                    x += char_width(*c);
+                }
+                col.push(x);
+                let mut i = 0;
+                while i + q.len() <= chars.len() {
+                    if chars[i..i + q.len()].iter().zip(&q).all(|(a, b)| fold(*a) == *b) {
+                        f.hits.push((vi, col[i], col[i + q.len()]));
+                        i += q.len();
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+        }
+        let total = self.view.len();
+        let first = total.saturating_sub(body + self.scroll);
+        if f.found_for.as_deref() != Some(f.query.as_str()) {
+            // A new query: the nearest match at or above the bottom of the screen.
+            f.found_for = Some(f.query.clone());
+            f.cur = f.hits.iter().rposition(|h| h.0 < first + body).or((!f.hits.is_empty()).then_some(0));
+            f.jump = true;
+        } else {
+            // The same query over a changed view (output arriving, a resize): the same match.
+            f.cur = was.and_then(|w| f.hits.iter().position(|h| *h == w)).or_else(|| f.cur.filter(|c| *c < f.hits.len()));
+        }
+        let n = f.hits.len() as i64;
+        if f.step != 0 && n > 0 {
+            f.cur = Some(f.cur.map_or(if f.step < 0 { n - 1 } else { 0 }, |c| (c as i64 + f.step).rem_euclid(n)) as usize);
+            f.jump = true;
+        }
+        f.step = 0;
+        if std::mem::take(&mut f.jump)
+            && let Some(&(vi, _, _)) = f.cur.and_then(|c| f.hits.get(c))
+            && (vi < first || vi >= first + body)
+        {
+            let top = vi.saturating_sub(body / 2);
+            self.scroll = total.saturating_sub(body + top).min(total.saturating_sub(body));
+        }
+    }
+
     fn view_line(&self, v: ViewRef) -> Option<&Line> {
         match v {
             ViewRef::Line(b, k) => self.cache.get(b)?.as_ref()?.lines.get(k),
@@ -823,7 +909,7 @@ impl Pane {
 
         // The input's height, from the same layout that draws it.
         let rsearch = self.ed.rsearch().map(|(q, m)| (q.to_string(), m.map(String::from)));
-        let cells = if rsearch.is_some() { vec![(0, 0, lm + 2)] } else { input_cells(self.ed.text(), lm, content_w) };
+        let cells = if rsearch.is_some() || self.find.is_some() { vec![(0, 0, lm + 2)] } else { input_cells(self.ed.text(), lm, content_w) };
         let in_total = cells.last().map_or(0, |c| c.1) + 1;
         let mut in_rows = in_total.min(6);
 
@@ -882,7 +968,8 @@ impl Pane {
             let first = self.view.len().saturating_sub(body as usize + self.scroll);
             self.anchor = self.anchor_at_view(first, 0);
         }
-        self.layout_blocks(w, body as usize);
+        let finding = self.find.as_ref().is_some_and(|f| !f.query.is_empty());
+        self.layout_blocks(w, body as usize, finding);
         let total = self.view.len();
         let max_scroll = total.saturating_sub(body as usize);
         if let Some(a) = self.anchor.take()
@@ -895,6 +982,7 @@ impl Pane {
             self.scroll = total.saturating_sub(body as usize + first);
         }
         self.scroll = self.scroll.min(max_scroll);
+        self.find_hits(body as usize);
         if self.stale {
             // More to lay out: another frame soon.
             (self.wake)();
@@ -934,6 +1022,17 @@ impl Pane {
                 let s0 = if li == sl { sc } else { 0 };
                 let s1 = if li == el { ec } else { lw };
                 g.paint_bg(y, s0.max(0), s1.min(lw), SEL_BG);
+            }
+            if let Some(f) = &self.find {
+                let from = f.hits.partition_point(|h| h.0 < li);
+                for (j, &(_, c0, c1)) in f.hits.iter().enumerate().skip(from).take_while(|(_, h)| h.0 == li) {
+                    if f.cur == Some(j) {
+                        g.paint_bg(y, c0, c1, FIND_CUR_BG);
+                        g.paint_fg(y, c0, c1, FIND_CUR_FG);
+                    } else {
+                        g.paint_bg(y, c0, c1, FIND_BG);
+                    }
+                }
             }
         }
         // A slim scrollbar when there's more than fits; wider while it's being dragged.
@@ -1068,7 +1167,24 @@ impl Pane {
         self.geo.lm = lm;
         self.geo.cw = content_w;
         let mut cursor: Option<(i32, i32, char)> = None;
-        if let Some((query, hit)) = &rsearch {
+        if let Some(f) = &self.find {
+            g.set_fg(COL_WARN);
+            g.put_str_yx(i_top, lm, "⌕ ");
+            let qx = lm + 2;
+            g.set_fg(0xffffff);
+            let after = qx + g.put_cols_yx(i_top, qx, content_w - qx, &f.query);
+            let (count, col) = match (f.query.is_empty(), f.cur) {
+                (true, _) => ("find in the conversation".to_string(), COL_HINT),
+                (false, Some(c)) => (format!("{} of {}", c + 1, f.hits.len()), 0x9a9aa2),
+                (false, None) => ("no matches (ctrl+o shows hidden output too)".to_string(), COL_ERR),
+            };
+            let cx = (after + 3).max(content_w - str_width(&count) - 1);
+            if cx > after + 1 {
+                g.set_fg(col);
+                g.put_cols_yx(i_top, cx, content_w - cx, &count);
+            }
+            cursor = Some((i_top, after.min(content_w - 1), ' '));
+        } else if let Some((query, hit)) = &rsearch {
             let p1 = "(reverse-i-search)`";
             g.set_fg(0x9a9aa2);
             g.put_cols_yx(i_top, lm, content_w - lm, p1);
@@ -1516,10 +1632,25 @@ impl Pane {
             ("esc", COL_WORK),
             (" don't answer", COL_HINT),
         ];
+        let findseg: [(&str, u32); 11] = [
+            ("⌕ ", COL_WARN),
+            ("find", COL_WARN),
+            ("    ", 0),
+            ("↑ enter", COL_BRAND),
+            (" earlier", COL_HINT),
+            ("   ", 0),
+            ("↓", COL_BRAND),
+            (" later", COL_HINT),
+            ("   ", 0),
+            ("esc", COL_WORK),
+            (" close", COL_HINT),
+        ];
         // One question: no pages to move between.
         let askone: [(&str, u32); 11] = [askseg[0], askseg[1], askseg[2], askseg[3], askseg[4], askseg[5], askseg[6], askseg[7], askseg[11], askseg[12], askseg[13]];
         let several = self.ask.as_ref().is_some_and(|a| a.qs.len() > 1);
-        let segs: &[(&str, u32)] = if self.ask.is_some() && several {
+        let segs: &[(&str, u32)] = if self.find.is_some() && self.ask.is_none() && s.perm.is_none() {
+            &findseg
+        } else if self.ask.is_some() && several {
             &askseg
         } else if self.ask.is_some() {
             &askone
@@ -1958,6 +2089,10 @@ impl Pane {
             }
             return fx;
         }
+        if let Some(f) = &mut self.find {
+            f.query.push_str(t);
+            return fx;
+        }
         self.sel.on = false;
         let r = self.ed.insert(t);
         if r != Edit::Unhandled {
@@ -1975,6 +2110,10 @@ impl Pane {
             return;
         }
         if self.overlay.is_some() || self.s.perm.is_some() || self.handoff.is_some() {
+            return;
+        }
+        if let Some(f) = &mut self.find {
+            f.query.push_str(t.lines().next().unwrap_or(""));
             return;
         }
         let t = t.replace("\r\n", "\n");
@@ -2112,6 +2251,28 @@ impl Pane {
                     self.s.answer(sel);
                 }
                 Key::Esc => self.s.answer(n - 1),
+                _ => {}
+            }
+            return fx;
+        }
+        // Ctrl+F: find in the conversation (again: close it).
+        if m.ctrl && !m.shift && k == Key::Char('f') {
+            if self.find.take().is_none() {
+                self.find = Some(Find::default());
+                self.menu = None;
+            }
+            return fx;
+        }
+        if let Some(f) = &mut self.find {
+            match k {
+                Key::Esc => self.find = None,
+                Key::Up | Key::Enter if !m.shift => f.step -= 1,
+                Key::Down | Key::Enter => f.step += 1,
+                Key::Backspace => {
+                    f.query.pop();
+                }
+                Key::PgUp => self.scroll += 5,
+                Key::PgDown => self.scroll = self.scroll.saturating_sub(5),
                 _ => {}
             }
             return fx;
@@ -3012,6 +3173,7 @@ const HELP: &str = "Crud-Code — keys & modes
   ctrl+c       copy selection / stop the turn / clear the draft / quit
   ctrl+r       search history   ·   ↑/↓   history   ·   pgup/pgdn   scroll
   ctrl+g       write the prompt in your editor ($VISUAL or $EDITOR)
+  ctrl+f       find in the conversation
   ctrl+t       new tab here   ·   ctrl+shift+t   same folder, other account
   ctrl+shift+n scratch chat: not kept unless you /keep it
   ctrl+tab     next tab   ·   alt+1…9   tab n   ·   ctrl+shift+w   close tab   ·   ctrl+q   quit
