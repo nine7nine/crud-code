@@ -186,8 +186,13 @@ fn main() {
     attr.set_context_version(3, 3);
     attr.set_double_buffer(true);
     attr.set_alpha_size(8);
-    // --size, else the size set in Settings, else the default.
+    // --size, else the size set in Settings, else the default: never bigger than the screen's
+    // usable area (less room for the title bar and the window's shadow).
     let size = if a.size_given { a.size } else { cfg.window_size.unwrap_or(a.size) };
+    let size = match video.get_primary_display().and_then(|d| d.get_usable_bounds()) {
+        Ok(r) if !a.size_given && r.width() > 0 && r.height() > 0 => (size.0.min(r.width().saturating_sub(24)).max(config::MIN_WINDOW.0), size.1.min(r.height().saturating_sub(48)).max(config::MIN_WINDOW.1)),
+        _ => size,
+    };
     let mut b = video.window("Crud-Code", size.0, size.1);
     b.opengl().resizable().borderless().high_pixel_density();
     if a.snapshot.is_some() {
