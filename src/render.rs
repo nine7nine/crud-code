@@ -58,6 +58,8 @@ pub fn rgba(rgb: u32, a: f32) -> [f32; 4] {
 pub struct Theme {
     /// Default foreground (cells with no colour of their own).
     pub fg: u32,
+    /// The conversation's colours for the window's theme.
+    pub map: crate::theme::ColourMap,
 }
 
 pub struct Renderer {
@@ -181,6 +183,7 @@ impl Renderer {
                 continue;
             }
             let rad = (p.radius * ch).min((by - ay) / 2.0).max(0.0);
+            let fill = theme.map.bg(p.fill);
             if p.shadow {
                 for i in 1..=5 {
                     let o = i as f32 * 2.0 * px;
@@ -189,10 +192,10 @@ impl Renderer {
             }
             match p.border {
                 Some(b) => {
-                    self.rounded(ax, ay, bx, by, rad, rgba(b, 1.0));
-                    self.rounded(ax + px, ay + px, bx - px, by - px, (rad - px).max(0.0), rgba(p.fill, 1.0));
+                    self.rounded(ax, ay, bx, by, rad, rgba(theme.map.bg(b), 1.0));
+                    self.rounded(ax + px, ay + px, bx - px, by - px, (rad - px).max(0.0), rgba(fill, 1.0));
                 }
-                None => self.rounded(ax, ay, bx, by, rad, rgba(p.fill, 1.0)),
+                None => self.rounded(ax, ay, bx, by, rad, rgba(fill, 1.0)),
             }
         }
         for r in 0..rows {
@@ -207,7 +210,7 @@ impl Renderer {
                 while c < cols && grid.cell(r, c).bg == Some(bg) {
                     c += 1;
                 }
-                self.rect(x0 + start as f32 * cw, y, x0 + c as f32 * cw, y + ch, rgba(bg, 1.0));
+                self.rect(x0 + start as f32 * cw, y, x0 + c as f32 * cw, y + ch, rgba(theme.map.bg(bg), 1.0));
             }
         }
         for r in 0..rows {
@@ -219,7 +222,7 @@ impl Renderer {
                 }
                 let cells = if cell.wide == 2 { 2 } else { 1 };
                 if let Some(g) = fonts.glyph(cell.ch, cell.styles, cells) {
-                    self.glyph(x0 + c as f32 * cw, y, &g, rgba(cell.fg.unwrap_or(theme.fg), 1.0));
+                    self.glyph(x0 + c as f32 * cw, y, &g, rgba(theme.map.fg(cell.fg.unwrap_or(theme.fg)), 1.0));
                 }
             }
         }

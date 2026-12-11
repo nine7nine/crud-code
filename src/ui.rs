@@ -527,6 +527,11 @@ impl Pane {
         }
     }
 
+    /// Lay every block out again (the theme changed how they look).
+    pub fn relayout(&mut self) {
+        self.cache.clear();
+    }
+
     /// Text for Claude to get with the next message (like a `!cmd`'s output).
     pub fn queue_context(&mut self, text: &str) {
         if self.bash_ctx.len() < 262_144 {

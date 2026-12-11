@@ -341,7 +341,7 @@ pub fn block_lines(b: &Block, width: i32, expand: bool) -> Vec<Line> {
             if b.text.trim().is_empty() {
                 return Vec::new();
             }
-            o.lead("⏺ ", Sty::new(COL_BRAND).bold());
+            o.lead("⏺ ", if stock() { Sty::new(FG_ASSISTANT) } else { Sty::new(COL_BRAND).bold() });
             markdown(&mut o, &b.text, Sty::new(FG_ASSISTANT));
         }
         Kind::Thinking => {
@@ -465,20 +465,37 @@ fn read_lines(o: &mut Out, raw: &str, lang: Lang, expand: bool) {
     }
 }
 
+/// Tool calls drawn as the stock Claude Code CLI draws them — "● Bash(cmd)", a green bullet, the
+/// name in white — for the "Claude Code" theme.
+static STOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_stock(on: bool) {
+    STOCK.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn stock() -> bool {
+    STOCK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn tool(o: &mut Out, b: &Block, expand: bool) {
     let name = b.tool.clone().unwrap_or_else(|| b.text.clone());
     let input = b.input.clone().unwrap_or(Value::Null);
     let s = |k: &str| sanitize(input.get(k).and_then(Value::as_str).unwrap_or(""));
     let nested = b.parent.is_some();
-    let brand = Sty::new(COL_BRAND).bold();
+    let st = stock();
+    let brand = if st { Sty::new(0xffffff).bold() } else { Sty::new(COL_BRAND).bold() };
     let arg = Sty::new(FG_ARG);
     let dim = Sty::new(COL_DIM);
-    o.lead(if nested { "  ⎿ " } else { "● " }, brand);
+    o.lead(if nested { "  ⎿ " } else { "● " }, if st { Sty::new(COL_OK) } else { brand });
     let mut head: Vec<Cell> = Vec::new();
     let mut more_head: Vec<Vec<Cell>> = Vec::new();
     let named = |head: &mut Vec<Cell>, label: &str, rest: &str| {
         push(head, label, brand);
-        if !rest.is_empty() {
+        if st {
+            push(head, "(", arg);
+            push(head, rest, arg);
+            push(head, ")", arg);
+        } else if !rest.is_empty() {
             push(head, " ", arg);
             push(head, rest, arg);
         }
@@ -487,7 +504,12 @@ fn tool(o: &mut Out, b: &Block, expand: bool) {
         "Bash" => {
             let cmd = s("command");
             let lines: Vec<&str> = cmd.lines().collect();
-            push(&mut head, "$ ", brand);
+            if st {
+                push(&mut head, "Bash", brand);
+                push(&mut head, "(", arg);
+            } else {
+                push(&mut head, "$ ", brand);
+            }
             let (mut hl, mut hl_doc) = (HlState::default(), HlState::default());
             // Inside a heredoc: (its end marker, its language).
             let mut doc: Option<(String, Lang)> = None;
@@ -519,6 +541,8 @@ fn tool(o: &mut Out, b: &Block, expand: bool) {
             if lines.len() > shown {
                 let n = lines.len() - shown;
                 more_head.push(cells_of(&format!("  … +{n} line{}  (ctrl-o to expand)", if n == 1 { "" } else { "s" }), dim.ital()));
+            } else if st {
+                push(more_head.last_mut().unwrap_or(&mut head), ")", arg);
             }
         }
         "Read" => {
@@ -559,7 +583,11 @@ fn tool(o: &mut Out, b: &Block, expand: bool) {
             let j = sanitize(&input.to_string()).replace('\n', " ");
             let j = if input.is_null() { String::new() } else if j.chars().count() > 160 { format!("{}…", j.chars().take(160).collect::<String>()) } else { j };
             push(&mut head, &name, brand);
-            if !j.is_empty() {
+            if st {
+                push(&mut head, "(", arg);
+                push(&mut head, &j, dim);
+                push(&mut head, ")", arg);
+            } else if !j.is_empty() {
                 push(&mut head, " ", arg);
                 push(&mut head, &j, dim);
             }

@@ -84,13 +84,13 @@ struct Args {
 const USAGE: &str = "usage: crud-cli [dir] [--account <name>] [-c | -r <name|id>] [--model <m>] [--pick] [--settings] [--claude-bin <path>]\n                [--theme <preset>] [--font <family>] [--font-size <pt>] [--size WxH] [--snapshot <out.png>]";
 
 fn args() -> Args {
-    let mut a = Args { theme: "crud-cli".into(), font: "Hack".into(), font_pt: 12.0, snapshot: None, size: (1180, 820), dir: None, account: None, resume: None, model: None, claude_bin: None, send: None, cont: false, type_: None, pick: false, browse: false, settings: false };
+    let mut a = Args { theme: String::new(), font: "Hack".into(), font_pt: 0.0, snapshot: None, size: (1180, 820), dir: None, account: None, resume: None, model: None, claude_bin: None, send: None, cont: false, type_: None, pick: false, browse: false, settings: false };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--theme" => a.theme = it.next().unwrap_or_default(),
             "--font" => a.font = it.next().unwrap_or_default(),
-            "--font-size" => a.font_pt = it.next().and_then(|v| v.parse().ok()).unwrap_or(12.0),
+            "--font-size" => a.font_pt = it.next().and_then(|v| v.parse().ok()).unwrap_or(0.0),
             "--snapshot" => a.snapshot = it.next(),
             "--size" => {
                 if let Some((w, h)) = it.next().as_deref().and_then(|v| v.split_once('x')) {
@@ -131,14 +131,29 @@ fn layout(w: f32, h: f32, scale: f32, m: &fonts::Metrics) -> (f32, f32, i32, i32
     (x, top, rows, cols)
 }
 
-fn main() {
-    let mut a = args();
-    let appearance = Appearance::named(&a.theme).unwrap_or_else(|| {
-        eprintln!("crud-cli: no theme \"{}\"; using crud-cli", a.theme);
+/// The window's palette and the conversation's colours for theme `name`.
+fn themed(name: &str) -> (theme::Palette, Theme) {
+    let appearance = Appearance::named(name).unwrap_or_else(|| {
+        eprintln!("crud-cli: no theme \"{name}\"; using crud-cli");
         Appearance::default()
     });
-    let palette = theme::palette(&appearance);
-    let grid_theme = Theme { fg: 0xd0d0d0 };
+    let content = theme::Content::of(name, &appearance);
+    markup::set_stock(content == theme::Content::ClaudeCode);
+    let fg = if content == theme::Content::Light { 0x2a2630 } else { 0xd0d0d0 };
+    (theme::palette(&appearance), Theme { fg, map: theme::ColourMap::new(content) })
+}
+
+fn main() {
+    let mut a = args();
+    let cfg = Config::load();
+    // The command line wins; else config.json (the settings page); else crud-cli's own.
+    if a.theme.is_empty() {
+        a.theme = cfg.theme.clone().unwrap_or_else(|| "crud-cli".into());
+    }
+    if a.font_pt <= 0.0 {
+        a.font_pt = cfg.font_size.filter(|s| (6.0..=48.0).contains(s)).unwrap_or(12.0);
+    }
+    let (mut palette, mut grid_theme) = themed(&a.theme);
 
     sdl3::hint::set("SDL_APP_ID", "crud-cli");
     // GLVND's libOpenGL rather than libGL (as CodeName).
@@ -191,7 +206,6 @@ fn main() {
         })
     };
 
-    let cfg = Config::load();
     let cwd = a.dir.clone().map(|d| std::fs::canonicalize(&d).unwrap_or(d)).or_else(|| std::env::current_dir().ok()).unwrap_or_else(config::home);
     let account = match a.account.as_deref() {
         Some(n) => cfg.account(n).cloned().unwrap_or_else(|| {
@@ -244,6 +258,9 @@ fn main() {
         record: a.snapshot.is_none(),
         handoffs: handoff::Handoffs::new(),
         wheel_acc: 0.0,
+        theme: a.theme.clone(),
+        theme_fixed: std::env::args().any(|x| x == "--theme"),
+        retheme: false,
         mru: Vec::new(),
     };
     if let Some(p) = app.panes.first() {
@@ -329,6 +346,13 @@ fn main() {
             continue;
         }
         app.dirty = false;
+        if std::mem::take(&mut app.retheme) {
+            (palette, grid_theme) = themed(&app.theme);
+            // Tool headers change shape with the stock look: lay everything out again.
+            for p in &mut app.panes {
+                p.relayout();
+            }
+        }
         let (pw, ph) = window.size_in_pixels();
         if a.snapshot.is_some() {
             r.offscreen(pw, ph);
@@ -420,6 +444,10 @@ struct App {
     handoffs: handoff::Handoffs,
     /// The wheel's leftover fraction of a step.
     wheel_acc: f32,
+    /// The theme, whether the command line fixed it, and that it changed (the loop re-dresses).
+    theme: String,
+    theme_fixed: bool,
+    retheme: bool,
     /// Tab ids, least recently shown first (handoffs go to the work tab used last).
     mru: Vec<u64>,
 }
@@ -740,6 +768,13 @@ impl App {
             let keep_bin = self.bin.clone();
             self.cfg = Config::load();
             self.bin = keep_bin;
+            if !self.theme_fixed {
+                let want = self.cfg.theme.clone().unwrap_or_else(|| "crud-cli".into());
+                if want != self.theme {
+                    self.theme = want;
+                    self.retheme = true;
+                }
+            }
         }
         for name in &fx.accounts_changed {
             for p in self.panes.iter_mut().filter(|p| &p.s.account.name == name) {
