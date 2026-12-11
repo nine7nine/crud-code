@@ -407,17 +407,17 @@ impl Launcher {
             let target = self.browser.as_ref().map(|b| b.target()).unwrap_or_default();
             let (i, why) = self.account_and_why(&target, None);
             let opens = crate::browser::Opens { name: self.cfg.accounts[i].name.clone(), colour: self.colour(i, d), why };
-            let w = (area.w - d.u(48.0)).min(d.u(1040.0));
-            let inner = Rect::new((area.x + (area.w - w) / 2.0).round(), area.y + d.u(24.0), w, area.h - d.u(40.0));
+            let m = margin(d, area);
+            let inner = Rect::new(area.x + m, area.y + d.u(24.0), area.w - 2.0 * m, area.h - d.u(40.0));
             if let Some(b) = &mut self.browser {
                 b.draw(d, inner, &opens);
             }
             return;
         }
-        // A centred column.
-        let w = (area.w - d.u(48.0)).min(d.u(780.0));
-        let x0 = (area.x + (area.w - w) / 2.0).round();
-        let x1 = x0 + w;
+        // The window's width, less a margin.
+        let m = margin(d, area);
+        let (x0, x1) = (area.x + m, area.r() - m);
+        let w = x1 - x0;
         let mut y = area.y + d.u(26.0);
 
         // Header: the title and what to do; Browse (and Back) at the right.
@@ -735,6 +735,11 @@ impl Launcher {
         }
         if self.hit(x, y).is_some() { Pointer::Hand } else { Pointer::Arrow }
     }
+}
+
+/// The page's side margin: as the settings page's, less in a narrow window.
+fn margin(d: &Desk, area: Rect) -> f32 {
+    (if area.w < d.u(640.0) { d.u(16.0) } else { d.u(32.0) }).round()
 }
 
 #[cfg(test)]
