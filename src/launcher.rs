@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, channel};
 use std::time::{Instant, SystemTime};
 
 use serde_json::{Value, json};
@@ -159,24 +159,6 @@ fn ago(ms: i64) -> String {
     }
 }
 
-/// The desktop's folder picker (xdg portal / zenity via SDL); the answer arrives on `tx`.
-fn browse(start: &Path, tx: Sender<Option<PathBuf>>, wake: Waker) {
-    use sdl3::sys::dialog::SDL_ShowOpenFolderDialog;
-    struct Reply {
-        tx: Sender<Option<PathBuf>>,
-        wake: Waker,
-    }
-    unsafe extern "C" fn done(userdata: *mut std::ffi::c_void, list: *const *const std::ffi::c_char, _filter: std::ffi::c_int) {
-        let r = unsafe { Box::from_raw(userdata as *mut Reply) };
-        let first = if list.is_null() || unsafe { (*list).is_null() } { None } else { Some(PathBuf::from(unsafe { std::ffi::CStr::from_ptr(*list) }.to_string_lossy().into_owned())) };
-        let _ = r.tx.send(first);
-        (r.wake)();
-    }
-    let ud = Box::into_raw(Box::new(Reply { tx, wake })) as *mut std::ffi::c_void;
-    let loc = std::ffi::CString::new(start.to_string_lossy().as_bytes()).unwrap_or_default();
-    unsafe { SDL_ShowOpenFolderDialog(Some(done), ud, std::ptr::null_mut(), loc.as_ptr(), false) };
-}
-
 #[derive(Default)]
 pub struct LaunchFx {
     pub open: Option<(Account, PathBuf)>,
@@ -198,7 +180,9 @@ pub struct Launcher {
     wake: Waker,
     entries: Vec<Entry>,
     loading: Option<Receiver<Vec<Entry>>>,
-    picked: Option<Receiver<Option<PathBuf>>>,
+    /// The folder browser (Ctrl+O, "browse…"), drawn instead of the list while open.
+    browser: Option<crate::browser::Browser>,
+    browse_pending: bool,
     query: String,
     rows: Vec<Row>,
     sel: usize,
@@ -229,7 +213,8 @@ impl Launcher {
             wake,
             entries: Vec::new(),
             loading: Some(rx),
-            picked: None,
+            browser: None,
+            browse_pending: false,
             query: String::new(),
             rows: Vec::new(),
             sel: 0,
@@ -257,17 +242,13 @@ impl Launcher {
             self.entries = v;
             self.loading = None;
             self.refilter();
-            changed = true;
-        }
-        if let Some(rx) = &self.picked
-            && let Ok(p) = rx.try_recv()
-        {
-            self.picked = None;
-            if let Some(p) = p {
-                self.query = tilde(&p);
-                self.refilter();
+            if std::mem::take(&mut self.browse_pending) {
+                self.start_browse();
             }
             changed = true;
+        }
+        if let Some(b) = &mut self.browser {
+            changed |= b.pump();
         }
         changed
     }
@@ -278,7 +259,7 @@ impl Launcher {
 
     /// The folder scan is done.
     pub fn settled(&self) -> bool {
-        self.loading.is_none()
+        self.loading.is_none() && !self.browser.as_ref().is_some_and(|b| b.loading())
     }
 
     /// The folder a typed path names (`~/x`, `/x`), if the query is one.
@@ -355,16 +336,24 @@ impl Launcher {
     /// The account a row would open with: Tab's pick, else the folder mapping, else the account
     /// last used there, else the default.
     fn account_for_row(&self, r: &Row) -> usize {
+        self.account_and_why(&r.path, r.last.as_deref()).0
+    }
+
+    /// The account a folder would open with, and why (see `account_for_row`).
+    fn account_and_why(&self, path: &Path, last: Option<&str>) -> (usize, &'static str) {
+        let pos = |name: &str| self.cfg.accounts.iter().position(|a| a.name == name).unwrap_or(0);
         if let Some(m) = self.manual {
-            return m;
+            return (m, "you picked");
         }
-        let mapped = self.cfg.folders.iter().any(|(f, _)| r.path.starts_with(f));
-        let name = if mapped {
-            self.cfg.account_for(&r.path).name.clone()
-        } else {
-            r.last.clone().filter(|n| self.cfg.account(n).is_some()).unwrap_or_else(|| self.cfg.default_account.clone())
-        };
-        self.cfg.accounts.iter().position(|a| a.name == name).unwrap_or(0)
+        if self.cfg.folders.iter().any(|(f, _)| path.starts_with(f)) {
+            return (pos(&self.cfg.account_for(path).name), "from the folder mapping");
+        }
+        // Last used there (a known folder's own entry when the caller doesn't know).
+        let known = self.entries.iter().find(|e| e.path == path).and_then(|e| e.last.clone());
+        match last.map(String::from).or(known).filter(|n| self.cfg.account(n).is_some()) {
+            Some(n) => (pos(&n), "last used here"),
+            None => (pos(&self.cfg.default_account), "default account"),
+        }
     }
 
     fn open_selected(&self) -> LaunchFx {
@@ -390,6 +379,18 @@ impl Launcher {
         self.pills.clear();
         self.browse_btn = None;
         if h < 6 || w < 20 {
+            return;
+        }
+        if self.browser.is_some() {
+            // The browser instead of the list, a little wider.
+            let bw = w.min(120);
+            let bx = (w - bw) / 2;
+            let target = self.browser.as_ref().map(|b| b.target()).unwrap_or_default();
+            let (i, why) = self.account_and_why(&target, None);
+            let opens = crate::browser::Opens { name: self.cfg.accounts[i].name.clone(), colour: self.colour(i), why };
+            if let Some(b) = &mut self.browser {
+                b.draw(g, if h > 24 { 1 } else { 0 }, h - if h > 24 { 1 } else { 0 }, bx, bx + bw, &opens);
+            }
             return;
         }
         // A centred column, up to 96 wide.
@@ -545,6 +546,17 @@ impl Launcher {
     }
 
     pub fn key(&mut self, k: Key, m: Mods) -> LaunchFx {
+        if self.browser.is_some() {
+            if k == Key::Tab {
+                let target = self.browser.as_ref().map(|b| b.target()).unwrap_or_default();
+                let n = self.cfg.accounts.len();
+                let cur = self.account_and_why(&target, None).0;
+                self.manual = Some(if m.shift { (cur + n - 1) % n } else { (cur + 1) % n });
+                return LaunchFx::default();
+            }
+            let fx = self.browser.as_mut().map_or(crate::browser::BrowseFx::None, |b| b.key(k, m));
+            return self.browse_fx(fx);
+        }
         match k {
             Key::Enter => return self.open_selected(),
             Key::Esc => {
@@ -599,17 +611,69 @@ impl Launcher {
         }
     }
 
+    /// Open the browser once the recent folders are in (its places come from them).
+    pub fn browse_when_loaded(&mut self) {
+        self.browse_pending = true;
+    }
+
+    /// Open the folder browser: in the selected folder's parent, with it selected (else home).
     fn start_browse(&mut self) {
-        if self.picked.is_some() {
-            return;
+        let sel = self.rows.get(self.sel).map(|r| r.path.clone()).filter(|p| p.parent().is_some());
+        let (dir, select) = match &sel {
+            Some(p) => (p.parent().map(Path::to_path_buf).unwrap_or_else(config::home), Some(p.clone())),
+            None => (config::home(), None),
+        };
+        let places = self.places();
+        self.browser = Some(crate::browser::Browser::new(dir, select, places, self.wake.clone()));
+    }
+
+    /// The browser's places: home, the folders your projects live in (the parents of recent
+    /// folders, most used first), each account's mapped folders, the root.
+    fn places(&self) -> Vec<crate::browser::Place> {
+        use crate::browser::Place;
+        let home = config::home();
+        let mut v = vec![Place { label: "Home".into(), path: home.clone(), dot: None }];
+        let mut parents: HashMap<PathBuf, usize> = HashMap::new();
+        for e in &self.entries {
+            if let Some(p) = e.path.parent()
+                && p != home
+                && p != Path::new("/")
+            {
+                *parents.entry(p.to_path_buf()).or_default() += 1;
+            }
         }
-        let start = self.rows.get(self.sel).map(|r| r.path.clone()).unwrap_or_else(config::home);
-        let (tx, rx) = channel();
-        browse(&start, tx, self.wake.clone());
-        self.picked = Some(rx);
+        let mut parents: Vec<(PathBuf, usize)> = parents.into_iter().filter(|(_, n)| *n >= 2).collect();
+        parents.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        v.extend(parents.into_iter().take(6).map(|(p, _)| Place { label: tilde(&p), path: p, dot: None }));
+        for (f, a) in &self.cfg.folders {
+            if f.is_dir() {
+                let i = self.cfg.accounts.iter().position(|x| &x.name == a).unwrap_or(0);
+                v.push(Place { label: tilde(f), path: f.clone(), dot: Some(self.colour(i)) });
+            }
+        }
+        v.push(Place { label: "/".into(), path: PathBuf::from("/"), dot: None });
+        v
+    }
+
+    fn browse_fx(&mut self, fx: crate::browser::BrowseFx) -> LaunchFx {
+        match fx {
+            crate::browser::BrowseFx::None => LaunchFx::default(),
+            crate::browser::BrowseFx::Close => {
+                self.browser = None;
+                LaunchFx::default()
+            }
+            crate::browser::BrowseFx::Open(p) => {
+                let (i, _) = self.account_and_why(&p, None);
+                LaunchFx { open: Some((self.cfg.accounts[i].clone(), p)), close: false }
+            }
+        }
     }
 
     pub fn text(&mut self, t: &str) {
+        if let Some(b) = &mut self.browser {
+            b.text(t);
+            return;
+        }
         let t: String = t.chars().filter(|c| !c.is_control()).collect();
         if t.is_empty() {
             return;
@@ -624,6 +688,10 @@ impl Launcher {
     }
 
     pub fn mouse(&mut self, ev: Mouse, row: i32, col: i32) -> LaunchFx {
+        if let Some(b) = &mut self.browser {
+            let fx = b.mouse(ev, row, col);
+            return self.browse_fx(fx);
+        }
         match ev {
             Mouse::Wheel(n) => {
                 let n = (n * 3) as i64;
@@ -656,6 +724,9 @@ impl Launcher {
     }
 
     pub fn pointer(&self, row: i32, col: i32) -> Pointer {
+        if let Some(b) = &self.browser {
+            return b.pointer(row, col);
+        }
         let on_row = self.click.get(row.max(0) as usize).is_some_and(|c| c.is_some());
         let on_pill = self.pills.iter().any(|(y, a, b, _)| *y == row && col >= *a && col < *b);
         let on_browse = self.browse_btn.is_some_and(|(y, a, b)| y == row && col >= a && col < b);

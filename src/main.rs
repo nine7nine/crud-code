@@ -12,6 +12,7 @@
 //!            [--theme <preset>] [--font <family>] [--font-size <pt>] [--snapshot <out.png>]
 //!   CRUD_SHADOW=0: no KWin window shadow.  Accounts: ~/.config/crud-cli/config.json (config.rs).
 
+mod browser;
 mod chrome;
 mod config;
 mod editor;
@@ -74,6 +75,8 @@ struct Args {
     type_: Option<String>,
     /// Start on the launcher (folder and account picker) rather than a tab.
     pick: bool,
+    /// The launcher's folder browser open (with --pick; for snapshots).
+    browse: bool,
     /// Start with the settings page open.
     settings: bool,
 }
@@ -81,7 +84,7 @@ struct Args {
 const USAGE: &str = "usage: crud-cli [dir] [--account <name>] [-c | -r <name|id>] [--model <m>] [--pick] [--settings] [--claude-bin <path>]\n                [--theme <preset>] [--font <family>] [--font-size <pt>] [--size WxH] [--snapshot <out.png>]";
 
 fn args() -> Args {
-    let mut a = Args { theme: "crud-cli".into(), font: "Hack".into(), font_pt: 12.0, snapshot: None, size: (1180, 820), dir: None, account: None, resume: None, model: None, claude_bin: None, send: None, cont: false, type_: None, pick: false, settings: false };
+    let mut a = Args { theme: "crud-cli".into(), font: "Hack".into(), font_pt: 12.0, snapshot: None, size: (1180, 820), dir: None, account: None, resume: None, model: None, claude_bin: None, send: None, cont: false, type_: None, pick: false, browse: false, settings: false };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -102,6 +105,10 @@ fn args() -> Args {
             "--send" => a.send = it.next(),
             "--type" => a.type_ = it.next(),
             "--pick" => a.pick = true,
+            "--browse" => {
+                a.pick = true;
+                a.browse = true;
+            }
             "--settings" => a.settings = true,
             "-h" | "--help" => {
                 eprintln!("{USAGE}");
@@ -251,6 +258,9 @@ fn main() {
         app.open_launcher();
         if let (Some(n), Some(Page::Launcher(l))) = (&a.account, &mut app.page) {
             l.prefer(n);
+        }
+        if let (true, Some(Page::Launcher(l))) = (a.browse, &mut app.page) {
+            l.browse_when_loaded();
         }
     }
     if a.settings {
