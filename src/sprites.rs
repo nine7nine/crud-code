@@ -6,7 +6,7 @@
 
 /// Whether `ch` is drawn here rather than from a font.
 pub fn is_sprite(ch: char) -> bool {
-    matches!(ch as u32, 0x2500..=0x254B | 0x2574..=0x257B | 0x256D..=0x2570 | 0x2580..=0x259F)
+    matches!(ch as u32, 0x2500..=0x254B | 0x2574..=0x257B | 0x256D..=0x2570 | 0x2580..=0x259F | 0x23BF)
 }
 
 /// Line weights for the four arms of a box-drawing character: (left, right, up, down);
@@ -20,6 +20,8 @@ fn arms(ch: char) -> Option<[u8; 4]> {
         '┌' => [0, 1, 0, 1],
         '┐' => [1, 0, 0, 1],
         '└' => [0, 1, 1, 0],
+        // ⎿ (the official CLI's result lead): no font draws it at cell size.
+        '⎿' => [0, 1, 1, 0],
         '┘' => [1, 0, 1, 0],
         '├' => [0, 1, 1, 1],
         '┤' => [1, 0, 1, 1],

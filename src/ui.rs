@@ -1,0 +1,2351 @@
+//! One tab's UI: legacy/src/crud-cli.c's render(), overlays, keys, mouse and client commands,
+//! ported over the session (session.rs), the editor (editor.rs) and the block renderer
+//! (markup.rs). Same zones, colours and keys as the C version; the window around it is main.rs's.
+
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant, SystemTime};
+
+use serde_json::{Value, json};
+
+use crate::config::tilde;
+use crate::editor::{Edit, Editor};
+use crate::engine::Waker;
+use crate::grid::{BOLD, Grid, Panel, char_width, str_width};
+use crate::history::{self, StoredSession};
+use crate::keys::{Key, Mods};
+use crate::markup::{self, Line};
+use crate::protocol::Image;
+use crate::session::{Block, Kind, Session, mode_label};
+
+// The C palette (crud-cli.c "semantic UI palette").
+const COL_BRAND: u32 = 0x7d9bff;
+const COL_OV_TITLE: u32 = 0x9ab8ff;
+const COL_OV_BORDER: u32 = 0x6f86b8;
+const COL_OV_SELBG: u32 = 0x2f5fb0;
+const COL_OV_ITEM: u32 = 0xc9d2e6;
+const COL_OV_BG: u32 = 0x1d2231;
+const COL_SEP: u32 = 0x39435a;
+const COL_DIM: u32 = 0x8a93a6;
+const COL_OK: u32 = 0x87d787;
+const COL_WARN: u32 = 0xe6c25a;
+const COL_HINT: u32 = 0x6a6a72;
+const COL_ERR: u32 = 0xf38ba8;
+const SEL_BG: u32 = 0x33455f;
+/// The work account's mark (chrome.rs uses the same).
+const COL_WORK: u32 = crate::chrome::WORK_COLOUR;
+
+/// The commands crud-cli runs itself, for the / palette (the engine's own are added from its
+/// init reply).
+const CLIENT_COMMANDS: &[(&str, &str)] = &[
+    ("clear", "Start a new session, keeping project memory"),
+    ("resume", "Resume or fork an earlier conversation"),
+    ("rename", "Rename the current conversation"),
+    ("rewind", "Go back to an earlier prompt and edit it"),
+    ("branch", "Fork the conversation into a new session"),
+    ("copy", "Copy Claude's last response to the clipboard"),
+    ("export", "Export the conversation to Markdown"),
+    ("model", "Switch the model for this session"),
+    ("effort", "Adjust how much reasoning to spend"),
+    ("plan", "Switch into plan mode"),
+    ("vim", "Toggle vim editing mode"),
+    ("context", "Show current context usage"),
+    ("usage", "Show plan usage and limits"),
+    ("cost", "Show session cost and duration"),
+    ("status", "Show account and session status"),
+    ("login", "How to log this account in"),
+    ("mcp", "Show MCP servers"),
+    ("agents", "Show available agents"),
+    ("memory", "Show memory files and how to add to them"),
+    ("diff", "Show uncommitted changes (git)"),
+    ("help", "Show keys and commands"),
+    ("quit", "End this session"),
+];
+
+/// Interactive screens of the official CLI that a headless engine can't host.
+const NOT_HOSTED: &[&str] = &["/statusline", "/install-github-app", "/permissions", "/hooks", "/keybindings", "/terminal-setup", "/tasks", "/release-notes", "/remote-env", "/feedback", "/doctor", "/logout", "/privacy-settings", "/theme"];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ChoiceKind {
+    Model,
+    Effort,
+    Rewind,
+}
+
+enum Overlay {
+    Quit { sel: usize },
+    Resume { list: Vec<StoredSession>, sel: usize },
+    Choice { kind: ChoiceKind, title: String, items: Vec<(String, String)>, sel: usize },
+}
+
+struct Menu {
+    /// '/' commands or '@' files.
+    kind: char,
+    items: Vec<(String, String)>,
+    sel: usize,
+    /// Byte index where the completed token starts.
+    tok_start: usize,
+}
+
+#[derive(Default)]
+struct Selection {
+    on: bool,
+    drag: bool,
+    /// (view line, display column), anchor and cursor.
+    a: (usize, i32),
+    c: (usize, i32),
+}
+
+impl Selection {
+    fn ordered(&self) -> ((usize, i32), (usize, i32)) {
+        if self.a <= self.c { (self.a, self.c) } else { (self.c, self.a) }
+    }
+}
+
+struct Cached {
+    key: (usize, bool, bool, i32, bool, bool),
+    lines: Vec<Line>,
+}
+
+#[derive(Clone, Copy)]
+enum ViewRef {
+    Line(usize, usize),
+    Sep,
+}
+
+/// Last frame's geometry, for the mouse.
+#[derive(Default)]
+struct Geo {
+    hdr: i32,
+    body: i32,
+    first: usize,
+    in_top: i32,
+    in_bot: i32,
+    /// First input row shown (the input scrolls when it's taller than its box).
+    in_v0: i32,
+    lm: i32,
+    cw: i32,
+    /// Screen row → overlay item.
+    click: Vec<Option<usize>>,
+    /// The scrollbar: column, and the rows of its track.
+    sb_col: i32,
+    sb: Option<(i32, i32)>,
+}
+
+/// What a pane asks of the window.
+#[derive(Default)]
+pub struct Fx {
+    pub copy: Option<String>,
+    /// A finished selection, for the primary selection (middle-click paste elsewhere).
+    pub primary: Option<String>,
+    /// Ctrl+V: paste an image if the clipboard has one, else text.
+    pub paste: bool,
+    /// Ctrl+Shift+V: paste text.
+    pub paste_text: bool,
+    /// Close this tab (the quit confirmation, Ctrl+D on an empty prompt).
+    pub close: bool,
+}
+
+/// Mouse events in cell coordinates.
+pub enum Mouse {
+    Press { clicks: u8 },
+    /// Moved with no button held.
+    Hover,
+    Drag,
+    Release,
+    Wheel(i32),
+}
+
+/// Work done off the UI thread.
+enum Job {
+    /// The stored sessions, for the picker (`pick`: resume this one right away).
+    Listed { list: Vec<StoredSession>, pick: Option<String>, cont: bool },
+    /// Earlier prompts typed here, for ↑ and Ctrl+R.
+    Prompts(Vec<String>),
+    /// A stored transcript, read for the view while the engine resumes it.
+    Loaded { blocks: Vec<Block>, what: String, fork: bool },
+}
+
+/// The mouse pointer's shape over a cell.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Pointer {
+    Arrow,
+    Text,
+    Hand,
+}
+
+struct BashDone {
+    cmd: String,
+    out: String,
+    ok: bool,
+}
+
+pub struct Pane {
+    pub s: Session,
+    pub ed: Editor,
+    scroll: usize,
+    expand: bool,
+    cache: Vec<Option<Cached>>,
+    view: Vec<ViewRef>,
+    menu: Option<Menu>,
+    overlay: Option<Overlay>,
+    sel: Selection,
+    images: Vec<Image>,
+    bash_ctx: String,
+    bash_jobs: Vec<Receiver<BashDone>>,
+    jobs: Vec<Receiver<Job>>,
+    toast: Option<(String, Instant)>,
+    /// A slow job's progress ("reading sessions…"), shown on the spinner row.
+    status_line: Option<String>,
+    last_esc: Option<Instant>,
+    /// What a pending permission would do (the diff, the file, the command), keyed by request
+    /// and width.
+    perm_preview: Option<(String, i32, Vec<Line>)>,
+    geo: Geo,
+    sb_drag: bool,
+    wake: Waker,
+}
+
+fn fmt_k(n: f64) -> String {
+    if n >= 1_000_000.0 {
+        format!("{:.1}M", n / 1_000_000.0)
+    } else if n >= 1000.0 {
+        format!("{:.1}k", n / 1000.0)
+    } else {
+        format!("{n:.0}")
+    }
+}
+
+fn now_epoch() -> i64 {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+/// "4h" / "4d" until a reset (C fmt_reset), "" when past.
+fn fmt_reset(at: i64) -> String {
+    let rem = at - now_epoch();
+    if at == 0 || rem <= 0 {
+        String::new()
+    } else if rem >= 86_400 {
+        format!("{}d", rem / 86_400)
+    } else {
+        format!("{}h", (rem + 3599) / 3600)
+    }
+}
+
+fn ucol(pct: f64) -> u32 {
+    if pct > 85.0 {
+        COL_ERR
+    } else if pct > 60.0 {
+        COL_WARN
+    } else {
+        COL_OK
+    }
+}
+
+fn spin_word(n: usize) -> &'static str {
+    const W: [&str; 14] = ["Baking", "Churning", "Cooking", "Brewing", "Crafting", "Conjuring", "Pondering", "Noodling", "Whirring", "Computing", "Tinkering", "Simmering", "Percolating", "Marinating"];
+    W[n % W.len()]
+}
+
+/// Palette word-wrap (C pal_wrap): the bytes of `s` that fit in `width` columns, breaking at the
+/// last space; returns (shown, consumed).
+fn pal_wrap(s: &str, width: i32) -> (usize, usize) {
+    if str_width(s) <= width {
+        return (s.len(), s.len());
+    }
+    let (mut w, mut cut, mut brk) = (0, 0, None);
+    for (i, ch) in s.char_indices() {
+        let cw = char_width(ch).max(0);
+        if w + cw > width {
+            break;
+        }
+        if ch == ' ' {
+            brk = Some(i);
+        }
+        w += cw;
+        cut = i + ch.len_utf8();
+    }
+    match brk {
+        Some(b) if b > 0 => (b, b + 1),
+        _ => (cut.max(1).min(s.len()), cut.max(1).min(s.len())),
+    }
+}
+
+/// Where each char of the input sits: (byte index, row, column) for each char, then the end.
+fn input_cells(text: &str, lm: i32, cw: i32) -> Vec<(usize, i32, i32)> {
+    let mut out = Vec::with_capacity(text.len() + 1);
+    let (mut row, mut col) = (0, 0);
+    let base = |row: i32| if row == 0 { lm + 2 } else { lm };
+    for (i, ch) in text.char_indices() {
+        if ch == '\n' {
+            out.push((i, row, base(row) + col));
+            row += 1;
+            col = 0;
+            continue;
+        }
+        let w = char_width(ch).max(1);
+        if base(row) + col + w > cw && col > 0 {
+            row += 1;
+            col = 0;
+        }
+        out.push((i, row, base(row) + col));
+        col += w;
+    }
+    if base(row) + col >= cw {
+        row += 1;
+        col = 0;
+    }
+    out.push((text.len(), row, base(row) + col));
+    out
+}
+
+fn base64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::with_capacity(data.len().div_ceil(3) * 4);
+    for c in data.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        s.push(T[(n >> 18) as usize & 63] as char);
+        s.push(T[(n >> 12) as usize & 63] as char);
+        s.push(if c.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        s.push(if c.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    s
+}
+
+fn ago(t: SystemTime) -> String {
+    let s = SystemTime::now().duration_since(t).map(|d| d.as_secs()).unwrap_or(0);
+    if s < 3600 {
+        format!("{}m ago", s / 60)
+    } else if s < 86_400 {
+        format!("{}h ago", s / 3600)
+    } else {
+        format!("{}d ago", s / 86_400)
+    }
+}
+
+/// What a permission request is for, in one line.
+fn perm_what(name: &str, input: &Value) -> String {
+    let get = |k: &str| input.get(k).and_then(Value::as_str).unwrap_or("");
+    let one = |s: &str| s.lines().next().unwrap_or("").to_string();
+    match name {
+        "Bash" => format!("$ {}", one(get("command"))),
+        "Read" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => get("file_path").to_string(),
+        "Grep" | "Glob" => get("pattern").to_string(),
+        "WebFetch" => get("url").to_string(),
+        "WebSearch" => get("query").to_string(),
+        "Task" | "Agent" => get("description").to_string(),
+        _ => one(&input.to_string()),
+    }
+}
+
+fn hline(g: &mut Grid, row: i32, fg: u32) {
+    let w = g.dim().1;
+    g.set_bg_default();
+    g.set_fg(fg);
+    for x in 0..w {
+        g.put_str_yx(row, x, "─");
+    }
+}
+
+fn fill(g: &mut Grid, row: i32, x0: i32, x1: i32, bg: u32) {
+    g.set_bg(bg);
+    for x in x0..x1 {
+        g.put_char_yx(row, x, ' ');
+    }
+}
+
+/// Blank cells with no background of their own (a panel shows through).
+fn clear(g: &mut Grid, row: i32, x0: i32, x1: i32) {
+    g.set_bg_default();
+    for x in x0..x1 {
+        g.put_char_yx(row, x, ' ');
+    }
+}
+
+/// A raised panel over rows [y0, y1): its edges sit where a box-drawing frame's lines would.
+fn frame(y0: i32, x0: i32, y1: i32, x1: i32, fill: u32, border: u32) -> Panel {
+    Panel { y0: y0 as f32 - 0.2, x0: x0 as f32 + 0.5, y1: y1 as f32 + 0.1, x1: x1 as f32 - 0.5, fill, border: Some(border), shadow: true, radius: 0.6 }
+}
+
+/// A flat bordered box whose edges run through the middle of rows `top` and `bot` (where
+/// box-drawing lines would be).
+fn outline(top: i32, x0: i32, bot: i32, x1: i32, fill: u32, border: u32) -> Panel {
+    Panel { y0: top as f32 + 0.5, x0: x0 as f32 + 0.5, y1: bot as f32 + 0.5, x1: x1 as f32 - 0.5, fill, border: Some(border), shadow: false, radius: 0.55 }
+}
+
+/// A selection pill over rows [y0, y1).
+fn pill(y0: i32, x0: i32, y1: i32, x1: i32, fill: u32) -> Panel {
+    Panel { y0: y0 as f32 + 0.06, x0: x0 as f32, y1: y1 as f32 - 0.06, x1: x1 as f32, fill, border: None, shadow: false, radius: 0.32 }
+}
+
+/// A slim rounded meter on row `y` from column x0, `w` cells long.
+fn meter(g: &mut Grid, y: i32, x0: i32, w: i32, frac: f64, col: u32) {
+    let (t, b) = (y as f32 + 0.3, y as f32 + 0.7);
+    g.panel(Panel { y0: t, x0: x0 as f32, y1: b, x1: (x0 + w) as f32, fill: 0x2b3138, border: None, shadow: false, radius: 0.2 });
+    let f = frac.clamp(0.0, 1.0) as f32;
+    if f > 0.0 {
+        let x1 = x0 as f32 + (w as f32 * f).max(0.4);
+        g.panel(Panel { y0: t, x0: x0 as f32, y1: b, x1, fill: col, border: None, shadow: false, radius: 0.2 });
+    }
+}
+
+/// A bottom-anchored overlay: a raised panel with a title and a hint (C overlay_frame, drawn as
+/// a real shape instead of box characters).
+fn overlay_frame(g: &mut Grid, my: i32, mx: i32, mbot: i32, mw: i32, title: &str, hint: &str) {
+    for r in my..=mbot {
+        clear(g, r, mx, mx + mw);
+    }
+    g.panel(frame(my, mx, mbot + 1, mx + mw, COL_OV_BG, 0x3a4a6e));
+    if !title.is_empty() {
+        g.set_fg(COL_OV_TITLE);
+        g.set_styles(BOLD);
+        g.put_str_yx(my, mx + 2, title.trim());
+        g.set_styles(0);
+    }
+    if !hint.is_empty() {
+        g.set_fg(COL_DIM);
+        let hint = hint.trim();
+        g.put_str_yx(mbot, mx + mw - 2 - str_width(hint), hint);
+    }
+}
+
+fn overlay_rowbg(g: &mut Grid, row: i32, mx: i32, mw: i32, sel: bool) {
+    if sel {
+        g.panel(pill(row, mx + 1, row + 1, mx + mw - 1, COL_OV_SELBG));
+    }
+    g.set_bg_default();
+}
+
+impl Pane {
+    pub fn new(s: Session, wake: Waker) -> Pane {
+        let (account, cwd) = (s.account.clone(), s.cwd.clone());
+        let mut p = Pane::bare(s, wake);
+        p.spawn_job(move || Job::Prompts(history::prompt_history(&account, &cwd, 1000)));
+        p
+    }
+
+    fn bare(s: Session, wake: Waker) -> Pane {
+        Pane {
+            s,
+            ed: Editor::new(),
+            scroll: 0,
+            expand: false,
+            cache: Vec::new(),
+            view: Vec::new(),
+            menu: None,
+            overlay: None,
+            sel: Selection::default(),
+            images: Vec::new(),
+            bash_ctx: String::new(),
+            bash_jobs: Vec::new(),
+            jobs: Vec::new(),
+            toast: None,
+            status_line: None,
+            last_esc: None,
+            perm_preview: None,
+            geo: Geo::default(),
+            sb_drag: false,
+            wake,
+        }
+    }
+
+    fn note(&mut self, kind: Kind, text: impl Into<String>) {
+        self.s.note(kind, text);
+        self.scroll = 0;
+    }
+
+    fn toast(&mut self, t: impl Into<String>) {
+        self.toast = Some((t.into(), Instant::now() + Duration::from_millis(1500)));
+    }
+
+    /// Take in what the engine and any `!` commands produced. True if anything changed.
+    pub fn pump(&mut self) -> bool {
+        let mut changed = self.s.pump();
+        let mut done = Vec::new();
+        self.bash_jobs.retain(|rx| match rx.try_recv() {
+            Ok(d) => {
+                done.push(d);
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => true,
+            Err(_) => false,
+        });
+        for d in done {
+            self.bash_finished(d);
+            changed = true;
+        }
+        let mut finished = Vec::new();
+        self.jobs.retain(|rx| match rx.try_recv() {
+            Ok(j) => {
+                finished.push(j);
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => true,
+            Err(_) => false,
+        });
+        for j in finished {
+            self.job_done(j);
+            changed = true;
+        }
+        changed
+    }
+
+    fn spawn_job(&mut self, f: impl FnOnce() -> Job + Send + 'static) {
+        let (tx, rx) = channel();
+        let wake = self.wake.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+            wake();
+        });
+        self.jobs.push(rx);
+    }
+
+    fn job_done(&mut self, j: Job) {
+        match j {
+            Job::Prompts(p) => {
+                // Anything typed since the tab opened stays newest.
+                let mut all = p;
+                all.extend(self.ed.history().iter().cloned());
+                self.ed.load_history(all);
+            }
+            Job::Listed { list, pick, cont } => {
+                self.status_line = None;
+                if list.is_empty() {
+                    self.note(Kind::Sys, "no saved sessions for this project on this account");
+                    return;
+                }
+                let hit = if cont {
+                    Some(0)
+                } else {
+                    pick.as_deref().and_then(|arg| {
+                        let a = arg.to_lowercase();
+                        list.iter()
+                            .position(|s| s.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(arg)) || s.label.eq_ignore_ascii_case(arg))
+                            .or_else(|| list.iter().position(|s| s.id.starts_with(arg)))
+                            .or_else(|| list.iter().position(|s| s.label.to_lowercase().contains(&a)))
+                    })
+                };
+                match (pick, hit) {
+                    (Some(arg), None) if !cont => self.note(Kind::Sys, format!("no session named or starting with '{arg}'")),
+                    (_, Some(i)) => {
+                        self.overlay = Some(Overlay::Resume { list, sel: i });
+                        self.resume_pick(i, false);
+                    }
+                    _ => self.overlay = Some(Overlay::Resume { list, sel: 0 }),
+                }
+            }
+            Job::Loaded { blocks, what, fork } => {
+                self.status_line = None;
+                // The transcript goes above anything said since (notes, a first reply).
+                let mut b = blocks;
+                b.append(&mut self.s.blocks);
+                self.s.blocks = b;
+                self.s.reindex();
+                self.cache.clear();
+                self.note(Kind::Sys, if fork { format!("✦ forked “{what}” into a new session") } else { format!("✦ resumed “{what}”") });
+            }
+        }
+    }
+
+    /// Something animates (a spinner, a toast about to expire).
+    pub fn animating(&self) -> bool {
+        self.s.busy || !self.bash_jobs.is_empty() || !self.jobs.is_empty() || self.toast.as_ref().is_some_and(|(_, t)| Instant::now() < *t)
+    }
+
+    // ------------------------------------------------------------------------------ drawing ---
+
+    fn layout_blocks(&mut self, w: i32) {
+        let blocks = &self.s.blocks;
+        if blocks.len() < self.cache.len() {
+            self.cache.clear();
+        }
+        self.cache.resize_with(blocks.len(), || None);
+        self.view.clear();
+        let mut prev_visible = false;
+        let mut prev_tool: Option<&str> = None;
+        for (i, b) in blocks.iter().enumerate() {
+            let key = (b.text.len(), b.queued, b.is_error, w, self.expand, b.input.is_some());
+            if self.cache[i].as_ref().is_none_or(|c| c.key != key) {
+                self.cache[i] = Some(Cached { key, lines: markup::block_lines(b, w, self.expand) });
+            }
+            let n = self.cache[i].as_ref().map_or(0, |c| c.lines.len());
+            if n == 0 {
+                continue;
+            }
+            // A blank line between blocks; a subagent's calls stay grouped under its Task.
+            let hugs = b.kind == Kind::Result && prev_tool.is_some() && prev_tool == b.tool_use_id.as_deref();
+            if prev_visible && b.parent.is_none() && !hugs {
+                self.view.push(ViewRef::Sep);
+            }
+            for k in 0..n {
+                self.view.push(ViewRef::Line(i, k));
+            }
+            prev_visible = true;
+            prev_tool = if b.kind == Kind::Tool { b.tool_use_id.as_deref() } else { None };
+        }
+    }
+
+    fn view_line(&self, v: ViewRef) -> Option<&Line> {
+        match v {
+            ViewRef::Line(b, k) => self.cache.get(b)?.as_ref()?.lines.get(k),
+            ViewRef::Sep => None,
+        }
+    }
+
+    fn turn_number(&self) -> usize {
+        self.s.blocks.iter().filter(|b| b.kind == Kind::User).count()
+    }
+
+    pub fn draw(&mut self, g: &mut Grid, now: Instant) {
+        g.erase();
+        let (h, w) = g.dim();
+        self.geo.click = vec![None; h.max(0) as usize];
+        if h < 3 || w < 8 {
+            return;
+        }
+        let bx = if h >= 14 { 1 } else { 0 };
+        let lm = if bx == 1 { 2 } else { 0 };
+        let content_w = if bx == 1 { w - 1 } else { w };
+
+        // The input's height, from the same layout that draws it.
+        let rsearch = self.ed.rsearch().map(|(q, m)| (q.to_string(), m.map(String::from)));
+        let cells = if rsearch.is_some() { vec![(0, 0, lm + 2)] } else { input_cells(self.ed.text(), lm, content_w) };
+        let in_total = cells.last().map_or(0, |c| c.1) + 1;
+        let mut in_rows = in_total.min(6);
+
+        // Zones, top to bottom: header | sep | transcript | status | perm/spinner | input | footer | pad.
+        let pad = if h >= 12 { 1 } else { 0 };
+        let footer = h >= 9;
+        let top_rsv = if h >= 13 { 5 } else if h >= 8 { 2 } else { 0 };
+        let r_footer = if footer { h - 1 - pad } else { -1 };
+        let ib_bot = (if footer { r_footer } else { h - 1 - pad }) - 1 - bx;
+        let maxin = (ib_bot - top_rsv - 1).max(1);
+        in_rows = in_rows.min(maxin);
+        let i_bot = ib_bot;
+        let i_top = (i_bot - in_rows + 1).max(top_rsv + 1);
+        let (box_top, box_bot) = (i_top - bx, i_bot + bx);
+        let perm_opts = self.s.perm_options();
+        let perm = self.s.perm.is_some();
+        let spin = if (self.s.busy || !self.bash_jobs.is_empty() || self.status_line.is_some()) && !perm && box_top > top_rsv { 1 } else { 0 };
+        let spin_top = box_top - spin;
+        let perm_bot = spin_top - 1;
+        let (mut perm_rows, mut perm_top) = (0, 0);
+        let mut prev_n = 0;
+        if perm && perm_bot >= top_rsv + 1 {
+            // The preview gets what's left after the options, up to most of the screen for a plan.
+            let avail = perm_bot - top_rsv;
+            let n = self.perm_preview_lines(w - 6) as i32;
+            let cap = if self.s.perm.as_ref().is_some_and(|p| p.tool == "ExitPlanMode") { avail * 3 / 4 } else { avail / 2 };
+            prev_n = n.min(cap - perm_opts.len() as i32 - 3).max(0);
+            // The question, the preview, the options, and a row of breathing room.
+            perm_rows = perm_opts.len() as i32 + 2 + if prev_n > 0 { prev_n + 1 } else { 0 };
+            if perm_bot - perm_rows + 1 < top_rsv + 1 {
+                perm_rows = perm_bot - top_rsv;
+            }
+            perm_rows = perm_rows.max(2);
+            perm_top = perm_bot - perm_rows + 1;
+        }
+        let above = if perm_rows > 0 { perm_top } else { spin_top };
+        let hdr = top_rsv;
+        let sep_row = if top_rsv >= 2 { top_rsv - 1 } else { -1 };
+        let r_status = above - 1;
+        let body = ((if r_status >= 0 { r_status } else { above }) - hdr).max(0);
+        let (bord, modecol) = match self.s.permission_mode.as_str() {
+            "acceptEdits" => (0x4f8458, COL_OK),
+            "plan" => (0x5d77a8, 0x82aaff),
+            "bypassPermissions" => (0x8a4a5a, COL_ERR),
+            _ => (0x59657e, 0xb0bcd8),
+        };
+
+        // ---- transcript ----
+        self.layout_blocks(w);
+        let total = self.view.len();
+        let max_scroll = total.saturating_sub(body as usize);
+        self.scroll = self.scroll.min(max_scroll);
+        let first = total.saturating_sub(body as usize + self.scroll);
+        self.geo.hdr = hdr;
+        self.geo.body = body;
+        self.geo.first = first;
+        let selr = self.sel.on.then(|| self.sel.ordered());
+        for r in 0..body {
+            let li = first + r as usize;
+            if li >= total {
+                break;
+            }
+            let y = hdr + r;
+            let Some(line) = self.view_line(self.view[li]) else { continue };
+            if let Some(bg) = line.row_bg {
+                fill(g, y, 0, w, bg);
+            }
+            let mut x = 0;
+            for sp in &line.spans {
+                g.set_fg(sp.fg);
+                g.set_styles(sp.styles);
+                match sp.bg.or(line.row_bg) {
+                    Some(b) => g.set_bg(b),
+                    None => g.set_bg_default(),
+                }
+                x += g.put_cols_yx(y, x, w - x, &sp.text);
+            }
+            g.set_styles(0);
+            g.set_bg_default();
+            if let Some(((sl, sc), (el, ec))) = selr
+                && li >= sl
+                && li <= el
+            {
+                let lw = line.width();
+                let s0 = if li == sl { sc } else { 0 };
+                let s1 = if li == el { ec } else { lw };
+                g.paint_bg(y, s0.max(0), s1.min(lw), SEL_BG);
+            }
+        }
+        // A slim scrollbar when there's more than fits; wider while it's being dragged.
+        self.geo.sb = None;
+        if total > body as usize && body >= 3 {
+            let (a, b) = (hdr, hdr + body);
+            self.geo.sb = Some((a, b));
+            self.geo.sb_col = w - 1;
+            let n = body as f32;
+            let thumb = (n * body as f32 / total as f32).max(1.5);
+            let top = a as f32 + (n - thumb) * (first as f32 / (total - body as usize) as f32);
+            let (x0, x1) = if self.sb_drag { (w as f32 - 0.75, w as f32 - 0.1) } else { (w as f32 - 0.55, w as f32 - 0.25) };
+            g.panel(Panel { y0: top + 0.1, x0, y1: top + thumb - 0.1, x1, fill: if self.sb_drag { 0x7d8aa6 } else { 0x4a5570 }, border: None, shadow: false, radius: 0.2 });
+        }
+        if self.scroll > 0 && body > 0 {
+            let note = format!("↓ {} more", self.scroll);
+            let (y, x) = (hdr + body - 1, w - str_width(&note) - 3);
+            clear(g, y, x - 1, x + str_width(&note) + 1);
+            g.panel(Panel { shadow: true, ..pill(y, x - 1, y + 1, x + str_width(&note) + 1, COL_BRAND) });
+            g.set_fg(0x10131a);
+            g.put_str_yx(y, x, &note);
+        }
+
+        // ---- header ----
+        self.draw_header(g, hdr, sep_row, w);
+
+        // ---- body / input divider ----
+        if r_status >= 0 {
+            hline(g, r_status, COL_SEP);
+        }
+
+        // ---- permission box ----
+        if perm_rows > 0
+            && let Some(p) = &self.s.perm
+        {
+            for rr in perm_top..=perm_bot {
+                clear(g, rr, 0, w);
+            }
+            g.panel(frame(perm_top, 0, perm_bot + 1, w, 0x23221a, 0x6b5a26));
+            g.set_fg(0xf2d765);
+            let q = if p.tool == "ExitPlanMode" {
+                "▌ Ready to code? Review the plan above.".to_string()
+            } else {
+                let what = if p.description.is_empty() { perm_what(&p.tool, &p.input) } else { p.description.clone() };
+                format!("▌ Allow {}?  {what}", p.tool)
+            };
+            g.set_styles(BOLD);
+            g.put_cols_yx(perm_top, 2, w - 4, &q);
+            g.set_styles(0);
+            if prev_n > 0
+                && let Some((_, _, lines)) = &self.perm_preview
+            {
+                let more = lines.len() as i32 - prev_n;
+                for (i, line) in lines.iter().take(prev_n as usize).enumerate() {
+                    let y = perm_top + 1 + i as i32;
+                    if i as i32 == prev_n - 1 && more > 0 {
+                        g.set_fg(COL_DIM);
+                        g.set_bg_default();
+                        g.put_cols_yx(y, 4, w - 8, &format!("… +{} lines (ctrl+o in the transcript shows all)", more + 1));
+                        continue;
+                    }
+                    if let Some(bg) = line.row_bg {
+                        g.panel(Panel { y0: y as f32, x0: 3.0, y1: y as f32 + 1.0, x1: (w - 3) as f32, fill: bg, border: None, shadow: false, radius: 0.0 });
+                    }
+                    let mut x = 4;
+                    for sp in &line.spans {
+                        g.set_fg(sp.fg);
+                        g.set_styles(sp.styles);
+                        match sp.bg {
+                            Some(b) => g.set_bg(b),
+                            None => g.set_bg_default(),
+                        }
+                        x += g.put_cols_yx(y, x, w - 4 - x, &sp.text);
+                    }
+                    g.set_styles(0);
+                    g.set_bg_default();
+                }
+            }
+            let opt0 = perm_top + 1 + if prev_n > 0 { prev_n + 1 } else { 0 };
+            for (o, label) in perm_opts.iter().enumerate() {
+                let row = opt0 + o as i32;
+                if row > perm_bot {
+                    break;
+                }
+                self.geo.click[row as usize] = Some(o);
+                g.set_bg_default();
+                if o == self.s.perm_sel {
+                    g.panel(pill(row, 1, row + 1, w - 1, 0xa3883e));
+                    g.set_fg(0x17130a);
+                } else {
+                    g.set_fg(0xe7dcb0);
+                }
+                g.put_cols_yx(row, 2, w - 4, &format!(" {}. {label}", o + 1));
+            }
+            g.set_bg_default();
+        }
+
+        // ---- input box ----
+        if bx == 1 {
+            g.panel(outline(box_top, 0, box_bot, w, 0x1b1f29, bord));
+        }
+        self.geo.in_top = i_top;
+        self.geo.in_bot = i_bot;
+        self.geo.lm = lm;
+        self.geo.cw = content_w;
+        let mut cursor: Option<(i32, i32, char)> = None;
+        if let Some((query, hit)) = &rsearch {
+            let p1 = "(reverse-i-search)`";
+            g.set_fg(0x9a9aa2);
+            g.put_cols_yx(i_top, lm, content_w - lm, p1);
+            let qx = lm + str_width(p1);
+            g.set_fg(0xffffff);
+            g.put_cols_yx(i_top, qx, content_w - qx, query);
+            let after = qx + str_width(query);
+            g.set_fg(0x9a9aa2);
+            g.put_cols_yx(i_top, after, content_w - after, "': ");
+            let mx = after + 3;
+            match hit {
+                Some(m) if !query.is_empty() && m.contains(query.as_str()) => {
+                    let pre = m.find(query.as_str()).unwrap_or(0);
+                    let one = |s: &str| s.replace('\n', "⏎");
+                    g.set_fg(0xe6e6e6);
+                    let mut x = mx + g.put_cols_yx(i_top, mx, content_w - mx, &one(&m[..pre]));
+                    g.set_fg(0x17130a);
+                    g.set_bg(COL_WARN);
+                    x += g.put_cols_yx(i_top, x, content_w - x, &one(query));
+                    g.set_bg_default();
+                    g.set_fg(0xe6e6e6);
+                    g.put_cols_yx(i_top, x, content_w - x, &one(&m[pre + query.len()..]));
+                }
+                Some(m) => {
+                    g.set_fg(0xe6e6e6);
+                    g.put_cols_yx(i_top, mx, content_w - mx, &m.replace('\n', "⏎"));
+                }
+                None => {
+                    g.set_fg(COL_ERR);
+                    g.put_cols_yx(i_top, mx, content_w - mx, "(no match)");
+                }
+            }
+            cursor = Some((i_top, after.min(content_w - 1), ' '));
+        } else {
+            let vnorm = matches!(self.ed.vim_mode(), Some(m) if m != "INSERT");
+            g.set_fg(if vnorm { COL_WARN } else { COL_BRAND });
+            g.put_str_yx(i_top, lm, if vnorm { "▌ " } else { "> " });
+            let text = self.ed.text();
+            let cur = self.ed.cursor();
+            let cur_row = cells.iter().find(|c| c.0 == cur).map_or(0, |c| c.1);
+            let v0 = (cur_row - in_rows + 1).max(0);
+            self.geo.in_v0 = v0;
+            let vis = self.ed.visual_range();
+            g.set_fg(0xffffff);
+            for &(b, row, x) in &cells {
+                let y = i_top + row - v0;
+                let ch = text[b..].chars().next();
+                if b == cur {
+                    let under = ch.filter(|c| *c != '\n' && *c != '\t').unwrap_or(' ');
+                    cursor = Some((y, x, under));
+                }
+                let Some(ch) = ch else { break };
+                if ch == '\n' || y < i_top || y > i_bot || x >= content_w {
+                    continue;
+                }
+                match vis {
+                    Some((a, z)) if b >= a && b < z => g.set_bg(SEL_BG),
+                    _ => g.set_bg_default(),
+                }
+                g.put_char_yx(y, x, if ch == '\t' { ' ' } else { ch });
+            }
+            g.set_bg_default();
+            if text.is_empty() && self.images.is_empty() {
+                g.set_fg(COL_HINT);
+                let hint = if self.s.busy && !perm { "type to queue a message" } else { "" };
+                g.put_cols_yx(i_top, lm + 3, content_w - lm - 3, hint);
+            }
+            if perm {
+                cursor = None;
+            }
+        }
+
+        // ---- working spinner ----
+        if spin == 1 {
+            const FR: [char; 6] = ['✻', '✶', '✷', '✸', '✹', '✺'];
+            let started = self.s.turn_started.unwrap_or(now);
+            let el = now.saturating_duration_since(started);
+            let f = FR[(el.as_millis() / 280) as usize % FR.len()];
+            let secs = el.as_secs();
+            let tm = if secs >= 60 { format!("{}m {:02}s", secs / 60, secs % 60) } else { format!("{secs}s") };
+            let toks = (self.s.turn_bytes as f64 / 3.6).max(self.s.think_est);
+            let word = if self.s.busy {
+                spin_word(self.turn_number())
+            } else if let Some(sl) = &self.status_line {
+                sl.as_str()
+            } else {
+                "Running"
+            };
+            let head = format!("{f} {word}…  ");
+            g.set_bg_default();
+            g.set_fg(0xe08aa6);
+            g.put_str_yx(spin_top, 0, &head);
+            let tail = if toks > 0.0 { format!("({tm} · ↓ {} tokens · esc to interrupt)", fmt_k(toks)) } else { format!("({tm} · esc to interrupt)") };
+            g.set_fg(0x9a9aa2);
+            g.put_cols_yx(spin_top, str_width(&head), w - str_width(&head), &tail);
+        }
+
+        // ---- footer ----
+        if r_footer >= 0 {
+            self.draw_footer(g, r_footer, w, modecol, now);
+        }
+
+        // ---- overlays ----
+        if self.menu.is_some() {
+            self.draw_menu(g, box_top, hdr, w);
+        }
+        if self.overlay.is_some() {
+            self.draw_overlay(g, box_top, hdr, w);
+            cursor = None;
+        }
+        if let Some((y, x, ch)) = cursor
+            && y >= 0
+            && y < h
+            && x >= 0
+            && x < w
+        {
+            g.set_styles(0);
+            g.set_fg(0x10131a);
+            g.set_bg(0xc7d0e0);
+            g.put_char_yx(y, x, ch);
+            g.set_bg_default();
+        }
+    }
+
+    /// Lay out the pending permission's preview (once per request and width); its line count.
+    fn perm_preview_lines(&mut self, w: i32) -> usize {
+        let Some(p) = &self.s.perm else {
+            self.perm_preview = None;
+            return 0;
+        };
+        if let Some((id, pw, lines)) = &self.perm_preview
+            && *id == p.request_id
+            && *pw == w
+        {
+            return lines.len();
+        }
+        let shows = matches!(p.tool.as_str(), "Edit" | "MultiEdit" | "Write" | "NotebookEdit" | "ExitPlanMode") || (p.tool == "Bash" && p.input.get("command").and_then(Value::as_str).is_some_and(|c| c.contains('\n') || c.len() > 80));
+        let mut lines = Vec::new();
+        if shows {
+            let mut b = Block::new(Kind::Tool, p.tool.clone());
+            b.tool = Some(p.tool.clone());
+            b.input = Some(p.input.clone());
+            if p.tool == "Edit" {
+                b.line = markup::edit_start_line(&p.input);
+            }
+            lines = markup::block_lines(&b, w, true);
+            // The block's own header repeats the question.
+            if lines.len() > 1 {
+                lines.remove(0);
+            }
+        }
+        let n = lines.len();
+        self.perm_preview = Some((p.request_id.clone(), w, lines));
+        n
+    }
+
+    fn model_name(&self) -> String {
+        let s = &self.s;
+        let models = s.init.as_ref().map(|r| r.models.as_slice()).unwrap_or(&[]);
+        models.iter().filter(|m| m.value != "default").find(|m| m.resolved == s.model).map(|m| m.display.clone()).unwrap_or_else(|| if s.model.is_empty() { "?".into() } else { s.model.clone() })
+    }
+
+    fn context_max(&self) -> f64 {
+        self.s.context_window.map(|w| w as f64).unwrap_or(if self.s.model.contains("1m") { 1_000_000.0 } else { 200_000.0 })
+    }
+
+    fn draw_header(&self, g: &mut Grid, hdr: i32, sep_row: i32, w: i32) {
+        let s = &self.s;
+        let work = s.account.is_work();
+        let version = s.init.as_ref().map(|r| r.version.as_str()).filter(|v| !v.is_empty()).unwrap_or("?");
+        let plan = s.init.as_ref().map(|r| r.account.plan.as_str()).unwrap_or("");
+        let org = s.init.as_ref().map(|r| r.account.organization.as_str()).unwrap_or("");
+        let ctx_max = self.context_max();
+        let ctx = s.context_tokens as f64;
+        let ctx_s = format!("{}/{}", fmt_k(ctx), fmt_k(ctx_max));
+        if hdr >= 5 {
+            let hy = 1;
+            g.set_bg_default();
+            g.set_fg(if work { COL_WORK } else { COL_BRAND });
+            for (r, l) in [" ▐▛███▜▌ ", "▝▜█████▛▘", "  ▘▘ ▝▝  "].iter().enumerate() {
+                g.put_str_yx(hy + r as i32, 1, l);
+            }
+            let tx = 12;
+            g.set_fg(0xffffff);
+            g.set_styles(BOLD);
+            g.put_cols_yx(hy, tx, w - tx, &format!("Claude Code {version}"));
+            g.set_styles(0);
+            let mut who = format!("{} · {}", self.model_name(), s.account.name);
+            if !plan.is_empty() {
+                who.push_str(&format!(" ({plan})"));
+            }
+            if ["Team", "Enterprise"].iter().any(|k| plan.contains(k)) && !org.is_empty() {
+                who.push_str(&format!(" · {org}"));
+            }
+            if let Some(e) = &s.opts.effort {
+                who.push_str(&format!(" · effort {e}"));
+            }
+            g.set_fg(0xbcbcbc);
+            g.put_cols_yx(hy + 1, tx, w - tx, &who);
+            g.set_fg(0x8c8c8c);
+            g.put_cols_yx(hy + 2, tx, w - tx, &tilde(&s.cwd));
+            let (panel, px) = (32, w - 1 - 32);
+            if px > tx + 1 {
+                let row = |g: &mut Grid, y: i32, label: &str, frac: f64, val: &str, reset: &str| {
+                    g.set_bg_default();
+                    g.set_fg(0xb2b8c2);
+                    g.put_str_yx(y, px, label);
+                    meter(g, y, px + 4, 14, frac, ucol(frac * 100.0));
+                    let rl = if reset.is_empty() { 0 } else { str_width(reset) + 3 };
+                    let vx = px + panel - str_width(val) - rl;
+                    g.set_fg(0xdadada);
+                    g.put_str_yx(y, vx, val);
+                    if rl > 0 {
+                        g.set_fg(0x7a828c);
+                        g.put_str_yx(y, vx + str_width(val), " · ");
+                        g.set_fg(COL_WORK);
+                        g.put_str_yx(y, vx + str_width(val) + 3, reset);
+                    }
+                };
+                if let Some(x) = s.five_hour {
+                    row(g, hy, "5h", x.used, &format!("{:.0}%", x.used * 100.0), &fmt_reset(x.resets_at));
+                }
+                if let Some(x) = s.seven_day {
+                    row(g, hy + 1, "wk", x.used, &format!("{:.0}%", x.used * 100.0), &fmt_reset(x.resets_at));
+                }
+                row(g, hy + 2, "ctx", ctx / ctx_max, &ctx_s, "");
+            }
+        } else if hdr >= 2 {
+            g.set_bg_default();
+            g.set_fg(if work { COL_WORK } else { COL_BRAND });
+            g.set_styles(BOLD);
+            let hc = format!("Claude Code {version}");
+            g.put_cols_yx(0, 1, w - 2, &hc);
+            g.set_styles(0);
+            let mx = 1 + str_width(&hc) + 1;
+            let hm = format!("· {} · {}{}", self.model_name(), s.account.name, if plan.is_empty() { String::new() } else { format!(" · {plan}") });
+            g.set_fg(0xbcbcbc);
+            if mx < w - 2 {
+                g.put_cols_yx(0, mx, w - 1 - mx, &hm);
+            }
+            let mut us = String::new();
+            if let Some(x) = s.five_hour {
+                us.push_str(&format!("5h {:.0}%  ", x.used * 100.0));
+            }
+            if let Some(x) = s.seven_day {
+                us.push_str(&format!("wk {:.0}%  ", x.used * 100.0));
+            }
+            us.push_str(&format!("ctx {ctx_s}"));
+            let ux = w - 1 - str_width(&us);
+            if ux > mx + str_width(&hm) + 2 {
+                g.set_fg(0x8c9bb5);
+                g.put_str_yx(0, ux, &us);
+            }
+        }
+        if sep_row >= 0 {
+            hline(g, sep_row, COL_SEP);
+        }
+    }
+
+    fn draw_footer(&self, g: &mut Grid, row: i32, w: i32, modecol: u32, now: Instant) {
+        let s = &self.s;
+        g.set_bg_default();
+        let norm: [(&str, u32); 12] = [
+            ("▸▸ ", modecol),
+            (mode_label(&s.permission_mode), modecol),
+            ("  (shift+tab to cycle)", COL_HINT),
+            ("    ", 0),
+            ("enter", COL_OK),
+            (" send", COL_HINT),
+            ("   ", 0),
+            ("esc", COL_WORK),
+            (" stop", COL_HINT),
+            ("   ", 0),
+            ("^c", COL_ERR),
+            (" quit", COL_HINT),
+        ];
+        let permseg: [(&str, u32); 11] = [
+            ("▸▸ ", COL_WARN),
+            ("permission required", COL_WARN),
+            ("    ", 0),
+            ("↑↓", COL_BRAND),
+            (" move", COL_HINT),
+            ("   ", 0),
+            ("enter", COL_OK),
+            (" select", COL_HINT),
+            ("   ", 0),
+            ("esc", COL_WORK),
+            (" deny", COL_HINT),
+        ];
+        let segs: &[(&str, u32)] = if s.perm.is_some() { &permseg } else { &norm };
+        let mut fx = 1;
+        for (t, c) in segs {
+            let len = str_width(t);
+            if fx + len <= w {
+                g.set_fg(*c);
+                g.put_str_yx(row, fx, t);
+            }
+            fx += len;
+        }
+        const STATEW: i32 = 14;
+        let status = if s.alive { s.status.as_str() } else { "no engine" };
+        let scol = if s.busy {
+            COL_WARN
+        } else if status == "idle" {
+            COL_OK
+        } else if !s.alive {
+            COL_ERR
+        } else {
+            0x5fd7d7
+        };
+        let stx = w - str_width(status) - 1;
+        let ses = if s.session_id.is_empty() { "new session".to_string() } else { format!("session {}", &s.session_id[..s.session_id.len().min(8)]) };
+        let sesx = w - 1 - STATEW - 2 - str_width(&ses);
+        if sesx > fx + 2 {
+            g.set_fg(0x6b6b73);
+            g.put_str_yx(row, sesx, &ses);
+        }
+        if s.cost > 0.0 {
+            let cst = if s.cost < 1.0 { format!("${:.4}", s.cost) } else { format!("${:.2}", s.cost) };
+            let cx = sesx - str_width(&cst) - 2;
+            if cx > fx + 2 {
+                g.set_fg(0x5f8f6f);
+                g.put_str_yx(row, cx, &cst);
+            }
+        }
+        if stx > fx + 1 {
+            g.set_fg(scol);
+            g.put_str_yx(row, stx, status);
+        }
+        if let Some((t, until)) = &self.toast
+            && now < *until
+        {
+            // A floating pill above the input, centred.
+            let tw = str_width(t).min(w - 6);
+            let (y, x) = (self.geo.in_top - 3, (w - tw) / 2);
+            if y > self.geo.hdr {
+                clear(g, y, x - 2, x + tw + 2);
+                g.panel(Panel { shadow: true, radius: 0.5, ..pill(y, x - 2, y + 1, x + tw + 2, 0x24402c) });
+                g.set_fg(0xbfe8c4);
+                g.put_cols_yx(y, x, tw, t);
+            }
+        }
+        match self.ed.vim_mode() {
+            Some(m @ ("VISUAL" | "VISUAL LINE")) => {
+                g.set_bg_default();
+                g.set_fg(0xc792ea);
+                g.put_str_yx(row, 1, &format!("-- {m} --"));
+            }
+            _ => {}
+        }
+        if !self.images.is_empty() {
+            let note = format!("[{} image{}]", self.images.len(), if self.images.len() > 1 { "s" } else { "" });
+            let x = sesx - str_width(&note) - 12;
+            if x > fx {
+                g.set_fg(COL_BRAND);
+                g.put_str_yx(row, x, &note);
+            }
+        }
+    }
+
+    fn draw_menu(&mut self, g: &mut Grid, box_top: i32, hdr: i32, w: i32) {
+        let Some(m) = &self.menu else { return };
+        if m.items.is_empty() {
+            return;
+        }
+        let (px, pw) = (0, w);
+        let namex = px + 2;
+        let longest = m.items.iter().map(|(n, _)| str_width(n)).max().unwrap_or(0);
+        let dc = px + (longest + 4).clamp(24, (pw * 2 / 5).max(24));
+        let typed = {
+            let t = self.ed.text();
+            t.get(m.tok_start..self.ed.cursor()).unwrap_or("").to_lowercase()
+        };
+        let desc_w = ((px + pw - 2) - dc).max(12);
+        const MAXDL: usize = 3;
+        let heights: Vec<i32> = m
+            .items
+            .iter()
+            .map(|(_, d)| {
+                let (mut off, mut lines) = (0, 0);
+                while off < d.len() && lines < MAXDL {
+                    let (_, c) = pal_wrap(&d[off..], desc_w);
+                    off += c;
+                    lines += 1;
+                }
+                lines.max(1) as i32
+            })
+            .collect();
+        let pbot = box_top - 1;
+        let max_inner = (pbot - hdr - 1).max(1);
+        let total: i32 = heights.iter().sum();
+        let inner = total.min(max_inner);
+        let ptop = (pbot - inner - 1).max(hdr);
+        let mut mb = 0;
+        loop {
+            let (mut used, mut last) = (0, mb as i64 - 1);
+            for (i, hh) in heights.iter().enumerate().skip(mb) {
+                if used + hh > inner {
+                    break;
+                }
+                used += hh;
+                last = i as i64;
+            }
+            if m.sel as i64 <= last || mb + 1 >= m.items.len() {
+                break;
+            }
+            mb += 1;
+        }
+        let title = format!(" {} · {} ", if m.kind == '@' { "files" } else { "commands" }, m.items.len());
+        overlay_frame(g, ptop, px, pbot, pw, &title, "");
+        let mut row = ptop + 1;
+        for idx in mb..m.items.len() {
+            if row > pbot - 1 {
+                break;
+            }
+            let sel = idx == m.sel;
+            let mut eh = heights[idx];
+            if row + eh - 1 > pbot - 1 {
+                eh = pbot - row;
+            }
+            if eh < 1 {
+                break;
+            }
+            if sel {
+                g.panel(pill(row, px + 1, row + eh, px + pw - 1, COL_OV_SELBG));
+            }
+            for rr in 0..eh {
+                if let Some(c) = self.geo.click.get_mut((row + rr) as usize) {
+                    *c = Some(idx);
+                }
+            }
+            g.set_bg_default();
+            g.set_fg(if sel { 0xffffff } else { COL_OV_ITEM });
+            let (name, d) = &m.items[idx];
+            let nw = dc - namex - 2;
+            let shown = if str_width(name) > nw { format!("{}…", crate::grid::clip_cols(name, nw - 1)) } else { name.clone() };
+            g.put_cols_yx(row, namex, nw, &shown);
+            // The typed part, picked out.
+            let q = typed.trim_start_matches(['/', '@']);
+            if !q.is_empty()
+                && let Some(at) = shown.to_lowercase().find(q)
+                && shown.is_char_boundary(at)
+                && shown.is_char_boundary(at + q.len())
+            {
+                g.set_fg(if sel { 0xffe08a } else { COL_WARN });
+                g.put_cols_yx(row, namex + str_width(&shown[..at]), nw, &shown[at..at + q.len()]);
+            }
+            g.set_fg(if sel { 0xdce6f7 } else { COL_DIM });
+            let mut off = 0;
+            for ln in 0..eh {
+                if off >= d.len() {
+                    break;
+                }
+                let (shown, c) = pal_wrap(&d[off..], desc_w);
+                let truncd = ln == eh - 1 && off + c < d.len();
+                let seg = &d[off..off + shown];
+                let n = g.put_cols_yx(row + ln, dc, if truncd { desc_w - 1 } else { desc_w }, seg);
+                if truncd {
+                    g.put_str_yx(row + ln, dc + n, "…");
+                }
+                off += c;
+            }
+            row += eh;
+        }
+        if total > inner {
+            let si = format!(" {}/{} ", m.sel + 1, m.items.len());
+            g.set_fg(COL_DIM);
+            g.set_bg_default();
+            g.put_str_yx(pbot, px + pw - 2 - str_width(si.trim()), si.trim());
+        }
+        g.set_bg_default();
+    }
+
+    fn draw_overlay(&mut self, g: &mut Grid, box_top: i32, hdr: i32, w: i32) {
+        let Some(ov) = &self.overlay else { return };
+        match ov {
+            Overlay::Quit { sel } => {
+                let mw = 38.min(w - 4);
+                let mh = 4;
+                let mx = ((w - mw) / 2).max(0);
+                let mut mbot = box_top - 1;
+                let mut my = mbot - mh - 1;
+                if my < hdr + 1 {
+                    my = hdr + 1;
+                    mbot = my + mh + 1;
+                }
+                overlay_frame(g, my, mx, mbot, mw, " quit? ", " enter · esc cancel ");
+                g.set_fg(0xd6d6d6);
+                g.set_bg_default();
+                g.put_cols_yx(my + 1, mx + 3, mw - 5, "End this session?");
+                for (o, label) in ["Yes, end it", "No, keep working"].iter().enumerate() {
+                    let row = my + 3 + o as i32;
+                    let s = o == *sel;
+                    overlay_rowbg(g, row, mx, mw, s);
+                    g.set_fg(if s { 0xffffff } else { COL_OV_ITEM });
+                    g.put_cols_yx(row, mx + 2, mw - 4, &format!("  {}. {label}", o + 1));
+                    if let Some(c) = self.geo.click.get_mut(row as usize) {
+                        *c = Some(o);
+                    }
+                }
+                g.set_bg_default();
+            }
+            Overlay::Resume { list, sel } => {
+                let (mx, mw) = (0, w);
+                let mbot = box_top - 1;
+                let max_rows = (mbot - hdr - 1).max(1);
+                let rows = (list.len() as i32).min(max_rows);
+                let my = (mbot - rows - 1).max(hdr);
+                let sb = (*sel as i32 - rows + 1).clamp(0, (list.len() as i32 - rows).max(0)) as usize;
+                overlay_frame(g, my, mx, mbot, mw, &format!(" resume · {} ", list.len()), " enter resume · f fork · esc cancel ");
+                for m in 0..rows as usize {
+                    let idx = sb + m;
+                    let Some(st) = list.get(idx) else { break };
+                    let row = my + 1 + m as i32;
+                    let s = idx == *sel;
+                    if let Some(c) = self.geo.click.get_mut(row as usize) {
+                        *c = Some(idx);
+                    }
+                    overlay_rowbg(g, row, mx, mw, s);
+                    let rel = ago(st.modified);
+                    let relw = str_width(&rel);
+                    g.set_fg(if s { 0xbcd0ff } else { COL_OV_BORDER });
+                    g.put_cols_yx(row, mx + 2, 8, &st.id);
+                    let (lx, lw) = (mx + 12, mw - 12 - relw - 3);
+                    g.set_fg(if st.name.is_some() {
+                        if s { 0xbcd0ff } else { COL_BRAND }
+                    } else if s {
+                        0xffffff
+                    } else {
+                        COL_OV_ITEM
+                    });
+                    if lw > 0 {
+                        g.put_cols_yx(row, lx, lw, &st.label);
+                    }
+                    g.set_fg(if s { 0xbcd0ff } else { COL_DIM });
+                    g.put_str_yx(row, mx + mw - 1 - relw - 1, &rel);
+                }
+                g.set_bg_default();
+            }
+            Overlay::Choice { title, items, sel, .. } => {
+                let (mx, mw) = (0, w);
+                let mbot = box_top - 1;
+                let max_rows = (mbot - hdr - 1).max(1);
+                let rows = (items.len() as i32).min(max_rows);
+                let my = (mbot - rows - 1).max(hdr);
+                let sb = (*sel as i32 - rows + 1).clamp(0, (items.len() as i32 - rows).max(0)) as usize;
+                overlay_frame(g, my, mx, mbot, mw, &format!(" {title} · {} ", items.len()), " enter select · esc cancel ");
+                for m in 0..rows as usize {
+                    let idx = sb + m;
+                    let Some((label, _)) = items.get(idx) else { break };
+                    let row = my + 1 + m as i32;
+                    let s = idx == *sel;
+                    if let Some(c) = self.geo.click.get_mut(row as usize) {
+                        *c = Some(idx);
+                    }
+                    overlay_rowbg(g, row, mx, mw, s);
+                    g.set_fg(if s { 0xffffff } else { COL_OV_ITEM });
+                    g.put_cols_yx(row, mx + 2, mw - 4, &format!("  {}. {}", idx + 1, label.replace('\n', " ⏎ ")));
+                }
+                g.set_bg_default();
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------------- input ---
+
+    /// The autocomplete menu for the token before the cursor (C menu_update).
+    fn menu_update(&mut self) {
+        self.menu = None;
+        let text = self.ed.text();
+        let cur = self.ed.cursor();
+        let ts = text[..cur].rfind([' ', '\n']).map_or(0, |i| i + 1);
+        let tok = &text[ts..cur];
+        if tok.is_empty() || tok.len() > 1023 {
+            return;
+        }
+        let mut items: Vec<(String, String)> = Vec::new();
+        let kind;
+        if tok.starts_with('/') && ts == 0 {
+            kind = '/';
+            let pre = tok[1..].to_lowercase();
+            let all = self.commands();
+            // Name prefix, then a word in the name (skill namespaces too), then anywhere, then the description.
+            let rank = |name: &str, desc: &str| -> Option<u8> {
+                let n = name.to_lowercase();
+                if n.starts_with(&pre) {
+                    Some(0)
+                } else if n.split([':', '-', '_']).any(|part| part.starts_with(&pre)) {
+                    Some(1)
+                } else if n.contains(&pre) {
+                    Some(2)
+                } else if pre.len() >= 3 && desc.to_lowercase().contains(&pre) {
+                    Some(3)
+                } else {
+                    None
+                }
+            };
+            let mut ranked: Vec<(u8, usize, String, String)> = all.iter().enumerate().filter_map(|(i, (n, d))| rank(n, d).map(|r| (r, i, format!("/{n}"), d.clone()))).collect();
+            ranked.sort_by_key(|(r, i, _, _)| (*r, *i));
+            items = ranked.into_iter().map(|(_, _, n, d)| (n, d)).collect();
+        } else if let Some(path) = tok.strip_prefix('@') {
+            kind = '@';
+            let (dir, base) = match path.rfind('/') {
+                Some(i) => (&path[..i], &path[i + 1..]),
+                None => ("", path),
+            };
+            let abs = if dir.starts_with('/') {
+                PathBuf::from(if dir.is_empty() { "/" } else { dir })
+            } else if dir.starts_with("~/") || dir == "~" {
+                crate::config::expand(dir)
+            } else {
+                self.s.cwd.join(dir)
+            };
+            if let Ok(rd) = std::fs::read_dir(&abs) {
+                let mut names: Vec<(String, bool)> = rd.filter_map(|e| e.ok()).map(|e| (e.file_name().to_string_lossy().into_owned(), e.file_type().map(|t| t.is_dir()).unwrap_or(false))).filter(|(n, _)| (!n.starts_with('.') || base.starts_with('.')) && n.starts_with(base)).collect();
+                names.sort();
+                for (n, is_dir) in names.into_iter().take(256) {
+                    let full = if dir.is_empty() && !path.starts_with('/') { n } else { format!("{dir}/{n}") };
+                    items.push((format!("@{full}{}", if is_dir { "/" } else { "" }), String::new()));
+                }
+            }
+        } else {
+            return;
+        }
+        if !items.is_empty() {
+            self.menu = Some(Menu { kind, items, sel: 0, tok_start: ts });
+        }
+    }
+
+    /// Every command for the palette: crud-cli's, then the engine's.
+    fn commands(&self) -> Vec<(String, String)> {
+        let mut v: Vec<(String, String)> = CLIENT_COMMANDS.iter().map(|(n, d)| (n.to_string(), d.to_string())).collect();
+        if let Some(r) = &self.s.init {
+            for (n, d) in &r.commands {
+                if !v.iter().any(|(m, _)| m == n) {
+                    v.push((n.clone(), d.clone()));
+                }
+            }
+        }
+        v
+    }
+
+    fn menu_accept(&mut self) {
+        let Some(m) = self.menu.take() else { return };
+        let Some((comp, _)) = m.items.get(m.sel) else { return };
+        let cur = self.ed.cursor();
+        self.ed.replace_range(m.tok_start, cur, comp);
+        if m.kind == '@' && !comp.ends_with('/') {
+            self.ed.paste(" ");
+        }
+        if m.kind == '@' && comp.ends_with('/') {
+            self.menu_update();
+        }
+    }
+
+    /// Typed text (from the input method).
+    pub fn text(&mut self, t: &str) -> Fx {
+        let fx = Fx::default();
+        let digit = (t.len() == 1).then(|| t.as_bytes()[0]).filter(u8::is_ascii_digit).map(|d| (d - b'0') as usize);
+        if let Some(ov) = &mut self.overlay {
+            match ov {
+                Overlay::Quit { .. } => match t {
+                    "1" | "y" | "Y" => return Fx { close: true, ..fx },
+                    "2" | "n" | "N" => self.overlay = None,
+                    _ => {}
+                },
+                Overlay::Resume { sel, .. } => {
+                    if t == "f" || t == "F" {
+                        let s = *sel;
+                        self.resume_pick(s, true);
+                    }
+                }
+                Overlay::Choice { items, sel, .. } => {
+                    if let Some(d) = digit.filter(|d| (1..=items.len()).contains(d)) {
+                        *sel = d - 1;
+                        self.choice_apply();
+                    }
+                }
+            }
+            return fx;
+        }
+        if self.s.perm.is_some() {
+            // A number highlights an option; only Enter answers, so stray typing can't grant.
+            if let Some(d) = digit.filter(|d| (1..=self.s.perm_options().len()).contains(d)) {
+                self.s.perm_sel = d - 1;
+            }
+            return fx;
+        }
+        self.sel.on = false;
+        let r = self.ed.insert(t);
+        if r != Edit::Unhandled {
+            self.menu_update();
+        }
+        fx
+    }
+
+    /// Pasted text.
+    pub fn paste_text(&mut self, t: &str) {
+        if self.overlay.is_some() || self.s.perm.is_some() {
+            return;
+        }
+        let t = t.replace("\r\n", "\n");
+        self.ed.paste(&t);
+        self.menu_update();
+    }
+
+    /// A pasted PNG: attached to the next message, with an [Image #N] chip in the text.
+    pub fn paste_image(&mut self, png: &[u8]) {
+        if self.images.len() >= 8 || self.s.perm.is_some() {
+            return;
+        }
+        self.images.push(Image { media_type: "image/png".into(), data: base64(png) });
+        let chip = format!("[Image #{}]", self.images.len());
+        self.ed.paste(&chip);
+    }
+
+    pub fn key(&mut self, k: Key, m: Mods) -> Fx {
+        let mut fx = Fx::default();
+        let quitkey = m.ctrl && matches!(k, Key::Char('c') | Key::Char('d'));
+        // Modal overlays take every key.
+        if let Some(ov) = &mut self.overlay {
+            match ov {
+                Overlay::Quit { sel } => {
+                    if quitkey {
+                        fx.close = true;
+                    }
+                    match k {
+                        Key::Up | Key::Down | Key::Left | Key::Right | Key::Tab => *sel ^= 1,
+                        Key::Enter if *sel == 0 => fx.close = true,
+                        Key::Enter | Key::Esc => self.overlay = None,
+                        _ => {}
+                    }
+                }
+                Overlay::Resume { list, sel } => {
+                    let n = list.len().max(1);
+                    match k {
+                        Key::Up => *sel = (*sel + n - 1) % n,
+                        Key::Down | Key::Tab => *sel = (*sel + 1) % n,
+                        Key::PgUp => *sel = sel.saturating_sub(5),
+                        Key::PgDown => *sel = (*sel + 5).min(n - 1),
+                        Key::Enter => {
+                            let s = *sel;
+                            self.resume_pick(s, false);
+                        }
+                        Key::Esc => self.overlay = None,
+                        _ if quitkey => self.overlay = None,
+                        _ => {}
+                    }
+                }
+                Overlay::Choice { items, sel, .. } => {
+                    let n = items.len().max(1);
+                    match k {
+                        Key::Up => *sel = (*sel + n - 1) % n,
+                        Key::Down | Key::Tab => *sel = (*sel + 1) % n,
+                        Key::PgUp => *sel = sel.saturating_sub(5),
+                        Key::PgDown => *sel = (*sel + 5).min(n - 1),
+                        Key::Enter => self.choice_apply(),
+                        Key::Esc => self.overlay = None,
+                        _ if quitkey => self.overlay = None,
+                        _ => {}
+                    }
+                }
+            }
+            return fx;
+        }
+        // Ctrl+C, staged: copy a selection · stop the turn · clear the draft · confirm quitting.
+        if m.ctrl && k == Key::Char('c') {
+            if self.sel.on {
+                fx.copy = self.selection_text();
+                self.sel = Selection::default();
+            } else if self.s.busy {
+                self.s.interrupt();
+            } else if !self.ed.is_empty() || !self.images.is_empty() {
+                self.ed.clear();
+                self.images.clear();
+                self.menu = None;
+            } else {
+                self.overlay = Some(Overlay::Quit { sel: 0 });
+            }
+            return fx;
+        }
+        if m.ctrl && k == Key::Char('d') {
+            if self.ed.is_empty() && self.images.is_empty() {
+                fx.close = true;
+            }
+            return fx;
+        }
+        // The permission prompt: only Enter answers.
+        if self.s.perm.is_some() {
+            let n = self.s.perm_options().len();
+            match k {
+                Key::Up => self.s.perm_sel = (self.s.perm_sel + n - 1) % n,
+                Key::Down | Key::Tab => self.s.perm_sel = (self.s.perm_sel + 1) % n,
+                Key::Enter => {
+                    let sel = self.s.perm_sel;
+                    self.s.answer(sel);
+                }
+                Key::Esc => self.s.answer(n - 1),
+                _ => {}
+            }
+            return fx;
+        }
+        // Ctrl+R search owns the keys it knows.
+        if self.ed.rsearch().is_some() {
+            let r = self.ed.key(k, m);
+            if r == Edit::Submit {
+                self.submit(&mut fx);
+            }
+            if r != Edit::Unhandled {
+                return fx;
+            }
+        }
+        if k == Key::Tab && m.shift {
+            self.s.cycle_mode();
+            return fx;
+        }
+        if let Some(menu) = &mut self.menu {
+            let n = menu.items.len();
+            match k {
+                Key::Tab | Key::Down => {
+                    menu.sel = (menu.sel + 1) % n;
+                    return fx;
+                }
+                Key::Up => {
+                    menu.sel = (menu.sel + n - 1) % n;
+                    return fx;
+                }
+                Key::PgDown => {
+                    menu.sel = (menu.sel + 10).min(n - 1);
+                    return fx;
+                }
+                Key::PgUp => {
+                    menu.sel = menu.sel.saturating_sub(10);
+                    return fx;
+                }
+                Key::Enter if !m.shift && !m.alt => {
+                    // Fully typed: run it; partly: complete it.
+                    let typed = &self.ed.text()[menu.tok_start..self.ed.cursor()];
+                    if typed == menu.items[menu.sel].0 {
+                        self.menu = None;
+                        self.submit(&mut fx);
+                    } else {
+                        self.menu_accept();
+                    }
+                    return fx;
+                }
+                Key::Esc => {
+                    self.menu = None;
+                    return fx;
+                }
+                _ => {}
+            }
+        }
+        if m.ctrl {
+            match k {
+                Key::Char('l') => return fx,
+                Key::Char('o') => {
+                    self.expand = !self.expand;
+                    return fx;
+                }
+                Key::Char('v') => {
+                    if m.shift {
+                        fx.paste_text = true;
+                    } else {
+                        fx.paste = true;
+                    }
+                    return fx;
+                }
+                _ => {}
+            }
+        }
+        match k {
+            Key::PgUp => {
+                self.scroll += 5;
+                return fx;
+            }
+            Key::PgDown => {
+                self.scroll = self.scroll.saturating_sub(5);
+                return fx;
+            }
+            Key::Tab => {
+                self.menu_accept();
+                return fx;
+            }
+            _ => {}
+        }
+        match self.ed.key(k, m) {
+            Edit::Submit => self.submit(&mut fx),
+            Edit::Changed | Edit::Moved => {
+                self.sel.on = false;
+                self.menu_update();
+            }
+            Edit::Unhandled => {
+                if k == Key::Esc {
+                    if self.s.busy {
+                        self.s.interrupt();
+                    } else if !self.ed.is_empty() || !self.images.is_empty() {
+                        self.ed.clear();
+                        self.images.clear();
+                        self.menu = None;
+                    } else if self.last_esc.is_some_and(|t| t.elapsed() < Duration::from_millis(600)) {
+                        // Esc Esc on an empty prompt: rewind, as the official CLI.
+                        self.last_esc = None;
+                        self.command("/rewind", &mut fx);
+                    } else {
+                        self.last_esc = Some(Instant::now());
+                    }
+                }
+            }
+        }
+        fx
+    }
+
+    pub fn mouse(&mut self, ev: Mouse, row: i32, col: i32) -> Fx {
+        let fx = Fx::default();
+        match ev {
+            Mouse::Wheel(lines) => {
+                let step = |sel: &mut usize, n: usize| {
+                    *sel = if lines > 0 { sel.saturating_sub((lines * 3) as usize) } else { (*sel + (-lines * 3) as usize).min(n.saturating_sub(1)) };
+                };
+                match &mut self.overlay {
+                    Some(Overlay::Resume { list, sel }) => step(sel, list.len()),
+                    Some(Overlay::Choice { items, sel, .. }) => step(sel, items.len()),
+                    Some(Overlay::Quit { .. }) => {}
+                    None => match &mut self.menu {
+                        Some(m) => step(&mut m.sel, m.items.len()),
+                        None => {
+                            let d = lines * 3;
+                            self.scroll = (self.scroll as i64 + d as i64).max(0) as usize;
+                        }
+                    },
+                }
+            }
+            Mouse::Press { clicks } => {
+                // A row of an overlay, the menu or the permission prompt: select it (double-click: do it).
+                if let Some(Some(idx)) = self.geo.click.get(row.max(0) as usize).copied() {
+                    match &mut self.overlay {
+                        Some(Overlay::Quit { sel }) => *sel = idx,
+                        Some(Overlay::Resume { sel, .. }) => *sel = idx,
+                        Some(Overlay::Choice { sel, .. }) => *sel = idx,
+                        None => {
+                            if let Some(m) = &mut self.menu {
+                                m.sel = idx;
+                            } else if self.s.perm.is_some() {
+                                self.s.perm_sel = idx;
+                            }
+                        }
+                    }
+                    if clicks >= 2 {
+                        let mut fx2 = Fx::default();
+                        let r = self.key(Key::Enter, Mods::default());
+                        fx2.close = r.close;
+                        return fx2;
+                    }
+                    self.sel.on = false;
+                    return fx;
+                }
+                if self.overlay.is_some() || self.s.perm.is_some() {
+                    self.sel.on = false;
+                    return fx;
+                }
+                if let Some((a, b)) = self.geo.sb
+                    && col >= self.geo.sb_col
+                    && row >= a
+                    && row < b
+                {
+                    self.sb_drag = true;
+                    self.scrollbar_to(row);
+                    return fx;
+                }
+                if self.ed.rsearch().is_none() && row >= self.geo.in_top && row <= self.geo.in_bot {
+                    self.input_click(row, col);
+                    self.sel.on = false;
+                    return fx;
+                }
+                let (li, c, inbody) = self.sel_hit(row, col);
+                if clicks >= 2 {
+                    self.sel_word(li, c, inbody);
+                    return Fx { primary: self.selection_text(), ..fx };
+                }
+                if !inbody {
+                    self.sel = Selection::default();
+                    return fx;
+                }
+                self.sel = Selection { on: true, drag: true, a: (li, c), c: (li, c) };
+            }
+            Mouse::Hover => {
+                // Lists follow the mouse (not the permission prompt: Enter answers what's lit).
+                if let Some(Some(idx)) = self.geo.click.get(row.max(0) as usize).copied() {
+                    match &mut self.overlay {
+                        Some(Overlay::Quit { sel }) | Some(Overlay::Resume { sel, .. }) | Some(Overlay::Choice { sel, .. }) => *sel = idx,
+                        None => {
+                            if let Some(m) = &mut self.menu {
+                                m.sel = idx;
+                            }
+                        }
+                    }
+                }
+            }
+            Mouse::Drag => {
+                if self.sb_drag {
+                    self.scrollbar_to(row);
+                    return fx;
+                }
+                if self.sel.drag {
+                    // Dragging past the transcript's edges scrolls it.
+                    if row < self.geo.hdr {
+                        self.scroll += 1;
+                    } else if row >= self.geo.hdr + self.geo.body {
+                        self.scroll = self.scroll.saturating_sub(1);
+                    }
+                    let (li, c, _) = self.sel_hit(row, col);
+                    self.sel.c = (li, c);
+                }
+            }
+            Mouse::Release => {
+                self.sb_drag = false;
+                if self.sel.drag {
+                    self.sel.drag = false;
+                    if self.sel.a == self.sel.c {
+                        self.sel.on = false;
+                    } else {
+                        return Fx { primary: self.selection_text(), ..fx };
+                    }
+                }
+            }
+        }
+        fx
+    }
+
+    /// The pointer for a cell: a hand over things that click, an I-beam over text.
+    pub fn pointer(&self, row: i32, col: i32) -> Pointer {
+        if self.geo.click.get(row.max(0) as usize).is_some_and(|c| c.is_some()) {
+            return Pointer::Hand;
+        }
+        if self.overlay.is_some() || self.menu.is_some() {
+            return Pointer::Arrow;
+        }
+        if self.geo.sb.is_some_and(|(a, b)| col >= self.geo.sb_col && row >= a && row < b) {
+            return Pointer::Arrow;
+        }
+        let in_body = row >= self.geo.hdr && row < self.geo.hdr + self.geo.body;
+        let in_input = row >= self.geo.in_top && row <= self.geo.in_bot;
+        if in_body || in_input { Pointer::Text } else { Pointer::Arrow }
+    }
+
+    /// A screen cell → (view line, column, inside the transcript).
+    fn sel_hit(&self, row: i32, col: i32) -> (usize, i32, bool) {
+        let r = row - self.geo.hdr;
+        let inbody = r >= 0 && r < self.geo.body && !self.view.is_empty();
+        let r = r.clamp(0, (self.geo.body - 1).max(0));
+        let idx = (self.geo.first + r as usize).min(self.view.len().saturating_sub(1));
+        (idx, col.max(0), inbody)
+    }
+
+    /// Scroll so the scrollbar's thumb is centred on `row`.
+    fn scrollbar_to(&mut self, row: i32) {
+        let Some((a, b)) = self.geo.sb else { return };
+        let total = self.view.len();
+        let body = self.geo.body.max(1) as usize;
+        if total <= body {
+            return;
+        }
+        let frac = ((row - a) as f64 + 0.5) / (b - a).max(1) as f64;
+        let first = (frac.clamp(0.0, 1.0) * total as f64 - body as f64 / 2.0).max(0.0) as usize;
+        let first = first.min(total - body);
+        self.scroll = total - body - first;
+    }
+
+    fn sel_word(&mut self, li: usize, col: i32, inbody: bool) {
+        self.sel.on = false;
+        if !inbody {
+            return;
+        }
+        let Some(line) = self.view.get(li).and_then(|v| self.view_line(*v)) else { return };
+        let mut cells: Vec<(i32, bool)> = Vec::new();
+        let mut x = 0;
+        for ch in line.text().chars() {
+            let w = char_width(ch).max(1);
+            cells.push((x, ch.is_alphanumeric() || ch == '_'));
+            x += w;
+        }
+        let Some(i) = cells.iter().rposition(|(cx, _)| *cx <= col) else { return };
+        if !cells[i].1 {
+            return;
+        }
+        let (mut a, mut b) = (i, i);
+        while a > 0 && cells[a - 1].1 {
+            a -= 1;
+        }
+        while b + 1 < cells.len() && cells[b + 1].1 {
+            b += 1;
+        }
+        let end = cells.get(b + 1).map_or(x, |c| c.0);
+        self.sel = Selection { on: true, drag: false, a: (li, cells[a].0), c: (li, end) };
+    }
+
+    fn selection_text(&self) -> Option<String> {
+        if !self.sel.on {
+            return None;
+        }
+        let ((sl, sc), (el, ec)) = self.sel.ordered();
+        let mut out = String::new();
+        for li in sl..=el.min(self.view.len().saturating_sub(1)) {
+            let text = self.view.get(li).and_then(|v| self.view_line(*v)).map(|l| l.text()).unwrap_or_default();
+            let (c0, c1) = (if li == sl { sc } else { 0 }, if li == el { ec } else { i32::MAX });
+            let mut x = 0;
+            for ch in text.chars() {
+                if x >= c0 && x < c1 {
+                    out.push(ch);
+                }
+                x += char_width(ch).max(1);
+            }
+            if li < el {
+                let trimmed = out.trim_end_matches(' ').len();
+                out.truncate(trimmed);
+                out.push('\n');
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
+    fn input_click(&mut self, row: i32, col: i32) {
+        let cells = input_cells(self.ed.text(), self.geo.lm, self.geo.cw);
+        let want = row - self.geo.in_top + self.geo.in_v0;
+        let mut best = self.ed.text().len();
+        for &(b, r, x) in &cells {
+            if (r == want && x >= col) || r > want {
+                best = b;
+                break;
+            }
+        }
+        self.ed.set_cursor(best);
+        self.menu = None;
+    }
+
+    // ----------------------------------------------------------------------------- submit ---
+
+    fn submit(&mut self, fx: &mut Fx) {
+        let mut text = self.ed.take_submit();
+        if text.starts_with('/') {
+            let t = text.trim_end().len();
+            text.truncate(t);
+        }
+        self.menu = None;
+        self.scroll = 0;
+        let first = text.split_whitespace().next().unwrap_or("");
+        if text.trim().is_empty() && self.images.is_empty() {
+            return;
+        }
+        if matches!(first, "/quit" | "/exit" | "quit" | "exit") {
+            self.overlay = Some(Overlay::Quit { sel: 0 });
+            return;
+        }
+        if let Some(cmd) = text.strip_prefix('!').filter(|c| !c.trim().is_empty()) {
+            self.run_bang(cmd.trim().to_string());
+            return;
+        }
+        if let Some(note) = text.strip_prefix('#').filter(|c| !c.trim().is_empty()) {
+            self.add_memory(note.trim());
+            return;
+        }
+        if text.starts_with('/') && self.command(&text, fx) {
+            return;
+        }
+        // Pending `!` output rides along with the message.
+        let send = if self.bash_ctx.is_empty() { text.clone() } else { format!("{}{text}", std::mem::take(&mut self.bash_ctx)) };
+        let images = std::mem::take(&mut self.images);
+        self.s.submit(&send, images);
+        if send != text
+            && let Some(b) = self.s.blocks.iter_mut().rev().find(|b| b.kind == Kind::User)
+        {
+            // Show what was typed; the model also got the command output.
+            let extra = b.text.len().saturating_sub(send.len());
+            let tail = b.text[b.text.len() - extra..].to_string();
+            b.text = format!("{text}{tail}");
+        }
+    }
+
+    fn run_bang(&mut self, cmd: String) {
+        let mut tool = Block::new(Kind::Tool, "Bash");
+        tool.tool = Some("Bash".into());
+        tool.input = Some(json!({ "command": cmd }));
+        self.s.blocks.push(tool);
+        self.s.version += 1;
+        self.scroll = 0;
+        let (tx, rx) = channel();
+        let cwd = self.s.cwd.clone();
+        let wake = self.wake.clone();
+        std::thread::spawn(move || {
+            let r = std::process::Command::new("sh").arg("-c").arg(format!("{cmd} 2>&1")).current_dir(&cwd).stdin(std::process::Stdio::null()).output();
+            let (out, ok) = match r {
+                Ok(o) => (String::from_utf8_lossy(&o.stdout).into_owned(), o.status.success()),
+                Err(e) => (format!("failed to run: {e}"), false),
+            };
+            let _ = tx.send(BashDone { cmd, out, ok });
+            wake();
+        });
+        self.bash_jobs.push(rx);
+    }
+
+    fn bash_finished(&mut self, d: BashDone) {
+        let mut out = d.out;
+        if out.len() > 8000 {
+            let mut cut = 7960;
+            while !out.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            out.truncate(cut);
+            out.push_str("\n… (truncated)");
+        }
+        let shown = if out.trim().is_empty() { "(no output)".to_string() } else { out.trim_end().to_string() };
+        let mut r = Block::new(Kind::Result, shown.clone());
+        r.is_error = !d.ok;
+        r.tool = Some("Bash".into());
+        self.s.blocks.push(r);
+        if self.bash_ctx.len() < 65_536 {
+            self.bash_ctx.push_str(&format!("Output of running `{}`:\n{shown}\n\n", d.cmd));
+        }
+        self.note(Kind::Sys, "↳ included with your next message to Claude");
+    }
+
+    /// `#note`: a bullet appended to ./CLAUDE.md (the tab's folder).
+    fn add_memory(&mut self, note: &str) {
+        let path = self.s.cwd.join("CLAUDE.md");
+        let r = std::fs::OpenOptions::new().create(true).append(true).open(&path).and_then(|mut f| {
+            use std::io::Write;
+            writeln!(f, "- {note}")
+        });
+        match r {
+            Ok(()) => self.note(Kind::Sys, format!("✎ added to ./CLAUDE.md: {note}")),
+            Err(e) => self.note(Kind::Error, format!("✎ could not write ./CLAUDE.md: {e}")),
+        }
+    }
+
+    // --------------------------------------------------------------------------- commands ---
+
+    /// crud-cli's own commands; false sends the line to the engine.
+    fn command(&mut self, line: &str, fx: &mut Fx) -> bool {
+        let line = line.trim();
+        let (cmd, arg) = match line.split_once(char::is_whitespace) {
+            Some((c, a)) => (c, a.trim()),
+            None => (line, ""),
+        };
+        match cmd {
+            "/clear" => {
+                self.cache.clear();
+                self.bash_ctx.clear();
+                self.images.clear();
+                self.sel = Selection::default();
+                self.s.clear();
+                self.note(Kind::Sys, "✦ started a fresh session");
+            }
+            "/resume" | "/sessions" | "/continue" => {
+                let (account, cwd) = (self.s.account.clone(), self.s.cwd.clone());
+                let pick = (!arg.is_empty()).then(|| arg.to_string());
+                let cont = cmd == "/continue";
+                self.status_line = Some("Reading sessions".into());
+                self.spawn_job(move || Job::Listed { list: history::list(&account, &cwd, 200), pick, cont });
+            }
+            "/rename" if self.engine_has("/rename") && !self.s.session_id.is_empty() => return false,
+            "/rename" => {
+                if self.s.session_id.is_empty() {
+                    self.note(Kind::Sys, "no active session yet — send a message first, then /rename <name>");
+                } else if arg.is_empty() {
+                    self.note(Kind::Sys, "usage: /rename <name>");
+                } else {
+                    match history::set_name(&self.s.account, &self.s.cwd, &self.s.session_id.clone(), arg) {
+                        Ok(()) => self.note(Kind::Sys, format!("✦ renamed this session to “{arg}”")),
+                        Err(e) => self.note(Kind::Error, format!("couldn't rename: {e}")),
+                    }
+                }
+            }
+            "/copy" => match self.s.blocks.iter().rev().find(|b| b.kind == Kind::Assistant) {
+                Some(b) if !b.text.is_empty() => {
+                    let n = b.text.chars().count();
+                    fx.copy = Some(b.text.clone());
+                    self.toast(format!("✓ copied last response ({n} chars)"));
+                }
+                _ => self.note(Kind::Sys, "no response to copy yet"),
+            },
+            "/branch" | "/fork" => {
+                let id = self.s.session_id.clone();
+                if self.s.branch() {
+                    self.note(Kind::Sys, format!("✦ branched from {} — continuing in a new session", &id[..id.len().min(8)]));
+                } else {
+                    self.note(Kind::Sys, "no active session to branch from yet");
+                }
+            }
+            "/model" => {
+                let models: Vec<(String, String)> = self.s.init.as_ref().map(|r| r.models.iter().map(|m| (m.value.clone(), m.display.clone())).collect()).unwrap_or_default();
+                if !arg.is_empty() {
+                    if models.iter().any(|(v, _)| v == arg) || arg.starts_with("claude-") {
+                        self.s.set_model(arg);
+                    } else {
+                        let names: Vec<&str> = models.iter().map(|(v, _)| v.as_str()).collect();
+                        self.note(Kind::Sys, format!("unknown model '{arg}' (try: {})", names.join(" ")));
+                    }
+                } else if models.is_empty() {
+                    self.note(Kind::Sys, "the engine hasn't listed its models yet");
+                } else {
+                    let current = self.s.opts.model.clone().unwrap_or_else(|| "default".into());
+                    let sel = models.iter().position(|(v, _)| *v == current).unwrap_or(0);
+                    let descs: Vec<String> = self.s.init.as_ref().map(|r| r.models.iter().map(|m| m.description.clone()).collect()).unwrap_or_default();
+                    let items = models.iter().zip(descs).map(|((v, d), desc)| (format!("{d:<24} {desc}"), v.clone())).collect();
+                    self.overlay = Some(Overlay::Choice { kind: ChoiceKind::Model, title: "model".into(), items, sel });
+                }
+            }
+            "/effort" => {
+                let levels = self.effort_levels();
+                if !arg.is_empty() {
+                    if levels.iter().any(|l| l == arg) {
+                        self.s.set_effort(arg);
+                    } else {
+                        self.note(Kind::Sys, format!("unknown effort '{arg}' ({})", levels.join(" ")));
+                    }
+                } else if levels.is_empty() {
+                    self.note(Kind::Sys, "this model has no effort levels");
+                } else {
+                    let sel = self.s.opts.effort.as_ref().and_then(|e| levels.iter().position(|l| l == e)).unwrap_or(0);
+                    let items = levels.iter().map(|l| (l.clone(), l.clone())).collect();
+                    self.overlay = Some(Overlay::Choice { kind: ChoiceKind::Effort, title: "effort".into(), items, sel });
+                }
+            }
+            "/rewind" => {
+                let h: Vec<String> = self.s.blocks.iter().filter(|b| b.kind == Kind::User && !b.queued).map(|b| b.text.clone()).collect();
+                if h.is_empty() {
+                    self.note(Kind::Sys, "nothing to rewind to yet");
+                } else {
+                    let items = h.iter().rev().take(50).map(|t| (t.clone(), t.clone())).collect();
+                    self.overlay = Some(Overlay::Choice { kind: ChoiceKind::Rewind, title: "rewind".into(), items, sel: 0 });
+                }
+            }
+            "/mcp" => {
+                let mut m = String::from("MCP servers");
+                let servers = self.s.mcp_servers.as_array().cloned().unwrap_or_default();
+                for sv in &servers {
+                    let name = sv.get("name").and_then(Value::as_str).unwrap_or("?");
+                    let st = sv.get("status").and_then(Value::as_str).unwrap_or("");
+                    m.push_str(&format!("\n  • {name}{}{st}", if st.is_empty() { "" } else { " — " }));
+                }
+                if servers.is_empty() {
+                    m.push_str(&format!("\n  (none configured — add via {}/settings.json or .mcp.json; the list fills in after the first message)", tilde(&self.s.account.dir())));
+                }
+                self.note(Kind::Sys, m);
+            }
+            "/agents" => {
+                let mut m = String::from("Agents");
+                let agents = self.s.init.as_ref().map(|r| r.agents.clone()).unwrap_or_default();
+                for (n, d) in &agents {
+                    m.push_str(&format!("\n  • {n}{}{}", if d.is_empty() { "" } else { " — " }, d.lines().next().unwrap_or("")));
+                }
+                if agents.is_empty() {
+                    m.push_str("\n  (no custom agents — subagents still run via the Task tool)");
+                }
+                self.note(Kind::Sys, m);
+            }
+            "/status" => self.s.show_status(),
+            "/login" | "/logout" => {
+                let a = &self.s.account;
+                let mut m = format!("Account: {}  ({})", a.name, tilde(&a.dir()));
+                match self.s.init.as_ref().map(|r| &r.account) {
+                    Some(acc) if !acc.plan.is_empty() || !acc.email.is_empty() => {
+                        m.push_str(&format!("\n  logged in as {}", if acc.email.is_empty() { "?" } else { &acc.email }));
+                        if !acc.plan.is_empty() {
+                            m.push_str(&format!(" · {}", acc.plan));
+                        }
+                        if !acc.organization.is_empty() {
+                            m.push_str(&format!(" · {}", acc.organization));
+                        }
+                    }
+                    _ => m.push_str("\n  not logged in (or the engine hasn't said yet)"),
+                }
+                let dir = a.config_dir.as_ref().map(|d| format!("CLAUDE_CONFIG_DIR={} ", tilde(d))).unwrap_or_default();
+                let verb = if cmd == "/login" { "login" } else { "logout" };
+                m.push_str(&format!("\n  to {verb} this account: run `{dir}claude auth {verb}` in a terminal, then Ctrl+Shift+W and reopen the tab"));
+                self.note(Kind::Sys, m);
+            }
+            "/vim" => {
+                let on = !self.ed.vim;
+                self.ed.set_vim(on);
+                self.note(Kind::Sys, if self.ed.vim { "✦ vim mode ON — esc → normal, i/a/o → insert" } else { "✦ vim mode OFF" });
+            }
+            "/usage" | "/stats" => self.s.show_usage(),
+            "/context" => self.s.show_context(),
+            "/cost" => {
+                let s = (self.s.duration_ms / 1000.0) as u64;
+                let turns = self.turn_number();
+                self.note(Kind::Sys, format!("Session cost\n  total:    ${:.4}\n  duration: {}m {:02}s (wall)\n  context:  {} tokens\n  turns:    {turns}", self.s.cost, s / 60, s % 60, fmt_k(self.s.context_tokens as f64)));
+            }
+            "/diff" => {
+                let out = std::process::Command::new("git").args(["--no-pager", "diff", "--color=never"]).current_dir(&self.s.cwd).output();
+                match out {
+                    Ok(o) if o.status.success() && o.stdout.is_empty() => self.note(Kind::Sys, "✦ no uncommitted changes"),
+                    Ok(o) if o.status.success() => {
+                        let mut d = String::from_utf8_lossy(&o.stdout).into_owned();
+                        if d.len() > 16_000 {
+                            let mut cut = 15_960;
+                            while !d.is_char_boundary(cut) {
+                                cut -= 1;
+                            }
+                            d.truncate(cut);
+                            d.push_str("\n… (truncated)");
+                        }
+                        self.note(Kind::Sys, format!("Working tree changes\n```diff\n{}\n```", d.trim_end()));
+                    }
+                    _ => self.note(Kind::Sys, "not a git repository"),
+                }
+            }
+            "/export" => {
+                let name = history::export_file_name();
+                let md = history::export_markdown_with(&self.s.blocks, &self.s.model, &self.s.session_id);
+                match std::fs::write(self.s.cwd.join(&name), md) {
+                    Ok(()) => self.note(Kind::Sys, format!("✦ exported to ./{name}")),
+                    Err(e) => self.note(Kind::Error, format!("could not write export file: {e}")),
+                }
+            }
+            "/plan" => {
+                self.s.set_mode("plan");
+                self.note(Kind::Sys, "✦ plan mode on — Claude proposes a plan before editing (shift+tab cycles modes)");
+            }
+            "/memory" => {
+                let mut m = String::from("Memory files for this tab");
+                let candidates = [self.s.account.dir().join("CLAUDE.md"), self.s.cwd.join("CLAUDE.md"), self.s.cwd.join("CLAUDE.local.md"), self.s.cwd.join(".claude/CLAUDE.md")];
+                for p in candidates {
+                    let size = std::fs::metadata(&p).map(|md| md.len()).ok();
+                    if let Some(sz) = size {
+                        m.push_str(&format!("\n  • {}  (~{} tokens)", tilde(&p), fmt_k(sz as f64 / 4.0)));
+                    }
+                }
+                let auto = self.s.account.projects_dir(&self.s.cwd).join("memory");
+                if let Ok(rd) = std::fs::read_dir(&auto) {
+                    let n = rd.filter_map(|e| e.ok()).count();
+                    if n > 0 {
+                        m.push_str(&format!("\n  • {}  ({n} files)", tilde(&auto)));
+                    }
+                }
+                m.push_str("\n  type `#your note` to append a bullet to ./CLAUDE.md, or edit the files directly");
+                self.note(Kind::Sys, m);
+            }
+            "/help" => self.note(Kind::Sys, HELP),
+            c if NOT_HOSTED.contains(&c) && !self.engine_has(c) => {
+                self.note(Kind::Sys, format!("{c} is an interactive screen of the official CLI — run `claude` in a terminal for it, or edit {}/settings.json", tilde(&self.s.account.dir())));
+            }
+            c if self.s.init.is_some() && !self.engine_has(c) => {
+                self.note(Kind::Sys, format!("unknown command {c} (type / to see them all)"));
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn engine_has(&self, cmd: &str) -> bool {
+        let name = cmd.trim_start_matches('/');
+        self.s.init.as_ref().is_some_and(|r| r.commands.iter().any(|(n, _)| n == name))
+    }
+
+    fn effort_levels(&self) -> Vec<String> {
+        let Some(r) = &self.s.init else { return Vec::new() };
+        let want = self.s.opts.model.clone().unwrap_or_else(|| "default".into());
+        r.models.iter().find(|m| m.value == want).or_else(|| r.models.iter().find(|m| m.resolved == self.s.model)).map(|m| m.efforts.clone()).unwrap_or_default()
+    }
+
+    fn choice_apply(&mut self) {
+        let Some(Overlay::Choice { kind, items, sel, .. }) = self.overlay.take() else { return };
+        let Some((_, value)) = items.get(sel).cloned() else { return };
+        match kind {
+            ChoiceKind::Model => self.s.set_model(&value),
+            ChoiceKind::Effort => self.s.set_effort(&value),
+            ChoiceKind::Rewind => {
+                self.ed.set(&value);
+                self.menu = None;
+            }
+        }
+        self.scroll = 0;
+    }
+
+    fn resume_pick(&mut self, idx: usize, fork: bool) {
+        let Some(Overlay::Resume { list, .. }) = self.overlay.take() else { return };
+        let Some(st) = list.get(idx).cloned() else { return };
+        self.cache.clear();
+        self.sel = Selection::default();
+        // The engine resumes now; the view fills in when the transcript has been read.
+        self.s.resume(st.id.clone(), fork, Vec::new());
+        let what = st.name.clone().unwrap_or_else(|| st.label.clone());
+        self.status_line = Some("Reading the transcript".into());
+        self.spawn_job(move || Job::Loaded { blocks: history::load(&st.path), what, fork });
+    }
+
+    /// Resume a stored session at startup (`-r <name|id>`, `-c`).
+    pub fn resume_at_start(&mut self, arg: Option<&str>) {
+        let mut fx = Fx::default();
+        match arg {
+            Some(a) => self.command(&format!("/resume {a}"), &mut fx),
+            None => self.command("/continue", &mut fx),
+        };
+    }
+}
+
+const HELP: &str = "crud-cli — keys & modes
+  enter        send    ·   shift+enter / \\+enter   newline
+  esc          stop the turn / clear the draft   ·   esc esc   rewind
+  shift+tab    cycle permission mode (default · accept-edits · plan)
+  ctrl+o       expand / collapse tool output
+  ctrl+v       paste an image (or text)   ·   ctrl+shift+v   paste text
+  ctrl+c       copy selection / stop the turn / clear the draft / quit
+  ctrl+r       search history   ·   ↑/↓   history   ·   pgup/pgdn   scroll
+  ctrl+t       new tab here   ·   ctrl+shift+t   same folder, other account
+  ctrl+tab     next tab   ·   alt+1…9   tab n   ·   ctrl+shift+w   close tab   ·   ctrl+q   quit
+  ctrl+shift+r restart this tab's engine
+  /            commands   ·   @   files   ·   !cmd   run a shell command   ·   #note   add to ./CLAUDE.md
+  /resume [name]  reopen a session   ·   /rename name   ·   /branch   ·   /clear
+  /model · /effort · /plan · /vim · /context · /usage · /cost · /status · /export · /diff
+  start: crud-cli [dir] [--account work] [-c | -r <name|id>]";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_matches_the_standard_alphabet() {
+        assert_eq!(base64(b"Man"), "TWFu");
+        assert_eq!(base64(b"Ma"), "TWE=");
+        assert_eq!(base64(b"M"), "TQ==");
+        assert_eq!(base64(b""), "");
+    }
+
+    #[test]
+    fn input_cells_wrap_and_place_the_end() {
+        // lm 2, width 10: first row text starts at 4 (after "> "), so 6 cells fit.
+        let c = input_cells("abcdefgh", 2, 10);
+        assert_eq!(c[0], (0, 0, 4));
+        assert_eq!(c[6], (6, 1, 2));
+        assert_eq!(*c.last().unwrap(), (8, 1, 4));
+        let c = input_cells("a\nb", 2, 10);
+        assert_eq!(c[2], (2, 1, 2));
+    }
+
+    #[test]
+    fn palette_wrap_breaks_at_spaces() {
+        assert_eq!(pal_wrap("hello world", 8), (5, 6));
+        assert_eq!(pal_wrap("short", 8), (5, 5));
+        assert_eq!(pal_wrap("abcdefghij", 4), (4, 4));
+    }
+}

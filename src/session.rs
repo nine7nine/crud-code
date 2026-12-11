@@ -40,11 +40,14 @@ pub struct Block {
     pub is_error: bool,
     /// A user message typed while a turn was running, not sent yet.
     pub queued: bool,
+    /// Edit calls: the file line where `old_string` starts, read when the call arrived (before
+    /// the edit lands), so the diff shows real line numbers.
+    pub line: Option<i64>,
 }
 
 impl Block {
-    fn new(kind: Kind, text: impl Into<String>) -> Block {
-        Block { kind, text: text.into(), tool_use_id: None, tool: None, input: None, parent: None, is_error: false, queued: false }
+    pub fn new(kind: Kind, text: impl Into<String>) -> Block {
+        Block { kind, text: text.into(), tool_use_id: None, tool: None, input: None, parent: None, is_error: false, queued: false, line: None }
     }
 }
 
@@ -59,6 +62,16 @@ pub fn mode_label(m: &str) -> &'static str {
         "auto" => "auto mode on",
         _ => "ask each time",
     }
+}
+
+/// What a control request we sent was for, so its reply lands in the right place.
+#[derive(Clone, Debug)]
+enum Req {
+    /// get_usage; `show`: print it (/usage), else just fill the meters.
+    Usage { show: bool },
+    Context { show: bool },
+    Status,
+    Model(String),
 }
 
 pub struct Session {
@@ -109,9 +122,12 @@ pub struct Session {
 
     /// Something happened that the user should look at (a question, a finished turn).
     pub attention: bool,
+    /// The engine's context breakdown (get_context_usage), for /context and the memory panel.
+    pub context_detail: Option<Value>,
     /// Bumped on every change, for the view's caches.
     pub version: u64,
     next_id: u64,
+    pending: HashMap<String, Req>,
 }
 
 impl Session {
@@ -151,8 +167,10 @@ impl Session {
             five_hour: None,
             seven_day: None,
             attention: false,
+            context_detail: None,
             version: 0,
             next_id: 0,
+            pending: HashMap::new(),
         }
     }
 
@@ -165,6 +183,107 @@ impl Session {
         match self.engine.as_mut() {
             Some(e) => e.send(v),
             None => false,
+        }
+    }
+
+    fn request(&mut self, r: Req) {
+        let (what, msg) = match &r {
+            Req::Usage { .. } => ("usage", None),
+            Req::Context { .. } => ("context", None),
+            Req::Status => ("status", None),
+            Req::Model(m) => ("model", Some(m.clone())),
+        };
+        let id = self.id(what);
+        let v = match (&r, msg) {
+            (Req::Model(_), Some(m)) => protocol::set_model(&id, &m),
+            (Req::Usage { .. }, _) => protocol::query(&id, "get_usage"),
+            (Req::Context { .. }, _) => protocol::query(&id, "get_context_usage"),
+            _ => protocol::query(&id, "get_status"),
+        };
+        if self.send(&v) {
+            self.pending.insert(id, r);
+        }
+    }
+
+    /// The handshake and our own queries have all been answered.
+    pub fn settled(&self) -> bool {
+        self.init.is_some() && self.pending.is_empty()
+    }
+
+    /// /usage: plan limits, printed when the engine answers.
+    pub fn show_usage(&mut self) {
+        self.request(Req::Usage { show: true });
+    }
+    /// /context: the engine's breakdown, printed when it answers.
+    pub fn show_context(&mut self) {
+        self.request(Req::Context { show: true });
+    }
+    /// /status: the engine's status rows.
+    pub fn show_status(&mut self) {
+        self.request(Req::Status);
+    }
+
+    fn reply(&mut self, request_id: &str, body: Value) {
+        let Some(r) = self.pending.remove(request_id) else { return };
+        match r {
+            Req::Usage { show } => {
+                let rl = &body["rate_limits"];
+                let win = |k: &str| -> Option<Window> {
+                    let w = rl.get(k)?;
+                    let pct = w.get("utilization_precise").and_then(Value::as_f64).or_else(|| w.get("utilization").and_then(Value::as_f64))?;
+                    Some(Window { used: pct / 100.0, resets_at: w.get("resets_at").and_then(Value::as_str).and_then(protocol::parse_iso).unwrap_or(0) })
+                };
+                if let Some(w) = win("five_hour") {
+                    self.five_hour = Some(w);
+                }
+                if let Some(w) = win("seven_day") {
+                    self.seven_day = Some(w);
+                }
+                if show {
+                    self.note(Kind::Sys, usage_text(&body, self.five_hour, self.seven_day));
+                }
+            }
+            Req::Context { show } => {
+                if let Some(t) = body.get("totalTokens").and_then(Value::as_u64)
+                    && (show || self.context_tokens == 0)
+                {
+                    self.context_tokens = t;
+                }
+                if let Some(m) = body.get("maxTokens").and_then(Value::as_u64) {
+                    self.context_window = Some(m);
+                }
+                if show {
+                    self.note(Kind::Sys, context_text(&body));
+                }
+                self.context_detail = Some(body);
+            }
+            Req::Status => {
+                let mut m = String::new();
+                for sec in body.get("sections").and_then(Value::as_array).cloned().unwrap_or_default() {
+                    if !m.is_empty() {
+                        m.push('\n');
+                    }
+                    m.push_str(sec.get("title").and_then(Value::as_str).unwrap_or(""));
+                    for row in sec.get("rows").and_then(Value::as_array).cloned().unwrap_or_default() {
+                        let label = row.get("label").and_then(Value::as_str).unwrap_or("");
+                        let value = match row.get("value") {
+                            Some(Value::String(v)) => v.clone(),
+                            Some(Value::Array(a)) => a.iter().map(|x| x.as_str().map(String::from).unwrap_or_else(|| x.to_string())).collect::<Vec<_>>().join(", "),
+                            Some(v) => v.to_string(),
+                            None => String::new(),
+                        };
+                        m.push_str(&format!("\n  {label:<18} {value}"));
+                    }
+                }
+                m.push_str(&format!("\n  {:<18} {} ({})", "crud-cli account", self.account.name, crate::config::tilde(&self.account.dir())));
+                self.note(Kind::Sys, m);
+            }
+            Req::Model(value) => {
+                if let Some(m) = body.get("model").and_then(Value::as_str).filter(|m| !m.is_empty()) {
+                    self.model = m.to_string();
+                }
+                let _ = value;
+            }
         }
     }
 
@@ -200,6 +319,9 @@ impl Session {
                 self.status = "starting".into();
                 let id = self.id("init");
                 self.send(&protocol::initialize(&id));
+                // Usage and context before the first message, not after it.
+                self.request(Req::Usage { show: false });
+                self.request(Req::Context { show: false });
             }
             Err(e) => {
                 self.alive = false;
@@ -208,6 +330,52 @@ impl Session {
             }
         }
         self.version += 1;
+    }
+
+    /// Continue (or, `fork`, branch from) stored session `id`, showing its transcript `blocks`.
+    pub fn resume(&mut self, id: String, fork: bool, blocks: Vec<Block>) {
+        self.blocks = blocks;
+        self.reindex();
+        self.context_tokens = 0;
+        self.cost = 0.0;
+        self.duration_ms = 0.0;
+        self.session_id = if fork { String::new() } else { id.clone() };
+        self.start(Some(id), fork);
+    }
+
+    /// Rebuild the tool indexes after the blocks were replaced wholesale.
+    pub fn reindex(&mut self) {
+        self.seen_tools = self.blocks.iter().filter_map(|b| b.tool_use_id.clone()).collect();
+        self.tool_names = self.blocks.iter().filter(|b| b.kind == Kind::Tool).filter_map(|b| Some((b.tool_use_id.clone()?, b.tool.clone()?))).collect();
+        let reads: HashMap<String, Value> = self.blocks.iter().filter(|b| b.kind == Kind::Tool && b.tool.as_deref() == Some("Read")).filter_map(|b| Some((b.tool_use_id.clone()?, b.input.clone()?))).collect();
+        for b in &mut self.blocks {
+            if b.kind == Kind::Result && b.input.is_none() && b.tool.as_deref() == Some("Read") {
+                b.input = b.tool_use_id.as_ref().and_then(|id| reads.get(id)).cloned();
+            }
+        }
+        self.version += 1;
+    }
+
+    /// A fresh conversation (/clear): transcript and counters gone, a new engine.
+    pub fn clear(&mut self) {
+        self.blocks.clear();
+        self.seen_tools.clear();
+        self.tool_names.clear();
+        self.session_id.clear();
+        self.context_tokens = 0;
+        self.cost = 0.0;
+        self.duration_ms = 0.0;
+        self.start(None, false);
+    }
+
+    /// Branch the current conversation into a new session (transcript kept).
+    pub fn branch(&mut self) -> bool {
+        if self.session_id.is_empty() {
+            return false;
+        }
+        let id = std::mem::take(&mut self.session_id);
+        self.start(Some(id), true);
+        true
     }
 
     /// Restart on the same conversation (after changing the model, effort, …).
@@ -275,8 +443,19 @@ impl Session {
                     self.status = "idle".into();
                 }
             }
-            Msg::ControlError { error, .. } => self.note(Kind::Error, format!("engine: {error}")),
-            Msg::ControlOk { .. } => {}
+            Msg::ControlError { request_id, error } => {
+                // Our background queries failing (an older engine) isn't worth a red line.
+                let quiet = matches!(self.pending.remove(&request_id), Some(Req::Usage { show: false } | Req::Context { show: false }));
+                if !quiet {
+                    self.note(Kind::Error, format!("engine: {error}"));
+                }
+            }
+            Msg::ControlReply { request_id, body } => self.reply(&request_id, body),
+            Msg::LocalOutput(t) => {
+                if !t.is_empty() {
+                    self.note(Kind::Sys, t);
+                }
+            }
             Msg::Init { session_id, model, permission_mode, mcp_servers, .. } => {
                 self.session_id = session_id;
                 if !model.is_empty() {
@@ -333,6 +512,10 @@ impl Session {
                     let tool = self.tool_names.get(&r.tool_use_id).cloned();
                     let mut b = Block::new(Kind::Result, r.text);
                     b.is_error = r.is_error;
+                    // A Read's result keeps the call's input: its path picks the highlighting.
+                    if tool.as_deref() == Some("Read") {
+                        b.input = self.blocks.iter().rev().find(|t| t.kind == Kind::Tool && t.tool_use_id.as_deref() == Some(r.tool_use_id.as_str())).and_then(|t| t.input.clone());
+                    }
                     b.tool = tool;
                     b.tool_use_id = Some(r.tool_use_id);
                     b.parent = parent.clone();
@@ -420,6 +603,9 @@ impl Session {
                     b.tool = Some(name);
                     b.tool_use_id = Some(id);
                     b.input = c.get("input").cloned();
+                    if b.tool.as_deref() == Some("Edit") {
+                        b.line = b.input.as_ref().and_then(crate::markup::edit_start_line);
+                    }
                     b.parent = parent.clone();
                     self.push(b);
                     if parent.is_none() {
@@ -460,12 +646,17 @@ impl Session {
 
     fn dispatch(&mut self, text: &str, images: &[Image]) {
         if !self.alive {
-            self.note(Kind::Error, "no engine running (Ctrl+R restarts it)");
+            self.note(Kind::Error, "no engine running (Ctrl+Shift+R restarts it)");
             return;
         }
         let msg = protocol::user_message(text, images);
         self.send(&msg);
         self.in_flight += 1;
+        // A command the engine runs itself replies with no stream events, just the message. (Not
+        // while an interrupted turn's late partial message is still due: that was streamed.)
+        if self.in_flight == 1 {
+            self.streamed = false;
+        }
         self.busy = true;
         self.turn_started = Some(Instant::now());
         self.turn_bytes = 0;
@@ -531,11 +722,11 @@ impl Session {
         self.version += 1;
     }
 
-    /// Change the model (restarts the engine on the same conversation).
+    /// Change the model for this session (kept across engine restarts, never saved as a default).
     pub fn set_model(&mut self, value: &str) {
         self.opts.model = (value != "default").then(|| value.to_string());
         self.model = self.init.as_ref().and_then(|r| r.models.iter().find(|m| m.value == value)).map(|m| m.resolved.clone()).unwrap_or_else(|| value.to_string());
-        self.restart();
+        self.request(Req::Model(value.to_string()));
         self.note(Kind::Sys, format!("✦ model → {value}"));
     }
 
@@ -545,59 +736,80 @@ impl Session {
         self.note(Kind::Sys, format!("✦ effort → {level}"));
     }
 
-    /// The commands crud-cli runs itself (true if `text` was one); the rest go to the engine,
-    /// which runs its own (/compact, /context, skills, …). Phase 3 adds the pickers and the rest.
-    pub fn client_command(&mut self, text: &str) -> bool {
-        let (cmd, arg) = match text.split_once(char::is_whitespace) {
-            Some((c, a)) => (c, a.trim()),
-            None => (text, ""),
-        };
-        let models: Vec<(String, String)> = self.init.as_ref().map(|r| r.models.iter().map(|m| (m.value.clone(), m.display.clone())).collect()).unwrap_or_default();
-        match cmd {
-            "/model" if arg.is_empty() => {
-                let list: Vec<String> = models.iter().map(|(v, d)| format!("  {v:<14} {d}")).collect();
-                self.note(Kind::Sys, format!("models (/model <name>):\n{}", list.join("\n")));
-            }
-            "/model" => {
-                if models.iter().any(|(v, _)| v == arg) || arg.starts_with("claude-") {
-                    self.set_model(arg);
-                } else {
-                    self.note(Kind::Error, format!("no model \"{arg}\" (/model lists them)"));
-                }
-            }
-            "/effort" => {
-                let levels: Vec<String> = self
-                    .init
-                    .as_ref()
-                    .and_then(|r| {
-                        let want = self.opts.model.clone().unwrap_or_else(|| "default".into());
-                        r.models.iter().find(|m| m.value == want || m.resolved == self.model).map(|m| m.efforts.clone())
-                    })
-                    .unwrap_or_default();
-                if arg.is_empty() || !levels.iter().any(|l| l == arg) {
-                    let msg = if levels.is_empty() { "this model has no effort levels".to_string() } else { format!("effort levels: {}", levels.join(", ")) };
-                    self.note(if arg.is_empty() { Kind::Sys } else { Kind::Error }, msg);
-                } else {
-                    self.set_effort(arg);
-                }
-            }
-            "/clear" => {
-                self.blocks.clear();
-                self.session_id.clear();
-                self.context_tokens = 0;
-                self.seen_tools.clear();
-                self.tool_names.clear();
-                self.start(None, false);
-            }
-            _ => return false,
-        }
-        true
-    }
-
     /// A short title for the tab: the folder's name.
     pub fn title(&self) -> String {
         self.cwd.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "/".into())
     }
+}
+
+fn bar20(frac: f64) -> String {
+    let fill = (frac.clamp(0.0, 1.0) * 20.0 + 0.5) as usize;
+    (0..20).map(|i| if i < fill { '█' } else { '░' }).collect()
+}
+
+fn k(n: f64) -> String {
+    if n >= 1_000_000.0 {
+        format!("{:.1}M", n / 1_000_000.0)
+    } else if n >= 1000.0 {
+        format!("{:.1}k", n / 1000.0)
+    } else {
+        format!("{n:.0}")
+    }
+}
+
+fn until(at: i64) -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    let s = (at - now).max(0);
+    if s >= 86_400 {
+        format!("{}d {}h", s / 86_400, (s % 86_400) / 3600)
+    } else {
+        format!("{}h {}m", s / 3600, (s % 3600) / 60)
+    }
+}
+
+/// /usage, from get_usage.
+fn usage_text(body: &Value, five: Option<Window>, week: Option<Window>) -> String {
+    let mut m = String::from("Plan usage");
+    if let Some(p) = body.get("subscription_type").and_then(Value::as_str) {
+        m.push_str(&format!(" · {p}"));
+    }
+    for (label, w) in [("session (5h)", five), ("week (7d)   ", week)] {
+        if let Some(w) = w {
+            m.push_str(&format!("\n  {label}  {}  {:>3.0}%   resets in {}", bar20(w.used), w.used * 100.0, until(w.resets_at)));
+        }
+    }
+    let sess = &body["session"];
+    if let Some(c) = sess.get("total_cost_usd").and_then(Value::as_f64) {
+        let added = sess.get("total_lines_added").and_then(Value::as_u64).unwrap_or(0);
+        let removed = sess.get("total_lines_removed").and_then(Value::as_u64).unwrap_or(0);
+        m.push_str(&format!("\n  this session      ${c:.4} · +{added} -{removed} lines"));
+    }
+    m
+}
+
+/// /context, from get_context_usage: a bar per category.
+fn context_text(body: &Value) -> String {
+    let total = body.get("totalTokens").and_then(Value::as_f64).unwrap_or(0.0);
+    let max = body.get("maxTokens").and_then(Value::as_f64).unwrap_or(200_000.0).max(1.0);
+    let mut m = format!("Context usage · {} / {} ({:.0}%)", k(total), k(max), total / max * 100.0);
+    m.push_str(&format!("\n  {}", bar20(total / max)));
+    for c in body.get("categories").and_then(Value::as_array).cloned().unwrap_or_default() {
+        let name = c.get("name").and_then(Value::as_str).unwrap_or("?");
+        let t = c.get("tokens").and_then(Value::as_f64).unwrap_or(0.0);
+        if t > 0.0 {
+            m.push_str(&format!("\n  {name:<26} {:>7}  {:>5.1}%", k(t), t / max * 100.0));
+        }
+    }
+    let mem = body.get("memoryFiles").and_then(Value::as_array).cloned().unwrap_or_default();
+    if !mem.is_empty() {
+        m.push_str("\n  memory files:");
+        for f in mem {
+            let path = f.get("path").and_then(Value::as_str).unwrap_or("?");
+            let t = f.get("tokens").and_then(Value::as_f64).unwrap_or(0.0);
+            m.push_str(&format!("\n    {:>7}  {}", k(t), crate::config::tilde(std::path::Path::new(path))));
+        }
+    }
+    m
 }
 
 #[cfg(test)]

@@ -9,43 +9,14 @@ use sdl3::event::Event;
 use sdl3::keyboard::{Keycode, Mod};
 use sdl3::mouse::MouseButton;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Key {
-    /// A printable key pressed with Ctrl or Alt (lower-case), e.g. Ctrl+C is `Char('c')`.
-    Char(char),
-    Enter,
-    Esc,
-    Tab,
-    Backspace,
-    Del,
-    Insert,
-    Up,
-    Down,
-    Left,
-    Right,
-    Home,
-    End,
-    PgUp,
-    PgDown,
-    F(u8),
-}
+pub use crate::keys::{Key, Mods};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub struct Mods {
-    pub ctrl: bool,
-    pub shift: bool,
-    pub alt: bool,
-    pub sup: bool,
-}
-
-impl Mods {
-    fn of(m: Mod) -> Mods {
-        Mods {
-            ctrl: m.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD),
-            shift: m.intersects(Mod::LSHIFTMOD | Mod::RSHIFTMOD),
-            alt: m.intersects(Mod::LALTMOD | Mod::RALTMOD),
-            sup: m.intersects(Mod::LGUIMOD | Mod::RGUIMOD),
-        }
+fn mods_of(m: Mod) -> Mods {
+    Mods {
+        ctrl: m.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD),
+        shift: m.intersects(Mod::LSHIFTMOD | Mod::RSHIFTMOD),
+        alt: m.intersects(Mod::LALTMOD | Mod::RALTMOD),
+        sup: m.intersects(Mod::LGUIMOD | Mod::RGUIMOD),
     }
 }
 
@@ -111,7 +82,7 @@ fn button_no(b: MouseButton) -> u8 {
 pub fn translate(ev: &Event, density: f32, held_mods: Mod) -> Option<Input> {
     match ev {
         Event::KeyDown { keycode: Some(kc), keymod, .. } => {
-            let mods = Mods::of(*keymod);
+            let mods = mods_of(*keymod);
             if let Some(k) = key_of(*kc) {
                 return Some(Input::Key(k, mods));
             }
@@ -128,7 +99,7 @@ pub fn translate(ev: &Event, density: f32, held_mods: Mod) -> Option<Input> {
         }
         Event::TextInput { text, .. } => Some(Input::Text(text.clone())),
         Event::MouseButtonDown { mouse_btn, clicks, x, y, .. } => {
-            let mods = Mods::of(held_mods);
+            let mods = mods_of(held_mods);
             Some(Input::Press { x: x * density, y: y * density, button: button_no(*mouse_btn), clicks: *clicks, mods })
         }
         Event::MouseButtonUp { mouse_btn, x, y, .. } => Some(Input::Release { x: x * density, y: y * density, button: button_no(*mouse_btn) }),

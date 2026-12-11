@@ -18,6 +18,21 @@ mouse selection, vim editing, and session resume/rename.
 > `CLAUDE_CONFIG_DIR=~/.claude-work claude auth login`). `~/.config/crud-cli/config.json` can name
 > others and map folders to accounts; see `src/config.rs`. Ctrl+T opens a tab like the current one,
 > Ctrl+Shift+T the same folder on the other account.
+>
+> The Rust version runs as `crud-cli [dir] [--account <name>] [-c | -r <name|id>] [--model <m>]`.
+> It has the C version's input, keys, commands, palette and pickers, plus:
+> - Diffs as the official CLI shows them: numbered, with a +/- gutter and syntax colouring.
+> - A preview of the edit, file or plan inside the permission prompt.
+> - Usage and context meters filled in as soon as a tab opens.
+> - `/status`, `/usage` and `/context` answered by the engine.
+> - ↑ and Ctrl+R history from the account's `history.jsonl` for the folder.
+> - Overlays drawn as real panels, a draggable scrollbar and pointer shapes.
+>
+> Tab keys:
+> - Ctrl+Tab / Alt+1…9 switch tabs.
+> - Ctrl+Shift+W closes one (Ctrl+W deletes a word, as in readline).
+> - Ctrl+Shift+R restarts a tab's engine.
+> - `/help` lists the rest.
 
 ## Requirements
 

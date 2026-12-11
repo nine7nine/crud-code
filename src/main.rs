@@ -14,17 +14,21 @@
 
 mod chrome;
 mod config;
+mod editor;
 mod engine;
 mod fonts;
 mod grid;
+mod history;
 mod input;
+mod keys;
+mod markup;
 mod protocol;
 mod render;
 mod session;
 mod shadow;
 mod sprites;
 mod theme;
-mod view;
+mod ui;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -41,7 +45,7 @@ use input::{Input, Key};
 use render::{Renderer, Theme};
 use session::Session;
 use theme::Appearance;
-use view::Editor;
+use ui::{Fx, Mouse, Pane};
 
 /// Space between the window's edges and the grid, in logical pixels.
 const PAD_X: f32 = 14.0;
@@ -60,12 +64,16 @@ struct Args {
     claude_bin: Option<String>,
     /// Snapshot test hook: send this message first and snapshot once the turn ends or asks.
     send: Option<String>,
+    /// -c: continue the most recent session here.
+    cont: bool,
+    /// Snapshot test hook: type this into the input (opens menus) before the snapshot.
+    type_: Option<String>,
 }
 
-const USAGE: &str = "usage: crud-cli [dir] [--account <name>] [--resume <id>] [--model <m>] [--claude-bin <path>]\n                [--theme <preset>] [--font <family>] [--font-size <pt>] [--size WxH] [--snapshot <out.png>]";
+const USAGE: &str = "usage: crud-cli [dir] [--account <name>] [-c | -r <name|id>] [--model <m>] [--claude-bin <path>]\n                [--theme <preset>] [--font <family>] [--font-size <pt>] [--size WxH] [--snapshot <out.png>]";
 
 fn args() -> Args {
-    let mut a = Args { theme: "crud-cli".into(), font: "Hack".into(), font_pt: 12.0, snapshot: None, size: (1180, 820), dir: None, account: None, resume: None, model: None, claude_bin: None, send: None };
+    let mut a = Args { theme: "crud-cli".into(), font: "Hack".into(), font_pt: 12.0, snapshot: None, size: (1180, 820), dir: None, account: None, resume: None, model: None, claude_bin: None, send: None, cont: false, type_: None };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -80,9 +88,11 @@ fn args() -> Args {
             }
             "--account" => a.account = it.next(),
             "--resume" | "-r" => a.resume = it.next(),
+            "--continue" | "-c" => a.cont = true,
             "--model" => a.model = it.next(),
             "--claude-bin" => a.claude_bin = it.next(),
             "--send" => a.send = it.next(),
+            "--type" => a.type_ = it.next(),
             "-h" | "--help" => {
                 eprintln!("{USAGE}");
                 eprintln!("themes: {}", theme::PRESETS.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", "));
@@ -105,7 +115,7 @@ fn layout(w: f32, h: f32, scale: f32, m: &fonts::Metrics) -> (f32, f32, i32, i32
 }
 
 fn main() {
-    let a = args();
+    let mut a = args();
     let appearance = Appearance::named(&a.theme).unwrap_or_else(|| {
         eprintln!("crud-cli: no theme \"{}\"; using crud-cli", a.theme);
         Appearance::default()
@@ -176,12 +186,16 @@ fn main() {
     let bin = a.claude_bin.clone().or_else(|| std::env::var("CRUD_CLAUDE_BIN").ok()).or_else(|| cfg.claude_bin.clone()).unwrap_or_else(|| "claude".into());
     let mut first = Session::new(account, cwd, bin.clone(), waker.clone());
     first.opts.model = a.model.clone();
-    first.start(a.resume.clone(), false);
+    first.start(None, false);
+    let mut first = Pane::new(first, waker.clone());
+    if a.cont || a.resume.is_some() {
+        first.resume_at_start(a.resume.as_deref());
+    }
 
     let mut app = App {
         quit: false,
         dirty: true,
-        panes: vec![Pane { s: first, ed: Editor::default(), scroll: 0 }],
+        panes: vec![first],
         current: 0,
         chrome: Chrome::from_system(),
         maximized: false,
@@ -195,6 +209,10 @@ fn main() {
         bin,
         waker,
         wake_type,
+        grid_at: (0.0, 0.0),
+        clipboard: video.clipboard(),
+        pointer: None,
+        cursor: None,
     };
     let mut grid = Grid::new(1, 1);
 
@@ -206,7 +224,7 @@ fn main() {
     let mut sent = false;
     while !app.quit {
         // Spinners tick while a turn runs; otherwise sleep until something happens.
-        let busy = app.panes.iter().any(|p| p.s.busy);
+        let busy = app.panes.iter().any(|p| p.animating());
         if !app.dirty {
             let wait = if busy { 100 } else { 500 };
             if let Some(ev) = pump.wait_event_timeout(Duration::from_millis(wait)) {
@@ -221,12 +239,18 @@ fn main() {
         if a.snapshot.is_some() {
             // Snapshots wait for the engine's handshake, so the header shows real data, and with
             // --send for the turn to end or stop on a question.
-            let ready = app.panes.iter().all(|p| p.s.init.is_some() || !p.s.alive);
+            let ready = app.panes.iter().all(|p| p.s.settled() || !p.s.alive);
             if ready && !sent && let Some(t) = &a.send {
-                app.panes[0].s.submit(t, Vec::new());
+                // As if typed and entered, so crud-cli's own commands run too.
+                app.panes[0].paste_text(t);
+                let fx = app.panes[0].key(Key::Enter, keys::Mods::default());
+                app.effects(fx, 0);
                 sent = true;
             }
-            let done = a.send.is_none() || (sent && app.panes.iter().all(|p| !p.s.busy || p.s.perm.is_some()));
+            let done = a.send.is_none() || (sent && app.panes.iter().all(|p| !p.animating() || p.s.perm.is_some()));
+            if ready && done && let Some(t) = a.type_.take() {
+                app.panes[0].text(&t);
+            }
             if !(ready && done) && Instant::now() < snap_deadline {
                 // Nothing is drawn until then: wait on events rather than spin.
                 app.dirty = false;
@@ -244,13 +268,19 @@ fn main() {
         }
         let tabs: Vec<Tab> = app.panes.iter().map(|p| Tab { title: p.s.title(), account: p.s.account.name.clone(), work: p.s.account.is_work(), attention: p.s.attention }).collect();
         let now = Instant::now();
+        // The window's title follows the tab (task switchers, docks).
+        let t = &tabs[app.current];
+        let want = format!("{} · {} — crud-cli", t.account, t.title);
+        if want != window.title() {
+            let _ = window.set_title(&want);
+        }
         loop {
             r.begin(pw, ph);
             app.chrome.draw(&mut r, &mut app.fonts, &palette, pw as f32, ph as f32, app.scale, app.maximized, &tabs, app.current);
             let (gx, gy, rows, cols) = layout(pw as f32, ph as f32, app.scale, &app.fonts.m);
+            app.grid_at = (gx, gy);
             grid.resize(rows, cols);
-            let p = &mut app.panes[app.current];
-            view::draw(&mut grid, &p.s, &p.ed, &mut p.scroll, now);
+            app.panes[app.current].draw(&mut grid, now);
             r.grid(&grid, &mut app.fonts, gx, gy, &grid_theme);
             if !app.fonts.overflowed {
                 break;
@@ -271,14 +301,6 @@ fn main() {
     }
 }
 
-/// A tab: its session, its input and how far it's scrolled.
-struct Pane {
-    s: Session,
-    ed: Editor,
-    /// Rows scrolled up from the bottom.
-    scroll: usize,
-}
-
 struct App {
     quit: bool,
     dirty: bool,
@@ -296,6 +318,12 @@ struct App {
     bin: String,
     waker: engine::Waker,
     wake_type: u32,
+    /// Where the grid's top-left cell is, in window pixels (for the mouse).
+    grid_at: (f32, f32),
+    clipboard: sdl3::clipboard::ClipboardUtil,
+    pointer: Option<ui::Pointer>,
+    /// The live system cursor (SDL needs it kept).
+    cursor: Option<sdl3::mouse::Cursor>,
 }
 
 impl App {
@@ -333,85 +361,69 @@ impl App {
         let Some(inp) = input::translate(&ev, self.density, mods) else { return };
         self.dirty = true;
         let cur = self.current;
-        let p = &mut self.panes[cur];
-        match inp {
-            Input::Key(Key::Char('q'), m) if m.ctrl => self.quit = true,
+        // The window's own keys: tabs and quitting. Everything else is the tab's.
+        let fx = match inp {
+            Input::Key(Key::Char('q'), m) if m.ctrl => {
+                self.quit = true;
+                return;
+            }
             // Ctrl+T: a new tab like this one; Ctrl+Shift+T: the same folder on the other account.
             Input::Key(Key::Char('t'), m) if m.ctrl => {
+                let p = &self.panes[cur];
                 let account = if m.shift { self.cfg.other(&p.s.account.name).clone() } else { p.s.account.clone() };
                 let cwd = p.s.cwd.clone();
                 self.new_tab(account, cwd);
+                return;
             }
-            Input::Key(Key::Char('w'), m) if m.ctrl => self.close_tab(cur),
-            Input::Key(Key::Char('r'), m) if m.ctrl && !p.s.alive => {
+            Input::Key(Key::Char('w'), m) if m.ctrl && m.shift => {
+                self.close_tab(cur);
+                return;
+            }
+            Input::Key(Key::Char('r'), m) if m.ctrl && m.shift => {
+                let p = &mut self.panes[cur];
                 p.s.restart();
-                p.s.note(session::Kind::Sys, "engine restarted");
+                p.s.note(session::Kind::Sys, "✦ engine restarted");
+                return;
             }
             Input::Key(Key::Tab, m) if m.ctrl => {
                 let n = self.panes.len();
                 self.switch(if m.shift { (cur + n - 1) % n } else { (cur + 1) % n });
+                return;
             }
-            Input::Key(Key::Tab, m) if m.shift => p.s.cycle_mode(),
-            // The permission prompt takes the keys while it's up.
-            Input::Key(k, _) if p.s.perm.is_some() && p.ed.text.is_empty() && matches!(k, Key::Up | Key::Down | Key::Enter | Key::Esc) => {
-                let n = p.s.perm_options().len();
-                match k {
-                    Key::Up => p.s.perm_sel = (p.s.perm_sel + n - 1) % n,
-                    Key::Down => p.s.perm_sel = (p.s.perm_sel + 1) % n,
-                    Key::Enter => {
-                        let sel = p.s.perm_sel;
-                        p.s.answer(sel);
-                    }
-                    _ => p.s.answer(n - 1),
+            Input::Key(Key::PgUp, m) if m.ctrl => {
+                let n = self.panes.len();
+                self.switch((cur + n - 1) % n);
+                return;
+            }
+            Input::Key(Key::PgDown, m) if m.ctrl => {
+                self.switch((cur + 1) % self.panes.len());
+                return;
+            }
+            Input::Key(Key::Char(c @ '1'..='9'), m) if m.alt => {
+                self.switch((c as usize - '1' as usize).min(self.panes.len() - 1));
+                return;
+            }
+            Input::Key(k, m) => self.panes[cur].key(k, m),
+            Input::Text(t) => self.panes[cur].text(&t),
+            Input::Motion { x, y, held } => {
+                self.chrome.hover = self.chrome.hit(x, y);
+                let (row, col) = self.cell_at(x, y);
+                let shape = if self.chrome.hover.is_some() { ui::Pointer::Hand } else { self.panes[cur].pointer(row, col) };
+                self.set_pointer(shape);
+                if !held {
+                    self.panes[cur].mouse(Mouse::Hover, row, col)
+                } else {
+                    self.panes[cur].mouse(Mouse::Drag, row, col)
                 }
             }
-            Input::Text(t) if p.s.perm.is_some() && p.ed.text.is_empty() && t.len() == 1 && t.as_bytes()[0].is_ascii_digit() => {
-                let n = p.s.perm_options().len();
-                let d = (t.as_bytes()[0] - b'0') as usize;
-                if (1..=n).contains(&d) {
-                    p.s.answer(d - 1);
-                }
-            }
-            Input::Key(Key::Esc, _) if p.s.busy => p.s.interrupt(),
-            Input::Key(Key::Char('c'), m) if m.ctrl => {
-                if !p.ed.text.is_empty() {
-                    p.ed.take();
-                } else if p.s.busy {
-                    p.s.interrupt();
-                }
-            }
-            Input::Key(Key::Enter, m) if m.shift || m.alt => p.ed.insert("\n"),
-            Input::Key(Key::Enter, _) => {
-                let text = p.ed.text.trim().to_string();
-                if text.is_empty() {
+            Input::Press { x, y, button: 1, clicks, .. } => match self.chrome.hit(x, y) {
+                Some(Hit::Button(Button::Close)) => {
+                    self.quit = true;
                     return;
                 }
-                p.ed.take();
-                p.scroll = 0;
-                match text.as_str() {
-                    "/quit" | "/exit" => self.quit = true,
-                    t if t.starts_with('/') && p.s.client_command(t) => {}
-                    t => p.s.submit(t, Vec::new()),
-                }
-            }
-            Input::Key(Key::Backspace, _) => p.ed.backspace(),
-            Input::Key(Key::Del, _) => p.ed.delete(),
-            Input::Key(Key::Left, _) => p.ed.left(),
-            Input::Key(Key::Right, _) => p.ed.right(),
-            Input::Key(Key::Home, _) => p.ed.home(),
-            Input::Key(Key::End, _) => p.ed.end(),
-            Input::Key(Key::PgUp, _) => p.scroll += 10,
-            Input::Key(Key::PgDown, _) => p.scroll = p.scroll.saturating_sub(10),
-            Input::Wheel { lines, .. } => {
-                let l = lines.round() as i64;
-                p.scroll = (p.scroll as i64 + l * 3).max(0) as usize;
-            }
-            Input::Text(t) => p.ed.insert(&t),
-            Input::Motion { x, y, .. } => self.chrome.hover = self.chrome.hit(x, y),
-            Input::Press { x, y, button: 1, .. } => match self.chrome.hit(x, y) {
-                Some(Hit::Button(Button::Close)) => self.quit = true,
                 Some(Hit::Button(Button::Minimize)) => {
                     window.minimize();
+                    return;
                 }
                 Some(Hit::Button(Button::Maximize)) => {
                     if self.maximized {
@@ -419,20 +431,91 @@ impl App {
                     } else {
                         window.maximize();
                     }
+                    return;
                 }
-                Some(Hit::Tab(i)) => self.switch(i),
+                Some(Hit::Tab(i)) => {
+                    self.switch(i);
+                    return;
+                }
                 Some(Hit::NewTab) => {
-                    let (account, cwd) = (p.s.account.clone(), p.s.cwd.clone());
+                    let (account, cwd) = (self.panes[cur].s.account.clone(), self.panes[cur].s.cwd.clone());
                     self.new_tab(account, cwd);
+                    return;
                 }
-                None => {}
+                None => {
+                    let (row, col) = self.cell_at(x, y);
+                    self.panes[cur].mouse(Mouse::Press { clicks }, row, col)
+                }
             },
             Input::Press { x, y, button: 2, .. } => {
                 if let Some(Hit::Tab(i)) = self.chrome.hit(x, y) {
                     self.close_tab(i);
+                } else if let Ok(t) = self.clipboard.primary_selection_text() {
+                    self.panes[cur].paste_text(&t);
+                }
+                return;
+            }
+            Input::Release { x, y, button: 1 } => {
+                let (row, col) = self.cell_at(x, y);
+                self.panes[cur].mouse(Mouse::Release, row, col)
+            }
+            Input::Wheel { lines, x, y } => {
+                let (row, col) = self.cell_at(x, y);
+                self.panes[cur].mouse(Mouse::Wheel(lines.round() as i32), row, col)
+            }
+            _ => return,
+        };
+        self.effects(fx, cur);
+    }
+
+    fn set_pointer(&mut self, p: ui::Pointer) {
+        if self.pointer == Some(p) {
+            return;
+        }
+        self.pointer = Some(p);
+        let sys = match p {
+            ui::Pointer::Arrow => sdl3::mouse::SystemCursor::Arrow,
+            ui::Pointer::Text => sdl3::mouse::SystemCursor::IBeam,
+            ui::Pointer::Hand => sdl3::mouse::SystemCursor::Hand,
+        };
+        if let Ok(c) = sdl3::mouse::Cursor::from_system(sys) {
+            c.set();
+            self.cursor = Some(c);
+        }
+    }
+
+    /// Window pixel → grid cell.
+    fn cell_at(&self, x: f32, y: f32) -> (i32, i32) {
+        let (cw, ch) = (self.fonts.m.cw.max(1) as f32, self.fonts.m.ch.max(1) as f32);
+        (((y - self.grid_at.1) / ch).floor() as i32, ((x - self.grid_at.0) / cw).floor() as i32)
+    }
+
+    /// Do what a tab asked of the window.
+    fn effects(&mut self, fx: Fx, tab: usize) {
+        if let Some(t) = fx.copy {
+            let _ = self.clipboard.set_clipboard_text(&t);
+            let _ = self.clipboard.set_primary_selection_text(&t);
+        }
+        if let Some(t) = fx.primary {
+            let _ = self.clipboard.set_primary_selection_text(&t);
+        }
+        if fx.paste {
+            match clipboard_png() {
+                Some(png) => self.panes[tab].paste_image(&png),
+                None => {
+                    if let Ok(t) = self.clipboard.clipboard_text() {
+                        self.panes[tab].paste_text(&t);
+                    }
                 }
             }
-            _ => {}
+        }
+        if fx.paste_text
+            && let Ok(t) = self.clipboard.clipboard_text()
+        {
+            self.panes[tab].paste_text(&t);
+        }
+        if fx.close {
+            self.close_tab(tab);
         }
     }
 
@@ -442,7 +525,7 @@ impl App {
         let mut wants = false;
         for (i, p) in self.panes.iter_mut().enumerate() {
             let was = p.s.attention;
-            if p.s.pump() {
+            if p.pump() {
                 self.dirty = true;
             }
             if i == self.current && self.focused {
@@ -464,7 +547,7 @@ impl App {
     fn new_tab(&mut self, account: config::Account, cwd: PathBuf) {
         let mut s = Session::new(account, cwd, self.bin.clone(), self.waker.clone());
         s.start(None, false);
-        self.panes.push(Pane { s, ed: Editor::default(), scroll: 0 });
+        self.panes.push(Pane::new(s, self.waker.clone()));
         self.current = self.panes.len() - 1;
     }
 
@@ -478,6 +561,25 @@ impl App {
         if self.current >= self.panes.len() || self.current > i {
             self.current = self.current.saturating_sub(1).min(self.panes.len() - 1);
         }
+    }
+}
+
+/// A PNG on the clipboard (Ctrl+V image paste), straight from SDL.
+fn clipboard_png() -> Option<Vec<u8>> {
+    use sdl3::sys::clipboard::{SDL_GetClipboardData, SDL_HasClipboardData};
+    let mime = c"image/png";
+    unsafe {
+        if !SDL_HasClipboardData(mime.as_ptr()) {
+            return None;
+        }
+        let mut n: usize = 0;
+        let p = SDL_GetClipboardData(mime.as_ptr(), &mut n);
+        if p.is_null() {
+            return None;
+        }
+        let v = std::slice::from_raw_parts(p as *const u8, n).to_vec();
+        sdl3::sys::stdinc::SDL_free(p);
+        (v.len() > 64).then_some(v)
     }
 }
 

@@ -172,6 +172,29 @@ impl Renderer {
     pub fn grid(&mut self, grid: &Grid, fonts: &mut Fonts, x0: f32, y0: f32, theme: &Theme) {
         let (rows, cols) = grid.dim();
         let (cw, ch) = (fonts.m.cw as f32, fonts.m.ch as f32);
+        // Panels first, under everything: a soft shadow, the border, the fill.
+        let px = (ch / 19.0).max(1.0);
+        for p in grid.panels() {
+            let (ax, ay) = ((x0 + p.x0 * cw).round(), (y0 + p.y0 * ch).round());
+            let (bx, by) = ((x0 + p.x1 * cw).round(), (y0 + p.y1 * ch).round());
+            if bx <= ax || by <= ay {
+                continue;
+            }
+            let rad = (p.radius * ch).min((by - ay) / 2.0).max(0.0);
+            if p.shadow {
+                for i in 1..=5 {
+                    let o = i as f32 * 2.0 * px;
+                    self.rounded(ax - o * 0.6, ay - o * 0.2, bx + o * 0.6, by + o, rad + o, [0.0, 0.0, 0.0, 0.055]);
+                }
+            }
+            match p.border {
+                Some(b) => {
+                    self.rounded(ax, ay, bx, by, rad, rgba(b, 1.0));
+                    self.rounded(ax + px, ay + px, bx - px, by - px, (rad - px).max(0.0), rgba(p.fill, 1.0));
+                }
+                None => self.rounded(ax, ay, bx, by, rad, rgba(p.fill, 1.0)),
+            }
+        }
         for r in 0..rows {
             let y = y0 + r as f32 * ch;
             let mut c = 0;

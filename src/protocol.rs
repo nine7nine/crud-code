@@ -25,6 +25,34 @@ pub fn set_permission_mode(id: &str, mode: &str) -> Value {
     control(id, json!({"subtype": "set_permission_mode", "mode": mode}))
 }
 
+/// Switch model for this session only (no restart; `/model` sent as text would save a default).
+pub fn set_model(id: &str, model: &str) -> Value {
+    control(id, json!({"subtype": "set_model", "model": model}))
+}
+
+/// A request with no arguments: get_usage, get_context_usage, get_status, …
+pub fn query(id: &str, subtype: &str) -> Value {
+    control(id, json!({"subtype": subtype}))
+}
+
+/// "2026-12-11T22:40:00.712610+00:00" (UTC) → unix seconds.
+pub fn parse_iso(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    if b.len() < 19 {
+        return None;
+    }
+    let num = |a: usize, z: usize| s.get(a..z)?.parse::<i64>().ok();
+    let (y, mo, d, h, mi, se) = (num(0, 4)?, num(5, 7)?, num(8, 10)?, num(11, 13)?, num(14, 16)?, num(17, 19)?);
+    // Days from the civil date (Howard Hinnant's algorithm).
+    let y2 = if mo <= 2 { y - 1 } else { y };
+    let era = y2.div_euclid(400);
+    let yoe = y2 - era * 400;
+    let doy = (153 * (if mo > 2 { mo - 3 } else { mo + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + h * 3600 + mi * 60 + se)
+}
+
 /// An image for a user message (base64, as the Messages API takes it).
 #[derive(Clone, Debug)]
 pub struct Image {
@@ -138,7 +166,10 @@ pub struct ToolResult {
 pub enum Msg {
     InitReply(InitReply),
     ControlError { request_id: String, error: String },
-    ControlOk { request_id: String },
+    /// A reply to one of our control requests (other than initialize).
+    ControlReply { request_id: String, body: Value },
+    /// Output of a command the engine ran itself (`<local-command-stdout>` in a user message).
+    LocalOutput(String),
     Init { session_id: String, model: String, cwd: String, permission_mode: Option<String>, mcp_servers: Value },
     Status(String),
     MessageStart { parent: Option<String> },
@@ -257,7 +288,22 @@ pub fn parse(v: Value) -> Msg {
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
-            if results.is_empty() { Msg::Other(v) } else { Msg::ToolResults { results, parent: parent(&v) } }
+            if !results.is_empty() {
+                return Msg::ToolResults { results, parent: parent(&v) };
+            }
+            // Compaction summaries and replays are the engine's business; command output is ours.
+            if v.get("isSynthetic").and_then(Value::as_bool) == Some(true) || v.get("isReplay").and_then(Value::as_bool) == Some(true) {
+                return Msg::Other(v);
+            }
+            let text = match &v["message"]["content"] {
+                Value::String(t) => t.clone(),
+                Value::Array(parts) => parts.iter().filter_map(|p| p.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join("\n"),
+                _ => String::new(),
+            };
+            match (text.find("<local-command-stdout>"), text.find("</local-command-stdout>")) {
+                (Some(a), Some(z)) if z > a => Msg::LocalOutput(text[a + "<local-command-stdout>".len()..z].trim().to_string()),
+                _ => Msg::Other(v),
+            }
         }
         "control_request" => {
             let r = &v["request"];
@@ -317,7 +363,7 @@ pub fn parse(v: Value) -> Msg {
                     capabilities: b.get("capabilities").and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
                 });
             }
-            Msg::ControlOk { request_id: rid }
+            Msg::ControlReply { request_id: rid, body: b.clone() }
         }
         "result" => {
             let context_window = v.get("modelUsage").and_then(Value::as_object).and_then(|m| m.values().filter_map(|u| u.get("contextWindow").and_then(Value::as_u64)).max());
@@ -374,6 +420,13 @@ mod tests {
         let o = json!({"type": "addRules", "toolName": "Bash", "ruleContent": "ls:*"});
         assert_eq!(suggestion_label(&o), "Yes, and always allow Bash(ls:*)");
         assert_eq!(suggestion_label(&json!({"type": "setMode", "mode": "acceptEdits"})), "Yes, and accept all edits this session");
+    }
+
+    #[test]
+    fn iso_times_parse_as_utc() {
+        assert_eq!(parse_iso("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(parse_iso("2026-12-11T22:40:00.712610+00:00"), Some(1797028800));
+        assert_eq!(parse_iso("nope"), None);
     }
 
     #[test]

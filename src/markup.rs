@@ -1,0 +1,2337 @@
+//! A transcript block → styled, wrapped rows. The C version's emitters (legacy/src/crud-cli.c:
+//! emit_markdown/emit_marked/emit_diff 58-398, render_tool 627-681, results 720-731, the collapse
+//! limits of block_layout/render 1625-1643, 1822), with markdown and code brought up to the
+//! official CLI's level: lists, quotes, rules, links, tables, and syntax colours per language
+//! (from the file's extension or the fence's tag) on every diff row and code block.
+
+use serde_json::Value;
+
+use crate::grid::{BOLD, ITALIC, char_width, str_width};
+use crate::session::{Block, Kind};
+
+/// A run of text in one style.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Span {
+    pub text: String,
+    pub fg: u32,
+    /// None: whatever is under it (the row's `row_bg`, else the window).
+    pub bg: Option<u32>,
+    /// grid::BOLD | grid::ITALIC
+    pub styles: u8,
+}
+
+/// One drawn row of the transcript.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Line {
+    pub spans: Vec<Span>,
+    /// Fill the whole row with this background (the user's messages).
+    pub row_bg: Option<u32>,
+}
+
+impl Line {
+    /// The row's plain text (for copying; rows with a background are padded with spaces).
+    pub fn text(&self) -> String {
+        self.spans.iter().map(|s| s.text.as_str()).collect()
+    }
+    /// Its width in columns.
+    pub fn width(&self) -> i32 {
+        self.spans.iter().map(|s| str_width(&s.text)).sum()
+    }
+}
+
+// ---------------------------------------------------------------------------------- palette ---
+
+const COL_BRAND: u32 = 0x7d9bff;
+const COL_DIM: u32 = 0x8a93a6;
+const COL_SEP: u32 = 0x39435a;
+const COL_OK: u32 = 0x87d787;
+const COL_WARN: u32 = 0xe6c25a;
+const COL_ERR: u32 = 0xf38ba8;
+const COL_CODEBG: u32 = 0x1c1c1c;
+const COL_USER_BG: u32 = 0x2a2f3a;
+const COL_USER: u32 = 0x9db4d6;
+const COL_QUEUED: u32 = 0x6b7a99;
+const COL_QUOTE_BAR: u32 = 0x59657e;
+const FG_ASSISTANT: u32 = 0xf4f4f4;
+const FG_THINKING: u32 = 0xa4a4a4;
+const FG_SYS: u32 = 0xa4a4a4;
+const FG_OUTPUT: u32 = 0xc8c8c8;
+const FG_ARG: u32 = 0xdedede;
+
+// Diffs: dark green / red rows, a dim number column, a coloured gutter.
+const ADD_BG: u32 = 0x0f3314;
+const DEL_BG: u32 = 0x3d1418;
+const ADD_GUT: u32 = 0xb6f3b1;
+const DEL_GUT: u32 = 0xff9bb8;
+const NUM_FG: u32 = 0x8c8c8c;
+const CODE_FG: u32 = 0xe6e6e6;
+
+// Syntax colours (crud-cli's palette; keywords pink, types teal, as the official CLI).
+const HL_KW: u32 = 0xe48fd0;
+const HL_TYPE: u32 = 0x6fd3b8;
+const HL_FN: u32 = 0x82aaff;
+const HL_STR: u32 = 0xf3d18e;
+const HL_NUM: u32 = 0xf78c6c;
+const HL_COMMENT: u32 = 0x7f8388;
+const HL_ATTR: u32 = 0x89ddff;
+const HL_KEY: u32 = 0x82aaff;
+const HL_VAR: u32 = 0x89ddff;
+const HL_FLAG: u32 = 0x9ab8ff;
+const HL_CONST: u32 = 0xf78c6c;
+const HL_HEAD: u32 = 0x87afff;
+const HL_ICODE: u32 = 0x95d195;
+const HL_LINK: u32 = 0x87afff;
+
+/// Rows shown before "… +N lines (ctrl-o to expand)" (the C limits).
+const TOOL_LIMIT: usize = 16;
+const RESULT_LIMIT: usize = 6;
+
+// ----------------------------------------------------------------------------- cells, rows ---
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Sty {
+    fg: u32,
+    bg: Option<u32>,
+    bold: bool,
+    ital: bool,
+}
+
+impl Sty {
+    fn new(fg: u32) -> Sty {
+        Sty { fg, bg: None, bold: false, ital: false }
+    }
+    fn bold(mut self) -> Sty {
+        self.bold = true;
+        self
+    }
+    fn ital(mut self) -> Sty {
+        self.ital = true;
+        self
+    }
+    fn fg(mut self, fg: u32) -> Sty {
+        self.fg = fg;
+        self
+    }
+    fn on(mut self, bg: Option<u32>) -> Sty {
+        self.bg = bg;
+        self
+    }
+    fn styles(&self) -> u8 {
+        (if self.bold { BOLD } else { 0 }) | (if self.ital { ITALIC } else { 0 })
+    }
+}
+
+type Cell = (char, Sty);
+
+fn push(out: &mut Vec<Cell>, s: &str, st: Sty) {
+    out.extend(s.chars().map(|c| (c, st)));
+}
+
+fn cells_of(s: &str, st: Sty) -> Vec<Cell> {
+    s.chars().map(|c| (c, st)).collect()
+}
+
+fn cells_width(c: &[Cell]) -> i32 {
+    c.iter().map(|(ch, _)| char_width(*ch).max(0)).sum()
+}
+
+fn put_range(out: &mut Vec<Cell>, c: &[char], a: usize, b: usize, st: Sty) {
+    let b = b.min(c.len());
+    out.extend(c[a.min(b)..b].iter().map(|&ch| (ch, st)));
+}
+
+/// Text made safe to draw: tabs expanded (stops every 4 columns), terminal escape sequences and
+/// other control characters dropped. Newlines are kept.
+pub fn sanitize(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut col = 0;
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        match c {
+            '\n' => {
+                out.push('\n');
+                col = 0;
+            }
+            '\t' => {
+                let n = 4 - col % 4;
+                out.extend(std::iter::repeat_n(' ', n as usize));
+                col += n;
+            }
+            '\x1b' => match it.peek() {
+                // CSI: parameters, then a final byte in @..~.
+                Some('[') => {
+                    it.next();
+                    for d in it.by_ref() {
+                        if ('\x40'..='\x7e').contains(&d) {
+                            break;
+                        }
+                    }
+                }
+                // OSC: up to BEL or ST (ESC \).
+                Some(']') => {
+                    it.next();
+                    while let Some(d) = it.next() {
+                        if d == '\x07' {
+                            break;
+                        }
+                        if d == '\x1b' {
+                            if it.peek() == Some(&'\\') {
+                                it.next();
+                            }
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    it.next();
+                }
+                None => {}
+            },
+            c if c.is_control() => {}
+            c => {
+                out.push(c);
+                col += char_width(c).max(0);
+            }
+        }
+    }
+    out
+}
+
+/// Where to break `cells` into rows of at most `avail` columns: at the last space that fits,
+/// else anywhere (a long word, or a character wider than the row on its own). The spaces at a
+/// break are dropped; leading indentation is kept.
+fn wrap_ranges(cells: &[Cell], avail: i32) -> Vec<(usize, usize)> {
+    let avail = avail.max(1);
+    let n = cells.len();
+    if n == 0 {
+        return vec![(0, 0)];
+    }
+    let mut out = Vec::new();
+    let mut s = 0;
+    while s < n {
+        let (mut w, mut e) = (0, s);
+        while e < n {
+            let cw = char_width(cells[e].0).max(0);
+            if w + cw > avail {
+                break;
+            }
+            w += cw;
+            e += 1;
+        }
+        if e == n {
+            out.push((s, n));
+            break;
+        }
+        if e == s {
+            e = s + 1;
+        }
+        let end = (s + 1..=e).rev().find(|&k| cells[k].0 == ' ').unwrap_or(e);
+        out.push((s, end));
+        s = end;
+        while s < n && cells[s].0 == ' ' {
+            s += 1;
+        }
+    }
+    out
+}
+
+fn to_line(cells: &[Cell], row_bg: Option<u32>) -> Line {
+    let mut spans: Vec<Span> = Vec::new();
+    let mut cur: Option<Sty> = None;
+    for &(ch, st) in cells {
+        match spans.last_mut() {
+            Some(last) if cur == Some(st) => last.text.push(ch),
+            _ => {
+                spans.push(Span { text: ch.to_string(), fg: st.fg, bg: st.bg, styles: st.styles() });
+                cur = Some(st);
+            }
+        }
+    }
+    Line { spans, row_bg }
+}
+
+/// Collects a block's rows. The block's first row starts with its lead ("⏺ ", "● ", "  ⎿  ", …);
+/// every later row is indented by the lead's width, so wrapped text hangs under the text.
+struct Out {
+    w: i32,
+    lines: Vec<Line>,
+    lead: Option<Vec<Cell>>,
+    indent: i32,
+}
+
+impl Out {
+    fn new(w: i32) -> Out {
+        Out { w: w.max(1), lines: Vec::new(), lead: None, indent: 0 }
+    }
+    /// The next row starts with `s`; rows after it are indented by its width.
+    fn lead(&mut self, s: &str, st: Sty) {
+        let c = cells_of(s, st);
+        self.indent = cells_width(&c);
+        self.lead = Some(c);
+    }
+    /// Columns left for content after the indent and a `pre`-wide prefix.
+    fn avail(&self, pre: i32) -> i32 {
+        (self.w - self.indent - pre).max(1)
+    }
+    /// One logical line: `first` before its first row, `cont` before the wrapped ones, then
+    /// `body` wrapped. `fill`: a background for everything after the indent, padded to the
+    /// right edge (diff rows, code blocks).
+    fn put(&mut self, first: &[Cell], cont: &[Cell], body: &[Cell], fill: Option<u32>, row_bg: Option<u32>) {
+        let pre_w = cells_width(first).max(cells_width(cont));
+        let avail = self.avail(pre_w);
+        for (j, (a, b)) in wrap_ranges(body, avail).into_iter().enumerate() {
+            let mut row: Vec<Cell> = match self.lead.take() {
+                Some(l) => l,
+                None => vec![(' ', Sty::new(FG_ARG)); self.indent as usize],
+            };
+            let start = row.len();
+            row.extend_from_slice(if j == 0 { first } else { cont });
+            row.extend_from_slice(&body[a..b]);
+            if let Some(bg) = fill {
+                for c in &mut row[start..] {
+                    if c.1.bg.is_none() {
+                        c.1.bg = Some(bg);
+                    }
+                }
+                let pad = self.w - cells_width(&row);
+                row.extend(std::iter::repeat_n((' ', Sty::new(CODE_FG).on(Some(bg))), pad.max(0) as usize));
+            }
+            // A window narrower than the lead and prefixes: cut, never overflow.
+            let mut used = 0;
+            let keep = row.iter().take_while(|(ch, _)| {
+                used += char_width(*ch).max(0);
+                used <= self.w
+            });
+            let keep = keep.count();
+            row.truncate(keep);
+            self.lines.push(to_line(&row, row_bg));
+        }
+    }
+    fn text(&mut self, s: &str, st: Sty) {
+        self.put(&[], &[], &cells_of(s, st), None, None);
+    }
+    /// "… +N lines  (ctrl-o to expand)"
+    fn more(&mut self, n: usize) {
+        self.text(&format!("… +{n} line{}  (ctrl-o to expand)", if n == 1 { "" } else { "s" }), Sty::new(COL_DIM).ital());
+    }
+}
+
+// ---------------------------------------------------------------------------------- blocks ---
+
+/// The rows block `b` draws at `width` columns; `expand` (Ctrl+O) shows collapsed tool output in
+/// full. Empty: the block isn't shown (TodoWrite's result, a subagent's tool results, …).
+pub fn block_lines(b: &Block, width: i32, expand: bool) -> Vec<Line> {
+    let mut o = Out::new(width);
+    match b.kind {
+        Kind::User => {
+            let text = sanitize(&b.text);
+            if b.queued {
+                o.lead("> ", Sty::new(COL_QUEUED));
+                for l in text.split('\n') {
+                    o.text(l, Sty::new(COL_QUEUED).ital());
+                }
+            } else {
+                o.lead("> ", Sty::new(COL_BRAND).bold());
+                for l in text.split('\n') {
+                    o.put(&[], &[], &cells_of(l, Sty::new(COL_USER)), None, Some(COL_USER_BG));
+                }
+            }
+        }
+        Kind::Assistant => {
+            if b.text.trim().is_empty() {
+                return Vec::new();
+            }
+            o.lead("⏺ ", Sty::new(COL_BRAND).bold());
+            markdown(&mut o, &b.text, Sty::new(FG_ASSISTANT));
+        }
+        Kind::Thinking => {
+            if b.text.trim().is_empty() {
+                return Vec::new();
+            }
+            o.lead("✻ ", Sty::new(COL_BRAND).bold());
+            markdown(&mut o, &b.text, Sty::new(FG_THINKING).ital());
+        }
+        Kind::Tool => tool(&mut o, b, expand),
+        Kind::Result => {
+            if result_hidden(b) {
+                return Vec::new();
+            }
+            result(&mut o, b, expand);
+        }
+        Kind::Sys => markdown(&mut o, &b.text, Sty::new(FG_SYS)),
+        Kind::Error => {
+            o.lead("✗ ", Sty::new(COL_ERR).bold());
+            for l in sanitize(&b.text).split('\n') {
+                o.text(l, Sty::new(COL_ERR));
+            }
+        }
+    }
+    o.lines
+}
+
+/// Results that aren't shown: a subagent's (its own business), TodoWrite's (the checklist says
+/// it), and successful file edits (the diff says it).
+fn result_hidden(b: &Block) -> bool {
+    if b.parent.is_some() {
+        return true;
+    }
+    match b.tool.as_deref() {
+        Some("TodoWrite") => true,
+        Some("Edit" | "MultiEdit" | "Write" | "NotebookEdit") => !b.is_error,
+        _ => false,
+    }
+}
+
+fn result(o: &mut Out, b: &Block, expand: bool) {
+    let mut text = sanitize(&b.text);
+    // The C capped what it stored at 4000 bytes; we keep it all and cap what we lay out.
+    let cap = if expand { 200_000 } else { 4000 };
+    if text.len() > cap {
+        let mut cut = cap - 40;
+        while !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        text.truncate(cut);
+        text.push_str("\n… (truncated)");
+    }
+    o.lead("  ⎿  ", Sty::new(COL_DIM));
+    if text.trim().is_empty() {
+        o.text("(no output)", Sty::new(COL_DIM).ital());
+        return;
+    }
+    if !b.is_error
+        && b.tool.as_deref() == Some("Read")
+        && let Some(path) = b.input.as_ref().and_then(|i| i.get("file_path")).and_then(Value::as_str)
+    {
+        let lang = Lang::from_path(path);
+        if lang != Lang::Plain {
+            read_lines(o, &b.text, lang, expand);
+            return;
+        }
+    }
+    let fg = if b.is_error { DEL_GUT } else { FG_OUTPUT };
+    let lines = split_lines(&text, usize::MAX);
+    let limit = if expand { usize::MAX } else { RESULT_LIMIT };
+    for (k, l) in lines.iter().enumerate() {
+        if k >= limit {
+            o.more(lines.len() - k);
+            break;
+        }
+        o.text(l, Sty::new(fg));
+    }
+}
+
+/// A Read's output ("   12\tcode" lines): dim numbers, code coloured for the file's language.
+fn read_lines(o: &mut Out, raw: &str, lang: Lang, expand: bool) {
+    let mut all: Vec<&str> = raw.split('\n').collect();
+    while all.last().is_some_and(|l| l.trim().is_empty()) {
+        all.pop();
+    }
+    let split = |l: &str| -> (String, String) {
+        match l.split_once('\t') {
+            Some((n, c)) if !n.trim().is_empty() && n.trim().bytes().all(|d| d.is_ascii_digit()) => (n.trim().to_string(), sanitize(c)),
+            _ => (String::new(), sanitize(l)),
+        }
+    };
+    let limit = if expand { all.len().min(20_000) } else { RESULT_LIMIT };
+    let nw = all.iter().take(limit).map(|l| split(l).0.len()).max().unwrap_or(0).max(1);
+    let mut st = HlState::default();
+    for (k, l) in all.iter().enumerate() {
+        if k >= limit {
+            o.more(all.len() - k);
+            break;
+        }
+        let (num, code) = split(l);
+        let first = cells_of(&format!("{num:>nw$}  "), Sty::new(COL_DIM));
+        let cont = cells_of(&" ".repeat(nw + 2), Sty::new(COL_DIM));
+        let body = highlight(&code, lang, &mut st, Sty::new(FG_OUTPUT));
+        o.put(&first, &cont, &body, None, None);
+    }
+}
+
+fn tool(o: &mut Out, b: &Block, expand: bool) {
+    let name = b.tool.clone().unwrap_or_else(|| b.text.clone());
+    let input = b.input.clone().unwrap_or(Value::Null);
+    let s = |k: &str| sanitize(input.get(k).and_then(Value::as_str).unwrap_or(""));
+    let nested = b.parent.is_some();
+    let brand = Sty::new(COL_BRAND).bold();
+    let arg = Sty::new(FG_ARG);
+    let dim = Sty::new(COL_DIM);
+    o.lead(if nested { "  ⎿ " } else { "● " }, brand);
+    let mut head: Vec<Cell> = Vec::new();
+    let mut more_head: Vec<Vec<Cell>> = Vec::new();
+    let named = |head: &mut Vec<Cell>, label: &str, rest: &str| {
+        push(head, label, brand);
+        if !rest.is_empty() {
+            push(head, " ", arg);
+            push(head, rest, arg);
+        }
+    };
+    match name.as_str() {
+        "Bash" => {
+            let cmd = s("command");
+            let lines: Vec<&str> = cmd.lines().collect();
+            push(&mut head, "$ ", brand);
+            let mut hl = HlState::default();
+            head.extend(highlight(lines.first().copied().unwrap_or(""), Lang::Shell, &mut hl, arg));
+            for l in lines.iter().skip(1).take(2) {
+                let mut r = cells_of("  ", arg);
+                r.extend(highlight(l, Lang::Shell, &mut hl, arg));
+                more_head.push(r);
+            }
+            if lines.len() > 3 {
+                more_head.push(cells_of(&format!("  … +{} lines", lines.len() - 3), dim.ital()));
+            }
+        }
+        "Read" => {
+            let mut rest = s("file_path");
+            let off = input.get("offset").and_then(Value::as_i64);
+            let lim = input.get("limit").and_then(Value::as_i64);
+            match (off, lim) {
+                (Some(a), Some(n)) => rest.push_str(&format!(" (lines {}-{})", a, a + n - 1)),
+                (Some(a), None) => rest.push_str(&format!(" (from line {a})")),
+                (None, Some(n)) => rest.push_str(&format!(" (first {n} lines)")),
+                _ => {}
+            }
+            named(&mut head, "Read", &rest);
+        }
+        "Write" | "Edit" | "MultiEdit" => named(&mut head, &name, &s("file_path")),
+        "NotebookEdit" => named(&mut head, "Edit", &s("notebook_path")),
+        "Grep" => {
+            named(&mut head, "Grep", &format!("\"{}\"", s("pattern")));
+            let where_ = [s("path"), s("glob")].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" ");
+            if !where_.is_empty() {
+                push(&mut head, &format!(" in {where_}"), dim);
+            }
+        }
+        "Glob" => named(&mut head, "Glob", &s("pattern")),
+        "WebFetch" => named(&mut head, "Fetch", &s("url")),
+        "WebSearch" => named(&mut head, "Search", &format!("\"{}\"", s("query"))),
+        "Task" | "Agent" => {
+            named(&mut head, &name, &s("description"));
+            let t = s("subagent_type");
+            if !t.is_empty() {
+                push(&mut head, &format!(" ({t})"), dim);
+            }
+        }
+        "TodoWrite" => named(&mut head, "Update todos", ""),
+        "ExitPlanMode" => named(&mut head, "Exit plan mode", ""),
+        "Skill" => named(&mut head, "Skill", &s("skill")),
+        _ => {
+            let j = sanitize(&input.to_string()).replace('\n', " ");
+            let j = if input.is_null() { String::new() } else if j.chars().count() > 160 { format!("{}…", j.chars().take(160).collect::<String>()) } else { j };
+            push(&mut head, &name, brand);
+            if !j.is_empty() {
+                push(&mut head, " ", arg);
+                push(&mut head, &j, dim);
+            }
+        }
+    }
+    o.put(&[], &[], &head, None, None);
+    for r in more_head {
+        o.put(&[], &[], &r, None, None);
+    }
+    if nested {
+        return;
+    }
+    match name.as_str() {
+        "Edit" => {
+            let piece = (s("old_string"), s("new_string"), b.line.unwrap_or(0));
+            diff_body(o, "Updated", &s("file_path"), vec![piece], expand);
+        }
+        "MultiEdit" => {
+            let pieces: Vec<(String, String, i64)> = input
+                .get("edits")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .enumerate()
+                        .map(|(k, e)| {
+                            let g = |k: &str| sanitize(e.get(k).and_then(Value::as_str).unwrap_or(""));
+                            (g("old_string"), g("new_string"), if k == 0 { b.line.unwrap_or(0) } else { 0 })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            diff_body(o, "Updated", &s("file_path"), pieces, expand);
+        }
+        "Write" => diff_body(o, "Wrote", &s("file_path"), vec![(String::new(), s("content"), 1)], expand),
+        "TodoWrite" => {
+            let todos = input.get("todos").and_then(Value::as_array).cloned().unwrap_or_default();
+            o.lead("  ⎿  ", dim);
+            let limit = if expand { usize::MAX } else { TOOL_LIMIT };
+            for (k, t) in todos.iter().enumerate() {
+                if k >= limit {
+                    o.more(todos.len() - k);
+                    break;
+                }
+                let content = sanitize(t.get("content").and_then(Value::as_str).unwrap_or(""));
+                let (mark, st) = match t.get("status").and_then(Value::as_str) {
+                    Some("completed") => ("✔ ", Sty::new(0x7faf7f)),
+                    Some("in_progress") => ("▸ ", Sty::new(COL_WARN).bold()),
+                    _ => ("☐ ", Sty::new(0xb0b0b0)),
+                };
+                o.put(&cells_of(mark, st), &cells_of("  ", st), &cells_of(&content, st), None, None);
+            }
+        }
+        _ => {}
+    }
+}
+
+// ------------------------------------------------------------------------------------ diffs ---
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DKind {
+    Add,
+    Del,
+    Ctx,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum DRow {
+    Line { kind: DKind, num: i64, text: String },
+    /// ⋯ lines left out.
+    Elide,
+}
+
+/// `s` as lines, without the empty one after a trailing newline (at most `max`).
+fn split_lines(s: &str, max: usize) -> Vec<&str> {
+    if s.is_empty() {
+        return Vec::new();
+    }
+    let mut v: Vec<&str> = s.split('\n').collect();
+    if s.ends_with('\n') {
+        v.pop();
+    }
+    v.truncate(max);
+    v
+}
+
+/// The C emit_diff: drop the common prefix and suffix, show what changed with 3 lines of
+/// context either side. `start`: the file line `old` starts at (≤ 0: unknown, no numbers).
+/// Returns (added, removed, rows).
+fn diff_rows(old: &str, new: &str, start: i64) -> (usize, usize, Vec<DRow>) {
+    let o = split_lines(old, 2048);
+    let n = split_lines(new, 2048);
+    let mut pre = 0;
+    while pre < o.len() && pre < n.len() && o[pre] == n[pre] {
+        pre += 1;
+    }
+    let mut suf = 0;
+    while suf < o.len() - pre && suf < n.len() - pre && o[o.len() - 1 - suf] == n[n.len() - 1 - suf] {
+        suf += 1;
+    }
+    let num = |k: usize| if start > 0 { start + k as i64 } else { 0 };
+    let line = |kind, k: usize, t: &str| DRow::Line { kind, num: num(k), text: t.to_string() };
+    const CTX: usize = 3;
+    let mut rows = Vec::new();
+    let cs = pre.saturating_sub(CTX);
+    if cs > 0 {
+        rows.push(DRow::Elide);
+    }
+    for (k, t) in o.iter().enumerate().take(pre).skip(cs) {
+        rows.push(line(DKind::Ctx, k, t));
+    }
+    for (k, t) in o.iter().enumerate().take(o.len() - suf).skip(pre) {
+        rows.push(line(DKind::Del, k, t));
+    }
+    for (k, t) in n.iter().enumerate().take(n.len() - suf).skip(pre) {
+        rows.push(line(DKind::Add, k, t));
+    }
+    let ce = (n.len() - suf + CTX).min(n.len());
+    for (k, t) in n.iter().enumerate().take(ce).skip(n.len() - suf) {
+        rows.push(line(DKind::Ctx, k, t));
+    }
+    if ce < n.len() {
+        rows.push(DRow::Elide);
+    }
+    (n.len() - suf - pre, o.len() - suf - pre, rows)
+}
+
+/// "⎿ Updated path +A -D", then the numbered, coloured, highlighted rows.
+fn diff_body(o: &mut Out, verb: &str, path: &str, pieces: Vec<(String, String, i64)>, expand: bool) {
+    let lang = Lang::from_path(path);
+    let (mut adds, mut dels, mut rows) = (0, 0, Vec::new());
+    for (k, (old, new, start)) in pieces.iter().enumerate() {
+        if k > 0 {
+            rows.push(DRow::Elide);
+        }
+        let (a, d, r) = diff_rows(old, new, *start);
+        adds += a;
+        dels += d;
+        rows.extend(r);
+    }
+    let dim = Sty::new(COL_DIM);
+    o.lead("  ⎿  ", dim);
+    let mut sum = cells_of(&format!("{verb} "), Sty::new(FG_OUTPUT));
+    push(&mut sum, path, Sty::new(0xffffff).bold());
+    if adds > 0 {
+        push(&mut sum, &format!(" +{adds}"), Sty::new(COL_OK));
+    }
+    if dels > 0 {
+        push(&mut sum, &format!(" -{dels}"), Sty::new(COL_ERR));
+    }
+    if adds == 0 && dels == 0 {
+        push(&mut sum, " (no changes)", dim);
+    }
+    o.put(&[], &[], &sum, None, None);
+
+    let nw = rows
+        .iter()
+        .filter_map(|r| match r {
+            DRow::Line { num, .. } if *num > 0 => Some(num.to_string().len()),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0)
+        .max(3);
+    let limit = if expand { usize::MAX } else { TOOL_LIMIT };
+    // Old and new text are highlighted as separate streams (a comment opened in a removed line
+    // mustn't colour the added ones); context lines belong to both.
+    let (mut hl_old, mut hl_new) = (HlState::default(), HlState::default());
+    for (k, r) in rows.iter().enumerate() {
+        if k >= limit {
+            o.more(rows.len() - k);
+            break;
+        }
+        match r {
+            DRow::Elide => o.text(&format!("{:>nw$}", "⋯"), dim),
+            DRow::Line { kind, num, text } => {
+                let (bg, gut, g) = match kind {
+                    DKind::Add => (Some(ADD_BG), ADD_GUT, '+'),
+                    DKind::Del => (Some(DEL_BG), DEL_GUT, '-'),
+                    DKind::Ctx => (None, NUM_FG, ' '),
+                };
+                let base = Sty::new(CODE_FG).on(bg);
+                let mut first = cells_of(&if *num > 0 { format!("{num:>nw$}") } else { " ".repeat(nw) }, Sty::new(NUM_FG).on(bg));
+                first.push((' ', base));
+                first.push((g, Sty::new(gut).on(bg)));
+                first.push((' ', base));
+                let cont = vec![(' ', base); first.len()];
+                let code = match kind {
+                    DKind::Del => highlight(text, lang, &mut hl_old, base),
+                    DKind::Add => highlight(text, lang, &mut hl_new, base),
+                    DKind::Ctx => {
+                        let c = highlight(text, lang, &mut hl_new, base);
+                        hl_old = hl_new.clone();
+                        c
+                    }
+                };
+                o.put(&first, &cont, &code, bg, None);
+            }
+        }
+    }
+}
+
+// --------------------------------------------------------------------------------- markdown ---
+
+struct Fence {
+    ch: char,
+    len: usize,
+    indent: usize,
+    lang: Lang,
+}
+
+fn fence_open(line: &str) -> Option<Fence> {
+    let t = line.trim_start();
+    let indent = line.len() - t.len();
+    let ch = t.chars().next().filter(|c| *c == '`' || *c == '~')?;
+    let len = t.chars().take_while(|c| *c == ch).count();
+    if len < 3 {
+        return None;
+    }
+    let info = t[len..].trim();
+    if ch == '`' && info.contains('`') {
+        return None;
+    }
+    let tag = info.split(|c: char| c.is_whitespace() || c == '{' || c == ',').next().unwrap_or("");
+    Some(Fence { ch, len, indent, lang: Lang::from_tag(tag) })
+}
+
+fn fence_closes(line: &str, f: &Fence) -> bool {
+    let t = line.trim();
+    t.chars().count() >= f.len && t.chars().all(|c| c == f.ch)
+}
+
+fn is_hr(t: &str) -> bool {
+    let t = t.trim();
+    let Some(c) = t.chars().next().filter(|c| matches!(c, '-' | '*' | '_')) else { return false };
+    t.chars().filter(|x| !x.is_whitespace()).all(|x| x == c) && t.chars().filter(|x| *x == c).count() >= 3
+}
+
+/// A markdown table row's cells (outer pipes optional, `\|` escapes a pipe).
+fn split_row(line: &str) -> Vec<String> {
+    let t = line.trim();
+    let t = t.strip_prefix('|').unwrap_or(t);
+    let t = if t.ends_with('|') && !t.ends_with("\\|") { &t[..t.len() - 1] } else { t };
+    let mut cells = vec![String::new()];
+    let mut it = t.chars().peekable();
+    while let Some(c) = it.next() {
+        match c {
+            '\\' if it.peek() == Some(&'|') => {
+                it.next();
+                cells.last_mut().unwrap().push('|');
+            }
+            '|' => cells.push(String::new()),
+            c => cells.last_mut().unwrap().push(c),
+        }
+    }
+    cells.into_iter().map(|c| c.trim().to_string()).collect()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+/// The `|---|:--:|` row under a table's header: its alignments, if that's what it is.
+fn table_sep(line: &str) -> Option<Vec<Align>> {
+    if !line.contains('-') {
+        return None;
+    }
+    let cells = split_row(line);
+    cells
+        .iter()
+        .map(|c| {
+            let inner = c.trim_start_matches(':').trim_end_matches(':');
+            if inner.is_empty() || !inner.chars().all(|x| x == '-') {
+                return None;
+            }
+            Some(match (c.starts_with(':'), c.ends_with(':')) {
+                (true, true) => Align::Center,
+                (false, true) => Align::Right,
+                _ => Align::Left,
+            })
+        })
+        .collect()
+}
+
+fn table(o: &mut Out, rows: &[Vec<String>], align: &[Align], base: Sty) {
+    let ncols = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
+    let rendered: Vec<Vec<Vec<Cell>>> = rows
+        .iter()
+        .enumerate()
+        .map(|(ri, r)| {
+            (0..ncols)
+                .map(|c| {
+                    let chars: Vec<char> = r.get(c).map(|x| x.chars().collect()).unwrap_or_default();
+                    let mut out = Vec::new();
+                    inline(&chars, if ri == 0 { base.bold() } else { base }, &mut out);
+                    out
+                })
+                .collect()
+        })
+        .collect();
+    let mut widths: Vec<i32> = (0..ncols).map(|c| rendered.iter().map(|r| cells_width(&r[c])).max().unwrap_or(0).max(1)).collect();
+    let sepw = 3 * (ncols as i32 - 1);
+    let avail = o.avail(0);
+    // Too wide: take a column from the widest until it fits (cells then wrap inside themselves).
+    while widths.iter().sum::<i32>() + sepw > avail {
+        let (k, m) = widths.iter().copied().enumerate().max_by_key(|(_, w)| *w).unwrap();
+        if m <= 3 {
+            break;
+        }
+        widths[k] -= 1;
+    }
+    let sep = Sty::new(COL_SEP);
+    for (ri, r) in rendered.iter().enumerate() {
+        let wrapped: Vec<Vec<(usize, usize)>> = (0..ncols).map(|c| wrap_ranges(&r[c], widths[c])).collect();
+        let h = wrapped.iter().map(Vec::len).max().unwrap_or(1);
+        for line in 0..h {
+            let mut row = Vec::new();
+            for c in 0..ncols {
+                if c > 0 {
+                    push(&mut row, " │ ", sep);
+                }
+                let seg: &[Cell] = wrapped[c].get(line).map(|&(a, b)| &r[c][a..b]).unwrap_or(&[]);
+                let pad = (widths[c] - cells_width(seg)).max(0) as usize;
+                let (lp, rp) = match align.get(c).copied().unwrap_or(Align::Left) {
+                    Align::Left => (0, pad),
+                    Align::Right => (pad, 0),
+                    Align::Center => (pad / 2, pad - pad / 2),
+                };
+                row.extend(std::iter::repeat_n((' ', base), lp));
+                row.extend_from_slice(seg);
+                row.extend(std::iter::repeat_n((' ', base), rp));
+            }
+            o.put(&[], &[], &row, None, None);
+        }
+        if ri == 0 {
+            let mut row = Vec::new();
+            for (c, w) in widths.iter().enumerate() {
+                if c > 0 {
+                    push(&mut row, "─┼─", sep);
+                }
+                push(&mut row, &"─".repeat(*w as usize), sep);
+            }
+            o.put(&[], &[], &row, None, None);
+        }
+    }
+}
+
+/// A markdown text (assistant, thinking, crud-cli's notes) in `base` style.
+fn markdown(o: &mut Out, text: &str, base: Sty) {
+    let text = sanitize(text);
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut fence: Option<Fence> = None;
+    let mut hl = HlState::default();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        if let Some(f) = &fence {
+            if fence_closes(line, f) {
+                fence = None;
+            } else {
+                let code = strip_indent(line, f.indent);
+                let st = Sty::new(CODE_FG);
+                let cells = highlight(code, f.lang, &mut hl, st);
+                let pad = [(' ', st.on(Some(COL_CODEBG)))];
+                o.put(&pad, &pad, &cells, Some(COL_CODEBG), None);
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(f) = fence_open(line) {
+            fence = Some(f);
+            hl = HlState::default();
+            i += 1;
+            continue;
+        }
+        if line.contains('|')
+            && let Some(align) = lines.get(i + 1).and_then(|l| table_sep(l))
+        {
+            let mut rows = vec![split_row(line)];
+            let mut j = i + 2;
+            while j < lines.len() && lines[j].contains('|') && !lines[j].trim().is_empty() {
+                rows.push(split_row(lines[j]));
+                j += 1;
+            }
+            table(o, &rows, &align, base);
+            i = j;
+            continue;
+        }
+        let t = line.trim_start();
+        let ind = line.len() - t.len();
+        let chars: Vec<char> = t.chars().collect();
+        let mut body = Vec::new();
+        if t.is_empty() {
+            o.put(&[], &[], &[], None, None);
+        } else if is_hr(t) {
+            let w = o.avail(0) as usize;
+            o.text(&"─".repeat(w), Sty::new(COL_SEP));
+        } else if let Some(rest) = heading(t) {
+            let rc: Vec<char> = rest.chars().collect();
+            inline(&rc, base.bold().fg(HL_HEAD), &mut body);
+            o.put(&[], &[], &body, None, None);
+        } else if t.starts_with('>') {
+            let mut rest = t;
+            let mut levels = 0;
+            while let Some(r) = rest.strip_prefix('>') {
+                levels += 1;
+                rest = r.strip_prefix(' ').unwrap_or(r).trim_start_matches(' ');
+            }
+            let bar = cells_of(&"│ ".repeat(levels), Sty::new(COL_QUOTE_BAR));
+            let rc: Vec<char> = rest.chars().collect();
+            inline(&rc, base.fg(FG_THINKING).ital(), &mut body);
+            o.put(&bar, &bar, &body, None, None);
+        } else if let Some((marker, rest)) = list_item(t) {
+            let mut first = cells_of(&" ".repeat(ind), base);
+            let marker_sty = match marker.as_str() {
+                "✔ " => Sty::new(0x7faf7f),
+                "☐ " => Sty::new(0xb0b0b0),
+                _ => Sty::new(COL_DIM),
+            };
+            push(&mut first, &marker, marker_sty);
+            let cont = cells_of(&" ".repeat(ind + str_width(&marker) as usize), base);
+            let rc: Vec<char> = rest.chars().collect();
+            inline(&rc, base, &mut body);
+            o.put(&first, &cont, &body, None, None);
+        } else {
+            let lead = cells_of(&" ".repeat(ind), base);
+            inline(&chars, base, &mut body);
+            o.put(&lead, &lead, &body, None, None);
+        }
+        i += 1;
+    }
+}
+
+fn strip_indent(line: &str, n: usize) -> &str {
+    let k = line.chars().take(n).take_while(|c| *c == ' ').count();
+    &line[k..]
+}
+
+fn heading(t: &str) -> Option<&str> {
+    let h = t.chars().take_while(|c| *c == '#').count();
+    if !(1..=6).contains(&h) {
+        return None;
+    }
+    let rest = &t[h..];
+    if rest.is_empty() {
+        return Some("");
+    }
+    rest.starts_with(' ').then(|| rest.trim().trim_end_matches('#').trim_end())
+}
+
+/// A list item: (the marker to draw, the rest). "- x"/"* x"/"+ x" → "• ", "- [ ] x" → "☐ ",
+/// "- [x] x" → "✔ ", "3. x"/"3) x" keeps its number.
+fn list_item(t: &str) -> Option<(String, &str)> {
+    let c = t.chars().next()?;
+    if matches!(c, '-' | '*' | '+') {
+        let rest = t[1..].strip_prefix(' ')?.trim_start();
+        if let Some(r) = rest.strip_prefix("[ ] ") {
+            return Some(("☐ ".into(), r));
+        }
+        if let Some(r) = rest.strip_prefix("[x] ").or_else(|| rest.strip_prefix("[X] ")) {
+            return Some(("✔ ".into(), r));
+        }
+        return Some(("• ".into(), rest));
+    }
+    let digits = t.chars().take_while(char::is_ascii_digit).count();
+    if (1..=9).contains(&digits) {
+        let after = &t[digits..];
+        let d = after.chars().next()?;
+        if matches!(d, '.' | ')') && after[1..].starts_with(' ') {
+            return Some((format!("{}{d} ", &t[..digits]), after[2..].trim_start()));
+        }
+    }
+    None
+}
+
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// Inline markdown: `code`, **bold**, *italic* / _italic_ (only at word boundaries, so
+/// snake_case and 2*3*4 stay as they are), [links](url), <autolinks>, \escapes.
+fn inline(s: &[char], base: Sty, out: &mut Vec<Cell>) {
+    let n = s.len();
+    let mut i = 0;
+    while i < n {
+        let c = s[i];
+        if c == '`' {
+            let run = s[i..].iter().take_while(|x| **x == '`').count();
+            let close = (i + run..n).find(|&j| s[j] == '`' && s[j..].iter().take_while(|x| **x == '`').count() == run && s[j - 1] != '`');
+            if let Some(j) = close {
+                let (mut a, mut b) = (i + run, j);
+                if b > a + 1 && s[a] == ' ' && s[b - 1] == ' ' {
+                    a += 1;
+                    b -= 1;
+                }
+                put_range(out, s, a, b, base.fg(HL_ICODE));
+                i = j + run;
+            } else {
+                put_range(out, s, i, i + run, base);
+                i += run;
+            }
+            continue;
+        }
+        if (c == '*' || c == '_') && i + 2 < n && s[i + 1] == c && !s[i + 2].is_whitespace() && (c == '*' || i == 0 || !is_word(s[i - 1])) {
+            let close = (i + 3..n.saturating_sub(1)).find(|&j| s[j] == c && s[j + 1] == c && !s[j - 1].is_whitespace() && (c == '*' || j + 2 >= n || !is_word(s[j + 2])));
+            if let Some(j) = close {
+                inline(&s[i + 2..j], base.bold().fg(0xffffff), out);
+                i = j + 2;
+                continue;
+            }
+        }
+        if (c == '*' || c == '_') && i + 1 < n && !s[i + 1].is_whitespace() && s[i + 1] != c && (i == 0 || !is_word(s[i - 1])) {
+            let close = (i + 2..n).find(|&j| s[j] == c && !s[j - 1].is_whitespace() && s[j - 1] != c && (j + 1 >= n || (!is_word(s[j + 1]) && s[j + 1] != c)));
+            if let Some(j) = close {
+                inline(&s[i + 1..j], base.ital(), out);
+                i = j + 1;
+                continue;
+            }
+        }
+        if c == '[' || (c == '!' && i + 1 < n && s[i + 1] == '[') {
+            let o = if c == '!' { i + 1 } else { i };
+            if let Some(te) = (o + 1..n).find(|&j| s[j] == ']')
+                && te + 1 < n
+                && s[te + 1] == '('
+                && let Some(ue) = (te + 2..n).find(|&j| s[j] == ')')
+            {
+                let text = &s[o + 1..te];
+                let url: String = s[te + 2..ue].iter().collect();
+                let tstr: String = text.iter().collect();
+                if text.is_empty() {
+                    push(out, &url, base.fg(HL_LINK));
+                } else {
+                    inline(text, base.fg(HL_LINK), out);
+                    if !url.is_empty() && url != tstr {
+                        push(out, &format!(" ({url})"), base.fg(COL_DIM));
+                    }
+                }
+                i = ue + 1;
+                continue;
+            }
+        }
+        if c == '<'
+            && let Some(k) = s[i + 1..].iter().position(|x| *x == '>')
+        {
+            let inner: String = s[i + 1..i + 1 + k].iter().collect();
+            if (inner.starts_with("http://") || inner.starts_with("https://") || inner.starts_with("mailto:")) && !inner.contains(' ') {
+                push(out, &inner, base.fg(HL_LINK));
+                i += k + 2;
+                continue;
+            }
+        }
+        if c == '\\' && i + 1 < n && s[i + 1].is_ascii_punctuation() {
+            out.push((s[i + 1], base));
+            i += 2;
+            continue;
+        }
+        out.push((c, base));
+        i += 1;
+    }
+}
+
+// --------------------------------------------------------------------- syntax highlighting ---
+
+/// A language to colour code in.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Lang {
+    /// No colours.
+    Plain,
+    /// Code of unknown language: C-ish rules that suit most languages.
+    Generic,
+    Rust,
+    /// C, C++, Java, C#, Kotlin, Swift, …
+    C,
+    Go,
+    /// JavaScript and TypeScript.
+    Js,
+    Python,
+    Shell,
+    Json,
+    Toml,
+    Yaml,
+    Markdown,
+    Diff,
+}
+
+impl Lang {
+    /// From a file name's extension (or well-known names: Makefile, Cargo.lock, .bashrc, …).
+    pub fn from_path(path: &str) -> Lang {
+        let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+        match name.as_str() {
+            "makefile" | "gnumakefile" | "dockerfile" | "containerfile" | "pkgbuild" | ".bashrc" | ".bash_profile" | ".profile" | ".zshrc" | ".zprofile" | ".envrc" | ".env" => return Lang::Shell,
+            "cargo.lock" | "pipfile" | "poetry.lock" => return Lang::Toml,
+            _ => {}
+        }
+        match name.rsplit_once('.') {
+            Some((_, ext)) => Lang::from_ext(ext).unwrap_or(Lang::Plain),
+            None => Lang::Plain,
+        }
+    }
+
+    /// From a code fence's info string (```rust); none: Generic.
+    pub fn from_tag(tag: &str) -> Lang {
+        let t = tag.trim().to_ascii_lowercase();
+        match t.as_str() {
+            "" => Lang::Generic,
+            "rust" => Lang::Rust,
+            "c++" | "cpp" | "java" | "kotlin" | "csharp" | "c#" | "swift" | "objc" | "objective-c" => Lang::C,
+            "golang" => Lang::Go,
+            "javascript" | "typescript" | "node" => Lang::Js,
+            "python" | "python3" | "py3" => Lang::Python,
+            "shell" | "console" | "shellsession" | "sh-session" | "terminal" | "posh" | "powershell" | "ps1" => Lang::Shell,
+            "markdown" => Lang::Markdown,
+            "text" | "txt" | "plain" | "plaintext" | "log" | "output" => Lang::Plain,
+            t => Lang::from_ext(t).unwrap_or(Lang::Generic),
+        }
+    }
+
+    fn from_ext(e: &str) -> Option<Lang> {
+        Some(match e {
+            "rs" => Lang::Rust,
+            "c" | "h" | "cc" | "cpp" | "cxx" | "c++" | "hpp" | "hh" | "hxx" | "ino" | "m" | "mm" | "java" | "kt" | "kts" | "cs" | "swift" | "scala" | "dart" | "zig" | "glsl" | "vert" | "frag" | "hlsl" | "proto" => Lang::C,
+            "go" => Lang::Go,
+            "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx" | "mts" | "cts" => Lang::Js,
+            "py" | "pyi" | "pyw" => Lang::Python,
+            "sh" | "bash" | "zsh" | "fish" | "ksh" => Lang::Shell,
+            "json" | "jsonc" | "json5" | "jsonl" | "geojson" => Lang::Json,
+            "toml" => Lang::Toml,
+            "yaml" | "yml" => Lang::Yaml,
+            "md" | "markdown" | "mdx" => Lang::Markdown,
+            "diff" | "patch" => Lang::Diff,
+            "css" | "scss" | "less" | "lua" | "sql" | "php" | "rb" | "pl" | "cmake" | "nix" => Lang::Generic,
+            "txt" | "log" | "csv" | "tsv" => Lang::Plain,
+            _ => return None,
+        })
+    }
+}
+
+/// What's still open at the end of a line: a block comment, a multi-line string (its closer).
+#[derive(Clone, Debug, Default, PartialEq)]
+struct HlState {
+    block_comment: bool,
+    ml: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sq {
+    /// 'x' is a string.
+    Str,
+    /// 'x' is a character literal ('a', '\n'); anything else isn't a string.
+    Char,
+}
+
+struct Spec {
+    kw: &'static [&'static str],
+    ty: &'static [&'static str],
+    line: &'static [&'static str],
+    block: Option<(&'static str, &'static str)>,
+    hash_comment: bool,
+    sq: Sq,
+    backtick: bool,
+    triple: bool,
+    preproc: bool,
+    rust: bool,
+    decorators: bool,
+    caps_types: bool,
+}
+
+const RUST_KW: &[&str] = &[
+    "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref",
+    "return", "self", "Self", "static", "struct", "super", "trait", "true", "type", "unsafe", "use", "where", "while", "yield", "union", "macro_rules",
+];
+const RUST_TY: &[&str] = &["i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64", "bool", "char", "str"];
+const C_KW: &[&str] = &[
+    "auto", "break", "case", "const", "continue", "default", "do", "else", "enum", "extern", "for", "goto", "if", "inline", "register", "restrict", "return", "sizeof", "static", "struct", "switch",
+    "typedef", "union", "volatile", "while", "alignas", "alignof", "asm", "catch", "class", "constexpr", "const_cast", "decltype", "delete", "dynamic_cast", "explicit", "export", "false", "friend",
+    "mutable", "namespace", "new", "noexcept", "nullptr", "operator", "private", "protected", "public", "reinterpret_cast", "static_assert", "static_cast", "template", "this", "throw", "true", "try",
+    "typeid", "typename", "using", "virtual", "abstract", "extends", "final", "finally", "implements", "import", "instanceof", "interface", "native", "package", "super", "synchronized", "throws",
+    "transient", "var", "val", "fun", "let", "func", "override", "internal", "is", "in", "out", "object", "when", "guard", "self", "nil", "null", "async", "await", "yield", "defer",
+];
+const C_TY: &[&str] = &[
+    "void", "char", "short", "int", "long", "float", "double", "signed", "unsigned", "bool", "size_t", "ssize_t", "ptrdiff_t", "intptr_t", "uintptr_t", "wchar_t", "uint8_t", "uint16_t", "uint32_t",
+    "uint64_t", "int8_t", "int16_t", "int32_t", "int64_t", "string", "byte", "boolean",
+];
+const GO_KW: &[&str] = &[
+    "break", "case", "chan", "const", "continue", "default", "defer", "else", "fallthrough", "for", "func", "go", "goto", "if", "import", "interface", "map", "package", "range", "return", "select",
+    "struct", "switch", "type", "var", "true", "false", "nil", "iota",
+];
+const GO_TY: &[&str] = &[
+    "bool", "byte", "complex64", "complex128", "error", "float32", "float64", "int", "int8", "int16", "int32", "int64", "rune", "string", "uint", "uint8", "uint16", "uint32", "uint64", "uintptr", "any",
+];
+const JS_KW: &[&str] = &[
+    "async", "await", "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else", "export", "extends", "false", "finally", "for", "from", "function", "if",
+    "import", "in", "instanceof", "let", "new", "null", "of", "return", "static", "super", "switch", "this", "throw", "true", "try", "typeof", "undefined", "var", "void", "while", "with", "yield", "as",
+    "type", "interface", "enum", "implements", "declare", "namespace", "readonly", "private", "protected", "public", "abstract", "keyof", "infer", "is", "satisfies", "get", "set",
+];
+const JS_TY: &[&str] = &["number", "string", "boolean", "any", "unknown", "never", "object", "symbol", "bigint"];
+const PY_KW: &[&str] = &[
+    "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del", "elif", "else", "except", "False", "finally", "for", "from", "global", "if", "import", "in", "is", "lambda", "None",
+    "nonlocal", "not", "or", "pass", "raise", "return", "True", "try", "while", "with", "yield", "match", "case", "self", "cls",
+];
+const PY_TY: &[&str] = &["int", "float", "str", "bool", "list", "dict", "set", "tuple", "bytes", "object", "type", "complex", "frozenset"];
+const GENERIC_KW: &[&str] = &[
+    "if", "else", "for", "while", "do", "switch", "case", "default", "return", "break", "continue", "struct", "enum", "union", "typedef", "static", "const", "extern", "class", "public", "private",
+    "protected", "new", "delete", "import", "export", "from", "def", "function", "fn", "let", "var", "mut", "pub", "use", "impl", "trait", "async", "await", "yield", "try", "catch", "finally", "throw",
+    "this", "self", "lambda", "with", "as", "in", "is", "and", "or", "not", "true", "false", "null", "nil", "None", "True", "False", "local", "end", "then", "elif", "func", "package", "select", "where",
+];
+const SH_KW: &[&str] = &[
+    "if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case", "esac", "in", "function", "select", "return", "local", "export", "readonly", "declare", "unset", "shift", "exit",
+    "break", "continue", "source", "alias", "set", "trap", "eval", "exec", "time",
+];
+
+static RUST: Spec = Spec { kw: RUST_KW, ty: RUST_TY, line: &["//"], block: Some(("/*", "*/")), hash_comment: false, sq: Sq::Char, backtick: false, triple: false, preproc: false, rust: true, decorators: false, caps_types: true };
+static C: Spec = Spec { kw: C_KW, ty: C_TY, line: &["//"], block: Some(("/*", "*/")), hash_comment: false, sq: Sq::Char, backtick: false, triple: false, preproc: true, rust: false, decorators: true, caps_types: true };
+static GO: Spec = Spec { kw: GO_KW, ty: GO_TY, line: &["//"], block: Some(("/*", "*/")), hash_comment: false, sq: Sq::Char, backtick: true, triple: false, preproc: false, rust: false, decorators: false, caps_types: true };
+static JS: Spec = Spec { kw: JS_KW, ty: JS_TY, line: &["//"], block: Some(("/*", "*/")), hash_comment: false, sq: Sq::Str, backtick: true, triple: false, preproc: false, rust: false, decorators: true, caps_types: true };
+static PY: Spec = Spec { kw: PY_KW, ty: PY_TY, line: &[], block: None, hash_comment: true, sq: Sq::Str, backtick: false, triple: true, preproc: false, rust: false, decorators: true, caps_types: true };
+static GENERIC: Spec = Spec { kw: GENERIC_KW, ty: C_TY, line: &["//", "--"], block: Some(("/*", "*/")), hash_comment: false, sq: Sq::Str, backtick: true, triple: false, preproc: true, rust: false, decorators: false, caps_types: true };
+
+/// One line of code, coloured for `lang`; `st` carries comments and strings across lines.
+fn highlight(line: &str, lang: Lang, st: &mut HlState, base: Sty) -> Vec<Cell> {
+    let c: Vec<char> = line.chars().collect();
+    let mut out = Vec::with_capacity(c.len());
+    match lang {
+        Lang::Plain => put_range(&mut out, &c, 0, c.len(), base),
+        Lang::Generic => hl_code(&c, &GENERIC, st, base, &mut out),
+        Lang::Rust => hl_code(&c, &RUST, st, base, &mut out),
+        Lang::C => hl_code(&c, &C, st, base, &mut out),
+        Lang::Go => hl_code(&c, &GO, st, base, &mut out),
+        Lang::Js => hl_code(&c, &JS, st, base, &mut out),
+        Lang::Python => hl_code(&c, &PY, st, base, &mut out),
+        Lang::Shell => hl_shell(&c, st, base, &mut out),
+        Lang::Json => hl_json(&c, base, &mut out),
+        Lang::Toml => hl_toml(&c, st, base, &mut out),
+        Lang::Yaml => hl_yaml(&c, base, &mut out),
+        Lang::Markdown => hl_markdown(&c, base, &mut out),
+        Lang::Diff => {
+            let fg = match c.first() {
+                Some('+') => COL_OK,
+                Some('-') => COL_ERR,
+                Some('@') => HL_ATTR,
+                _ => base.fg,
+            };
+            let bold = line.starts_with("diff ") || line.starts_with("+++") || line.starts_with("---");
+            let s = if bold { base.fg(fg).bold() } else { base.fg(fg) };
+            put_range(&mut out, &c, 0, c.len(), s);
+        }
+    }
+    out
+}
+
+fn starts(c: &[char], i: usize, pat: &str) -> bool {
+    (i..).zip(pat.chars()).all(|(k, p)| c.get(k) == Some(&p))
+}
+
+fn find(c: &[char], from: usize, pat: &str) -> Option<usize> {
+    (from..c.len()).find(|&k| starts(c, k, pat))
+}
+
+/// Like `find`, skipping backslash-escaped characters.
+fn find_unescaped(c: &[char], from: usize, pat: &str) -> Option<usize> {
+    let mut k = from;
+    while k < c.len() {
+        if c[k] == '\\' {
+            k += 2;
+            continue;
+        }
+        if starts(c, k, pat) {
+            return Some(k);
+        }
+        k += 1;
+    }
+    None
+}
+
+fn ident_start(ch: char) -> bool {
+    ch.is_alphabetic() || ch == '_'
+}
+
+fn ident_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+/// A numeric literal from `i`: digits, letters (hex, suffixes), `_`, a `.` before a digit, and
+/// an exponent's sign.
+fn number_end(c: &[char], i: usize) -> usize {
+    let mut j = i + 1;
+    while j < c.len() && (ident_char(c[j]) || (c[j] == '.' && j + 1 < c.len() && c[j + 1].is_ascii_digit()) || (matches!(c[j], '+' | '-') && matches!(c[j - 1], 'e' | 'E') && !starts(c, i, "0x"))) {
+        j += 1;
+    }
+    j
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum After {
+    Nothing,
+    /// The next identifier names a function (after fn/def/func/function).
+    Fn,
+    /// … a type (after class/struct/enum/trait/interface/type).
+    Type,
+}
+
+fn hl_code(c: &[char], sp: &Spec, st: &mut HlState, base: Sty, out: &mut Vec<Cell>) {
+    let n = c.len();
+    let com = base.fg(HL_COMMENT).ital();
+    let strs = base.fg(HL_STR);
+    let mut i = 0;
+    if st.block_comment {
+        let end = sp.block.map(|b| b.1).unwrap_or("*/");
+        match find(c, 0, end) {
+            Some(j) => {
+                i = j + end.chars().count();
+                put_range(out, c, 0, i, com);
+                st.block_comment = false;
+            }
+            None => {
+                put_range(out, c, 0, n, com);
+                return;
+            }
+        }
+    }
+    if let Some(d) = st.ml.clone() {
+        match find_unescaped(c, i, &d) {
+            Some(j) => {
+                let e = j + d.chars().count();
+                put_range(out, c, i, e, strs);
+                i = e;
+                st.ml = None;
+            }
+            None => {
+                put_range(out, c, i, n, strs);
+                return;
+            }
+        }
+    }
+    // C preprocessor: `#word` coloured; `#include <x>` takes the rest as a string.
+    if sp.preproc
+        && i == 0
+        && let Some(t) = c.iter().position(|ch| !ch.is_whitespace())
+        && c[t] == '#'
+    {
+        let mut e = t + 1;
+        while e < n && c[e] == ' ' {
+            e += 1;
+        }
+        let ws = e;
+        while e < n && ident_char(c[e]) {
+            e += 1;
+        }
+        let word: String = c[ws..e].iter().collect();
+        put_range(out, c, 0, e, base.fg(HL_ATTR));
+        if word == "include" || word == "import" {
+            put_range(out, c, e, n, strs);
+            return;
+        }
+        i = e;
+    }
+    let mut after = After::Nothing;
+    while i < n {
+        let ch = c[i];
+        if sp.line.iter().any(|lc| starts(c, i, lc)) || (sp.hash_comment && ch == '#') {
+            put_range(out, c, i, n, com);
+            return;
+        }
+        if let Some((a, b)) = sp.block
+            && starts(c, i, a)
+        {
+            let from = i + a.chars().count();
+            match find(c, from, b) {
+                Some(j) => {
+                    let e = j + b.chars().count();
+                    put_range(out, c, i, e, com);
+                    i = e;
+                }
+                None => {
+                    put_range(out, c, i, n, com);
+                    st.block_comment = true;
+                    return;
+                }
+            }
+            continue;
+        }
+        if sp.rust && ch == '#' && (starts(c, i, "#[") || starts(c, i, "#![")) {
+            let mut depth = 0;
+            let mut j = i;
+            while j < n {
+                match c[j] {
+                    '[' => depth += 1,
+                    ']' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            j += 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            put_range(out, c, i, j, base.fg(HL_ATTR));
+            i = j.min(n);
+            continue;
+        }
+        if sp.decorators && ch == '@' && i + 1 < n && ident_start(c[i + 1]) {
+            let mut j = i + 1;
+            while j < n && (ident_char(c[j]) || c[j] == '.') {
+                j += 1;
+            }
+            put_range(out, c, i, j, base.fg(HL_ATTR));
+            i = j;
+            continue;
+        }
+        if ident_start(ch) {
+            let mut j = i;
+            while j < n && ident_char(c[j]) {
+                j += 1;
+            }
+            let word: String = c[i..j].iter().collect();
+            let next = c.get(j).copied();
+            // String prefixes: Rust r"…" r#"…"# b"…" br"…"; Python f"…" r'…' b"…" rb'…' ….
+            if sp.rust && (word == "r" || word == "br") && matches!(next, Some('"') | Some('#')) {
+                let mut k = j;
+                while k < n && c[k] == '#' {
+                    k += 1;
+                }
+                if k < n && c[k] == '"' {
+                    let close: String = std::iter::once('"').chain(std::iter::repeat_n('#', k - j)).collect();
+                    match find(c, k + 1, &close) {
+                        Some(e) => {
+                            let e = e + close.chars().count();
+                            put_range(out, c, i, e, strs);
+                            i = e;
+                        }
+                        None => {
+                            put_range(out, c, i, n, strs);
+                            st.ml = Some(close);
+                            return;
+                        }
+                    }
+                    continue;
+                }
+            }
+            let py_prefix = sp.triple && word.len() <= 2 && word.chars().all(|x| matches!(x.to_ascii_lowercase(), 'f' | 'r' | 'b' | 'u'));
+            if ((sp.rust && word == "b") || py_prefix) && matches!(next, Some('"') | Some('\'')) {
+                put_range(out, c, i, j, strs);
+                i = j;
+                continue;
+            }
+            let w = word.as_str();
+            if sp.rust && next == Some('!') && c.get(j + 1) != Some(&'=') && !sp.kw.contains(&w) {
+                put_range(out, c, i, j + 1, base.fg(HL_FN));
+                i = j + 1;
+                after = After::Nothing;
+                continue;
+            }
+            let is_kw = sp.kw.contains(&w);
+            let sty = if is_kw {
+                base.fg(HL_KW)
+            } else if after == After::Fn {
+                base.fg(HL_FN)
+            } else if after == After::Type || sp.ty.contains(&w) {
+                base.fg(HL_TYPE)
+            } else if next == Some('(') {
+                base.fg(HL_FN)
+            } else if sp.caps_types && w.starts_with(|f: char| f.is_uppercase()) {
+                if w.chars().count() > 1 && !w.chars().any(char::is_lowercase) { base.fg(HL_CONST) } else { base.fg(HL_TYPE) }
+            } else {
+                base
+            };
+            put_range(out, c, i, j, sty);
+            after = match w {
+                "fn" | "def" | "func" | "function" => After::Fn,
+                "class" | "struct" | "enum" | "trait" | "interface" | "type" | "union" => After::Type,
+                _ => After::Nothing,
+            };
+            i = j;
+            continue;
+        }
+        if ch == '"' || (ch == '\'' && sp.sq == Sq::Str) || (ch == '`' && sp.backtick) {
+            if sp.triple && (starts(c, i, "\"\"\"") || starts(c, i, "'''")) {
+                let d: String = c[i..i + 3].iter().collect();
+                match find_unescaped(c, i + 3, &d) {
+                    Some(e) => {
+                        put_range(out, c, i, e + 3, strs);
+                        i = e + 3;
+                    }
+                    None => {
+                        put_range(out, c, i, n, strs);
+                        st.ml = Some(d);
+                        return;
+                    }
+                }
+                continue;
+            }
+            let mut j = i + 1;
+            while j < n && c[j] != ch {
+                if c[j] == '\\' {
+                    j += 1;
+                }
+                j += 1;
+            }
+            if j >= n {
+                put_range(out, c, i, n, strs);
+                if ch == '`' {
+                    st.ml = Some("`".into());
+                }
+                return;
+            }
+            put_range(out, c, i, j + 1, strs);
+            i = j + 1;
+            continue;
+        }
+        if ch == '\'' && sp.sq == Sq::Char {
+            let lit_end = if i + 2 < n && c[i + 1] != '\\' && c[i + 2] == '\'' {
+                Some(i + 3)
+            } else if i + 1 < n && c[i + 1] == '\\' {
+                (i + 2..n.min(i + 14)).find(|&k| c[k] == '\'').map(|k| k + 1)
+            } else {
+                None
+            };
+            if let Some(e) = lit_end {
+                put_range(out, c, i, e, strs);
+                i = e;
+                continue;
+            }
+            if sp.rust && i + 1 < n && ident_start(c[i + 1]) {
+                let mut j = i + 1;
+                while j < n && ident_char(c[j]) {
+                    j += 1;
+                }
+                put_range(out, c, i, j, base.fg(HL_KW));
+                i = j;
+                continue;
+            }
+        }
+        if ch.is_ascii_digit() {
+            let j = number_end(c, i);
+            put_range(out, c, i, j, base.fg(HL_NUM));
+            i = j;
+            continue;
+        }
+        out.push((ch, base));
+        i += 1;
+    }
+}
+
+fn hl_shell(c: &[char], st: &mut HlState, base: Sty, out: &mut Vec<Cell>) {
+    let n = c.len();
+    let strs = base.fg(HL_STR);
+    let var = base.fg(HL_VAR);
+    let mut i = 0;
+    if let Some(d) = st.ml.clone() {
+        match find(c, 0, &d) {
+            Some(j) => {
+                put_range(out, c, 0, j + 1, strs);
+                i = j + 1;
+                st.ml = None;
+            }
+            None => {
+                put_range(out, c, 0, n, strs);
+                return;
+            }
+        }
+    }
+    let mut cmd = true;
+    while i < n {
+        let ch = c[i];
+        if ch.is_whitespace() {
+            out.push((ch, base));
+            i += 1;
+            continue;
+        }
+        if ch == '#' && (i == 0 || c[i - 1].is_whitespace()) {
+            put_range(out, c, i, n, base.fg(HL_COMMENT).ital());
+            return;
+        }
+        if ch == '\'' {
+            match (i + 1..n).find(|&k| c[k] == '\'') {
+                Some(j) => {
+                    put_range(out, c, i, j + 1, strs);
+                    i = j + 1;
+                }
+                None => {
+                    put_range(out, c, i, n, strs);
+                    st.ml = Some("'".into());
+                    return;
+                }
+            }
+            cmd = false;
+            continue;
+        }
+        if ch == '"' {
+            out.push((ch, strs));
+            let mut j = i + 1;
+            while j < n && c[j] != '"' {
+                if c[j] == '\\' && j + 1 < n {
+                    put_range(out, c, j, j + 2, strs);
+                    j += 2;
+                    continue;
+                }
+                if c[j] == '$' {
+                    let e = shell_var_end(c, j);
+                    if e > j + 1 {
+                        put_range(out, c, j, e, var);
+                        j = e;
+                        continue;
+                    }
+                }
+                out.push((c[j], strs));
+                j += 1;
+            }
+            if j < n {
+                out.push(('"', strs));
+                j += 1;
+            }
+            i = j;
+            cmd = false;
+            continue;
+        }
+        if ch == '$' {
+            if starts(c, i, "$(") {
+                let k = if starts(c, i, "$((") { 3 } else { 2 };
+                put_range(out, c, i, i + k, var);
+                i += k;
+                cmd = k == 2;
+                continue;
+            }
+            let e = shell_var_end(c, i).max(i + 1);
+            put_range(out, c, i, e, var);
+            i = e;
+            cmd = false;
+            continue;
+        }
+        if matches!(ch, '|' | ';' | '&' | '(' | ')' | '`' | '{' | '}' | '<' | '>' | '!') {
+            out.push((ch, base.fg(HL_KW)));
+            if !matches!(ch, ')' | '}' | '<' | '>') {
+                cmd = true;
+            }
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        while j < n && !c[j].is_whitespace() && !matches!(c[j], '|' | ';' | '&' | '(' | ')' | '`' | '"' | '\'' | '$' | '<' | '>') {
+            j += 1;
+        }
+        let word: String = c[i..j].iter().collect();
+        let w = word.as_str();
+        if SH_KW.contains(&w) {
+            put_range(out, c, i, j, base.fg(HL_KW));
+            cmd = !matches!(w, "in" | "export" | "local" | "readonly" | "declare" | "unset" | "alias" | "set" | "function");
+        } else if cmd && let Some(eq) = word.find('=').filter(|&e| e > 0 && word[..e].chars().all(ident_char)) {
+            let name_end = i + word[..eq].chars().count();
+            put_range(out, c, i, name_end, var);
+            out.push(('=', base));
+            put_range(out, c, name_end + 1, j, strs);
+        } else if cmd {
+            put_range(out, c, i, j, base.fg(HL_FN));
+            cmd = matches!(w, "sudo" | "exec" | "command" | "env" | "xargs" | "nohup" | "time" | "nice" | "doas");
+        } else if w.starts_with('-') {
+            put_range(out, c, i, j, base.fg(HL_FLAG));
+        } else if w.chars().all(|x| x.is_ascii_digit()) {
+            put_range(out, c, i, j, base.fg(HL_NUM));
+        } else {
+            put_range(out, c, i, j, base);
+        }
+        i = j;
+    }
+}
+
+/// End of a `$NAME`, `${…}`, `$1`, `$?` starting at `i` (== i + 1 if it's a lone `$`).
+fn shell_var_end(c: &[char], i: usize) -> usize {
+    let n = c.len();
+    if i + 1 >= n {
+        return i + 1;
+    }
+    if c[i + 1] == '{' {
+        return (i + 2..n).find(|&k| c[k] == '}').map_or(n, |k| k + 1);
+    }
+    if matches!(c[i + 1], '?' | '#' | '@' | '*' | '$' | '!' | '-') || c[i + 1].is_ascii_digit() {
+        return i + 2;
+    }
+    let mut j = i + 1;
+    while j < n && ident_char(c[j]) {
+        j += 1;
+    }
+    j
+}
+
+fn hl_json(c: &[char], base: Sty, out: &mut Vec<Cell>) {
+    let n = c.len();
+    let mut i = 0;
+    while i < n {
+        let ch = c[i];
+        if starts(c, i, "//") {
+            put_range(out, c, i, n, base.fg(HL_COMMENT).ital());
+            return;
+        }
+        if ch == '"' {
+            let mut j = i + 1;
+            while j < n && c[j] != '"' {
+                if c[j] == '\\' {
+                    j += 1;
+                }
+                j += 1;
+            }
+            let e = (j + 1).min(n);
+            let key = c[e..].iter().find(|x| !x.is_whitespace()) == Some(&':');
+            put_range(out, c, i, e, base.fg(if key { HL_KEY } else { HL_STR }));
+            i = e;
+            continue;
+        }
+        if ch.is_ascii_digit() || (ch == '-' && c.get(i + 1).is_some_and(char::is_ascii_digit)) {
+            let mut j = i + 1;
+            while j < n && (c[j].is_ascii_digit() || matches!(c[j], '.' | 'e' | 'E' | '+' | '-')) {
+                j += 1;
+            }
+            put_range(out, c, i, j, base.fg(HL_NUM));
+            i = j;
+            continue;
+        }
+        if ident_start(ch) {
+            let mut j = i;
+            while j < n && ident_char(c[j]) {
+                j += 1;
+            }
+            let w: String = c[i..j].iter().collect();
+            put_range(out, c, i, j, if matches!(w.as_str(), "true" | "false" | "null") { base.fg(HL_KW) } else { base });
+            i = j;
+            continue;
+        }
+        out.push((ch, base));
+        i += 1;
+    }
+}
+
+/// A TOML/YAML scalar value from `i` to the end of the line.
+fn hl_value(c: &[char], mut i: usize, st: &mut HlState, base: Sty, yaml: bool, out: &mut Vec<Cell>) {
+    let n = c.len();
+    let strs = base.fg(HL_STR);
+    while i < n {
+        let ch = c[i];
+        if ch == '#' && (i == 0 || c[i - 1].is_whitespace() || !yaml) {
+            put_range(out, c, i, n, base.fg(HL_COMMENT).ital());
+            return;
+        }
+        if !yaml && (starts(c, i, "\"\"\"") || starts(c, i, "'''")) {
+            let d: String = c[i..i + 3].iter().collect();
+            match find(c, i + 3, &d) {
+                Some(e) => {
+                    put_range(out, c, i, e + 3, strs);
+                    i = e + 3;
+                }
+                None => {
+                    put_range(out, c, i, n, strs);
+                    st.ml = Some(d);
+                    return;
+                }
+            }
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            let mut j = i + 1;
+            while j < n && c[j] != ch {
+                if ch == '"' && c[j] == '\\' {
+                    j += 1;
+                }
+                j += 1;
+            }
+            let e = (j + 1).min(n);
+            put_range(out, c, i, e, strs);
+            i = e;
+            continue;
+        }
+        if yaml && matches!(ch, '&' | '*' | '!') && (i == 0 || c[i - 1].is_whitespace()) {
+            let mut j = i + 1;
+            while j < n && !c[j].is_whitespace() {
+                j += 1;
+            }
+            put_range(out, c, i, j, base.fg(HL_ATTR));
+            i = j;
+            continue;
+        }
+        if ch.is_alphanumeric() || matches!(ch, '_' | '-' | '+' | '.' | '~') {
+            let mut j = i;
+            while j < n && (c[j].is_alphanumeric() || matches!(c[j], '_' | '-' | '+' | '.' | ':' | '~')) {
+                j += 1;
+            }
+            let w: String = c[i..j].iter().collect();
+            let lw = w.to_ascii_lowercase();
+            let sty = if matches!(lw.as_str(), "true" | "false" | "yes" | "no" | "on" | "off" | "null" | "~" | "inf" | "nan" | "+inf" | "-inf") {
+                base.fg(HL_KW)
+            } else if w.trim_start_matches(['+', '-']).starts_with(|x: char| x.is_ascii_digit()) && w.chars().all(|x| x.is_ascii_digit() || matches!(x, '.' | '_' | '-' | '+' | ':' | 'e' | 'E' | 'T' | 'Z' | 'x' | 'o' | 'b')) {
+                base.fg(HL_NUM)
+            } else {
+                base
+            };
+            put_range(out, c, i, j, sty);
+            i = j;
+            continue;
+        }
+        if yaml && matches!(ch, '|' | '>') {
+            out.push((ch, base.fg(HL_KW)));
+            i += 1;
+            continue;
+        }
+        out.push((ch, base));
+        i += 1;
+    }
+}
+
+fn hl_toml(c: &[char], st: &mut HlState, base: Sty, out: &mut Vec<Cell>) {
+    let n = c.len();
+    if let Some(d) = st.ml.clone() {
+        match find(c, 0, &d) {
+            Some(j) => {
+                put_range(out, c, 0, j + 3, base.fg(HL_STR));
+                st.ml = None;
+                hl_value(c, j + 3, st, base, false, out);
+            }
+            None => put_range(out, c, 0, n, base.fg(HL_STR)),
+        }
+        return;
+    }
+    let i = c.iter().position(|x| !x.is_whitespace()).unwrap_or(n);
+    put_range(out, c, 0, i, base);
+    if i < n && c[i] == '[' {
+        let close = (i..n).rfind(|&k| c[k] == ']').map_or(n, |k| k + 1);
+        put_range(out, c, i, close, base.fg(HL_TYPE).bold());
+        hl_value(c, close, st, base, false, out);
+        return;
+    }
+    // `key = value`: the first `=` outside quotes.
+    let mut q: Option<char> = None;
+    let mut eq = None;
+    for (k, &x) in c.iter().enumerate().skip(i) {
+        match q {
+            Some(qc) if x == qc => q = None,
+            Some(_) => {}
+            None if x == '"' || x == '\'' => q = Some(x),
+            None if x == '#' => break,
+            None if x == '=' => {
+                eq = Some(k);
+                break;
+            }
+            None => {}
+        }
+    }
+    if let Some(e) = eq
+        && c[i..e].iter().all(|x| ident_char(*x) || matches!(x, '-' | '.' | '"' | '\'' | ' '))
+    {
+        put_range(out, c, i, e, base.fg(HL_KEY));
+        out.push(('=', base));
+        hl_value(c, e + 1, st, base, false, out);
+        return;
+    }
+    hl_value(c, i, st, base, false, out);
+}
+
+fn hl_yaml(c: &[char], base: Sty, out: &mut Vec<Cell>) {
+    let n = c.len();
+    let line: String = c.iter().collect();
+    let tt = line.trim();
+    if tt == "---" || tt == "..." {
+        put_range(out, c, 0, n, base.fg(HL_COMMENT));
+        return;
+    }
+    let mut i = c.iter().position(|x| !x.is_whitespace()).unwrap_or(n);
+    put_range(out, c, 0, i, base);
+    while i + 1 < n && c[i] == '-' && c[i + 1] == ' ' {
+        out.push(('-', base.fg(HL_KW)));
+        out.push((' ', base));
+        i += 2;
+    }
+    if i < n && c[i] == '#' {
+        put_range(out, c, i, n, base.fg(HL_COMMENT).ital());
+        return;
+    }
+    // `key:` (followed by a space or the end), not inside quotes.
+    let mut q: Option<char> = None;
+    let mut key_end = None;
+    for k in i..n {
+        let x = c[k];
+        match q {
+            Some(qc) if x == qc => q = None,
+            Some(_) => {}
+            None if (x == '"' || x == '\'') && k == i => q = Some(x),
+            None if x == '#' && k > i && c[k - 1] == ' ' => break,
+            None if x == ':' && (k + 1 == n || c[k + 1] == ' ') => {
+                key_end = Some(k);
+                break;
+            }
+            None => {}
+        }
+    }
+    let mut st = HlState::default();
+    if let Some(k) = key_end {
+        put_range(out, c, i, k, base.fg(HL_KEY));
+        out.push((':', base));
+        hl_value(c, k + 1, &mut st, base, true, out);
+    } else {
+        hl_value(c, i, &mut st, base, true, out);
+    }
+}
+
+/// Markdown as source (a diff of README.md): headings, list markers, quotes, fences, inline.
+fn hl_markdown(c: &[char], base: Sty, out: &mut Vec<Cell>) {
+    let line: String = c.iter().collect();
+    let t = line.trim_start();
+    let ind = c.len() - t.chars().count();
+    put_range(out, c, 0, ind, base);
+    let rest = &c[ind..];
+    if t.starts_with("```") || t.starts_with("~~~") || t.starts_with("<!--") {
+        put_range(out, rest, 0, rest.len(), base.fg(HL_COMMENT));
+    } else if heading(t).is_some() {
+        inline(rest, base.bold().fg(HL_HEAD), out);
+    } else if t.starts_with('>') {
+        put_range(out, rest, 0, rest.len(), base.fg(HL_COMMENT).ital());
+    } else if let Some((_, item)) = list_item(t) {
+        let m = rest.len() - item.chars().count();
+        put_range(out, rest, 0, m, base.fg(HL_KW));
+        inline(&rest[m..], base, out);
+    } else {
+        inline(rest, base, out);
+    }
+}
+
+// ------------------------------------------------------------------------- edit start line ---
+
+/// Edit calls: the 1-based line in `input.file_path` where `input.old_string` (or a MultiEdit's
+/// first `edits[].old_string`) starts, read now: the call has arrived but the edit hasn't
+/// landed. None if it can't be found (or the file is over 8 MiB).
+pub fn edit_start_line(input: &Value) -> Option<i64> {
+    let path = input.get("file_path").and_then(Value::as_str)?;
+    let needle = input
+        .get("old_string")
+        .and_then(Value::as_str)
+        .or_else(|| input.get("edits")?.get(0)?.get("old_string")?.as_str())?;
+    if needle.is_empty() {
+        return None;
+    }
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() == 0 || meta.len() > 8 << 20 {
+        return None;
+    }
+    let data = std::fs::read(path).ok()?;
+    let nb = needle.as_bytes();
+    let pos = data.windows(nb.len()).position(|w| w == nb)?;
+    Some(1 + data[..pos].iter().filter(|&&b| b == b'\n').count() as i64)
+}
+
+// ------------------------------------------------------------------------------------ tests ---
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn block(kind: Kind, text: &str) -> Block {
+        Block::new(kind, text)
+    }
+
+    fn tool_block(name: &str, input: Value) -> Block {
+        let mut b = Block::new(Kind::Tool, name);
+        b.tool = Some(name.into());
+        b.input = Some(input);
+        b
+    }
+
+    fn texts(lines: &[Line]) -> Vec<String> {
+        lines.iter().map(|l| l.text().trim_end().to_string()).collect()
+    }
+
+    /// The style of the first span containing `word`.
+    fn span_of<'a>(lines: &'a [Line], word: &str) -> &'a Span {
+        lines.iter().flat_map(|l| &l.spans).find(|s| s.text.contains(word)).unwrap_or_else(|| panic!("no span with {word:?}"))
+    }
+
+    fn fg_of(line: &str, lang: Lang, word: &str) -> u32 {
+        let mut st = HlState::default();
+        let l = to_line(&highlight(line, lang, &mut st, Sty::new(CODE_FG)), None);
+        l.spans.iter().find(|s| s.text == word).or_else(|| l.spans.iter().find(|s| s.text.contains(word))).unwrap_or_else(|| panic!("{word:?} in {:?}", l.spans)).fg
+    }
+
+    #[test]
+    fn edit_diffs_are_numbered_with_context_and_elisions() {
+        let old = "a\nb\nc\nd\ne\nf\ng\nh\n";
+        let new = "a\nb\nc\nd\nE\nf\ng\nh\n";
+        let (add, del, rows) = diff_rows(old, new, 10);
+        assert_eq!((add, del), (1, 1));
+        let want = [
+            DRow::Elide,
+            DRow::Line { kind: DKind::Ctx, num: 11, text: "b".into() },
+            DRow::Line { kind: DKind::Ctx, num: 12, text: "c".into() },
+            DRow::Line { kind: DKind::Ctx, num: 13, text: "d".into() },
+            DRow::Line { kind: DKind::Del, num: 14, text: "e".into() },
+            DRow::Line { kind: DKind::Add, num: 14, text: "E".into() },
+            DRow::Line { kind: DKind::Ctx, num: 15, text: "f".into() },
+            DRow::Line { kind: DKind::Ctx, num: 16, text: "g".into() },
+            DRow::Line { kind: DKind::Ctx, num: 17, text: "h".into() },
+        ];
+        assert_eq!(rows, want);
+        // Unknown start: no numbers.
+        let (_, _, rows) = diff_rows("x\n", "y\n", 0);
+        assert_eq!(rows[0], DRow::Line { kind: DKind::Del, num: 0, text: "x".into() });
+    }
+
+    #[test]
+    fn an_edit_block_looks_like_the_official_cli() {
+        let mut b = tool_block("Edit", json!({"file_path": "src/main.rs", "old_string": "let a = 1;\n", "new_string": "let a = 2;\nlet b = 3;\n"}));
+        b.line = Some(41);
+        let lines = block_lines(&b, 80, false);
+        let t = texts(&lines);
+        assert_eq!(t[0], "● Edit src/main.rs");
+        assert_eq!(t[1], "  ⎿  Updated src/main.rs +2 -1");
+        assert_eq!(t[2], "      41 - let a = 1;");
+        assert_eq!(t[3], "      41 + let a = 2;");
+        assert_eq!(t[4], "      42 + let b = 3;");
+        // Path bright and bold, counts green and red.
+        assert_eq!(span_of(&lines[1..2], "src/main.rs").fg, 0xffffff);
+        assert_eq!(span_of(&lines[1..2], "+2").fg, COL_OK);
+        assert_eq!(span_of(&lines[1..2], "-1").fg, COL_ERR);
+        // Rows are padded to the edge on their background; the indent isn't.
+        assert_eq!(lines[3].width(), 80);
+        assert_eq!(lines[3].spans[0].bg, None);
+        assert!(lines[3].spans[1..].iter().all(|s| s.bg == Some(ADD_BG)));
+        assert!(lines[2].spans[1..].iter().all(|s| s.bg == Some(DEL_BG)));
+        // The code is highlighted as Rust on the coloured rows too.
+        assert_eq!(span_of(&lines[3..4], "let").fg, HL_KW);
+        assert_eq!(span_of(&lines[3..4], "2").fg, HL_NUM);
+    }
+
+    #[test]
+    fn writes_are_all_additions_from_line_one_and_collapse() {
+        let content: String = (1..=30).map(|k| format!("line {k}\n")).collect();
+        let b = tool_block("Write", json!({"file_path": "notes.txt", "content": content}));
+        let lines = block_lines(&b, 60, false);
+        let t = texts(&lines);
+        assert_eq!(t[1], "  ⎿  Wrote notes.txt +30");
+        assert_eq!(t[2], "       1 + line 1");
+        assert_eq!(t[2 + 15], "      16 + line 16");
+        assert_eq!(t[2 + 16], "     … +14 lines  (ctrl-o to expand)");
+        assert_eq!(lines.len(), 2 + 16 + 1);
+        let all = block_lines(&b, 60, true);
+        assert_eq!(all.len(), 2 + 30);
+        assert_eq!(texts(&all)[31], "      30 + line 30");
+    }
+
+    #[test]
+    fn results_collapse_after_six_lines_and_expand() {
+        let mut b = block(Kind::Result, "1\n2\n3\n4\n5\n6\n7\n8\n");
+        b.tool = Some("Bash".into());
+        let t = texts(&block_lines(&b, 40, false));
+        assert_eq!(t[0], "  ⎿  1");
+        assert_eq!(t[1], "     2");
+        assert_eq!(t[6], "     … +2 lines  (ctrl-o to expand)");
+        assert_eq!(block_lines(&b, 40, true).len(), 8);
+        b.text = "  \n".into();
+        assert_eq!(texts(&block_lines(&b, 40, false)), ["  ⎿  (no output)"]);
+    }
+
+    #[test]
+    fn tabs_and_escapes_are_cleaned() {
+        let mut b = block(Kind::Result, "     1\t---\n\x1b[31mred\x1b[0m\x07 \x1b]8;;http://x\x1b\\link\x1b]8;;\x1b\\");
+        b.tool = Some("Read".into());
+        let t = texts(&block_lines(&b, 60, false));
+        assert_eq!(t[0], "  ⎿       1  ---");
+        assert_eq!(t[1], "     red link");
+        assert!(!t.iter().any(|l| l.chars().any(char::is_control)));
+    }
+
+    #[test]
+    fn hidden_blocks_draw_nothing() {
+        let mut todo_result = block(Kind::Result, "Todos updated");
+        todo_result.tool = Some("TodoWrite".into());
+        let mut nested = block(Kind::Result, "subagent output");
+        nested.parent = Some("toolu_task".into());
+        let mut edit_ok = block(Kind::Result, "The file was updated");
+        edit_ok.tool = Some("Edit".into());
+        let mut edit_err = edit_ok.clone();
+        edit_err.is_error = true;
+        assert!(block_lines(&todo_result, 40, false).is_empty());
+        assert!(block_lines(&nested, 40, false).is_empty());
+        assert!(block_lines(&edit_ok, 40, false).is_empty());
+        assert!(!block_lines(&edit_err, 40, false).is_empty());
+        assert!(block_lines(&block(Kind::Thinking, " \n "), 40, false).is_empty());
+        assert!(block_lines(&block(Kind::Assistant, ""), 40, false).is_empty());
+    }
+
+    #[test]
+    fn todos_show_as_a_checklist() {
+        let b = tool_block("TodoWrite", json!({"todos": [
+            {"content": "port markup", "status": "completed"},
+            {"content": "port editor", "status": "in_progress"},
+            {"content": "ship it", "status": "pending"}
+        ]}));
+        let lines = block_lines(&b, 40, false);
+        assert_eq!(texts(&lines), ["● Update todos", "  ⎿  ✔ port markup", "     ▸ port editor", "     ☐ ship it"]);
+        assert_eq!(span_of(&lines, "▸").fg, COL_WARN);
+    }
+
+    #[test]
+    fn wrapping_respects_wide_characters_and_hangs_under_the_lead() {
+        let b = block(Kind::Assistant, "日本語のテキストです 日本語のテキストです");
+        let lines = block_lines(&b, 12, false);
+        assert!(lines.iter().all(|l| l.width() <= 12), "{:?}", texts(&lines));
+        assert!(lines[0].text().starts_with("⏺ "));
+        assert!(lines[1..].iter().all(|l| l.text().starts_with("  ")));
+        let all: String = texts(&lines).iter().map(|l| l.trim_start_matches("⏺ ").trim()).collect();
+        assert_eq!(all, "日本語のテキストです日本語のテキストです");
+    }
+
+    #[test]
+    fn lists_quotes_rules_and_headings() {
+        let b = block(Kind::Assistant, "# Title\n- one item that wraps around\n  * nested\n- [ ] todo\n- [x] done\n3. third\n> quoted\n---");
+        let lines = block_lines(&b, 20, false);
+        let t = texts(&lines);
+        assert_eq!(t[0], "⏺ Title");
+        assert_eq!(span_of(&lines[0..1], "Title").fg, HL_HEAD);
+        assert_eq!(t[1], "  • one item that");
+        assert_eq!(t[2], "    wraps around");
+        assert_eq!(t[3], "    • nested");
+        assert_eq!(t[4], "  ☐ todo");
+        assert_eq!(t[5], "  ✔ done");
+        assert_eq!(t[6], "  3. third");
+        assert_eq!(t[7], "  │ quoted");
+        assert_eq!(t[8], format!("  {}", "─".repeat(18)));
+    }
+
+    #[test]
+    fn inline_styles_are_conservative() {
+        let b = block(Kind::Assistant, "snake_case_name, 2*3*4, *it*, _em_, **bold**, `code_x`, [docs](https://x.y)");
+        let lines = block_lines(&b, 200, false);
+        let t = texts(&lines);
+        assert_eq!(t[0], "⏺ snake_case_name, 2*3*4, it, em, bold, code_x, docs (https://x.y)");
+        assert_eq!(span_of(&lines, "snake_case_name").styles, 0);
+        let it = lines[0].spans.iter().find(|s| s.text == "it").unwrap();
+        assert_eq!(it.styles & ITALIC, ITALIC);
+        let em = lines[0].spans.iter().find(|s| s.text == "em").unwrap();
+        assert_eq!(em.styles & ITALIC, ITALIC);
+        assert_eq!(span_of(&lines, "bold").styles & BOLD, BOLD);
+        assert_eq!(span_of(&lines, "code_x").fg, HL_ICODE);
+        assert_eq!(span_of(&lines, "docs").fg, HL_LINK);
+        assert_eq!(span_of(&lines, "https://x.y").fg, COL_DIM);
+    }
+
+    #[test]
+    fn tables_align_and_fit() {
+        let b = block(Kind::Assistant, "| Name | Value |\n|:-----|------:|\n| a | 1 |\n| long name | 22 |");
+        let t = texts(&block_lines(&b, 40, false));
+        assert_eq!(t[0], "⏺ Name      │ Value");
+        assert_eq!(t[1], "  ──────────┼──────");
+        assert_eq!(t[2], "  a         │     1");
+        assert_eq!(t[3], "  long name │    22");
+        // Narrow: cells wrap inside their column, rows stay within the width.
+        let narrow = block_lines(&block(Kind::Assistant, "| a | b |\n|---|---|\n| one two three four | five six seven |"), 20, false);
+        assert!(narrow.iter().all(|l| l.width() <= 20), "{:?}", texts(&narrow));
+        assert!(narrow.len() > 3);
+    }
+
+    #[test]
+    fn fenced_code_is_highlighted_by_its_tag_on_a_padded_background() {
+        let b = block(Kind::Assistant, "Here:\n```python\ndef f(x):  # note\n    return \"hi\"\n```\ndone");
+        let lines = block_lines(&b, 40, false);
+        let t = texts(&lines);
+        assert_eq!(t, ["⏺ Here:", "   def f(x):  # note", "       return \"hi\"", "  done"]);
+        assert_eq!(lines[1].width(), 40);
+        assert_eq!(span_of(&lines[1..2], "def").fg, HL_KW);
+        let f = lines[1].spans.iter().find(|s| s.text == "f").unwrap();
+        assert_eq!(f.fg, HL_FN);
+        assert_eq!(span_of(&lines[1..2], "# note").fg, HL_COMMENT);
+        assert_eq!(span_of(&lines[2..3], "\"hi\"").fg, HL_STR);
+        assert!(lines[1].spans[1..].iter().all(|s| s.bg == Some(COL_CODEBG)));
+    }
+
+    #[test]
+    fn rust_highlighting() {
+        let l = "pub fn load(p: &Path) -> Result<Vec<u8>, Error> { let s = \"x\"; Ok(vec![1]) } // done";
+        assert_eq!(fg_of(l, Lang::Rust, "pub"), HL_KW);
+        assert_eq!(fg_of(l, Lang::Rust, "fn"), HL_KW);
+        assert_eq!(fg_of(l, Lang::Rust, "load"), HL_FN);
+        assert_eq!(fg_of(l, Lang::Rust, "Path"), HL_TYPE);
+        assert_eq!(fg_of(l, Lang::Rust, "Vec"), HL_TYPE);
+        assert_eq!(fg_of(l, Lang::Rust, "u8"), HL_TYPE);
+        assert_eq!(fg_of(l, Lang::Rust, "\"x\""), HL_STR);
+        assert_eq!(fg_of(l, Lang::Rust, "Ok"), HL_FN);
+        assert_eq!(fg_of(l, Lang::Rust, "vec!"), HL_FN);
+        assert_eq!(fg_of(l, Lang::Rust, "1"), HL_NUM);
+        assert_eq!(fg_of(l, Lang::Rust, "// done"), HL_COMMENT);
+        assert_eq!(fg_of("#[derive(Debug)]", Lang::Rust, "#[derive(Debug)]"), HL_ATTR);
+        assert_eq!(fg_of("fn f<'a>(x: &'a str) -> char { 'x' }", Lang::Rust, "'a"), HL_KW);
+        assert_eq!(fg_of("fn f<'a>(x: &'a str) -> char { 'x' }", Lang::Rust, "'x'"), HL_STR);
+        assert_eq!(fg_of("const MAX_LEN: usize = 0x1F;", Lang::Rust, "MAX_LEN"), HL_CONST);
+        assert_eq!(fg_of("let r = r#\"raw \"q\"\"#;", Lang::Rust, "r#\"raw \"q\"\"#"), HL_STR);
+        assert_eq!(fg_of("let v: Option<Block> = None;", Lang::Rust, "Block"), HL_TYPE);
+    }
+
+    #[test]
+    fn block_comments_and_strings_carry_across_lines() {
+        let mut st = HlState::default();
+        let a = to_line(&highlight("int x; /* start", Lang::C, &mut st, Sty::new(CODE_FG)), None);
+        let b = to_line(&highlight("still comment */ int y;", Lang::C, &mut st, Sty::new(CODE_FG)), None);
+        assert_eq!(span_of(&[a], "/* start").fg, HL_COMMENT);
+        assert_eq!(b.spans[0].fg, HL_COMMENT);
+        assert_eq!(b.spans.iter().find(|s| s.text == "int").unwrap().fg, HL_TYPE);
+        let mut st = HlState::default();
+        highlight("s = \"\"\"doc", Lang::Python, &mut st, Sty::new(CODE_FG));
+        let c = to_line(&highlight("more\"\"\" + x", Lang::Python, &mut st, Sty::new(CODE_FG)), None);
+        assert_eq!(c.spans[0].fg, HL_STR);
+        assert!(st.ml.is_none());
+    }
+
+    #[test]
+    fn other_languages() {
+        assert_eq!(fg_of("#include <stdio.h>", Lang::C, "<stdio.h>"), HL_STR);
+        assert_eq!(fg_of("func main() { fmt.Println(`raw`) }", Lang::Go, "func"), HL_KW);
+        assert_eq!(fg_of("func main() { fmt.Println(`raw`) }", Lang::Go, "`raw`"), HL_STR);
+        assert_eq!(fg_of("export const x: number = await f();", Lang::Js, "number"), HL_TYPE);
+        assert_eq!(fg_of("export const x: number = await f();", Lang::Js, "await"), HL_KW);
+        assert_eq!(fg_of("@dataclass", Lang::Python, "@dataclass"), HL_ATTR);
+        let sh = "sudo cargo build --release \"$HOME/x\" # go";
+        assert_eq!(fg_of(sh, Lang::Shell, "cargo"), HL_FN);
+        assert_eq!(fg_of(sh, Lang::Shell, "--release"), HL_FLAG);
+        assert_eq!(fg_of(sh, Lang::Shell, "$HOME"), HL_VAR);
+        assert_eq!(fg_of(sh, Lang::Shell, "# go"), HL_COMMENT);
+        assert_eq!(fg_of("FOO=1 make", Lang::Shell, "FOO"), HL_VAR);
+        let js = "{\"name\": \"crud\", \"n\": 3, \"ok\": true}";
+        assert_eq!(fg_of(js, Lang::Json, "\"name\""), HL_KEY);
+        assert_eq!(fg_of(js, Lang::Json, "\"crud\""), HL_STR);
+        assert_eq!(fg_of(js, Lang::Json, "true"), HL_KW);
+        assert_eq!(fg_of("[dependencies]", Lang::Toml, "[dependencies]"), HL_TYPE);
+        assert_eq!(fg_of("glow = \"0.16\" # gl", Lang::Toml, "glow "), HL_KEY);
+        assert_eq!(fg_of("glow = \"0.16\" # gl", Lang::Toml, "\"0.16\""), HL_STR);
+        assert_eq!(fg_of("  - name: build # ci", Lang::Yaml, "name"), HL_KEY);
+        assert_eq!(fg_of("  enabled: true", Lang::Yaml, "true"), HL_KW);
+        assert_eq!(fg_of("## Build", Lang::Markdown, "Build"), HL_HEAD);
+        assert_eq!(fg_of("+added", Lang::Diff, "+added"), COL_OK);
+    }
+
+    #[test]
+    fn languages_come_from_paths_and_tags() {
+        assert_eq!(Lang::from_path("src/main.rs"), Lang::Rust);
+        assert_eq!(Lang::from_path("/x/Makefile"), Lang::Shell);
+        assert_eq!(Lang::from_path("Cargo.lock"), Lang::Toml);
+        assert_eq!(Lang::from_path("a.tsx"), Lang::Js);
+        assert_eq!(Lang::from_path("README"), Lang::Plain);
+        assert_eq!(Lang::from_tag("rust"), Lang::Rust);
+        assert_eq!(Lang::from_tag("bash"), Lang::Shell);
+        assert_eq!(Lang::from_tag(""), Lang::Generic);
+        assert_eq!(Lang::from_tag("yml"), Lang::Yaml);
+    }
+
+    #[test]
+    fn tool_headers() {
+        let h = |name: &str, input: Value| texts(&block_lines(&tool_block(name, input), 80, false))[0].clone();
+        assert_eq!(h("Bash", json!({"command": "ls -la"})), "● $ ls -la");
+        assert_eq!(h("Read", json!({"file_path": "/a/b.rs", "offset": 10, "limit": 5})), "● Read /a/b.rs (lines 10-14)");
+        assert_eq!(h("Grep", json!({"pattern": "fn main", "path": "src"})), "● Grep \"fn main\" in src");
+        assert_eq!(h("Mystery", json!({"k": 1})), "● Mystery {\"k\":1}");
+        let mut nested = tool_block("Read", json!({"file_path": "x"}));
+        nested.parent = Some("t".into());
+        assert_eq!(texts(&block_lines(&nested, 80, false)), ["  ⎿ Read x"]);
+        let multi = texts(&block_lines(&tool_block("Bash", json!({"command": "a\nb\nc\nd\ne"})), 80, false));
+        assert_eq!(multi, ["● $ a", "    b", "    c", "    … +2 lines"]);
+    }
+
+    #[test]
+    fn users_errors_and_notes() {
+        let u = block_lines(&block(Kind::User, "hello **there**"), 30, false);
+        assert_eq!(texts(&u), ["> hello **there**"]);
+        assert_eq!(u[0].row_bg, Some(COL_USER_BG));
+        let mut q = block(Kind::User, "later");
+        q.queued = true;
+        let ql = block_lines(&q, 30, false);
+        assert_eq!(ql[0].row_bg, None);
+        assert_eq!(span_of(&ql, "later").styles, ITALIC);
+        assert_eq!(texts(&block_lines(&block(Kind::Error, "boom"), 30, false)), ["✗ boom"]);
+        assert_eq!(texts(&block_lines(&block(Kind::Sys, "✦ model → opus"), 30, false)), ["✦ model → opus"]);
+    }
+
+    #[test]
+    fn no_row_is_wider_than_asked() {
+        let long = "word ".repeat(60);
+        let mut r = block(Kind::Result, &long);
+        r.tool = Some("Bash".into());
+        let blocks = [
+            block(Kind::Assistant, &format!("{long}\n```rust\nfn x() {{ {long} }}\n```\n| a | b |\n|---|---|\n| {long} | {long} |")),
+            tool_block("Edit", json!({"file_path": "a.rs", "old_string": long.clone(), "new_string": format!("{long}x")})),
+            r,
+        ];
+        for w in [10, 23, 57, 120] {
+            for b in &blocks {
+                for l in block_lines(b, w, true) {
+                    assert!(l.width() <= w, "width {w}: {:?}", l.text());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_edit_start_line_comes_from_the_file() {
+        let dir = std::env::temp_dir().join(format!("crud-markup-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("x.rs");
+        std::fs::write(&f, "one\ntwo\nthree\nfour\n").unwrap();
+        let p = f.to_string_lossy().to_string();
+        assert_eq!(edit_start_line(&json!({"file_path": p, "old_string": "three\nfour"})), Some(3));
+        assert_eq!(edit_start_line(&json!({"file_path": p, "edits": [{"old_string": "two"}]})), Some(2));
+        assert_eq!(edit_start_line(&json!({"file_path": p, "old_string": "five"})), None);
+        assert_eq!(edit_start_line(&json!({"file_path": p, "old_string": ""})), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

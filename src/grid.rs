@@ -29,6 +29,22 @@ impl Cell {
     pub const BLANK: Cell = Cell { ch: ' ', fg: None, bg: None, styles: 0, wide: 0 };
 }
 
+/// A rounded panel drawn under the cells (what a terminal can't: overlays, prompts and
+/// selection pills as real shapes). Cells over it should have no background of their own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Panel {
+    /// Rectangle in cell units (fractions allowed): rows y0..y1, columns x0..x1.
+    pub y0: f32,
+    pub x0: f32,
+    pub y1: f32,
+    pub x1: f32,
+    pub fill: u32,
+    pub border: Option<u32>,
+    pub shadow: bool,
+    /// Corner radius, in cell heights.
+    pub radius: f32,
+}
+
 #[derive(Clone, Copy, Default)]
 struct Pen {
     fg: Option<u32>,
@@ -40,6 +56,7 @@ pub struct Grid {
     rows: i32,
     cols: i32,
     cells: Vec<Cell>,
+    panels: Vec<Panel>,
     pen: Pen,
     cy: i32,
     cx: i32,
@@ -48,7 +65,7 @@ pub struct Grid {
 impl Grid {
     pub fn new(rows: i32, cols: i32) -> Grid {
         let (rows, cols) = (rows.max(1), cols.max(1));
-        Grid { rows, cols, cells: vec![Cell::BLANK; (rows * cols) as usize], pen: Pen::default(), cy: 0, cx: 0 }
+        Grid { rows, cols, cells: vec![Cell::BLANK; (rows * cols) as usize], panels: Vec::new(), pen: Pen::default(), cy: 0, cx: 0 }
     }
 
     /// (rows, cols), as notcurses_term_dim_yx.
@@ -71,9 +88,28 @@ impl Grid {
         &self.cells
     }
 
+    pub fn panel(&mut self, p: Panel) {
+        self.panels.push(p);
+    }
+
+    pub fn panels(&self) -> &[Panel] {
+        &self.panels
+    }
+
+    /// Recolour the background of cells already drawn (selection highlight); off-grid is ignored.
+    pub fn paint_bg(&mut self, y: i32, x0: i32, x1: i32, bg: u32) {
+        if y < 0 || y >= self.rows {
+            return;
+        }
+        for x in x0.max(0)..x1.min(self.cols) {
+            self.cells[(y * self.cols + x) as usize].bg = Some(bg);
+        }
+    }
+
     /// Every cell blank in the default colors, the cursor home and the pen reset (ncplane_erase).
     pub fn erase(&mut self) {
         self.cells.fill(Cell::BLANK);
+        self.panels.clear();
         self.pen = Pen::default();
         self.cy = 0;
         self.cx = 0;
@@ -177,6 +213,19 @@ pub fn char_width(ch: char) -> i32 {
 }
 
 /// Display width of a string in cells.
+/// The longest prefix of `s` that fits in `max` columns.
+pub fn clip_cols(s: &str, max: i32) -> &str {
+    let mut w = 0;
+    for (i, ch) in s.char_indices() {
+        let cw = char_width(ch).max(0);
+        if w + cw > max {
+            return &s[..i];
+        }
+        w += cw;
+    }
+    s
+}
+
 pub fn str_width(s: &str) -> i32 {
     s.chars().map(char_width).sum()
 }
