@@ -103,12 +103,26 @@ impl Selection {
     }
 }
 
+type CacheKey = (usize, bool, bool, i32, bool, bool);
+
 struct Cached {
-    key: (usize, bool, bool, i32, bool, bool),
+    key: CacheKey,
     lines: Vec<Line>,
 }
 
-#[derive(Clone, Copy)]
+/// A transcript line to keep at a body row through the next layout.
+#[derive(Clone, Copy, Debug)]
+struct Anchor {
+    block: usize,
+    line: usize,
+    row: i32,
+    /// The block's line count and the width when the anchor was taken: after a resize the same
+    /// text is at a proportional line.
+    lines: usize,
+    width: i32,
+}
+
+#[derive(Clone, Copy, PartialEq)]
 enum ViewRef {
     Line(usize, usize),
     Sep,
@@ -229,6 +243,16 @@ pub struct Pane {
     pub ed: Editor,
     scroll: usize,
     expand: bool,
+    /// Blocks expanded one at a time (a click on their "… +N lines").
+    expanded: std::collections::HashSet<usize>,
+    /// Keep this line where it is on the next draw (expanding or resizing moves everything).
+    anchor: Option<Anchor>,
+    /// Each block's first line in `view` (usize::MAX: not shown).
+    starts: Vec<usize>,
+    /// Some blocks still have a layout for another width (or none): later frames catch up.
+    stale: bool,
+    /// The width of the last layout.
+    laid_w: i32,
     cache: Vec<Option<Cached>>,
     view: Vec<ViewRef>,
     menu: Option<Menu>,
@@ -476,6 +500,11 @@ impl Pane {
             ed: Editor::new(),
             scroll: 0,
             expand: false,
+            expanded: std::collections::HashSet::new(),
+            anchor: None,
+            starts: Vec::new(),
+            stale: false,
+            laid_w: 0,
             cache: Vec::new(),
             view: Vec::new(),
             menu: None,
@@ -600,20 +629,82 @@ impl Pane {
 
     // ------------------------------------------------------------------------------ drawing ---
 
-    fn layout_blocks(&mut self, w: i32) {
-        let blocks = &self.s.blocks;
-        if blocks.len() < self.cache.len() {
-            self.cache.clear();
+    fn block_key(&self, i: usize, w: i32) -> (CacheKey, bool) {
+        let b = &self.s.blocks[i];
+        let ex = self.expand || self.expanded.contains(&i);
+        ((b.text.len(), b.queued, b.is_error, w, ex, b.input.is_some()), ex)
+    }
+
+    fn fresh(&self, i: usize, w: i32) -> bool {
+        let (key, _) = self.block_key(i, w);
+        self.cache[i].as_ref().is_some_and(|c| c.key == key)
+    }
+
+    /// Lay out block `i` if it isn't for these settings; its line count.
+    fn ensure(&mut self, i: usize, w: i32) -> usize {
+        let (key, ex) = self.block_key(i, w);
+        if self.cache[i].as_ref().is_none_or(|c| c.key != key) {
+            self.cache[i] = Some(Cached { key, lines: markup::block_lines(&self.s.blocks[i], w, ex) });
         }
-        self.cache.resize_with(blocks.len(), || None);
+        self.cache[i].as_ref().map_or(0, |c| c.lines.len())
+    }
+
+    /// Lay out the transcript at width `w` and build the view. Only what will be on screen is laid
+    /// out at once: further away, a block keeps its layout for another width (or has none yet)
+    /// until the few milliseconds each frame spends catching up. So a resize, or opening a long
+    /// transcript, costs what a screenful does — as a terminal's reflow does.
+    fn layout_blocks(&mut self, w: i32, body: usize) {
+        let n = self.s.blocks.len();
+        if n < self.cache.len() {
+            // A new transcript (resume, /clear): block numbers mean other blocks now.
+            self.cache.clear();
+            self.expanded.clear();
+        }
+        self.cache.resize_with(n, || None);
+        let margin = 20;
+        match self.anchor {
+            Some(a) if a.block < n => {
+                let (mut acc, mut i) = (0, a.block);
+                while i < n && acc < body + margin {
+                    acc += self.ensure(i, w);
+                    i += 1;
+                }
+                let (mut acc, mut i) = (0, a.block);
+                while i > 0 && acc < a.row.max(0) as usize + margin {
+                    i -= 1;
+                    acc += self.ensure(i, w);
+                }
+            }
+            _ => {
+                let (mut acc, mut i) = (0, n);
+                while i > 0 && acc < body + self.scroll + margin {
+                    i -= 1;
+                    acc += self.ensure(i, w);
+                }
+            }
+        }
+        // Catch up, nearest the end first.
+        let deadline = Instant::now() + std::time::Duration::from_millis(4);
+        self.stale = false;
+        for i in (0..n).rev() {
+            if self.fresh(i, w) {
+                continue;
+            }
+            if Instant::now() >= deadline {
+                self.stale = true;
+                break;
+            }
+            self.ensure(i, w);
+        }
+        self.laid_w = w;
+
         self.view.clear();
+        self.starts.clear();
+        self.starts.resize(n, usize::MAX);
+        let blocks = &self.s.blocks;
         let mut prev_visible = false;
         let mut prev_tool: Option<&str> = None;
         for (i, b) in blocks.iter().enumerate() {
-            let key = (b.text.len(), b.queued, b.is_error, w, self.expand, b.input.is_some());
-            if self.cache[i].as_ref().is_none_or(|c| c.key != key) {
-                self.cache[i] = Some(Cached { key, lines: markup::block_lines(b, w, self.expand) });
-            }
             let n = self.cache[i].as_ref().map_or(0, |c| c.lines.len());
             if n == 0 {
                 continue;
@@ -623,6 +714,7 @@ impl Pane {
             if prev_visible && b.parent.is_none() && !hugs {
                 self.view.push(ViewRef::Sep);
             }
+            self.starts[i] = self.view.len();
             for k in 0..n {
                 self.view.push(ViewRef::Line(i, k));
             }
@@ -706,10 +798,29 @@ impl Pane {
         };
 
         // ---- transcript ----
-        self.layout_blocks(w);
+        // Scrolled up, the top line stays put whatever changes above or below it (output arriving,
+        // a resize, blocks catching up); at the bottom, the bottom does.
+        if self.anchor.is_none() && self.scroll > 0 {
+            let first = self.view.len().saturating_sub(body as usize + self.scroll);
+            self.anchor = self.anchor_at_view(first, 0);
+        }
+        self.layout_blocks(w, body as usize);
         let total = self.view.len();
         let max_scroll = total.saturating_sub(body as usize);
+        if let Some(a) = self.anchor.take()
+            && let Some(&start) = self.starts.get(a.block).filter(|s| **s != usize::MAX)
+        {
+            let n = self.cache[a.block].as_ref().map_or(1, |c| c.lines.len()).max(1);
+            let line = if a.width != w && a.lines > 0 { a.line * n / a.lines } else { a.line };
+            let idx = start + line.min(n - 1);
+            let first = (idx as i64 - a.row as i64).max(0) as usize;
+            self.scroll = total.saturating_sub(body as usize + first);
+        }
         self.scroll = self.scroll.min(max_scroll);
+        if self.stale {
+            // More to lay out: another frame soon.
+            (self.wake)();
+        }
         let first = total.saturating_sub(body as usize + self.scroll);
         self.geo.hdr = hdr;
         self.geo.body = body;
@@ -1768,6 +1879,11 @@ impl Pane {
                 Key::Char('l') => return fx,
                 Key::Char('o') => {
                     self.expand = !self.expand;
+                    self.expanded.clear();
+                    if self.scroll > 0 {
+                        self.anchor_row(self.geo.hdr);
+                    }
+                    self.sel = Selection::default();
                     return fx;
                 }
                 Key::Char('v') => {
@@ -1930,6 +2046,7 @@ impl Pane {
                     self.sel.drag = false;
                     if self.sel.a == self.sel.c {
                         self.sel.on = false;
+                        self.toggle_at(row);
                     } else {
                         return Fx { primary: self.selection_text(), ..fx };
                     }
@@ -1939,9 +2056,67 @@ impl Pane {
         fx
     }
 
+    /// What clicking body row `row` would expand or collapse: (blocks, expand?).
+    fn toggle_target(&self, row: i32) -> Option<(Vec<usize>, bool)> {
+        let (li, _, inbody) = self.sel_hit(row, 0);
+        if !inbody {
+            return None;
+        }
+        let ViewRef::Line(b, k) = *self.view.get(li)? else { return None };
+        let line = self.view_line(ViewRef::Line(b, k))?;
+        let blk = self.s.blocks.get(b)?;
+        let open = self.expand || self.expanded.contains(&b);
+        if !open && line.text().trim_start().starts_with("… +") && line.text().contains("to expand") {
+            return Some((vec![b], true));
+        }
+        // A tool's header (● Name …): collapses it and its result again.
+        if k == 0 && blk.kind == Kind::Tool && !self.expand {
+            let mut v = vec![b];
+            if let Some(id) = blk.tool_use_id.as_deref()
+                && let Some(r) = self.s.blocks.iter().enumerate().skip(b + 1).find(|(_, x)| x.kind == Kind::Result && x.tool_use_id.as_deref() == Some(id))
+            {
+                v.push(r.0);
+            }
+            if v.iter().any(|i| self.expanded.contains(i)) {
+                return Some((v, false));
+            }
+        }
+        None
+    }
+
+    fn toggle_at(&mut self, row: i32) {
+        let Some((blocks, open)) = self.toggle_target(row) else { return };
+        self.anchor_row(row);
+        for b in blocks {
+            if open {
+                self.expanded.insert(b);
+            } else {
+                self.expanded.remove(&b);
+            }
+        }
+    }
+
+    /// Remember what's at body row `row` so the next draw keeps it there.
+    fn anchor_row(&mut self, row: i32) {
+        let (li, _, inbody) = self.sel_hit(row, 0);
+        if inbody {
+            self.anchor = self.anchor_at_view(li, row - self.geo.hdr);
+        }
+    }
+
+    /// An anchor for view line `li` (or the line after it, on a separator) at body row `row`.
+    fn anchor_at_view(&self, li: usize, row: i32) -> Option<Anchor> {
+        let (i, b, k) = self.view.iter().enumerate().skip(li).take(4).find_map(|(i, v)| if let ViewRef::Line(b, k) = v { Some((i, *b, *k)) } else { None })?;
+        let lines = self.cache.get(b)?.as_ref()?.lines.len();
+        Some(Anchor { block: b, line: k, row: row + (i - li) as i32, lines, width: self.laid_w })
+    }
+
     /// The pointer for a cell: a hand over things that click, an I-beam over text.
     pub fn pointer(&self, row: i32, col: i32) -> Pointer {
         if self.geo.click.get(row.max(0) as usize).is_some_and(|c| c.is_some()) {
+            return Pointer::Hand;
+        }
+        if self.overlay.is_none() && self.menu.is_none() && self.toggle_target(row).is_some() {
             return Pointer::Hand;
         }
         if self.overlay.is_some() || self.menu.is_some() {
@@ -2454,5 +2629,120 @@ mod tests {
         assert_eq!(pal_wrap("hello world", 8), (5, 6));
         assert_eq!(pal_wrap("short", 8), (5, 5));
         assert_eq!(pal_wrap("abcdefghij", 4), (4, 4));
+    }
+
+    fn screen(g: &Grid, rows: i32, cols: i32) -> Vec<String> {
+        (0..rows).map(|y| (0..cols).map(|x| g.cell(y, x).ch).collect::<String>().trim_end().to_string()).collect()
+    }
+
+    #[test]
+    fn resizing_keeps_the_top_line_and_catches_up_later() {
+        let account = crate::config::Account { name: "personal".into(), config_dir: Some("/nonexistent".into()), work: false };
+        let mut s = Session::new(account, "/tmp".into(), "true".into(), std::sync::Arc::new(|| {}));
+        for i in 0..3000 {
+            s.blocks.push(Block::new(Kind::Assistant, format!("block{i:04} alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau")));
+        }
+        let mut p = Pane::bare(s, std::sync::Arc::new(|| {}));
+        let now = Instant::now();
+        let mut g = Grid::new(40, 120);
+        p.draw(&mut g, now);
+        while p.stale {
+            p.draw(&mut g, now);
+        }
+        // Scroll to the middle and note the top line's block.
+        for _ in 0..1000 {
+            p.mouse(Mouse::Wheel(1), 10, 10);
+        }
+        p.draw(&mut g, now);
+        let top = |g: &Grid, hdr: i32, cols: i32| (0..cols).map(|x| g.cell(hdr, x).ch).collect::<String>();
+        let id = |t: &str| t.find("block").map(|i| t[i..i + 9].to_string());
+        let mut row = p.geo.hdr;
+        while id(&top(&g, row, 120)).is_none() {
+            row += 1;
+        }
+        let before = id(&top(&g, row, 120)).unwrap();
+        // Narrower: the same block is still at that row, right away and after catching up.
+        g.resize(40, 50);
+        let t = Instant::now();
+        p.draw(&mut g, now);
+        let first_frame = t.elapsed();
+        assert_eq!(id(&top(&g, row, 50)).as_deref(), Some(before.as_str()), "first frame");
+        let mut frames = 0;
+        while p.stale {
+            p.draw(&mut g, now);
+            frames += 1;
+            assert!(frames < 10_000);
+        }
+        let shown = (row..row + 3).filter_map(|r| id(&top(&g, r, 50))).next();
+        assert_eq!(shown.as_deref(), Some(before.as_str()), "after catching up ({frames} frames)");
+        assert!(first_frame < std::time::Duration::from_millis(200), "first frame took {first_frame:?}");
+    }
+
+    #[test]
+    fn clicking_more_lines_expands_that_block_in_place() {
+        let account = crate::config::Account { name: "personal".into(), config_dir: Some("/nonexistent".into()), work: false };
+        let mut s = Session::new(account, "/tmp".into(), "true".into(), std::sync::Arc::new(|| {}));
+        for i in 0..30 {
+            s.blocks.push(Block::new(Kind::Assistant, format!("filler {i}")));
+        }
+        let mut t = Block::new(Kind::Tool, "Bash");
+        t.tool = Some("Bash".into());
+        t.tool_use_id = Some("tu1".into());
+        t.input = Some(serde_json::json!({"command": "seq 1 40"}));
+        s.blocks.push(t);
+        let mut r = Block::new(Kind::Result, (1..=40).map(|n| format!("out {n}")).collect::<Vec<_>>().join("\n"));
+        r.tool_use_id = Some("tu1".into());
+        s.blocks.push(r);
+        for i in 0..30 {
+            s.blocks.push(Block::new(Kind::Assistant, format!("after {i}")));
+        }
+        let mut p = Pane::bare(s, std::sync::Arc::new(|| {}));
+        let (rows, cols) = (40, 100);
+        let mut g = Grid::new(rows, cols);
+        let now = Instant::now();
+        p.draw(&mut g, now);
+        // Scroll until the "… +N lines" row is on screen.
+        let hint = |g: &Grid| screen(g, rows, cols).iter().position(|l| l.contains("+34 lines"));
+        while hint(&g).is_none() {
+            p.mouse(Mouse::Wheel(1), 10, 10);
+            p.draw(&mut g, now);
+            assert!(p.scroll < 500, "never found the hint");
+        }
+        let row = hint(&g).unwrap() as i32;
+        assert_eq!(p.pointer(row, 10), Pointer::Hand);
+        p.mouse(Mouse::Press { clicks: 1 }, row, 10);
+        p.mouse(Mouse::Release, row, 10);
+        p.draw(&mut g, now);
+        let after = screen(&g, rows, cols);
+        // The hint is gone, the rest of the output is there, and it starts where the hint was.
+        assert!(after.iter().all(|l| !l.contains("to expand")), "{after:#?}");
+        assert!(after[row as usize].contains("out 7"), "row {row}: {:?}", after[row as usize]);
+        // Its header collapses it again.
+        // Bring the tool's header ("$ seq 1 40") into view.
+        p.mouse(Mouse::Wheel(2), 10, 10);
+        p.draw(&mut g, now);
+        let h = screen(&g, rows, cols).iter().position(|l| l.contains("$ seq 1 40")).expect("the tool's header is on screen") as i32;
+        p.mouse(Mouse::Press { clicks: 1 }, h, 3);
+        p.mouse(Mouse::Release, h, 3);
+        p.draw(&mut g, now);
+        assert!(screen(&g, rows, cols).iter().any(|l| l.contains("+34 lines")));
+    }
+}
+
+#[cfg(test)]
+mod bench {
+    /// `CRUD_BENCH=<transcript.jsonl> cargo test --release bench_layout -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_layout() {
+        let Ok(path) = std::env::var("CRUD_BENCH") else { return };
+        let t = std::time::Instant::now();
+        let blocks = crate::history::load(std::path::Path::new(&path));
+        eprintln!("load: {} blocks in {:?}", blocks.len(), t.elapsed());
+        for w in [120, 119, 80] {
+            let t = std::time::Instant::now();
+            let n: usize = blocks.iter().map(|b| crate::markup::block_lines(b, w, false).len()).sum();
+            eprintln!("layout at {w}: {n} lines in {:?}", t.elapsed());
+        }
     }
 }

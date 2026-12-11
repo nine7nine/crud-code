@@ -1,0 +1,258 @@
+//! Engine sandboxes (Linux, bubblewrap).
+//!
+//! A work account's engine runs on an allowlist: the system read-only; an empty, throwaway `$HOME`,
+//! `/tmp` and `/run/user/<uid>`; then, bound back in, its own config directory, the tab's folder
+//! (and `--add-dir`s), the folders mapped to it and `sandbox.allow` read-write, and toolchains, git's
+//! config and `sandbox.allow_ro` read-only. Its processes get their own PID namespace: without it,
+//! `/proc/<pid>/cwd` of a personal engine would reach past the mounts.
+//!
+//! A personal engine runs unconfined unless `sandbox.personal_hides_work`: then it sees everything
+//! but the work accounts' directories and folders.
+//!
+//! bwrap creates missing mount points on the real filesystem for some layouts, so only paths that
+//! exist are ever bound or hidden.
+
+use std::path::{Path, PathBuf};
+
+use crate::config::{Account, Config, home, tilde};
+
+/// Read-only by default (relative to `$HOME`; the ones that exist): the engine itself, language
+/// toolchains, shell and git configuration.
+const TOOLCHAINS: &[&str] = &[
+    ".local/bin",
+    ".local/share/claude",
+    ".cargo",
+    ".rustup",
+    "go",
+    ".npm",
+    ".nvm",
+    ".bun",
+    ".deno",
+    ".yarn",
+    ".dotnet",
+    ".nuget",
+    ".local/share/powershell",
+    ".config/powershell",
+    ".local/share/uv",
+    ".gitconfig",
+    ".config/git",
+    ".bashrc",
+    ".bash_profile",
+    ".profile",
+    ".inputrc",
+    ".ssh/known_hosts",
+];
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Kind {
+    /// Allowlist: nothing of home but what's bound.
+    Allow,
+    /// Everything but the hidden paths.
+    Hide,
+}
+
+#[derive(Clone, Debug)]
+pub struct Policy {
+    pub kind: Kind,
+    pub rw: Vec<PathBuf>,
+    pub ro: Vec<PathBuf>,
+    pub hide: Vec<PathBuf>,
+}
+
+pub fn available() -> bool {
+    which("bwrap").is_some()
+}
+
+fn which(bin: &str) -> Option<PathBuf> {
+    std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join(bin)).find(|f| f.is_file()))
+}
+
+/// Keep the paths that exist, canonical, without duplicates.
+fn existing(v: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for p in v {
+        if let Ok(c) = std::fs::canonicalize(&p)
+            && !out.contains(&c)
+        {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The sandbox for `account`'s engine in `cwd`, if it gets one.
+pub fn policy(cfg: &Config, account: &Account, cwd: &Path, add_dirs: &[String]) -> Option<Policy> {
+    policy_in(cfg, account, cwd, add_dirs, &home())
+}
+
+fn policy_in(cfg: &Config, account: &Account, cwd: &Path, add_dirs: &[String], home: &Path) -> Option<Policy> {
+    let work_folders = |pred: &dyn Fn(&Account) -> bool| -> Vec<PathBuf> { cfg.folders.iter().filter(|(_, a)| cfg.account(a).is_some_and(pred)).map(|(f, _)| f.clone()).collect() };
+    if account.is_work() {
+        if !cfg.sandbox.work {
+            return None;
+        }
+        let mut rw = vec![account.dir(), cwd.to_path_buf()];
+        rw.extend(add_dirs.iter().map(PathBuf::from));
+        let name = account.name.clone();
+        rw.extend(work_folders(&|a: &Account| a.name == name));
+        rw.extend(cfg.sandbox.allow.iter().cloned());
+        let mut ro: Vec<PathBuf> = TOOLCHAINS.iter().map(|t| home.join(t)).collect();
+        ro.extend(cfg.sandbox.allow_ro.iter().cloned());
+        // The engine binary, wherever it lives.
+        if let Some(b) = cfg.claude_bin.as_deref().map(PathBuf::from).filter(|b| b.is_absolute()).or_else(|| which(cfg.claude_bin.as_deref().unwrap_or("claude"))) {
+            ro.push(b.clone());
+            if let Ok(real) = std::fs::canonicalize(&b) {
+                ro.push(real);
+            }
+        }
+        // Personal folders that aren't under home (home itself is gone already).
+        let mut hide = work_folders(&|a: &Account| !a.is_work());
+        hide.retain(|f| !f.starts_with(home));
+        Some(Policy { kind: Kind::Allow, rw: existing(rw), ro: existing(ro), hide: existing(hide) })
+    } else if cfg.sandbox.personal_hides_work {
+        let mut hide: Vec<PathBuf> = cfg.accounts.iter().filter(|a| a.is_work()).map(|a| a.dir()).collect();
+        hide.extend(work_folders(&|a: &Account| a.is_work()));
+        // The tab's own folder stays visible even inside a work folder (the user opened it).
+        hide.retain(|h| !cwd.starts_with(h));
+        let hide = existing(hide);
+        if hide.is_empty() {
+            return None;
+        }
+        Some(Policy { kind: Kind::Hide, rw: Vec::new(), ro: Vec::new(), hide })
+    } else {
+        None
+    }
+}
+
+/// `bwrap` arguments (before the engine's command) for `p`.
+pub fn bwrap_args(p: &Policy, home: &Path, uid: u32) -> Vec<String> {
+    let s = |p: &Path| p.to_string_lossy().into_owned();
+    let mut a: Vec<String> = vec!["--die-with-parent".into(), "--unshare-pid".into(), "--new-session".into()];
+    // Mounts go parents first, so a folder bound inside another lands on top of it.
+    let depth = |p: &Path| p.components().count();
+    match p.kind {
+        Kind::Allow => {
+            a.extend(["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"].map(String::from));
+            let run = PathBuf::from(format!("/run/user/{uid}"));
+            if run.is_dir() {
+                a.extend(["--tmpfs".into(), s(&run)]);
+            }
+            a.extend(["--tmpfs".into(), s(home)]);
+            hide_all(&mut a, &p.hide);
+            let mut binds: Vec<(&PathBuf, bool)> = p.ro.iter().map(|x| (x, false)).chain(p.rw.iter().map(|x| (x, true))).collect();
+            // Parents first; at equal depth read-write wins (it comes last).
+            binds.sort_by_key(|(x, rw)| (depth(x), *rw));
+            for (x, rw) in binds {
+                a.extend([if rw { "--bind" } else { "--ro-bind" }.into(), s(x), s(x)]);
+            }
+        }
+        Kind::Hide => {
+            a.extend(["--dev-bind", "/", "/", "--proc", "/proc"].map(String::from));
+            hide_all(&mut a, &p.hide);
+        }
+    }
+    a
+}
+
+/// An empty directory over each hidden folder, /dev/null over each hidden file (parents first).
+fn hide_all(a: &mut Vec<String>, hide: &[PathBuf]) {
+    let mut hide = hide.to_vec();
+    hide.sort_by_key(|x| x.components().count());
+    for h in &hide {
+        let at = h.to_string_lossy().into_owned();
+        if h.is_dir() {
+            a.extend(["--tmpfs".into(), at]);
+        } else {
+            a.extend(["--ro-bind".into(), "/dev/null".into(), at]);
+        }
+    }
+}
+
+/// What a tab says about its sandbox.
+pub fn describe(p: &Policy) -> String {
+    let list = |v: &[PathBuf]| v.iter().map(|x| tilde(x)).collect::<Vec<_>>().join(", ");
+    match p.kind {
+        Kind::Allow => format!(
+            "sandboxed: of your files this engine sees only {} (read-write) and {} toolchain/config paths (read-only); the rest of home, /tmp and other processes are hidden. More in config.json → sandbox.allow / allow_ro.",
+            list(&p.rw),
+            p.ro.len()
+        ),
+        Kind::Hide => format!("sandboxed: work's files are hidden from this engine ({})", list(&p.hide)),
+    }
+}
+
+pub fn uid() -> u32 {
+    // The owner of $HOME is the user (no libc call needed for this).
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(home()).map(|m| m.uid()).unwrap_or(1000)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Handoff, Sandbox};
+    use std::process::Command;
+
+    fn cfg(home: &Path, work_dir: &Path, personal_out: &Path) -> Config {
+        Config {
+            claude_bin: Some("/bin/sh".into()),
+            accounts: vec![Account { name: "personal".into(), config_dir: None, work: false }, Account { name: "work".into(), config_dir: Some(work_dir.to_path_buf()), work: true }],
+            default_account: "personal".into(),
+            folders: vec![(home.join("job"), "work".into()), (personal_out.to_path_buf(), "personal".into())],
+            handoff: Handoff::default(),
+            sandbox: Sandbox::default(),
+            theme: None,
+            font_size: None,
+            reverse_scroll: false,
+        }
+    }
+
+    /// Runs `sh -c script` in the policy's sandbox, with $HOME = `home`.
+    fn run(p: &Policy, home: &Path, script: &str) -> (bool, String) {
+        let mut args = bwrap_args(p, home, uid());
+        args.extend(["/bin/sh".into(), "-c".into(), script.into()]);
+        let o = Command::new("bwrap").args(&args).env("HOME", home).output().unwrap();
+        (o.status.success(), String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr))
+    }
+
+    #[test]
+    fn a_work_engine_sees_only_its_allowlist() {
+        if !available() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("crud-sb-{}", std::process::id()));
+        let home = root.join("home");
+        let personal_out = root.join("elsewhere-personal");
+        for d in [home.join("job/repo"), home.join("private"), home.join(".claude-work"), home.join(".claude"), personal_out.clone()] {
+            std::fs::create_dir_all(&d).unwrap();
+        }
+        std::fs::write(home.join("private/secret"), "personal").unwrap();
+        std::fs::write(home.join(".claude/settings.json"), "personal").unwrap();
+        std::fs::write(personal_out.join("secret"), "personal").unwrap();
+        std::fs::write(home.join("job/repo/code"), "work").unwrap();
+        let c = cfg(&home, &home.join(".claude-work"), &personal_out);
+        let work = c.account("work").unwrap().clone();
+        let p = policy_in(&c, &work, &home.join("job/repo"), &[], &home).unwrap();
+        let h = home.to_string_lossy();
+        let (ok, out) = run(&p, &home, &format!("cat {h}/job/repo/code && echo w > {h}/job/repo/new && echo w > {h}/.claude-work/x && echo ok"));
+        assert!(ok, "work files: {out}");
+        for hidden in [format!("{h}/private/secret"), format!("{h}/.claude/settings.json"), format!("{}/secret", personal_out.display())] {
+            let (ok, out) = run(&p, &home, &format!("cat {hidden}"));
+            assert!(!ok, "{hidden} is visible: {out}");
+        }
+        // Other processes (and their /proc/<pid>/cwd) are out of reach.
+        let (_, out) = run(&p, &home, "ls /proc | grep -c '^[0-9]'");
+        assert!(out.trim().parse::<u32>().unwrap_or(99) <= 4, "sees {out} processes");
+        // A personal engine that hides work.
+        let mut c2 = c.clone();
+        c2.sandbox.personal_hides_work = true;
+        let personal = c2.account("personal").unwrap().clone();
+        let p2 = policy_in(&c2, &personal, &home.join("private"), &[], &home).unwrap();
+        let (ok, _) = run(&p2, &home, &format!("cat {h}/private/secret"));
+        assert!(ok);
+        let (ok, out) = run(&p2, &home, &format!("cat {h}/job/repo/code"));
+        assert!(!ok, "work visible to personal: {out}");
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(!home.exists());
+    }
+}

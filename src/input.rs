@@ -105,7 +105,10 @@ pub fn translate(ev: &Event, density: f32, held_mods: Mod) -> Option<Input> {
         Event::MouseButtonUp { mouse_btn, x, y, .. } => Some(Input::Release { x: x * density, y: y * density, button: button_no(*mouse_btn) }),
         Event::MouseMotion { mousestate, x, y, .. } => Some(Input::Motion { x: x * density, y: y * density, held: mousestate.left() }),
         Event::MouseWheel { y, mouse_x, mouse_y, direction, .. } => {
-            let lines = if matches!(direction, sdl3::mouse::MouseWheelDirection::Flipped) { -y } else { *y };
+            // As the system delivers it: with natural scrolling on, SDL says "flipped" and the values
+            // are already inverted, which is what the user chose. (config.json reverse_scroll flips it.)
+            let _ = direction;
+            let lines = *y;
             Some(Input::Wheel { lines, x: mouse_x * density, y: mouse_y * density })
         }
         _ => None,

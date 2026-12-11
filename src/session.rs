@@ -165,6 +165,11 @@ pub struct Session {
     pending: HashMap<String, Req>,
     /// Offer the `ask_work` tool (personal tabs, when handoffs are on).
     pub handoff_tool: bool,
+    /// The engine's sandbox (set by the window from the config).
+    pub sandbox: Option<crate::sandbox::Policy>,
+    /// Why the engine may not start (a work account that should be sandboxed, without bwrap).
+    pub blocked: Option<String>,
+    sandbox_said: bool,
     /// `ask_work` calls for the window to handle.
     pub mcp_calls: Vec<McpCall>,
     /// JSON-RPC ids of calls the engine gave up on (the turn was interrupted).
@@ -219,6 +224,9 @@ impl Session {
             next_id: 0,
             pending: HashMap::new(),
             handoff_tool: false,
+            sandbox: None,
+            blocked: None,
+            sandbox_said: false,
             mcp_calls: Vec::new(),
             mcp_cancelled: Vec::new(),
             cur_tag: 0,
@@ -370,6 +378,21 @@ impl Session {
         } else {
             self.opts.mcp_config = None;
         }
+        if let Some(why) = self.blocked.clone() {
+            self.alive = false;
+            self.status = "no engine".into();
+            self.note(Kind::Error, why);
+            self.version += 1;
+            return;
+        }
+        self.opts.sandbox = self.sandbox.as_ref().map(|p| crate::sandbox::bwrap_args(p, &crate::config::home(), crate::sandbox::uid()));
+        if let Some(p) = &self.sandbox
+            && !self.sandbox_said
+        {
+            self.sandbox_said = true;
+            let d = crate::sandbox::describe(p);
+            self.note(Kind::Sys, format!("⛉ {d}"));
+        }
         self.opts.resume = resume;
         self.opts.fork = fork;
         self.opts.permission_mode = self.permission_mode.clone();
@@ -419,9 +442,9 @@ impl Session {
     pub fn reindex(&mut self) {
         self.seen_tools = self.blocks.iter().filter_map(|b| b.tool_use_id.clone()).collect();
         self.tool_names = self.blocks.iter().filter(|b| b.kind == Kind::Tool).filter_map(|b| Some((b.tool_use_id.clone()?, b.tool.clone()?))).collect();
-        let reads: HashMap<String, Value> = self.blocks.iter().filter(|b| b.kind == Kind::Tool && b.tool.as_deref() == Some("Read")).filter_map(|b| Some((b.tool_use_id.clone()?, b.input.clone()?))).collect();
+        let reads: HashMap<String, Value> = self.blocks.iter().filter(|b| b.kind == Kind::Tool && matches!(b.tool.as_deref(), Some("Read" | "Bash"))).filter_map(|b| Some((b.tool_use_id.clone()?, b.input.clone()?))).collect();
         for b in &mut self.blocks {
-            if b.kind == Kind::Result && b.input.is_none() && b.tool.as_deref() == Some("Read") {
+            if b.kind == Kind::Result && b.input.is_none() && matches!(b.tool.as_deref(), Some("Read" | "Bash")) {
                 b.input = b.tool_use_id.as_ref().and_then(|id| reads.get(id)).cloned();
             }
         }
@@ -643,8 +666,9 @@ impl Session {
                     let tool = self.tool_names.get(&r.tool_use_id).cloned();
                     let mut b = Block::new(Kind::Result, r.text);
                     b.is_error = r.is_error;
-                    // A Read's result keeps the call's input: its path picks the highlighting.
-                    if tool.as_deref() == Some("Read") {
+                    // A Read's or Bash's result keeps the call's input: its path (or command) picks
+                    // the highlighting.
+                    if matches!(tool.as_deref(), Some("Read" | "Bash")) {
                         b.input = self.blocks.iter().rev().find(|t| t.kind == Kind::Tool && t.tool_use_id.as_deref() == Some(r.tool_use_id.as_str())).and_then(|t| t.input.clone());
                     }
                     b.tool = tool;

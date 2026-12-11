@@ -409,6 +409,22 @@ fn result(o: &mut Out, b: &Block, expand: bool) {
             return;
         }
     }
+    if !b.is_error
+        && b.tool.as_deref() == Some("Bash")
+        && let Some(cmd) = b.input.as_ref().and_then(|i| i.get("command")).and_then(Value::as_str)
+    {
+        let mut raw = b.text.clone();
+        if raw.len() > cap {
+            let mut cut = cap - 40;
+            while !raw.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            raw.truncate(cut);
+        }
+        if shell_output(o, &raw, cmd, expand) {
+            return;
+        }
+    }
     let fg = if b.is_error { DEL_GUT } else { FG_OUTPUT };
     let lines = split_lines(&text, usize::MAX);
     let limit = if expand { usize::MAX } else { RESULT_LIMIT };
@@ -472,15 +488,37 @@ fn tool(o: &mut Out, b: &Block, expand: bool) {
             let cmd = s("command");
             let lines: Vec<&str> = cmd.lines().collect();
             push(&mut head, "$ ", brand);
-            let mut hl = HlState::default();
-            head.extend(highlight(lines.first().copied().unwrap_or(""), Lang::Shell, &mut hl, arg));
-            for l in lines.iter().skip(1).take(2) {
-                let mut r = cells_of("  ", arg);
-                r.extend(highlight(l, Lang::Shell, &mut hl, arg));
-                more_head.push(r);
+            let (mut hl, mut hl_doc) = (HlState::default(), HlState::default());
+            // Inside a heredoc: (its end marker, its language).
+            let mut doc: Option<(String, Lang)> = None;
+            let shown = if expand { lines.len() } else { 3 };
+            for (k, l) in lines.iter().enumerate().take(shown) {
+                let cells = match &doc {
+                    Some((end, _)) if l.trim() == end => {
+                        doc = None;
+                        highlight(l, Lang::Shell, &mut hl, arg)
+                    }
+                    Some((_, lang)) => highlight(l, *lang, &mut hl_doc, arg),
+                    None => {
+                        let c = highlight(l, Lang::Shell, &mut hl, arg);
+                        if let Some(d) = heredoc(l) {
+                            doc = Some(d);
+                            hl_doc = HlState::default();
+                        }
+                        c
+                    }
+                };
+                if k == 0 {
+                    head.extend(cells);
+                } else {
+                    let mut r = cells_of("  ", arg);
+                    r.extend(cells);
+                    more_head.push(r);
+                }
             }
-            if lines.len() > 3 {
-                more_head.push(cells_of(&format!("  … +{} lines", lines.len() - 3), dim.ital()));
+            if lines.len() > shown {
+                let n = lines.len() - shown;
+                more_head.push(cells_of(&format!("  … +{n} line{}  (ctrl-o to expand)", if n == 1 { "" } else { "s" }), dim.ital()));
             }
         }
         "Read" => {
@@ -575,6 +613,258 @@ fn tool(o: &mut Out, b: &Block, expand: bool) {
             }
         }
         _ => {}
+    }
+}
+
+// ----------------------------------------------------------------------------- shell output ---
+
+/// Programs that print a file's text (their file arguments name its language).
+const READERS: &[&str] = &["sed", "cat", "head", "tail", "grep", "egrep", "fgrep", "rg", "nl", "awk", "bat", "less"];
+/// Programs that print nothing of their own, or only pass text through.
+const QUIET: &[&str] = &["cd", "pushd", "popd", "export", "set", "unset", "ulimit", "true", "source", ".", "sleep", "cut", "sort", "uniq", "tr", "fold", "column", "wc", "more", "nice", "timeout", "env", "time"];
+
+/// What a shell command prints, judging by the command: the language of the code it shows (one
+/// kind of file), whether only that code (no other program's output), whether lines come numbered
+/// (`grep -n`), and whether it's a diff.
+struct ShellKind {
+    lang: Option<Lang>,
+    only_code: bool,
+    numbered: bool,
+    diff: bool,
+}
+
+fn shell_kind(cmd: &str) -> ShellKind {
+    let mut langs: Vec<Lang> = Vec::new();
+    let (mut only_code, mut numbered) = (true, false);
+    let diff = ["git diff", "git show", "git log -p", "git stash show", "diff -u", "diff -ru", "diff -r", "git format-patch"].iter().any(|k| cmd.contains(k));
+    // Heredoc bodies aren't commands.
+    let mut body: Vec<&str> = Vec::new();
+    let mut end: Option<String> = None;
+    for l in cmd.lines() {
+        match &end {
+            Some(e) if l.trim() == e => end = None,
+            Some(_) => {}
+            None => {
+                body.push(l);
+                end = heredoc(l).map(|d| d.0);
+            }
+        }
+    }
+    let joined = body.join("\n");
+    for seg in joined.split(['|', ';', '&', '\n', '(', ')']) {
+        let words: Vec<&str> = seg.split_whitespace().collect();
+        // Skip `VAR=x` prefixes and wrappers like `nice -n 19`.
+        let mut i = 0;
+        while i < words.len() && (words[i].contains('=') || matches!(words[i], "nice" | "timeout" | "env" | "time" | "command" | "exec")) {
+            i += 1;
+            while i < words.len() && (words[i].starts_with('-') || words[i].bytes().all(|b| b.is_ascii_digit())) {
+                i += 1;
+            }
+        }
+        let Some(first) = words.get(i) else { continue };
+        let prog = first.rsplit('/').next().unwrap_or(first);
+        let args = &words[i + 1..];
+        let git_reads = prog == "git" && args.first().is_some_and(|a| matches!(*a, "show" | "grep" | "cat-file"));
+        if prog == "sed" && args.iter().any(|a| a.starts_with("-i")) {
+            continue;
+        }
+        if !READERS.contains(&prog) && !git_reads {
+            if !QUIET.contains(&prog) && !(prog.bytes().all(|b| b.is_ascii_digit()) || prog.starts_with('>') || prog.starts_with('<')) {
+                only_code = false;
+            }
+            continue;
+        }
+        if matches!(prog, "grep" | "egrep" | "fgrep" | "rg" | "git") && args.iter().any(|a| *a == "--line-number" || (a.starts_with('-') && !a.starts_with("--") && a.contains('n'))) {
+            numbered = true;
+        }
+        if prog == "nl" || (prog == "cat" && args.contains(&"-n")) {
+            numbered = true;
+        }
+        for w in args {
+            let w = w.trim_matches(|c| c == '\'' || c == '"');
+            if w.starts_with('-') || w.starts_with('>') || w.starts_with('<') {
+                continue;
+            }
+            // `git show rev:path`
+            let w = w.rsplit(':').next().unwrap_or(w);
+            let l = Lang::from_path(w);
+            if l != Lang::Plain && !langs.contains(&l) {
+                langs.push(l);
+            }
+        }
+    }
+    ShellKind { lang: if langs.len() == 1 { Some(langs[0]) } else { None }, only_code, numbered, diff }
+}
+
+/// `cmd <<'EOF'` on this line: (the end marker, the body's language).
+fn heredoc(line: &str) -> Option<(String, Lang)> {
+    let at = line.find("<<")?;
+    if line[at..].starts_with("<<<") {
+        return None;
+    }
+    let rest = line[at + 2..].trim_start_matches('-').trim_start();
+    let end: String = rest.trim_start_matches(['\'', '"']).chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+    if end.is_empty() {
+        return None;
+    }
+    // What reads it: the last command before the `<<`.
+    let before = &line[..at];
+    let seg = before.rsplit(['|', ';', '&', '(']).next().unwrap_or(before);
+    let words: Vec<&str> = seg.split_whitespace().collect();
+    let prog = words.iter().find(|w| !w.contains('=')).map(|w| w.rsplit('/').next().unwrap_or(w)).unwrap_or("");
+    let lang = if prog.starts_with("python") {
+        Lang::Python
+    } else if matches!(prog, "node" | "deno" | "bun" | "tsx" | "ts-node") {
+        Lang::Js
+    } else if matches!(prog, "bash" | "sh" | "zsh" | "dash") {
+        Lang::Shell
+    } else if matches!(prog, "cat" | "tee") {
+        // `cat > file.rs <<EOF`: the file's language.
+        words.iter().rev().map(|w| w.trim_start_matches('>').trim_matches(['\'', '"'])).map(Lang::from_path).find(|l| *l != Lang::Plain).unwrap_or(Lang::Plain)
+    } else {
+        Lang::Generic
+    };
+    Some((end, lang))
+}
+
+/// `path:12:code` / `path-12-code` (grep over several files): (path, number, code).
+fn path_num(l: &str) -> Option<(&str, &str, &str)> {
+    for (i, c) in l.char_indices() {
+        if c != ':' && c != '-' {
+            continue;
+        }
+        let path = &l[..i];
+        if path.is_empty() || path.contains(' ') || Lang::from_path(path) == Lang::Plain {
+            continue;
+        }
+        let rest = &l[i + 1..];
+        let n = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if n > 0 && matches!(rest.as_bytes().get(n), Some(b':') | Some(b'-')) {
+            return Some((path, &rest[..n], &rest[n + 1..]));
+        }
+    }
+    None
+}
+
+/// `12:code` / `12-code` (grep -n) or `    12\tcode` (cat -n, nl): (number, code).
+fn num_code(l: &str) -> Option<(&str, &str)> {
+    let t = l.trim_start();
+    let n = t.bytes().take_while(u8::is_ascii_digit).count();
+    if n == 0 {
+        return None;
+    }
+    match t.as_bytes().get(n) {
+        Some(b':') | Some(b'-') if t.len() == l.len() => Some((&t[..n], &t[n + 1..])),
+        Some(b'\t') => Some((&t[..n], &t[n + 1..])),
+        _ => None,
+    }
+}
+
+/// A shell command's output drawn as what it is: highlighted code, numbered lines in a gutter, or a
+/// diff. False: it's just text.
+fn shell_output(o: &mut Out, raw: &str, cmd: &str, expand: bool) -> bool {
+    let k = shell_kind(cmd);
+    let lines = split_lines(raw, usize::MAX);
+    if (k.diff || raw.starts_with("diff --git")) && lines.iter().any(|l| l.starts_with("@@ ") || l.starts_with("diff --git")) {
+        shell_diff(o, &lines, expand);
+        return true;
+    }
+    let numbered = |l: &&str| path_num(l).is_some() || (k.numbered && num_code(l).is_some());
+    if k.lang.is_none() && !lines.iter().any(|l| path_num(l).is_some()) {
+        return false;
+    }
+    if !k.only_code && !lines.iter().any(numbered) {
+        return false;
+    }
+    let limit = if expand { usize::MAX } else { RESULT_LIMIT };
+    let nw = lines.iter().take(limit).filter_map(|l| if k.numbered { num_code(l).map(|x| x.0.len()) } else { None }).max().unwrap_or(0);
+    let base = Sty::new(FG_OUTPUT);
+    let mut st = HlState::default();
+    let mut last_path = String::new();
+    for (i, l) in lines.iter().enumerate() {
+        if i >= limit {
+            o.more(lines.len() - i);
+            break;
+        }
+        if *l == "--" {
+            st = HlState::default();
+            o.text("--", Sty::new(COL_DIM));
+            continue;
+        }
+        if let Some((path, num, code)) = path_num(l) {
+            if path != last_path {
+                st = HlState::default();
+                last_path = path.to_string();
+            }
+            let mut first = cells_of(path, Sty::new(COL_DIM));
+            push(&mut first, &format!(":{num}  "), Sty::new(NUM_FG));
+            let body = highlight(&sanitize(code), Lang::from_path(path), &mut st, base);
+            o.put(&first, &cells_of("  ", base), &body, None, None);
+        } else if k.numbered
+            && let Some((num, code)) = num_code(l)
+        {
+            let first = cells_of(&format!("{num:>nw$}  "), Sty::new(NUM_FG));
+            let cont = cells_of(&" ".repeat(nw + 2), base);
+            let body = match k.lang {
+                Some(lang) => highlight(&sanitize(code), lang, &mut st, base),
+                None => cells_of(&sanitize(code), base),
+            };
+            o.put(&first, &cont, &body, None, None);
+        } else {
+            match k.lang.filter(|_| k.only_code) {
+                Some(lang) => {
+                    let body = highlight(&sanitize(l), lang, &mut st, base);
+                    o.put(&[], &[], &body, None, None);
+                }
+                None => o.text(&sanitize(l), base),
+            }
+        }
+    }
+    true
+}
+
+/// `git diff` and friends: +/- rows on green and red, code coloured for each file's language.
+fn shell_diff(o: &mut Out, lines: &[&str], expand: bool) {
+    let limit = if expand { usize::MAX } else { TOOL_LIMIT };
+    let mut lang = Lang::Plain;
+    let (mut hl_old, mut hl_new) = (HlState::default(), HlState::default());
+    for (i, l) in lines.iter().enumerate() {
+        if i >= limit {
+            o.more(lines.len() - i);
+            break;
+        }
+        let l = sanitize(l);
+        let file = |p: &str| p.trim().trim_start_matches("a/").trim_start_matches("b/").to_string();
+        if let Some(rest) = l.strip_prefix("diff --git ") {
+            lang = Lang::from_path(&file(rest.rsplit(' ').next().unwrap_or("")));
+            (hl_old, hl_new) = (HlState::default(), HlState::default());
+            o.text(&l, Sty::new(0xffffff).bold());
+        } else if l.starts_with("+++ ") || l.starts_with("--- ") {
+            let p = file(&l[4..]);
+            if p != "/dev/null" {
+                lang = Lang::from_path(&p);
+            }
+            o.text(&l, Sty::new(COL_DIM).bold());
+        } else if l.starts_with("@@") {
+            (hl_old, hl_new) = (HlState::default(), HlState::default());
+            o.text(&l, Sty::new(HL_ATTR));
+        } else if let Some(code) = l.strip_prefix('+') {
+            let st = Sty::new(CODE_FG).on(Some(ADD_BG));
+            let first = vec![('+', Sty::new(ADD_GUT).on(Some(ADD_BG))), (' ', st)];
+            o.put(&first, &[(' ', st), (' ', st)], &highlight(code, lang, &mut hl_new, st), Some(ADD_BG), None);
+        } else if let Some(code) = l.strip_prefix('-') {
+            let st = Sty::new(CODE_FG).on(Some(DEL_BG));
+            let first = vec![('-', Sty::new(DEL_GUT).on(Some(DEL_BG))), (' ', st)];
+            o.put(&first, &[(' ', st), (' ', st)], &highlight(code, lang, &mut hl_old, st), Some(DEL_BG), None);
+        } else if let Some(code) = l.strip_prefix(' ') {
+            let st = Sty::new(CODE_FG);
+            let body = highlight(code, lang, &mut hl_new, st);
+            hl_old = hl_new.clone();
+            o.put(&[(' ', st), (' ', st)], &[(' ', st), (' ', st)], &body, None, None);
+        } else {
+            // commit/Author/Date/index lines and the like.
+            o.text(&l, Sty::new(COL_DIM));
+        }
     }
 }
 
@@ -2285,7 +2575,7 @@ mod tests {
         nested.parent = Some("t".into());
         assert_eq!(texts(&block_lines(&nested, 80, false)), ["  ⎿ Read x"]);
         let multi = texts(&block_lines(&tool_block("Bash", json!({"command": "a\nb\nc\nd\ne"})), 80, false));
-        assert_eq!(multi, ["● $ a", "    b", "    c", "    … +2 lines"]);
+        assert_eq!(multi, ["● $ a", "    b", "    c", "    … +2 lines  (ctrl-o to expand)"]);
     }
 
     #[test]
@@ -2333,5 +2623,38 @@ mod tests {
         assert_eq!(edit_start_line(&json!({"file_path": p, "old_string": "five"})), None);
         assert_eq!(edit_start_line(&json!({"file_path": p, "old_string": ""})), None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn shell_commands_tell_what_their_output_is() {
+        let k = shell_kind("cd ~/Github/CodeName && grep -n \"fn its_lowest\" -A22 crates/lib/tests/struck.rs");
+        assert_eq!((k.lang, k.numbered, k.only_code), (Some(Lang::Rust), true, true));
+        let k = shell_kind("sed -n 140,180p src/ui.rs | cut -c1-200");
+        assert_eq!((k.lang, k.numbered, k.only_code), (Some(Lang::Rust), false, true));
+        // Other programs' output in there: only numbered lines are code.
+        let k = shell_kind("sed -i 's/a/b/' x.rs && sed -n 140p x.rs && nice -n 19 cargo test; echo rc=$?");
+        assert!(!k.only_code);
+        let k = shell_kind("python3 - <<'EOF'\nimport re\nprint(open('a.rs').read())\nEOF");
+        assert_eq!(k.lang, None);
+        assert!(shell_kind("git diff HEAD~1 -- src/").diff);
+        assert_eq!(heredoc("cd x && python3 - <<'EOF'"), Some(("EOF".to_string(), Lang::Python)));
+        assert_eq!(heredoc("cat > src/a.rs <<EOF").map(|h| h.1), Some(Lang::Rust));
+        assert_eq!(heredoc("grep x <<< \"$v\""), None);
+        assert_eq!(path_num("src/a.rs:12:fn x() {"), Some(("src/a.rs", "12", "fn x() {")));
+        assert_eq!(num_code("140-    let k = 1;"), Some(("140", "    let k = 1;")));
+    }
+
+    #[test]
+    fn grep_output_gets_a_gutter_and_colours() {
+        let mut t = Block::new(Kind::Result, "139:fn its_lowest() {\n140-    let k = 1;\n--\n200:}");
+        t.tool = Some("Bash".into());
+        t.input = Some(serde_json::json!({"command": "grep -n its_lowest -A1 tests/struck.rs"}));
+        let lines = block_lines(&t, 80, true);
+        let text = texts(&lines);
+        assert_eq!(text[0], "  ⎿  139  fn its_lowest() {");
+        assert_eq!(text[1], "     140      let k = 1;");
+        // `fn` is a keyword: not the plain output colour.
+        let fn_span = lines[0].spans.iter().find(|s| s.text.contains("fn")).unwrap();
+        assert_ne!(fn_span.fg, FG_OUTPUT);
     }
 }

@@ -8,9 +8,22 @@
 //!     "personal": { "config_dir": null },
 //!     "work":     { "config_dir": "~/.claude-work" }
 //!   },
-//!   "folders": { "~/Github/VICINITY": "work" }
+//!   "folders": { "~/Github/VICINITY": "work" },
+//!   "handoff": { "enabled": true, "approve_out": true, "approve_back": true, "returns": "full" },
+//!   "reverse_scroll": false,
+//!   "sandbox": {
+//!     "work": true,
+//!     "allow": ["~/Work/shared"],
+//!     "allow_ro": ["~/.ssh", "~/.config/gh"],
+//!     "personal_hides_work": false
+//!   }
 //! }
 //! ```
+//!
+//! `sandbox` (Linux, bubblewrap): a work account's engine sees the system read-only and, of your
+//! home, only its own config directory, the tab's folder, the folders mapped to it, `allow`
+//! (read-write) and a few toolchain folders plus `allow_ro` (read-only). `personal_hides_work`
+//! hides the work account's directory and folders from personal engines.
 //!
 //! An account is a Claude Code login: its own config directory (`CLAUDE_CONFIG_DIR`; null is the
 //! default `~/.claude`), so its own credentials, settings, memory and session history. `folders`
@@ -58,9 +71,12 @@ pub struct Config {
     /// (folder, account name), longest folder first.
     pub folders: Vec<(PathBuf, String)>,
     pub handoff: Handoff,
+    pub sandbox: Sandbox,
     /// Theme preset and font size for the window (command-line flags override them).
     pub theme: Option<String>,
     pub font_size: Option<f32>,
+    /// Scroll the other way from the system's setting.
+    pub reverse_scroll: bool,
 }
 
 /// Personal → work handoffs: a personal tab's `ask_work` tool runs a task in a work tab.
@@ -76,10 +92,37 @@ pub struct Handoff {
     pub return_full: bool,
 }
 
+/// Engine sandboxing (see the header).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sandbox {
+    /// Run work accounts' engines in the allowlist sandbox.
+    pub work: bool,
+    /// Extra folders a work engine may read and write.
+    pub allow: Vec<PathBuf>,
+    /// Extra folders (or files) a work engine may read.
+    pub allow_ro: Vec<PathBuf>,
+    /// Hide the work account's directory and folders from personal engines.
+    pub personal_hides_work: bool,
+}
+
+impl Default for Sandbox {
+    fn default() -> Sandbox {
+        Sandbox { work: true, allow: Vec::new(), allow_ro: Vec::new(), personal_hides_work: false }
+    }
+}
+
 impl Default for Handoff {
     fn default() -> Handoff {
         Handoff { enabled: true, approve_out: true, approve_back: true, return_full: true }
     }
+}
+
+#[derive(Deserialize, Default)]
+struct RawSandbox {
+    work: Option<bool>,
+    allow: Option<Vec<String>>,
+    allow_ro: Option<Vec<String>>,
+    personal_hides_work: Option<bool>,
 }
 
 #[derive(Deserialize, Default)]
@@ -105,8 +148,10 @@ struct Raw {
     accounts: Option<BTreeMap<String, RawAccount>>,
     folders: Option<BTreeMap<String, String>>,
     handoff: Option<RawHandoff>,
+    sandbox: Option<RawSandbox>,
     theme: Option<String>,
     font_size: Option<f32>,
+    reverse_scroll: Option<bool>,
 }
 
 pub fn home() -> PathBuf {
@@ -184,7 +229,14 @@ impl Config {
             approve_back: h.approve_back.unwrap_or(d.approve_back),
             return_full: h.returns.as_deref().map_or(d.return_full, |r| r != "summary"),
         };
-        Config { claude_bin: raw.claude_bin, accounts, default_account, folders, handoff, theme: raw.theme, font_size: raw.font_size }
+        let sb = raw.sandbox.unwrap_or_default();
+        let sandbox = Sandbox {
+            work: sb.work.unwrap_or(true),
+            allow: sb.allow.unwrap_or_default().iter().map(|p| expand(p)).collect(),
+            allow_ro: sb.allow_ro.unwrap_or_default().iter().map(|p| expand(p)).collect(),
+            personal_hides_work: sb.personal_hides_work.unwrap_or(false),
+        };
+        Config { claude_bin: raw.claude_bin, accounts, default_account, folders, handoff, sandbox, theme: raw.theme, font_size: raw.font_size, reverse_scroll: raw.reverse_scroll.unwrap_or(false) }
     }
 
     pub fn account(&self, name: &str) -> Option<&Account> {
@@ -215,8 +267,10 @@ mod tests {
             default_account: "personal".into(),
             folders: vec![("/home/u/Github/VICINITY/sub".into(), "personal".into()), ("/home/u/Github/VICINITY".into(), "work".into())],
             handoff: Handoff::default(),
+            sandbox: Sandbox::default(),
             theme: None,
             font_size: None,
+            reverse_scroll: false,
         }
     }
 

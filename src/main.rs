@@ -26,6 +26,7 @@ mod launcher;
 mod markup;
 mod protocol;
 mod render;
+mod sandbox;
 mod session;
 mod settings;
 mod shadow;
@@ -201,7 +202,7 @@ fn main() {
     let first_tab = (!pick).then(|| {
         let mut first = Session::new(account, cwd, bin.clone(), waker.clone());
         first.opts.model = a.model.clone();
-        first.handoff_tool = !first.account.is_work() && handoff::available(&cfg);
+        prepare(&mut first, &cfg);
         first.start(None, false);
         let mut first = Pane::new(first, waker.clone());
         if a.cont || a.resume.is_some() {
@@ -235,6 +236,7 @@ fn main() {
         page: None,
         record: a.snapshot.is_none(),
         handoffs: handoff::Handoffs::new(),
+        wheel_acc: 0.0,
         mru: Vec::new(),
     };
     if let Some(p) = app.panes.first() {
@@ -365,6 +367,19 @@ fn main() {
     }
 }
 
+/// What the config says about a tab's engine: the handoff tool, and its sandbox.
+fn prepare(s: &mut Session, cfg: &config::Config) {
+    s.handoff_tool = !s.account.is_work() && handoff::available(cfg);
+    s.sandbox = sandbox::policy(cfg, &s.account, &s.cwd, &s.opts.add_dirs);
+    s.blocked = (s.sandbox.is_some() && !sandbox::available()).then(|| {
+        format!(
+            "this {} tab should run sandboxed, but bubblewrap (bwrap) isn't installed. Install it, or turn the sandbox off in ~/.config/crud-cli/config.json (\"sandbox\": {{\"{}\": false}}), then Ctrl+Shift+R.",
+            s.account.name,
+            if s.account.is_work() { "work" } else { "personal_hides_work" }
+        )
+    });
+}
+
 struct App {
     quit: bool,
     dirty: bool,
@@ -393,6 +408,8 @@ struct App {
     /// Note opened folders in the launcher's recents (not for snapshot test runs).
     record: bool,
     handoffs: handoff::Handoffs,
+    /// The wheel's leftover fraction of a step.
+    wheel_acc: f32,
     /// Tab ids, least recently shown first (handoffs go to the work tab used last).
     mru: Vec<u64>,
 }
@@ -528,6 +545,8 @@ impl App {
             }
             Input::Key(Key::Char('r'), m) if m.ctrl && m.shift => {
                 let p = &mut self.panes[cur];
+                // With the config as it is now (the sandbox and handoff settings may have changed).
+                prepare(&mut p.s, &self.cfg);
                 p.s.restart();
                 p.s.note(session::Kind::Sys, "✦ engine restarted");
                 return;
@@ -577,8 +596,12 @@ impl App {
                 self.panes[cur].mouse(Mouse::Release, row, col)
             }
             Input::Wheel { lines, x, y } => {
+                let n = self.wheel_lines(lines);
+                if n == 0 {
+                    return;
+                }
                 let (row, col) = self.cell_at(x, y);
-                self.panes[cur].mouse(Mouse::Wheel(lines.round() as i32), row, col)
+                self.panes[cur].mouse(Mouse::Wheel(n), row, col)
             }
             _ => return,
         };
@@ -587,6 +610,10 @@ impl App {
 
     /// Input for the open page (settings or the launcher).
     fn page_input(&mut self, inp: Input) {
+        let wheel = match inp {
+            Input::Wheel { lines, .. } => self.wheel_lines(lines),
+            _ => 0,
+        };
         let mouse = |inp: &Input, me: &App| -> Option<(Mouse, i32, i32)> {
             let at = |x: f32, y: f32| me.cell_at(x, y);
             match *inp {
@@ -602,9 +629,9 @@ impl App {
                     let (r, c) = at(x, y);
                     Some((Mouse::Release, r, c))
                 }
-                Input::Wheel { lines, x, y } => {
+                Input::Wheel { x, y, .. } if wheel != 0 => {
                     let (r, c) = at(x, y);
-                    Some((Mouse::Wheel(lines.round() as i32), r, c))
+                    Some((Mouse::Wheel(wheel), r, c))
                 }
                 _ => None,
             }
@@ -816,6 +843,20 @@ impl App {
         }
     }
 
+    /// Whole wheel steps from a (possibly fractional) wheel delta. Touchpads and smooth-scrolling
+    /// wheels send a fraction of a step per event; rounding each one alone gives nothing at all.
+    fn wheel_lines(&mut self, lines: f32) -> i32 {
+        let lines = if self.cfg.reverse_scroll { -lines } else { lines };
+        if lines.signum() != self.wheel_acc.signum() {
+            self.wheel_acc = 0.0;
+        }
+        self.wheel_acc += lines;
+        // (Ten tenths add up to 0.99999994 in f32.)
+        let n = (self.wheel_acc + 1e-3_f32.copysign(self.wheel_acc)).trunc();
+        self.wheel_acc -= n;
+        n as i32
+    }
+
     fn switch(&mut self, i: usize) {
         if self.panes.is_empty() {
             return;
@@ -857,7 +898,7 @@ impl App {
     /// A new tab (not shown); its id.
     fn spawn_tab(&mut self, account: config::Account, cwd: PathBuf) -> u64 {
         let mut s = Session::new(account, cwd, self.bin.clone(), self.waker.clone());
-        s.handoff_tool = !s.account.is_work() && handoff::available(&self.cfg);
+        prepare(&mut s, &self.cfg);
         s.start(None, false);
         let p = Pane::new(s, self.waker.clone());
         let id = p.id;

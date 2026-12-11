@@ -39,6 +39,8 @@ pub struct SpawnOpts {
     pub mcp_config: Option<String>,
     /// Extra environment for the engine.
     pub env: Vec<(String, String)>,
+    /// Run it under `bwrap` with these arguments (see sandbox.rs).
+    pub sandbox: Option<Vec<String>>,
 }
 
 impl SpawnOpts {
@@ -95,7 +97,16 @@ pub struct Engine {
 
 impl Engine {
     pub fn spawn(o: &SpawnOpts, wake: Waker) -> std::io::Result<Engine> {
-        let mut cmd = Command::new(&o.bin);
+        let mut cmd = match &o.sandbox {
+            Some(b) => {
+                let mut c = Command::new("bwrap");
+                c.args(b).arg(&o.bin);
+                // It can't update itself in there (and shouldn't try).
+                c.env("DISABLE_AUTOUPDATER", "1");
+                c
+            }
+            None => Command::new(&o.bin),
+        };
         cmd.args(o.args()).current_dir(&o.cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         for k in SCRUBBED_ENV {
             cmd.env_remove(k);
