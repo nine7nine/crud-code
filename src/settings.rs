@@ -57,6 +57,9 @@ pub struct SetFx {
     pub accounts_changed: Vec<String>,
     /// Open this file or folder with the desktop's handler (or $VISUAL).
     pub open: Option<PathBuf>,
+    /// The opacity slider is being dragged: show the window this solid (percent) until it's
+    /// let go and saved.
+    pub preview_opacity: Option<u8>,
 }
 
 impl SetFx {
@@ -70,6 +73,9 @@ impl SetFx {
         }
         if b.open.is_some() {
             self.open = b.open;
+        }
+        if b.preview_opacity.is_some() {
+            self.preview_opacity = b.preview_opacity;
         }
         self
     }
@@ -241,6 +247,7 @@ enum Act {
     OpenConfig,
     Theme(usize),
     FontSize,
+    Opacity,
     ReverseScroll,
     OpenFile(usize),
     RestoreBak(usize),
@@ -276,12 +283,14 @@ enum Widget {
     Button { label: String, act: Act, tone: Tone },
     Stepper { value: String, act: Act },
     Radio { label: String, on: bool, swatch: [u32; 3], act: Act },
+    /// A value along a track, in whole numbers from `min` to `max`, shown with `unit`.
+    Slider { value: i32, min: i32, max: i32, unit: &'static str, act: Act },
 }
 
 impl Widget {
     fn act(&self) -> &Act {
         match self {
-            Widget::Toggle { act, .. } | Widget::Pills { act, .. } | Widget::Field { act, .. } | Widget::Button { act, .. } | Widget::Stepper { act, .. } | Widget::Radio { act, .. } => act,
+            Widget::Toggle { act, .. } | Widget::Pills { act, .. } | Widget::Field { act, .. } | Widget::Button { act, .. } | Widget::Stepper { act, .. } | Widget::Radio { act, .. } | Widget::Slider { act, .. } => act,
         }
     }
     fn button(label: &str, act: Act) -> Widget {
@@ -511,6 +520,10 @@ pub struct Settings {
     menu_anchor: Option<Rect>,
     /// The choices drawn as dropdowns last frame, (row, widget).
     dropdowns: Vec<(usize, usize)>,
+    /// Sliders drawn last frame: (row, widget), their track's ends, their range.
+    tracks: Vec<((usize, usize), f32, f32, i32, i32)>,
+    /// A slider held by the mouse: (row, widget, value so far). Saved when it's let go.
+    slide: Option<(usize, usize, i32)>,
     started: Instant,
 }
 
@@ -595,6 +608,8 @@ impl Settings {
             menu: None,
             menu_anchor: None,
             dropdowns: Vec::new(),
+            tracks: Vec::new(),
+            slide: None,
             started: Instant::now(),
         };
         s.reload();
@@ -645,6 +660,11 @@ impl Settings {
     }
 
     // ------------------------------------------------------------------- reading ---
+
+    /// The chosen theme's own opacity (what the window has with no `opacity` set).
+    fn theme_opacity(&self) -> u8 {
+        self.cfg.theme.as_deref().and_then(crate::theme::Appearance::named).unwrap_or_default().opacity
+    }
 
     fn acct_dir(&self, a: &Account) -> PathBuf {
         a.config_dir.clone().unwrap_or_else(|| self.paths.home.join(".claude"))
@@ -865,20 +885,6 @@ impl Settings {
             {
                 let parts: Vec<String> = [au.method.clone(), cap(&au.plan), au.org.clone(), au.email.clone()].into_iter().filter(|s| !s.is_empty()).collect();
                 v.push(Row::info("Login", parts.join(" · ")).indent(2));
-            }
-            if let Some(init) = self.live_for(i).and_then(|l| l.init.as_ref()) {
-                let mut parts = vec![format!("Claude Code {}", init.version)];
-                if !init.account.plan.is_empty() {
-                    parts.push(init.account.plan.clone());
-                }
-                if !init.account.organization.is_empty() {
-                    parts.push(init.account.organization.clone());
-                }
-                let models: Vec<&str> = init.models.iter().map(|m| m.value.as_str()).filter(|m| !m.starts_with("claude-") && *m != "default").collect();
-                if !models.is_empty() {
-                    parts.push(format!("models {}", models.join(", ")));
-                }
-                v.push(Row::info("Open tab", parts.join(" · ")).indent(2).value_col(COL_OK));
             }
             let logged_in = matches!(self.auth.get(&a.name), Some(AuthState::Known(au)) if au.logged_in);
             let mut b = vec![Widget::Button { label: "Log in".into(), act: Act::Login(i), tone: if logged_in { Tone::Normal } else { Tone::Primary } }];
@@ -1229,9 +1235,13 @@ impl Settings {
             v.push(Row::control("", "theme: the window's colours (glass, title bar, accent).", vec![Widget::Radio { label: name.to_string(), on, swatch: [ap.background, ap.bars, ap.accent], act: Act::Theme(i) }]).note(note, COL_HINT));
         }
         v.push(Row::gap());
+        v.push(Row::heading("Window"));
+        let own = self.theme_opacity();
+        let op = self.cfg.opacity;
+        v.push(Row::control("Opacity", "opacity: how solid the window is. Lower lets the desktop show through. ← → step; Del goes back to the theme's own.", vec![Widget::Slider { value: i32::from(op.unwrap_or(own)), min: i32::from(crate::theme::MIN_OPACITY), max: 100, unit: "%", act: Act::Opacity }]).note(if op.is_none() { format!("The theme's own ({own}%)") } else { format!("The theme's own is {own}%") }, COL_HINT));
         let fs = self.cfg.font_size;
-        v.push(Row::control("Font size", "font_size: the text size in points. ←→ step by half a point; Enter types one.", vec![Widget::Stepper { value: fmt_pt(fs.unwrap_or(12.0)), act: Act::FontSize }]).note(if fs.is_none() { "Default" } else { "" }, COL_HINT));
-        v.push(Row::hint("Theme and font size apply when crud-cli restarts; the --theme and --font-size flags override them."));
+        v.push(Row::control("Font size", "font_size: the text size in points. ←→ step by half a point; Enter types one; Del goes back to 12.", vec![Widget::Stepper { value: fmt_pt(fs.unwrap_or(12.0)), act: Act::FontSize }]).note(if fs.is_none() { "Default" } else { "" }, COL_HINT));
+        v.push(Row::hint("Changes apply right away. The --theme and --font-size flags, when given, win over these."));
         v.push(Row::gap());
         v.push(Row::heading("Mouse"));
         let rev = self.raw_get(&["reverse_scroll"]).and_then(Value::as_bool).unwrap_or(false);
@@ -1492,7 +1502,7 @@ impl Settings {
                 }
                 neighbour(self);
             }
-            Widget::Stepper { act, .. } => return self.run(act, How::Step(d)),
+            Widget::Stepper { act, .. } | Widget::Slider { act, .. } => return self.run(act, How::Step(d)),
             _ => neighbour(self),
         }
         SetFx::default()
@@ -1537,6 +1547,10 @@ impl Settings {
                 }
             },
             Widget::Button { act, .. } | Widget::Radio { act, .. } => self.press(act),
+            Widget::Slider { act, .. } => match part {
+                Part::Opt(v) => self.run(act, How::Pick(v)),
+                _ => SetFx::default(),
+            },
         }
     }
 
@@ -1546,7 +1560,8 @@ impl Settings {
         let acts: Vec<Act> = rows.get(r).map(|row| row.widgets.iter().map(|w| w.act().clone()).collect()).unwrap_or_default();
         for a in acts {
             match a {
-                Act::Cc(_) => return self.run(a, How::Reset),
+                Act::Cc(_) | Act::Opacity => return self.run(a, How::Reset),
+                Act::FontSize => return self.run(a, How::Text(String::new())),
                 Act::FolderRemove(_) => return self.run(a, How::Press),
                 Act::SandboxPath { .. } => return self.run(a, How::Press),
                 _ => {}
@@ -1654,6 +1669,10 @@ impl Settings {
     /// The mouse at (x, y), window pixels.
     pub fn mouse(&mut self, ev: Mouse, x: f32, y: f32) -> SetFx {
         match ev {
+            Mouse::Drag if self.slide.is_some() => {
+                let Some((row, w, _)) = self.slide else { return SetFx::default() };
+                self.slide_to(row, w, x)
+            }
             Mouse::Hover | Mouse::Drag => {
                 let h = self.hit(x, y);
                 if let (Some(m), Some(Target::MenuItem(i))) = (self.menu.as_mut(), &h) {
@@ -1669,7 +1688,19 @@ impl Settings {
                 }
                 SetFx::default()
             }
-            Mouse::Release => SetFx::default(),
+            // A slider let go: its value is saved (and the window stops previewing it).
+            Mouse::Release => match self.slide.take() {
+                Some((row, w, v)) => {
+                    let rows = self.rows();
+                    let mut fx = match rows.get(row).and_then(|r| r.widgets.get(w)).cloned() {
+                        Some(wd) => self.use_widget(wd, Part::Opt(v.max(0) as usize)),
+                        None => SetFx::default(),
+                    };
+                    fx.config_changed = true;
+                    fx
+                }
+                None => SetFx::default(),
+            },
             Mouse::Press { .. } => {
                 let hit = self.hit(x, y);
                 // The dropdown's list is open: a pick, or a click anywhere else closes it.
@@ -1706,6 +1737,9 @@ impl Settings {
                         if let Some(wd) = rows.get(row).and_then(|r| r.widgets.get(w)).cloned() {
                             self.nav = false;
                             self.focus[self.sec] = (row, w);
+                            if matches!(wd, Widget::Slider { .. }) {
+                                return fx.and(self.slide_to(row, w, x));
+                            }
                             if part == Part::Menu {
                                 let hi = if let Widget::Pills { sel, .. } = &wd { sel.unwrap_or(0) } else { 0 };
                                 self.menu = Some(Menu { row, w, hi });
@@ -1719,6 +1753,17 @@ impl Settings {
                 fx
             }
         }
+    }
+
+    /// A held slider follows the pointer to `x`; the window previews an opacity.
+    fn slide_to(&mut self, row: usize, w: usize, x: f32) -> SetFx {
+        let Some(&(_, x0, x1, min, max)) = self.tracks.iter().find(|t| t.0 == (row, w)) else { return SetFx::default() };
+        let f = if x1 > x0 { ((x - x0) / (x1 - x0)).clamp(0.0, 1.0) } else { 1.0 };
+        let v = min + (f * (max - min) as f32).round() as i32;
+        self.slide = Some((row, w, v));
+        let rows = self.rows();
+        let opacity = matches!(rows.get(row).and_then(|r| r.widgets.get(w)).map(Widget::act), Some(Act::Opacity));
+        SetFx { preview_opacity: opacity.then_some(v as u8), ..SetFx::default() }
     }
 
     fn click_cursor(&mut self, x: f32) {
@@ -1909,6 +1954,27 @@ impl Settings {
                     }),
                     None => self.edit_config("font size default", |m, _| {
                         m.shift_remove("font_size");
+                        Ok(())
+                    }),
+                }
+            }
+            Act::Opacity => {
+                let own = self.theme_opacity();
+                let cur = self.cfg.opacity.unwrap_or(own);
+                let new = match how {
+                    How::Step(d) => Some((i32::from(cur) + d * 2).clamp(0, 100) as u8),
+                    How::Pick(v) => Some(v.min(100) as u8),
+                    How::Reset => None,
+                    _ => return SetFx::default(),
+                };
+                match new.map(|v| v.clamp(crate::theme::MIN_OPACITY, 100)) {
+                    Some(v) if Some(v) == self.cfg.opacity => SetFx::default(),
+                    Some(v) => self.edit_config(&format!("opacity {v}%"), |m, _| {
+                        m.insert("opacity".into(), json!(v));
+                        Ok(())
+                    }),
+                    None => self.edit_config("opacity: the theme's own", |m, _| {
+                        m.shift_remove("opacity");
                         Ok(())
                     }),
                 }
@@ -2353,6 +2419,7 @@ impl Settings {
         self.field_at = None;
         self.menu_anchor = None;
         self.dropdowns.clear();
+        self.tracks.clear();
         if self.status.as_ref().is_some_and(|s| now.saturating_duration_since(s.2) > Duration::from_secs(10)) {
             self.status = None;
         }
@@ -2575,6 +2642,7 @@ impl Settings {
             Some(Widget::Pills { .. }) => vec![("← →", "choose")],
             Some(Widget::Field { .. }) => vec![("Type", "to edit")],
             Some(Widget::Stepper { .. }) => vec![("← →", "step")],
+            Some(Widget::Slider { .. }) => vec![("← →", "adjust"), ("Del", "reset")],
             _ => vec![("Enter", "press")],
         };
         v.push(("Tab", "next"));
@@ -2606,6 +2674,7 @@ impl Settings {
             }
             Widget::Button { label, .. } => d.button_w(label),
             Widget::Stepper { .. } => d.u(150.0),
+            Widget::Slider { .. } => d.u(320.0),
             Widget::Radio { .. } => room.max(d.u(200.0)),
         }
     }
@@ -2934,6 +3003,26 @@ impl Settings {
                 push(self, minus, Part::Prev);
                 push(self, plus, Part::Next);
                 push(self, mid, Part::Whole);
+            }
+            Widget::Slider { value, min, max, unit, .. } => {
+                // A track with the part up to the knob lit, and the value at the right.
+                let v = self.slide.filter(|s| s.0 == ri && s.1 == wi).map_or(*value, |s| s.2);
+                let label = format!("{v}{unit}");
+                let lw = d.width(&format!("{max}{unit}"), BODY, false) + d.u(14.0);
+                let kr = d.u(10.0);
+                let (x0, x1) = (r.x + kr, r.r() - lw - kr);
+                let f = if max > min { (v - min) as f32 / (max - min) as f32 } else { 1.0 };
+                let kx = x0 + (x1 - x0) * f.clamp(0.0, 1.0);
+                let th = d.u(4.0);
+                d.fill(Rect::new(x0, r.cy() - th / 2.0, x1 - x0, th), th / 2.0, l.switch_off);
+                d.fill(Rect::new(x0, r.cy() - th / 2.0, kx - x0, th), th / 2.0, l.accent);
+                let held = self.slide.is_some_and(|s| s.0 == ri && s.1 == wi);
+                let k = if held || hov(self, Part::Whole) { kr + d.u(1.0) } else { kr };
+                d.fill(Rect::new(kx - k, r.cy() - k + d.u(1.0), k * 2.0, k * 2.0), k, mix(l.bg, 0x000000, 0.35));
+                d.fill(Rect::new(kx - k, r.cy() - k, k * 2.0, k * 2.0), k, 0xffffff);
+                d.text_right(r.r(), r.cy(), &label, BODY, false, l.fg);
+                self.tracks.push(((ri, wi), x0, x1, *min, *max));
+                push(self, Rect::new(r.x, r.y, r.w - lw, r.h), Part::Whole);
             }
             Widget::Radio { label, on, swatch, .. } => {
                 // A check row: the radio, the name, and the theme's colours.
@@ -3524,6 +3613,7 @@ mod tests {
             sandbox: crate::config::Sandbox::default(),
             theme: None,
             font_size: None,
+            opacity: None,
             reverse_scroll: false,
         };
         let paths = Paths { config: t.0.join("xdg/crud-cli/config.json"), home: t.0.join("home"), audit: t.0.join("state/handoffs.jsonl"), bin: "/nonexistent/claude".into(), checks: false };
@@ -3881,5 +3971,37 @@ mod tests {
         let (item, _) = s.hits.iter().find(|h| matches!(h.1, Target::MenuItem(1))).unwrap().clone();
         s.mouse(Mouse::Press { clicks: 1 }, item.x + 4.0, item.cy());
         assert!(s.menu.is_none());
+    }
+
+    #[test]
+    fn the_opacity_slider_previews_while_held_and_saves_when_let_go() {
+        let (t, mut s) = setup("slide");
+        let sec = SECS.iter().position(|x| *x == Sec::Appearance).unwrap();
+        s.go_sec(sec);
+        s.nav = false;
+        let mut f = crate::desk::test_fonts();
+        let area = Rect::new(0.0, 40.0, 1180.0, 1200.0);
+        s.draw(&mut desk(&mut f), area, Instant::now());
+        let rows = s.rows();
+        let (r, _) = s.hits.iter().find(|h| matches!(h.1, Target::W { row, w, .. } if matches!(rows[row].widgets.get(w), Some(Widget::Slider { .. })))).unwrap().clone();
+        // Pressed at the left end: the least; dragged to the right end: fully solid. Nothing saved yet.
+        let fx = s.mouse(Mouse::Press { clicks: 1 }, r.x, r.cy());
+        assert_eq!(fx.preview_opacity, Some(crate::theme::MIN_OPACITY));
+        let fx = s.mouse(Mouse::Drag, r.r() + 50.0, r.cy());
+        assert_eq!(fx.preview_opacity, Some(100));
+        let fx = s.mouse(Mouse::Drag, r.x + r.w * 0.5, r.cy());
+        let mid = fx.preview_opacity.unwrap();
+        assert!(mid > 60 && mid < 80, "{mid}");
+        let cfg = t.0.join("xdg/crud-cli/config.json");
+        assert!(!fs::read_to_string(&cfg).unwrap_or_default().contains("opacity"));
+        let fx = s.mouse(Mouse::Release, r.x + r.w * 0.5, r.cy());
+        assert!(fx.config_changed && fx.preview_opacity.is_none());
+        assert!(fs::read_to_string(&cfg).unwrap().contains(&format!("\"opacity\": {mid}")));
+        // ← steps it; Del goes back to the theme's own.
+        s.key(Key::Left, Mods::default());
+        assert_eq!(s.cfg.opacity, Some(mid - 2));
+        s.key(Key::Del, Mods::default());
+        assert_eq!(s.cfg.opacity, None);
+        assert!(!fs::read_to_string(&cfg).unwrap().contains("opacity"));
     }
 }

@@ -203,6 +203,7 @@ mod tests {
             sandbox: Sandbox::default(),
             theme: None,
             font_size: None,
+            opacity: None,
             reverse_scroll: false,
         }
     }

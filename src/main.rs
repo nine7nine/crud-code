@@ -133,11 +133,15 @@ fn layout(w: f32, h: f32, scale: f32, m: &fonts::Metrics) -> (f32, f32, i32, i32
 }
 
 /// The window's palette and the conversation's colours for theme `name`.
-fn themed(name: &str) -> (theme::Palette, Theme) {
-    let appearance = Appearance::named(name).unwrap_or_else(|| {
+/// The palette and grid colours for theme `name`, `opacity` (percent) overriding its own.
+fn themed(name: &str, opacity: Option<u8>) -> (theme::Palette, Theme) {
+    let mut appearance = Appearance::named(name).unwrap_or_else(|| {
         eprintln!("crud-cli: no theme \"{name}\"; using crud-cli");
         Appearance::default()
     });
+    if let Some(o) = opacity {
+        appearance.opacity = o;
+    }
     let content = theme::Content::of(name, &appearance);
     markup::set_stock(content == theme::Content::ClaudeCode);
     let fg = if content == theme::Content::Light { 0x2a2630 } else { 0xd0d0d0 };
@@ -154,7 +158,7 @@ fn main() {
     if a.font_pt <= 0.0 {
         a.font_pt = cfg.font_size.filter(|s| (6.0..=48.0).contains(s)).unwrap_or(12.0);
     }
-    let (mut palette, mut grid_theme) = themed(&a.theme);
+    let (mut palette, mut grid_theme) = themed(&a.theme, cfg.opacity);
 
     sdl3::hint::set("SDL_APP_ID", "crud-cli");
     // GLVND's libOpenGL rather than libGL (as CodeName).
@@ -261,7 +265,9 @@ fn main() {
         wheel_acc: 0.0,
         theme: a.theme.clone(),
         theme_fixed: std::env::args().any(|x| x == "--theme"),
+        font_fixed: std::env::args().any(|x| x == "--font-size"),
         retheme: false,
+        opacity_preview: None,
         mru: Vec::new(),
         tab_drag: None,
     };
@@ -349,7 +355,7 @@ fn main() {
         }
         app.dirty = false;
         if std::mem::take(&mut app.retheme) {
-            (palette, grid_theme) = themed(&app.theme);
+            (palette, grid_theme) = themed(&app.theme, app.opacity_preview.or(app.cfg.opacity));
             // Tool headers change shape with the stock look: lay everything out again.
             for p in &mut app.panes {
                 p.relayout();
@@ -464,7 +470,11 @@ struct App {
     /// The theme, whether the command line fixed it, and that it changed (the loop re-dresses).
     theme: String,
     theme_fixed: bool,
+    /// The command line set the font size (the settings page doesn't change it then).
+    font_fixed: bool,
     retheme: bool,
+    /// The opacity slider is being dragged: the window shows this until it's let go.
+    opacity_preview: Option<u8>,
     /// Tab ids, least recently shown first (handoffs go to the work tab used last).
     mru: Vec<u64>,
     /// A tab held by the mouse (dragging it reorders the tabs).
@@ -822,8 +832,15 @@ impl App {
     }
 
     fn settings_effects(&mut self, fx: settings::SetFx) {
+        if let Some(o) = fx.preview_opacity
+            && self.opacity_preview != Some(o)
+        {
+            self.opacity_preview = Some(o);
+            self.retheme = true;
+        }
         if fx.config_changed {
             let keep_bin = self.bin.clone();
+            let was = (self.cfg.opacity, self.opacity_preview.take());
             self.cfg = Config::load();
             self.bin = keep_bin;
             if !self.theme_fixed {
@@ -831,6 +848,18 @@ impl App {
                 if want != self.theme {
                     self.theme = want;
                     self.retheme = true;
+                }
+            }
+            if was != (self.cfg.opacity, None) {
+                self.retheme = true;
+            }
+            // The font size, right away.
+            let pt = self.cfg.font_size.filter(|s| (6.0..=48.0).contains(s)).unwrap_or(12.0);
+            if !self.font_fixed && (pt - self.font_pt).abs() > 1e-3 {
+                self.font_pt = pt;
+                self.fonts = Fonts::new(&self.font, pt, 10.5, self.scale);
+                for p in &mut self.panes {
+                    p.relayout();
                 }
             }
         }

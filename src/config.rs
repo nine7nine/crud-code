@@ -75,6 +75,8 @@ pub struct Config {
     /// Theme preset and font size for the window (command-line flags override them).
     pub theme: Option<String>,
     pub font_size: Option<f32>,
+    /// How solid the window is, in percent (unset: the theme's own).
+    pub opacity: Option<u8>,
     /// Scroll the other way from the system's setting.
     pub reverse_scroll: bool,
 }
@@ -151,6 +153,7 @@ struct Raw {
     sandbox: Option<RawSandbox>,
     theme: Option<String>,
     font_size: Option<f32>,
+    opacity: Option<u8>,
     reverse_scroll: Option<bool>,
 }
 
@@ -236,7 +239,7 @@ impl Config {
             allow_ro: sb.allow_ro.unwrap_or_default().iter().map(|p| expand(p)).collect(),
             personal_hides_work: sb.personal_hides_work.unwrap_or(false),
         };
-        Config { claude_bin: raw.claude_bin, accounts, default_account, folders, handoff, sandbox, theme: raw.theme, font_size: raw.font_size, reverse_scroll: raw.reverse_scroll.unwrap_or(false) }
+        Config { claude_bin: raw.claude_bin, accounts, default_account, folders, handoff, sandbox, theme: raw.theme, font_size: raw.font_size, opacity: raw.opacity.map(|o| o.clamp(crate::theme::MIN_OPACITY, 100)), reverse_scroll: raw.reverse_scroll.unwrap_or(false) }
     }
 
     pub fn account(&self, name: &str) -> Option<&Account> {
@@ -270,6 +273,7 @@ mod tests {
             sandbox: Sandbox::default(),
             theme: None,
             font_size: None,
+            opacity: None,
             reverse_scroll: false,
         }
     }
