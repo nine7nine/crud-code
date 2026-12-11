@@ -44,6 +44,10 @@ fn read_recent() -> Vec<(PathBuf, String, i64)> {
 
 /// Note that a tab opened `cwd` on `account` (recent folders).
 pub fn remember(account: &str, cwd: &Path) {
+    // Scratch chats leave no trace, and that includes the recents.
+    if crate::scratch::is_scratch(cwd) {
+        return;
+    }
     let mut v = read_recent();
     v.retain(|(p, _, _)| p != cwd);
     v.insert(0, (cwd.to_path_buf(), account.to_string(), now_ms()));
@@ -66,13 +70,15 @@ struct Entry {
     last: Option<String>,
     /// Last used, ms since the epoch (0: only from the folder mappings).
     at: i64,
+    /// A kept scratch chat's name (shown instead of its folder's).
+    name: Option<String>,
 }
 
 /// Everything worth offering, newest first (runs off the UI thread).
 fn gather(cfg: &Config) -> Vec<Entry> {
     let mut by: HashMap<PathBuf, Entry> = HashMap::new();
     let add = |path: PathBuf, last: Option<String>, at: i64, by: &mut HashMap<PathBuf, Entry>| {
-        let e = by.entry(path.clone()).or_insert(Entry { path, last: None, at: 0 });
+        let e = by.entry(path.clone()).or_insert(Entry { path, last: None, at: 0, name: None });
         if at >= e.at {
             e.at = at;
             if last.is_some() {
@@ -106,7 +112,9 @@ fn gather(cfg: &Config) -> Vec<Entry> {
     for (f, _) in &cfg.folders {
         add(f.clone(), None, 0, &mut by);
     }
-    let mut v: Vec<Entry> = by.into_values().filter(|e| e.path.is_dir() && e.path != config::home() && e.path != Path::new("/")).collect();
+    let mut v: Vec<Entry> = by.into_values().filter(|e| e.path.is_dir() && e.path != config::home() && e.path != Path::new("/") && !crate::scratch::is_scratch(&e.path)).collect();
+    // Kept scratch chats, by name, when they were kept.
+    v.extend(crate::scratch::kept().into_iter().filter(|c| cfg.account(&c.account).is_some()).map(|c| Entry { path: c.folder, last: Some(c.account), at: c.at, name: Some(c.name) }));
     v.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| a.path.cmp(&b.path)));
     v
 }
@@ -173,8 +181,10 @@ struct Row {
     path: PathBuf,
     last: Option<String>,
     at: Option<i64>,
-    /// A scratch chat (not kept unless /keep), in the scratch folder.
+    /// "New scratch chat" (not kept unless /keep).
     scratch: bool,
+    /// A kept scratch chat's name.
+    name: Option<String>,
 }
 
 pub struct Launcher {
@@ -302,7 +312,7 @@ impl Launcher {
             // The folder itself first, then its subfolders matching what's typed after the slash.
             let full = config::expand(self.query.trim());
             if full.is_dir() {
-                self.rows.push(Row { path: full.clone(), last: None, at: None, scratch: false });
+                self.rows.push(Row { path: full.clone(), last: None, at: None, scratch: false, name: None });
             }
             if let Ok(rd) = std::fs::read_dir(&dir) {
                 let lb = base.to_lowercase();
@@ -317,20 +327,22 @@ impl Launcher {
                     .filter(|p| *p != full)
                     .collect();
                 subs.sort();
-                self.rows.extend(subs.into_iter().take(200).map(|path| Row { path, last: None, at: None, scratch: false }));
+                self.rows.extend(subs.into_iter().take(200).map(|path| Row { path, last: None, at: None, scratch: false, name: None }));
             }
         } else {
             let q = self.query.trim().to_lowercase();
             // A scratch chat is always on offer (and found by typing "scratch").
             if q.is_empty() || fuzzy(&q, "scratch chat", "scratch").is_some() {
-                self.rows.push(Row { path: crate::scratch::dir(), last: None, at: None, scratch: true });
+                self.rows.push(Row { path: crate::scratch::dir(), last: None, at: None, scratch: true, name: None });
             }
             let mut scored: Vec<(i64, usize)> = Vec::new();
             // The current tab's folder leads when nothing's typed.
             let here = self.here.as_ref().map(|(_, p)| p.clone());
             for (i, e) in self.entries.iter().enumerate() {
-                let hay = tilde(&e.path).to_lowercase();
-                let base = e.path.file_name().map(|b| b.to_string_lossy().to_lowercase()).unwrap_or_default();
+                let (hay, base) = match &e.name {
+                    Some(n) => (format!("scratch {n}").to_lowercase(), n.to_lowercase()),
+                    None => (tilde(&e.path).to_lowercase(), e.path.file_name().map(|b| b.to_string_lossy().to_lowercase()).unwrap_or_default()),
+                };
                 if let Some(s) = fuzzy(&q, &hay, &base) {
                     scored.push((s, i));
                 }
@@ -343,12 +355,13 @@ impl Launcher {
             if q.is_empty()
                 && let Some(h) = &here
                 && !self.entries.iter().any(|e| &e.path == h)
+                && !crate::scratch::is_scratch(h)
             {
-                self.rows.push(Row { path: h.clone(), last: self.here.as_ref().map(|(a, _)| a.name.clone()), at: None, scratch: false });
+                self.rows.push(Row { path: h.clone(), last: self.here.as_ref().map(|(a, _)| a.name.clone()), at: None, scratch: false, name: None });
             }
             self.rows.extend(scored.into_iter().take(500).map(|(_, i)| {
                 let e = &self.entries[i];
-                Row { path: e.path.clone(), last: e.last.clone(), at: Some(e.at), scratch: false }
+                Row { path: e.path.clone(), last: e.last.clone(), at: Some(e.at), scratch: false, name: e.name.clone() }
             }));
         }
         // Nothing typed: the first folder (the current tab's) is lit, not the scratch chat above it.
@@ -367,6 +380,16 @@ impl Launcher {
     /// The account a row would open with: Tab's pick, else the folder mapping, else the account
     /// last used there, else the default.
     fn account_for_row(&self, r: &Row) -> usize {
+        let pos = |name: &str| self.cfg.accounts.iter().position(|a| a.name == name).unwrap_or(0);
+        if r.scratch {
+            return self.manual.unwrap_or_else(|| pos(&self.cfg.default_account));
+        }
+        // A kept scratch chat is on its own account, whatever's picked.
+        if r.name.is_some()
+            && let Some(a) = &r.last
+        {
+            return pos(a);
+        }
         self.account_and_why(&r.path, r.last.as_deref()).0
     }
 
@@ -409,7 +432,9 @@ impl Launcher {
     /// Why the account Enter would use is that one, in words.
     fn why(&self) -> &'static str {
         match (self.manual, self.rows.get(self.sel)) {
+            (_, Some(r)) if r.name.is_some() => "the chat's own account",
             (Some(_), _) => "you picked it",
+            (None, Some(r)) if r.scratch => "the default account",
             (None, Some(r)) if self.cfg.folders.iter().any(|(f, _)| r.path.starts_with(f)) => "this folder is mapped to it",
             (None, Some(r)) if r.last.is_some() => "last used in this folder",
             _ => "the default account",
@@ -442,7 +467,7 @@ impl Launcher {
 
         // Header: the title and what to do; Browse (and Back) at the right.
         let th = d.line_h(TITLE);
-        d.text(x0, y + th / 2.0, "New tab", TITLE, true, l.fg);
+        d.text(x0, y + th / 2.0, "Session", TITLE, true, l.fg);
         let sub_y = y + th + d.u(12.0);
         d.text(x0, sub_y, "Pick a folder to work in, or a scratch chat. The account follows the folder.", BODY, false, l.dim);
         let bh = d.u(36.0);
@@ -535,18 +560,38 @@ impl Launcher {
             let ai = self.account_for_row(r);
             let c = self.colour(ai, d);
             let pad = d.u(18.0);
-            d.fill(Rect::new(rr.x + pad, rr.cy() - d.u(5.0), d.u(10.0), d.u(10.0)), d.u(5.0), c);
+            if r.scratch {
+                // An action, not a place: a plus where the folders have their dot.
+                let (cx, cy, arm, t) = (rr.x + pad + d.u(5.0), rr.cy(), d.u(6.0), d.u(2.0));
+                d.fill(Rect::new(cx - arm, cy - t / 2.0, arm * 2.0, t), t / 2.0, c);
+                d.fill(Rect::new(cx - t / 2.0, cy - arm, t, arm * 2.0), t / 2.0, c);
+            } else {
+                d.fill(Rect::new(rr.x + pad, rr.cy() - d.u(5.0), d.u(10.0), d.u(10.0)), d.u(5.0), c);
+            }
             let tx = rr.x + pad + d.u(28.0);
             // At the right: the account, and when.
             let when = r.at.map(ago).unwrap_or_default();
             let right = rr.r() - pad;
             let wx = if when.is_empty() { right } else { d.text_right(right, rr.cy(), &when, SMALL, false, l.faint) - d.u(14.0) };
-            let ax = d.text_right(wx, rr.cy(), &self.cfg.accounts[ai].name, SMALL, true, c);
+            // The account's name only when its colour doesn't say which it is.
+            let ax = if self.cfg.colour_shared(&self.cfg.accounts[ai]) { d.text_right(wx, rr.cy(), &self.cfg.accounts[ai].name, SMALL, true, c) } else { wx };
             let room = ax - tx - d.u(16.0);
-            let name = if r.scratch { "Scratch chat".to_string() } else { r.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "/".into()) };
+            let name = if r.scratch {
+                "New scratch chat".to_string()
+            } else if let Some(n) = &r.name {
+                n.clone()
+            } else {
+                r.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "/".into())
+            };
             let name = d.fit(&name, BODY, true, room);
             d.text(tx, rr.cy() - d.u(9.0), &name, BODY, true, l.fg);
-            let sub = if r.scratch { d.fit("Quick questions, not kept: closing the tab deletes it, unless you /keep it", SMALL, false, room) } else { d.fit_start(&tilde(&r.path), SMALL, false, room) };
+            let sub = if r.scratch {
+                d.fit("Start a throwaway chat: closing its tab deletes it, unless you /keep it", SMALL, false, room)
+            } else if r.name.is_some() {
+                d.fit("Kept scratch chat", SMALL, false, room)
+            } else {
+                d.fit_start(&tilde(&r.path), SMALL, false, room)
+            };
             let path = sub;
             d.text(tx, rr.cy() + d.u(10.0), &path, SMALL, false, if sel { l.fg } else { l.dim });
             self.hits.push((rr.and(&view), Hit::Row(k)));

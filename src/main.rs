@@ -239,9 +239,10 @@ fn main() {
     // --scratch: a scratch chat on --account, else the default account.
     let account = if a.scratch && a.account.is_none() { cfg.account(&cfg.default_account).cloned().unwrap_or(account) } else { account };
     let cwd = if a.scratch {
-        let d = scratch::dir_for(&account);
-        let _ = std::fs::create_dir_all(&d);
-        d
+        scratch::open(&account).unwrap_or_else(|e| {
+            eprintln!("crud-code: couldn't make a scratch folder: {e}");
+            std::process::exit(1);
+        })
     } else {
         cwd
     };
@@ -326,6 +327,11 @@ fn main() {
     let mut sent = false;
     let mut typed_at: Option<Instant> = None;
     while !app.quit {
+        // No tab and nothing else open (the last tab closed, Settings closed over none): pick one.
+        if app.page.is_none() && app.panes.is_empty() {
+            app.open_launcher();
+            app.dirty = true;
+        }
         // Spinners tick while a turn runs; otherwise sleep until something happens.
         let busy = app.panes.iter().any(|p| p.animating())
             || match &app.page {
@@ -362,9 +368,16 @@ fn main() {
             if ready && done && let Some(t) = a.type_.take() {
                 typed_at = Some(Instant::now());
                 match app.page.as_mut() {
-                    Some(Page::Launcher(l)) => l.text(&t),
-                    Some(Page::Settings(st)) => {
-                        st.text(&t);
+                    // A page: as typed, a newline being Enter.
+                    Some(_) => {
+                        for (k, part) in t.split('\n').enumerate() {
+                            if k > 0 {
+                                app.page_input(Input::Key(Key::Enter, keys::Mods::default()));
+                            }
+                            if !part.is_empty() {
+                                app.page_input(Input::Text(part.to_string()));
+                            }
+                        }
                     }
                     None => {
                         // A newline is Enter; another control character is Ctrl+ its letter (\x07: Ctrl+G).
@@ -415,7 +428,7 @@ fn main() {
         if a.snapshot.is_some() {
             r.offscreen(pw, ph);
         }
-        let tabs: Vec<Tab> = app.panes.iter().map(|p| Tab { title: p.s.title(), account: p.s.account.name.clone(), work: p.s.account.is_work(), scratch: p.s.scratch && !p.s.kept, attention: p.s.attention }).collect();
+        let tabs: Vec<Tab> = app.panes.iter().map(|p| Tab { title: p.s.title(), account: p.s.account.name.clone(), work: p.s.account.is_work(), scratch: p.s.scratch && !p.s.kept, named: app.cfg.colour_shared(&p.s.account), attention: p.s.attention }).collect();
         let now = Instant::now();
         // The window's title follows the tab (task switchers, docks).
         let want = match tabs.get(app.current) {
@@ -1039,7 +1052,7 @@ impl App {
             // A scratch tab's sessions are written down as soon as they have ids (to delete later).
             if p.s.scratch && !p.s.kept && !p.s.session_id.is_empty() && !p.s.scratch_ids.contains(&p.s.session_id) {
                 p.s.scratch_ids.push(p.s.session_id.clone());
-                scratch::remember(&p.s.account.dir(), &p.s.session_id);
+                scratch::add_session(&p.s.cwd, &p.s.session_id);
             }
             if i == self.current && self.focused {
                 p.s.attention = false;
@@ -1173,22 +1186,39 @@ impl App {
     fn quit_scratch(&mut self) {
         for p in std::mem::take(&mut self.panes) {
             if p.s.scratch && !p.s.kept {
-                let (dir, ids) = (p.s.account.dir(), p.s.scratch_ids.clone());
+                let folder = p.s.cwd.clone();
                 drop(p);
-                for id in ids {
-                    scratch::forget(&dir, &id);
-                }
+                scratch::discard(&folder);
             }
         }
     }
 
+    /// A kept scratch chat, back where it left off (on its own account).
+    fn open_kept(&mut self, c: scratch::Chat) {
+        let Some(account) = self.cfg.account(&c.account).cloned() else { return };
+        let mut s = Session::new(account, c.folder.clone(), self.bin.clone(), self.waker.clone());
+        s.scratch = true;
+        s.kept = true;
+        s.scratch_name = (!c.name.is_empty()).then(|| c.name.clone());
+        prepare(&mut s, &self.cfg);
+        s.start(None, false);
+        let mut p = Pane::new(s, self.waker.clone());
+        p.resume_at_start(None);
+        self.panes.push(p);
+        self.switch(self.panes.len() - 1);
+        self.page = None;
+        self.dirty = true;
+    }
+
     /// A scratch tab: in its own folder, out of the recents, deleted when it closes (unless kept).
     fn new_scratch(&mut self, account: config::Account) {
-        let cwd = scratch::dir_for(&account);
-        if let Err(e) = std::fs::create_dir_all(&cwd) {
-            eprintln!("crud-code: couldn't make {}: {e}", cwd.display());
-            return;
-        }
+        let cwd = match scratch::open(&account) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("crud-code: couldn't make a scratch folder: {e}");
+                return;
+            }
+        };
         let mut s = Session::new(account, cwd, self.bin.clone(), self.waker.clone());
         s.scratch = true;
         prepare(&mut s, &self.cfg);
@@ -1202,6 +1232,14 @@ impl App {
     }
 
     fn new_tab(&mut self, account: config::Account, cwd: PathBuf) {
+        // A kept scratch chat opens where it left off; anywhere else among the scratch folders
+        // (Ctrl+T or Ctrl+Shift+T from a scratch tab) is a new scratch chat.
+        if scratch::is_scratch(&cwd) {
+            return match scratch::kept_in(&cwd) {
+                Some(c) => self.open_kept(c),
+                None => self.new_scratch(account),
+            };
+        }
         if self.record {
             launcher::remember(&account.name, &cwd);
         }
@@ -1240,14 +1278,20 @@ impl App {
 
     /// Close a tab (its engine is killed with it); the last tab closing quits.
     fn close_tab(&mut self, i: usize) {
-        if self.panes.len() == 1 {
-            self.quit = true;
+        if i >= self.panes.len() {
             return;
         }
         let p = self.panes.remove(i);
         let gone = p.id;
         forget_scratch(p);
         self.mru.retain(|t| *t != gone);
+        // The last one: back to picking a session (Ctrl+Q or the window's × quits).
+        if self.panes.is_empty() {
+            self.current = 0;
+            self.open_launcher();
+            self.dirty = true;
+            return;
+        }
         if self.current >= self.panes.len() || self.current > i {
             self.current = self.current.saturating_sub(1).min(self.panes.len() - 1);
         }
@@ -1265,14 +1309,9 @@ fn forget_scratch(p: Pane) {
     if !p.s.scratch || p.s.kept {
         return;
     }
-    let dir = p.s.account.dir();
-    let ids = p.s.scratch_ids.clone();
+    let folder = p.s.cwd.clone();
     drop(p);
-    std::thread::spawn(move || {
-        for id in ids {
-            scratch::forget(&dir, &id);
-        }
-    });
+    std::thread::spawn(move || scratch::discard(&folder));
 }
 
 /// A PNG on the clipboard (Ctrl+V image paste), straight from SDL.

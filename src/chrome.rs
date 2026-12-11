@@ -31,7 +31,7 @@ const MAX: u32 = 0xa3be8c;
 
 /// The work account's mark; the personal account's is the theme's accent.
 pub const WORK_COLOUR: u32 = 0xe0a35a;
-/// A scratch tab's mark (it goes when the tab closes).
+/// A scratch chat's colour, in its header (it goes when the tab closes).
 pub const SCRATCH_COLOUR: u32 = 0xb59cf0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -48,10 +48,19 @@ pub struct Tab {
     pub account: String,
     /// Marked in the work colour rather than the accent.
     pub work: bool,
-    /// A scratch tab not kept (deleted when it closes): marked in its own colour.
+    /// A scratch tab not kept (deleted when it closes): its dot is hollow.
     pub scratch: bool,
+    /// Name the account too: its colour doesn't say which (two accounts of the same kind).
+    pub named: bool,
     /// Something happened in it while it wasn't the current tab.
     pub attention: bool,
+}
+
+impl Tab {
+    /// What the tab says: its folder, after the account's name only when the colour isn't enough.
+    pub fn label(&self) -> String {
+        if self.named { format!("{} · {}", self.account, self.title) } else { self.title.clone() }
+    }
 }
 
 #[derive(Clone, Copy, Default, Debug)]
@@ -179,7 +188,7 @@ impl Chrome {
         let first_x = x;
         let mut lifted: Option<(usize, f32)> = None;
         for (i, t) in tabs.iter().enumerate() {
-            let label = format!("{} · {}", t.account, t.title);
+            let label = t.label();
             let dot = 8.0 * scale;
             let text_w = fonts.ui_width(&label, i == current);
             let close_w = 18.0 * scale;
@@ -220,7 +229,7 @@ impl Chrome {
     fn draw_tab(&mut self, r: &mut Renderer, fonts: &mut Fonts, p: &Palette, scale: f32, rect: Rect, t: &Tab, i: usize, current: usize, cy: f32, baseline: f32, lifted: bool) {
         let pill_h = rect.y1 - rect.y0;
         let x = rect.x0;
-        let label = format!("{} · {}", t.account, t.title);
+        let label = t.label();
         let dot = 8.0 * scale;
         let hovered = self.hover == Some(Hit::Tab(i)) && self.drag.is_none();
         if lifted {
@@ -231,9 +240,14 @@ impl Chrome {
         } else if hovered {
             r.rounded(rect.x0, rect.y0, rect.x1, rect.y1, pill_h / 2.0, rgba(p.bars_fg, 0.05));
         }
-        let mark = if t.scratch { SCRATCH_COLOUR } else if t.work { WORK_COLOUR } else { p.accent };
+        let mark = if t.work { WORK_COLOUR } else { p.accent };
         let tx = x + TAB_PAD * scale;
-        r.circle(tx + dot / 2.0, cy, dot / 2.0, rgba(mark, 1.0));
+        if t.scratch {
+            // Not kept: the account's colour, hollow.
+            r.ring(tx + dot / 2.0, cy, dot / 2.0, 1.6 * scale, rgba(mark, 1.0));
+        } else {
+            r.circle(tx + dot / 2.0, cy, dot / 2.0, rgba(mark, 1.0));
+        }
         let fg_a = if i == current { 1.0 } else if t.attention { 0.95 } else { 0.62 };
         let fg = if t.attention && i != current { p.accent } else { p.bars_fg };
         r.text(fonts, tx + dot + 8.0 * scale, baseline, &label, i == current, rgba(fg, fg_a));

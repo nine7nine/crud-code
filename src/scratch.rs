@@ -1,13 +1,16 @@
-//! Scratch tabs: quick questions that aren't kept, on any account. A scratch tab runs in its
-//! account's own scratch folder (`~/.local/share/crud-code/scratch/<account>`: it can't touch a
-//! project unless you point it at one, and a sandboxed work tab never sees personal scratch files),
-//! stays out of the recents, and when it closes its sessions are deleted: the transcript, its file
-//! checkpoints and the engine's per-session leftovers. `/keep` keeps it like any other session.
+//! Scratch chats: quick questions that aren't kept, on any account. Each one works in a fresh
+//! folder of its own (`~/.local/share/crud-code/scratch/<account>/<id>`), so two open at once never
+//! share files, it can't touch a project unless you point it at one, and a sandboxed work chat
+//! never sees personal scratch files. It stays out of the recents.
 //!
-//! Each scratch session is written down (`scratch.json` in the state folder) as soon as the engine
-//! names it, and crossed off when it's kept or deleted; whatever is still listed at the next start
-//! (a crash, a kill) is deleted then. Only files named by those ids are ever removed, and only in
-//! that account's own folder.
+//! Closing it deletes it: its sessions (transcript, file checkpoints, the engine's per-session
+//! leftovers), the engine's project folder for that folder, and the folder itself. `/keep` keeps
+//! it instead, under a name, and the launcher offers it again.
+//!
+//! Every scratch chat is written down (`scratch.json` in the state folder) before its folder is
+//! made, with its sessions added as the engine names them. One not kept whose Crud-Code has gone
+//! (a crash, a kill) is deleted at the next start. Only folders made here and files named by
+//! those session ids are ever removed.
 
 use std::path::{Path, PathBuf};
 
@@ -21,10 +24,20 @@ pub fn dir() -> PathBuf {
     data.join("crud-code/scratch")
 }
 
-/// Where an account's scratch tabs work (one folder each: accounts don't share scratch files).
-pub fn dir_for(account: &config::Account) -> PathBuf {
+/// Is `path` a scratch folder (or in one)? Those only ever hold scratch chats, never recents.
+pub fn is_scratch(path: &Path) -> bool {
+    path.starts_with(dir())
+}
+
+/// An account's scratch chats' parent folder.
+fn dir_for(account: &config::Account) -> PathBuf {
     let name: String = account.name.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
     dir().join(if name.is_empty() { "_".into() } else { name })
+}
+
+/// Is `p` exactly a chat's folder (`<scratch>/<account>/<id>`), the only kind ever deleted whole?
+fn is_chat_folder(p: &Path) -> bool {
+    p.parent().and_then(Path::parent) == Some(dir().as_path()) && p.file_name().is_some_and(|n| n.len() == 8 && n.to_string_lossy().chars().all(|c| c.is_ascii_hexdigit()))
 }
 
 fn list_path() -> PathBuf {
@@ -38,71 +51,160 @@ fn is_uuid(s: &str) -> bool {
 
 static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// One listed session: its account folder, its id, and the Crud-Code process it belongs to.
-type Entry = (PathBuf, String, u32);
-
-fn read_list() -> Vec<Entry> {
-    let Ok(t) = std::fs::read_to_string(list_path()) else { return Vec::new() };
-    let Ok(Value::Array(a)) = serde_json::from_str::<Value>(&t) else { return Vec::new() };
-    a.iter().filter_map(|e| Some((PathBuf::from(e.get("dir")?.as_str()?), e.get("session")?.as_str()?.to_string(), e.get("pid").and_then(Value::as_u64).unwrap_or(0) as u32))).filter(|(_, s, _)| is_uuid(s)).collect()
+/// A scratch chat, as listed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Chat {
+    pub folder: PathBuf,
+    pub account: String,
+    account_dir: PathBuf,
+    sessions: Vec<String>,
+    /// The Crud-Code it's open in (0: none).
+    pid: u32,
+    pub kept: bool,
+    pub name: String,
+    /// When it was kept, ms since the epoch.
+    pub at: i64,
 }
 
-fn write_list(v: &[Entry]) {
+fn read_list() -> Vec<Chat> {
+    let Ok(t) = std::fs::read_to_string(list_path()) else { return Vec::new() };
+    let Ok(Value::Array(a)) = serde_json::from_str::<Value>(&t) else { return Vec::new() };
+    let s = |e: &Value, k: &str| e.get(k).and_then(Value::as_str).map(String::from);
+    a.iter()
+        .filter_map(|e| {
+            Some(Chat {
+                folder: PathBuf::from(s(e, "folder")?),
+                account: s(e, "account")?,
+                account_dir: PathBuf::from(s(e, "account_dir")?),
+                sessions: e.get("sessions").and_then(Value::as_array).map(|v| v.iter().filter_map(Value::as_str).filter(|x| is_uuid(x)).map(String::from).collect()).unwrap_or_default(),
+                pid: e.get("pid").and_then(Value::as_u64).unwrap_or(0) as u32,
+                kept: e.get("kept").and_then(Value::as_bool).unwrap_or(false),
+                name: s(e, "name").unwrap_or_default(),
+                at: e.get("at").and_then(Value::as_i64).unwrap_or(0),
+            })
+        })
+        .filter(|c| is_chat_folder(&c.folder))
+        .collect()
+}
+
+fn write_list(v: &[Chat]) {
     let path = list_path();
     if let Some(d) = path.parent() {
         let _ = std::fs::create_dir_all(d);
     }
-    let a: Vec<Value> = v.iter().map(|(d, s, pid)| json!({"dir": d.to_string_lossy(), "session": s, "pid": pid})).collect();
+    let a: Vec<Value> = v
+        .iter()
+        .map(|c| json!({"folder": c.folder.to_string_lossy(), "account": c.account, "account_dir": c.account_dir.to_string_lossy(), "sessions": c.sessions, "pid": c.pid, "kept": c.kept, "name": c.name, "at": c.at}))
+        .collect();
     let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
     if std::fs::write(&tmp, serde_json::to_string_pretty(&a).unwrap_or_default()).is_ok() {
         let _ = std::fs::rename(&tmp, &path);
     }
 }
 
-/// Note a scratch session (in the account folder `account_dir`) to delete later.
-pub fn remember(account_dir: &Path, session: &str) {
-    if !is_uuid(session) {
-        return;
-    }
+fn update(f: impl FnOnce(&mut Vec<Chat>)) {
     let _g = LOCK.lock();
     let mut v = read_list();
-    if !v.iter().any(|(_, s, _)| s == session) {
-        v.push((account_dir.to_path_buf(), session.to_string(), std::process::id()));
-        write_list(&v);
-    }
-}
-
-/// `/keep`: these sessions stay.
-pub fn keep(sessions: &[String]) {
-    let _g = LOCK.lock();
-    let mut v = read_list();
-    v.retain(|(_, s, _)| !sessions.contains(s));
+    f(&mut v);
     write_list(&v);
 }
 
-/// Delete a scratch session's files (its engine must have stopped) and cross it off.
-pub fn forget(account_dir: &Path, session: &str) {
+/// A new scratch chat on `account`: listed first, then its folder made. Its folder.
+pub fn open(account: &config::Account) -> std::io::Result<PathBuf> {
+    let parent = dir_for(account);
+    std::fs::create_dir_all(&parent)?;
+    for _ in 0..8 {
+        let id: String = crate::protocol::new_uuid().chars().filter(|c| *c != '-').take(8).collect();
+        let folder = parent.join(id);
+        if folder.exists() {
+            continue;
+        }
+        let chat = Chat { folder: folder.clone(), account: account.name.clone(), account_dir: account.dir(), sessions: Vec::new(), pid: std::process::id(), kept: false, name: String::new(), at: 0 };
+        update(|v| v.push(chat));
+        std::fs::create_dir(&folder)?;
+        return Ok(folder);
+    }
+    Err(std::io::Error::other("couldn't pick a fresh folder"))
+}
+
+/// The engine named a session in `folder`'s chat.
+pub fn add_session(folder: &Path, session: &str) {
     if !is_uuid(session) {
         return;
     }
-    remove_files(account_dir, session);
-    let _g = LOCK.lock();
-    let mut v = read_list();
-    v.retain(|(_, s, _)| s != session);
-    write_list(&v);
+    update(|v| {
+        if let Some(c) = v.iter_mut().find(|c| c.folder == folder)
+            && !c.sessions.iter().any(|s| s == session)
+        {
+            c.sessions.push(session.to_string());
+        }
+    });
 }
 
-/// At startup: delete the scratch sessions still listed whose Crud-Code has gone (it stopped
-/// without cleaning up). Another window's open scratch tabs are left alone.
+/// `/keep`: `folder`'s chat stays, as `name`.
+pub fn keep(folder: &Path, name: &str) {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+    update(|v| {
+        if let Some(c) = v.iter_mut().find(|c| c.folder == folder) {
+            c.kept = true;
+            c.name = name.to_string();
+            c.at = now;
+        }
+    });
+}
+
+/// The kept chats whose folders are still there, newest first.
+pub fn kept() -> Vec<Chat> {
+    let _g = LOCK.lock();
+    let mut v: Vec<Chat> = read_list().into_iter().filter(|c| c.kept && c.folder.is_dir()).collect();
+    v.sort_by_key(|c| std::cmp::Reverse(c.at));
+    v
+}
+
+/// The kept chat in `folder`, if it is one.
+pub fn kept_in(folder: &Path) -> Option<Chat> {
+    kept().into_iter().find(|c| c.folder == folder)
+}
+
+/// A chat's tab closed (its engine must have stopped): unless it was kept, delete it all.
+pub fn discard(folder: &Path) {
+    let chat = {
+        let _g = LOCK.lock();
+        read_list().into_iter().find(|c| c.folder == folder)
+    };
+    match chat {
+        Some(c) if !c.kept => remove_chat(&c),
+        // Never listed (or kept): nothing here may be deleted.
+        _ => {}
+    }
+}
+
+fn remove_chat(c: &Chat) {
+    for s in &c.sessions {
+        remove_session(&c.account_dir, s);
+    }
+    if is_chat_folder(&c.folder) {
+        // The engine's own folders for this one folder: nobody else's (its name is fresh).
+        let slug = config::project_slug(&c.folder);
+        let _ = std::fs::remove_dir_all(c.account_dir.join("projects").join(&slug));
+        #[cfg(unix)]
+        {
+            let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("claude-{}", unsafe { libc::getuid() })).join(&slug));
+        }
+        let _ = std::fs::remove_dir_all(&c.folder);
+    }
+    update(|v| v.retain(|x| x.folder != c.folder));
+}
+
+/// At startup: delete the chats not kept whose Crud-Code has gone (it stopped without cleaning
+/// up). Another window's open scratch chats are left alone.
 pub fn sweep() {
     let left = {
         let _g = LOCK.lock();
         read_list()
     };
-    for (d, s, pid) in left {
-        if !alive(pid) {
-            forget(&d, &s);
-        }
+    for c in left.iter().filter(|c| !c.kept && !alive(c.pid)) {
+        remove_chat(c);
     }
 }
 
@@ -121,7 +223,10 @@ fn alive(pid: u32) -> bool {
 
 /// Everything the engine keeps under a session's id: the transcript (in whichever project folder)
 /// and its folder of tool results, file checkpoints, its environment, its todo lists.
-fn remove_files(account_dir: &Path, session: &str) {
+fn remove_session(account_dir: &Path, session: &str) {
+    if !is_uuid(session) {
+        return;
+    }
     if let Ok(rd) = std::fs::read_dir(account_dir.join("projects")) {
         for p in rd.flatten() {
             let _ = std::fs::remove_file(p.path().join(format!("{session}.jsonl")));
@@ -145,27 +250,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn forgetting_removes_only_that_sessions_files() {
+    fn removing_a_session_takes_only_its_files() {
         let root = std::env::temp_dir().join(format!("crud-scratch-{}", std::process::id()));
         let acct = root.join("acct");
         let sid = "0123abcd-0000-4000-8000-00000000beef";
         let other = "99999999-0000-4000-8000-000000000000";
-        for p in [format!("projects/-scratch/{sid}.jsonl"), format!("projects/-scratch/{other}.jsonl"), format!("projects/-scratch/{sid}/tool-results/a.txt"), format!("file-history/{sid}/x"), format!("session-env/{sid}/y"), format!("todos/{sid}-agent-{sid}.json"), format!("todos/{other}-agent.json")] {
+        for p in [format!("projects/-p/{sid}.jsonl"), format!("projects/-p/{other}.jsonl"), format!("projects/-p/{sid}/tool-results/a.txt"), format!("file-history/{sid}/x"), format!("session-env/{sid}/y"), format!("todos/{sid}-agent-{sid}.json"), format!("todos/{other}-agent.json")] {
             let f = acct.join(p);
             std::fs::create_dir_all(f.parent().unwrap()).unwrap();
             std::fs::write(&f, "x").unwrap();
         }
-        remove_files(&acct, sid);
-        assert!(!acct.join(format!("projects/-scratch/{sid}.jsonl")).exists());
-        assert!(!acct.join(format!("projects/-scratch/{sid}")).exists());
+        remove_session(&acct, sid);
+        assert!(!acct.join(format!("projects/-p/{sid}.jsonl")).exists());
+        assert!(!acct.join(format!("projects/-p/{sid}")).exists());
         assert!(!acct.join(format!("file-history/{sid}")).exists());
         assert!(!acct.join(format!("todos/{sid}-agent-{sid}.json")).exists());
-        assert!(acct.join(format!("projects/-scratch/{other}.jsonl")).exists(), "another session's transcript stays");
+        assert!(acct.join(format!("projects/-p/{other}.jsonl")).exists(), "another session's transcript stays");
         assert!(acct.join(format!("todos/{other}-agent.json")).exists());
         // Never a path from something that isn't a session id.
         assert!(!is_uuid("../../etc") && !is_uuid("") && is_uuid(sid));
-        forget(&acct, "../projects");
+        remove_session(&acct, "../projects");
         assert!(acct.join("projects").exists());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_a_chats_own_folder_is_ever_deleted_whole() {
+        let d = dir();
+        assert!(is_chat_folder(&d.join("personal/0a1b2c3d")));
+        assert!(!is_chat_folder(&d.join("personal")));
+        assert!(!is_chat_folder(&d.join("personal/0a1b2c3d/sub")));
+        assert!(!is_chat_folder(&d.join("personal/notes")));
+        assert!(!is_chat_folder(Path::new("/home/x/0a1b2c3d")));
     }
 }

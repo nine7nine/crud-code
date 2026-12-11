@@ -234,6 +234,11 @@ pub fn migrate() {
 }
 
 impl Config {
+    /// Does `account`'s colour (work's, or the accent) fail to say which account it is?
+    pub fn colour_shared(&self, account: &Account) -> bool {
+        self.accounts.iter().filter(|a| a.is_work() == account.is_work()).count() > 1
+    }
+
     pub fn load() -> Config {
         Config::load_from(&config_path())
     }

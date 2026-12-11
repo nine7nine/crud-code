@@ -3022,15 +3022,19 @@ impl Pane {
                 if !self.s.scratch {
                     self.note(Kind::Sys, "This conversation is already kept, like every one that isn't a scratch chat.");
                 } else {
+                    // Its name: as given, else the first thing asked.
+                    let first = self.s.blocks.iter().find(|b| b.kind == Kind::User).map(|b| b.text.lines().next().unwrap_or("").trim().to_string()).unwrap_or_default();
+                    let name: String = if arg.is_empty() { first } else { arg.to_string() };
+                    let name = if name.chars().count() > 60 { format!("{}…", name.chars().take(59).collect::<String>()) } else { name };
+                    let name = if name.is_empty() { "Scratch chat".to_string() } else { name };
                     let was = self.s.kept;
                     self.s.kept = true;
-                    crate::scratch::keep(&self.s.scratch_ids);
-                    if !arg.is_empty() {
-                        self.command(&format!("/rename {arg}"), fx);
+                    self.s.scratch_name = Some(name.clone());
+                    crate::scratch::keep(&self.s.cwd, &name);
+                    if !self.s.session_id.is_empty() {
+                        let _ = history::set_name(&self.s.account, &self.s.cwd, &self.s.session_id.clone(), &name);
                     }
-                    if !was {
-                        self.note(Kind::Sys, "✓ Kept: it's saved like any other conversation. To find it again, open a scratch chat and /resume.");
-                    }
+                    self.note(Kind::Sys, if was { format!("✓ Renamed it “{name}”.") } else { format!("✓ Kept as “{name}”. It's in the launcher's list to come back to.") });
                 }
             }
             "/btw" => {

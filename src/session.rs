@@ -252,6 +252,8 @@ pub struct Session {
     pub kept: bool,
     /// Every session id a scratch tab has had (a /clear starts another).
     pub scratch_ids: Vec<String>,
+    /// A kept scratch chat's name (its tab's title).
+    pub scratch_name: Option<String>,
     /// The engine's context breakdown (get_context_usage), for /context and the memory panel.
     pub context_detail: Option<Value>,
     /// The engine's settings (get_settings: `effective`, `sources`, `applied`), for the settings page.
@@ -325,6 +327,7 @@ impl Session {
             scratch: false,
             kept: false,
             scratch_ids: Vec::new(),
+            scratch_name: None,
             context_detail: None,
             settings_detail: None,
             version: 0,
@@ -1227,7 +1230,7 @@ impl Session {
     /// A short title for the tab: the folder's name.
     pub fn title(&self) -> String {
         if self.scratch {
-            return "scratch".into();
+            return self.scratch_name.clone().unwrap_or_else(|| "scratch".into());
         }
         self.cwd.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "/".into())
     }

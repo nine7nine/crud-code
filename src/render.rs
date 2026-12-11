@@ -41,10 +41,12 @@ void main() {
         a = texture(atlas, v_uv).r;
     } else {
         float r = v_radius;
-        if ((v_kind > 1.5 && v_kind < 2.5 && v_local.y > 0.0) || (v_kind > 2.5 && v_local.y < 0.0)) r = 0.0;
+        if ((v_kind > 1.5 && v_kind < 2.5 && v_local.y > 0.0) || (v_kind > 2.5 && v_kind < 3.5 && v_local.y < 0.0)) r = 0.0;
         vec2 q = abs(v_local) - v_half + vec2(r);
         float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
         a = clamp(0.5 - d, 0.0, 1.0);
+        // 4 + w: only the outline, w pixels wide.
+        if (v_kind > 3.5) a *= clamp(0.5 + d + (v_kind - 4.0), 0.0, 1.0);
     }
     frag = v_col * a;
 }
@@ -175,6 +177,11 @@ impl Renderer {
 
     pub fn circle(&mut self, cx: f32, cy: f32, r: f32, c: [f32; 4]) {
         self.rounded(cx - r, cy - r, cx + r, cy + r, r, c);
+    }
+
+    /// A circle's outline, `width` pixels wide.
+    pub fn ring(&mut self, cx: f32, cy: f32, r: f32, width: f32, c: [f32; 4]) {
+        self.rounded_kind(cx - r, cy - r, cx + r, cy + r, r, c, 4.0 + width.max(0.5));
     }
 
     /// A glyph whose cell (or pen position, for UI text) is at (x, y).

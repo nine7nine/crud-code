@@ -106,7 +106,9 @@ def leave_files():
     d = os.environ.get("CLAUDE_CONFIG_DIR", "")
     if not d.startswith("/tmp/"):
         return
-    for rel in [f"projects/-fake/{SESSION}.jsonl", f"projects/-fake/{SESSION}/tool-results/r.txt", f"file-history/{SESSION}/f@v1", f"session-env/{SESSION}/env"]:
+    import re
+    slug = re.sub(r"[^A-Za-z0-9]", "-", os.getcwd())
+    for rel in [f"projects/{slug}/{SESSION}.jsonl", f"projects/{slug}/{SESSION}/tool-results/r.txt", f"projects/{slug}/memory/MEMORY.md", f"file-history/{SESSION}/f@v1", f"session-env/{SESSION}/env"]:
         p = os.path.join(d, rel)
         os.makedirs(os.path.dirname(p), exist_ok=True)
         with open(p, "w") as f:
