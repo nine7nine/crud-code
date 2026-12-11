@@ -797,13 +797,12 @@ impl Settings {
         let Some(a) = self.cfg.accounts.get(ai).cloned() else { return };
         let script = auth_script(&self.paths.bin, a.config_dir.as_deref(), what, &a.name);
         let Some(term) = find_terminal() else {
-            self.say("No terminal found: set $TERMINAL (konsole, kitty, alacritty, foot, gnome-terminal and xterm were tried).", COL_ERR);
+            self.say("No terminal found: set $TERMINAL.", COL_ERR);
             return;
         };
-        let argv = terminal_argv(&term, &script);
         self.auth.insert(a.name.clone(), AuthState::Terminal(what));
-        self.say(format!("{what} for {} is open in {}; this updates when it closes.", a.name, term[0]), COL_DIM);
-        self.spawn_terminal(argv, a.name);
+        self.say(format!("{what} for {} is open in {}; this updates when it's done.", a.name, term[0]), COL_DIM);
+        self.spawn_terminal(term, script, a.name);
     }
 
     /// Log work account `ai`'s tabs in to GitHub, in a terminal: `gh auth login` with a pasted
@@ -823,24 +822,20 @@ impl Settings {
         }
         let Some(p) = crate::sandbox::policy(&self.cfg, &a, &gh, &[]) else { return };
         let Some(term) = find_terminal() else {
-            return self.say("No terminal found: set $TERMINAL (konsole, kitty, alacritty, foot, gnome-terminal and xterm were tried).", COL_ERR);
+            return self.say("No terminal found: set $TERMINAL.", COL_ERR);
         };
         let bwrap = crate::sandbox::bwrap_args(&p, &config::home(), crate::sandbox::uid());
-        let argv = terminal_argv(&term, &github_script(&bwrap, &gh, &a.name));
+        let script = github_script(&bwrap, &gh, &a.name);
         self.say(format!("The GitHub login for {} tabs is open in {}.", a.name, term[0]), COL_DIM);
-        self.spawn_terminal(argv, a.name);
+        self.spawn_terminal(term, script, a.name);
     }
 
-    /// Run `argv` (a terminal); when it closes, the account's login is checked again.
-    fn spawn_terminal(&mut self, argv: Vec<String>, account: String) {
+    /// Run `script` in terminal `term`; when it's done, the account's login is checked again.
+    fn spawn_terminal(&mut self, term: Vec<String>, script: String, account: String) {
         let (tx, wake) = (self.tx.clone(), self.wake.clone());
         let _ = std::thread::Builder::new().name("auth-terminal".into()).spawn(move || {
-            let mut cmd = Command::new(&argv[0]);
-            cmd.args(&argv[1..]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-            for k in SCRUBBED_ENV {
-                cmd.env_remove(k);
-            }
-            let res = cmd.spawn().and_then(|mut c| c.wait()).map(|_| ()).map_err(|e| format!("couldn't open {}: {e}", argv[0]));
+            let never = std::sync::atomic::AtomicBool::new(false);
+            let res = crate::platform::run_in_terminal(&term, &script, SCRUBBED_ENV, &never).map(|_| ());
             let _ = tx.send(Msg::Terminal { account, res });
             wake();
         });
@@ -3576,7 +3571,7 @@ fn run_auth_status(bin: &str, dir: Option<&Path>) -> Result<Auth, String> {
     parse_auth(&out)
 }
 
-use crate::platform::{find_terminal, terminal_argv};
+use crate::platform::find_terminal;
 
 fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
@@ -3928,7 +3923,7 @@ mod tests {
         assert!(s.contains("'claude' auth login;"));
         assert!(auth_script("claude", None, "logout", "personal").contains("unset CLAUDE_CONFIG_DIR;"));
         assert_eq!(sh_quote("it's"), "'it'\\''s'");
-        let argv = |t: &str| terminal_argv(&[t.to_string()], "S").join(" ");
+        let argv = |t: &str| crate::platform::terminal_argv(&[t.to_string()], "S").join(" ");
         assert_eq!(argv("konsole"), "konsole --separate -e sh -c S");
         assert_eq!(argv("/usr/bin/gnome-terminal"), "/usr/bin/gnome-terminal --wait -- sh -c S");
         assert_eq!(argv("kitty"), "kitty sh -c S");

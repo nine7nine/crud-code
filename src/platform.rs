@@ -152,7 +152,12 @@ pub fn open(target: &std::ffi::OsStr) {
     let _ = std::process::Command::new(prog).arg(target).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
 }
 
-const TERMINALS: &[&str] = &["konsole", "kitty", "alacritty", "foot", "gnome-terminal", "xterm"];
+/// Terminals to try, after $TERMINAL and the desktop's own choice.
+const TERMINALS: &[&str] = &["kgx", "chiguiro", "ptyxis", "konsole", "kitty", "alacritty", "foot", "wezterm", "ghostty", "gnome-terminal", "xterm"];
+
+/// Terminals that are forks of one another (the same command line): if the desktop names one
+/// that isn't installed, another that is will do.
+const FAMILIES: &[&[&str]] = &[&["kgx", "chiguiro", "gnome-console"]];
 
 pub fn which(prog: &str) -> Option<PathBuf> {
     #[cfg(unix)]
@@ -169,24 +174,118 @@ pub fn which(prog: &str) -> Option<PathBuf> {
     std::env::var_os("PATH").and_then(|path| std::env::split_paths(&path).map(|d| d.join(prog)).find(|p| exe(p)))
 }
 
-/// $TERMINAL (with any arguments it carries), else the first known terminal installed.
-pub fn find_terminal() -> Option<Vec<String>> {
-    if let Ok(t) = std::env::var("TERMINAL") {
-        let parts: Vec<String> = t.split_whitespace().map(String::from).collect();
-        if parts.first().is_some_and(|p| which(p).is_some()) {
-            return Some(parts);
-        }
-    }
-    TERMINALS.iter().find(|t| which(t).is_some()).map(|t| vec![t.to_string()])
+/// A variable from the environment: Crud-Code's own, else the one your login shell sets up
+/// (an app started from the desktop doesn't get what ~/.bashrc exports).
+pub fn env_var(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.trim().is_empty()).or_else(|| shell_env().get(name).cloned().filter(|v| !v.trim().is_empty()))
 }
 
-/// The command line that runs `script` in terminal `term` and returns when its window closes.
+/// What your login shell sets for the variables Crud-Code looks at: read once, on first use.
+fn shell_env() -> &'static std::collections::HashMap<String, String> {
+    static ENV: std::sync::OnceLock<std::collections::HashMap<String, String>> = std::sync::OnceLock::new();
+    ENV.get_or_init(read_shell_env)
+}
+
+const SHELL_VARS: [&str; 3] = ["VISUAL", "EDITOR", "TERMINAL"];
+
+fn read_shell_env() -> std::collections::HashMap<String, String> {
+    use std::io::Read;
+    let mut out = std::collections::HashMap::new();
+    #[cfg(unix)]
+    {
+        const MARK: &str = "__crud_code_env__";
+        let shell = std::env::var("SHELL").ok().filter(|s| Path::new(s).is_absolute()).unwrap_or_else(|| "/bin/sh".into());
+        // printf and "$VAR" read the same in sh, bash, zsh and fish.
+        let mut script = format!("printf '\\n%s\\n' {MARK};");
+        for v in SHELL_VARS {
+            script.push_str(&format!(" printf '{v}=%s\\n' \"${v}\";"));
+        }
+        let Ok(mut child) = std::process::Command::new(&shell)
+            .args(["-i", "-l", "-c", &script])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        else {
+            return out;
+        };
+        // A shell that never finishes starting (it waits on something) isn't waited on long.
+        let t0 = Instant::now();
+        while child.try_wait().ok().flatten().is_none() {
+            if t0.elapsed() > Duration::from_secs(5) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return out;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let mut text = String::new();
+        if let Some(mut so) = child.stdout.take() {
+            let _ = so.read_to_string(&mut text);
+        }
+        if let Some((_, after)) = text.rsplit_once(MARK) {
+            for line in after.lines() {
+                if let Some((k, v)) = line.split_once('=')
+                    && SHELL_VARS.contains(&k)
+                {
+                    out.insert(k.to_string(), v.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The desktop's chosen terminal: KDE's (kdeglobals, [General] TerminalApplication).
+fn desktop_terminal() -> Option<String> {
+    let cfg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| crate::config::home().join(".config"));
+    let text = std::fs::read_to_string(cfg.join("kdeglobals")).ok()?;
+    let mut general = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            general = line == "[General]";
+        } else if general && let Some(v) = line.strip_prefix("TerminalApplication=") {
+            return Some(v.trim().to_string()).filter(|v| !v.is_empty());
+        }
+    }
+    None
+}
+
+/// Your terminal: $TERMINAL, else the desktop's choice (or an installed fork of it), else the
+/// first known one installed.
+pub fn find_terminal() -> Option<Vec<String>> {
+    find_terminal_with(env_var("TERMINAL"), desktop_terminal(), |p| which(p).is_some())
+}
+
+fn find_terminal_with(env: Option<String>, desktop: Option<String>, installed: impl Fn(&str) -> bool) -> Option<Vec<String>> {
+    let words = |t: &str| -> Option<Vec<String>> {
+        let parts: Vec<String> = t.split_whitespace().map(String::from).collect();
+        parts.first().is_some_and(|p| installed(p)).then_some(parts)
+    };
+    if let Some(v) = env.as_deref().and_then(words) {
+        return Some(v);
+    }
+    if let Some(d) = desktop {
+        if let Some(v) = words(&d) {
+            return Some(v);
+        }
+        let prog = d.split_whitespace().next().map(|p| Path::new(p).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).unwrap_or_default();
+        if let Some(alt) = FAMILIES.iter().find(|f| f.contains(&prog.as_str())).and_then(|f| f.iter().find(|p| installed(p))) {
+            return Some(vec![alt.to_string()]);
+        }
+    }
+    TERMINALS.iter().find(|t| installed(t)).map(|t| vec![t.to_string()])
+}
+
+/// The command line that runs `script` (sh) in terminal `term`.
 pub fn terminal_argv(term: &[String], script: &str) -> Vec<String> {
     let prog = Path::new(&term[0]).file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
     let mut v = term.to_vec();
     let tail: &[&str] = match prog.as_str() {
         "konsole" => &["--separate", "-e"],
         "gnome-terminal" => &["--wait", "--"],
+        "kgx" | "chiguiro" | "gnome-console" | "ptyxis" => &["--"],
         "kitty" | "foot" => &[],
         "wezterm" => &["start", "--always-new-process", "--"],
         _ => &["-e"],
@@ -194,6 +293,49 @@ pub fn terminal_argv(term: &[String], script: &str) -> Vec<String> {
     v.extend(tail.iter().map(|s| s.to_string()));
     v.extend(["sh".to_string(), "-c".to_string(), script.to_string()]);
     v
+}
+
+/// Run `script` (sh) in a terminal and wait until it has finished, whether or not the terminal
+/// waits for it (some hand a new window to one already running and return at once): the script
+/// leaves a mark when it ends, however it ends. `stop`: give up waiting (Ok(false)).
+pub fn run_in_terminal(term: &[String], script: &str, scrub: &[&str], stop: &std::sync::atomic::AtomicBool) -> Result<bool, String> {
+    let done = temp_path("done", "mark");
+    let d = sh_quote(&done.to_string_lossy());
+    let wrapped = format!("trap 'touch {d}' EXIT; trap 'exit 1' HUP INT TERM; {script}");
+    let argv = terminal_argv(term, &wrapped);
+    let mut cmd = std::process::Command::new(&argv[0]);
+    cmd.args(&argv[1..]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    for k in scrub {
+        cmd.env_remove(k);
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("couldn't open {}: {e}", argv[0]))?;
+    let mut failed_at: Option<Instant> = None;
+    let res = loop {
+        if done.exists() {
+            break Ok(true);
+        }
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            break Ok(false);
+        }
+        // The terminal failed (it couldn't run the command): give the mark a moment, in case it
+        // only failed on its way out, then say so.
+        if failed_at.is_none()
+            && let Ok(Some(st)) = child.try_wait()
+            && !st.success()
+        {
+            failed_at = Some(Instant::now());
+        }
+        if failed_at.is_some_and(|t| t.elapsed() > Duration::from_millis(800)) {
+            break Err(format!("{} couldn't run it", argv[0]));
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    };
+    let _ = std::fs::remove_file(&done);
+    // Reap the terminal whenever it goes.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    res
 }
 
 fn sh_quote(s: &str) -> String {
@@ -218,15 +360,20 @@ const GUI_EDITORS: &[(&str, &str)] = &[
     ("gvim", "--nofork"),
 ];
 
-/// The user's editor: $VISUAL, else $EDITOR, else nano or vi.
+/// Your editor: $VISUAL, else $EDITOR (Crud-Code's, else your shell's), else nano or vi.
 fn editor() -> Option<String> {
-    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-    var("VISUAL").or_else(|| var("EDITOR")).or_else(|| ["nano", "vim", "vi"].iter().find(|e| which(e).is_some()).map(|e| e.to_string()))
+    env_var("VISUAL").or_else(|| env_var("EDITOR")).or_else(|| ["nano", "vim", "vi"].iter().find(|e| which(e).is_some()).map(|e| e.to_string()))
 }
 
-/// The command line that edits `path` with `ed` and returns once you're done: a window editor
-/// as it is (told to wait), a terminal one in a terminal.
-fn editor_argv(ed: &str, path: &Path, term: impl FnOnce() -> Option<Vec<String>>) -> Result<Vec<String>, String> {
+/// How `ed` edits a file: as it is with its own window (told to wait), else in a terminal.
+#[derive(Debug, PartialEq)]
+enum EditWith {
+    Window(Vec<String>),
+    /// The terminal, and the shell line to run in it.
+    Terminal(Vec<String>, String),
+}
+
+fn edit_with(ed: &str, path: &Path, term: impl FnOnce() -> Option<Vec<String>>) -> Result<EditWith, String> {
     let mut parts: Vec<String> = ed.split_whitespace().map(String::from).collect();
     let Some(first) = parts.first() else { return Err("no editor set: set $VISUAL or $EDITOR".into()) };
     let prog = Path::new(first).file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
@@ -237,20 +384,16 @@ fn editor_argv(ed: &str, path: &Path, term: impl FnOnce() -> Option<Vec<String>>
             parts.push(flag.to_string());
         }
         parts.push(file);
-        return Ok(parts);
+        return Ok(EditWith::Window(parts));
     }
-    let term = term().ok_or_else(|| format!("{prog} needs a terminal and none was found: set $TERMINAL (konsole, kitty, alacritty, foot, gnome-terminal and xterm were tried)"))?;
-    let script = format!("exec {} {}", parts.iter().map(|p| sh_quote(p)).collect::<Vec<_>>().join(" "), sh_quote(&file));
-    Ok(terminal_argv(&term, &script))
+    let term = term().ok_or_else(|| format!("{prog} needs a terminal and none was found: set $TERMINAL"))?;
+    let line = format!("{} {}", parts.iter().map(|p| sh_quote(p)).collect::<Vec<_>>().join(" "), sh_quote(&file));
+    Ok(EditWith::Terminal(term, line))
 }
 
-/// The editor's name, for "editing in …".
-pub fn editor_name() -> String {
-    editor().and_then(|e| e.split_whitespace().next().map(|p| Path::new(p).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.to_string()))).unwrap_or_else(|| "your editor".into())
-}
-
-/// Edit `text` in the user's editor; blocks until it's closed, then returns what was saved.
-pub fn edit_text(text: &str) -> Result<String, String> {
+/// Edit `text` in your editor; blocks until you're done with it, then returns what was saved
+/// (None: `stop` was set, so it stopped waiting).
+pub fn edit_text(text: &str, stop: &std::sync::atomic::AtomicBool) -> Result<Option<String>, String> {
     use std::io::Write;
     let ed = editor().ok_or("no editor found: set $VISUAL or $EDITOR")?;
     let path = temp_path("prompt", "md");
@@ -258,26 +401,44 @@ pub fn edit_text(text: &str) -> Result<String, String> {
     f.write_all(text.as_bytes()).map_err(|e| format!("couldn't write {}: {e}", path.display()))?;
     drop(f);
     let before = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-    let res = editor_argv(&ed, &path, find_terminal).and_then(|argv| {
-        let t0 = Instant::now();
-        std::process::Command::new(&argv[0])
-            .args(&argv[1..])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map_err(|e| format!("couldn't start {}: {e}", argv[0]))?;
-        Ok(t0.elapsed())
+    let res = edit_with(&ed, &path, find_terminal).and_then(|how| match how {
+        EditWith::Terminal(term, line) => run_in_terminal(&term, &line, &[], stop).map(|finished| (finished, None)),
+        EditWith::Window(argv) => {
+            let t0 = Instant::now();
+            let mut child = std::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .map_err(|e| format!("couldn't start {}: {e}", argv[0]))?;
+            loop {
+                if child.try_wait().ok().flatten().is_some() {
+                    break Ok((true, Some(t0.elapsed())));
+                }
+                if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::thread::spawn(move || {
+                        let _ = child.wait();
+                    });
+                    break Ok((false, None));
+                }
+                std::thread::sleep(Duration::from_millis(120));
+            }
+        }
     });
     let out = std::fs::read_to_string(&path);
     let after = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
     let _ = std::fs::remove_file(&path);
-    let took = res?;
-    // Back at once with nothing saved: the editor handed the file to a window that's still open.
-    if took < Duration::from_secs(1) && before == after {
+    let (finished, took) = res?;
+    if !finished {
+        return Ok(None);
+    }
+    // A window editor back at once with nothing saved: it handed the file to a window that's
+    // still open.
+    if took.is_some_and(|t| t < Duration::from_secs(1)) && before == after {
         return Err(format!("{ed} came back straight away, so its changes can't come back here. Set $VISUAL to an editor command that stays open until you close the file."));
     }
-    out.map_err(|e| format!("couldn't read it back: {e}"))
+    out.map(Some).map_err(|e| format!("couldn't read it back: {e}"))
 }
 
 /// A fresh file path in the temp folder, with a random part.
@@ -306,11 +467,52 @@ mod tests {
     fn window_editors_wait_and_terminal_ones_get_a_terminal() {
         let p = Path::new("/tmp/x y.md");
         let term = || Some(vec!["konsole".to_string()]);
-        assert_eq!(editor_argv("code", p, term).unwrap(), ["code", "--wait", "/tmp/x y.md"]);
-        assert_eq!(editor_argv("code -w", p, term).unwrap(), ["code", "-w", "/tmp/x y.md"]);
-        assert_eq!(editor_argv("/usr/bin/kate", p, term).unwrap(), ["/usr/bin/kate", "--block", "/tmp/x y.md"]);
-        assert_eq!(editor_argv("emacs -nw", p, term).unwrap().join(" "), "konsole --separate -e sh -c exec 'emacs' '-nw' '/tmp/x y.md'");
-        assert!(editor_argv("vim", p, || None).unwrap_err().contains("$TERMINAL"));
-        assert!(editor_argv("  ", p, term).is_err());
+        let win = |v: &[&str]| EditWith::Window(v.iter().map(|s| s.to_string()).collect());
+        assert_eq!(edit_with("code", p, term).unwrap(), win(&["code", "--wait", "/tmp/x y.md"]));
+        assert_eq!(edit_with("code -w", p, term).unwrap(), win(&["code", "-w", "/tmp/x y.md"]));
+        assert_eq!(edit_with("/usr/bin/kate", p, term).unwrap(), win(&["/usr/bin/kate", "--block", "/tmp/x y.md"]));
+        assert_eq!(edit_with("emacs -nw", p, term).unwrap(), EditWith::Terminal(vec!["konsole".into()], "'emacs' '-nw' '/tmp/x y.md'".into()));
+        assert!(edit_with("vim", p, || None).unwrap_err().contains("$TERMINAL"));
+        assert!(edit_with("  ", p, term).is_err());
+    }
+
+    #[test]
+    fn the_terminal_is_yours_or_the_desktops_or_a_fork_of_it() {
+        let have = |set: &'static [&'static str]| move |p: &str| set.contains(&p);
+        let t = |v: Option<Vec<String>>| v.map(|v| v.join(" "));
+        let s = |x: &str| Some(x.to_string());
+        // $TERMINAL first, with its arguments; one that isn't installed doesn't count.
+        assert_eq!(t(find_terminal_with(s("kitty -1"), s("konsole"), have(&["kitty", "konsole"]))), s("kitty -1"));
+        assert_eq!(t(find_terminal_with(s("nope"), s("konsole"), have(&["konsole", "xterm"]))), s("konsole"));
+        // The desktop names kgx, which isn't installed: its fork is.
+        assert_eq!(t(find_terminal_with(None, s("kgx"), have(&["chiguiro", "konsole", "xterm"]))), s("chiguiro"));
+        // Nothing named: the list.
+        assert_eq!(t(find_terminal_with(None, None, have(&["xterm", "konsole"]))), s("konsole"));
+        assert_eq!(find_terminal_with(None, None, have(&[])), None);
+        // kgx and its forks take the command after --.
+        assert_eq!(terminal_argv(&["chiguiro".into()], "S").join(" "), "chiguiro -- sh -c S");
+    }
+
+    #[test]
+    fn a_terminal_that_returns_at_once_is_still_waited_for() {
+        // A stand-in terminal that starts the command in the background and returns, as a
+        // single-instance terminal does.
+        let d = std::env::temp_dir().join(format!("crud-term-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let term = d.join("quickterm");
+        std::fs::write(&term, "#!/bin/sh\nshift\n\"$@\" &\nexit 0\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&term, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = d.join("out");
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let t0 = Instant::now();
+        let r = run_in_terminal(&[term.to_string_lossy().into_owned()], &format!("sleep 0.6; echo hi > {}", sh_quote(&out.to_string_lossy())), &[], &stop);
+        assert_eq!(r, Ok(true));
+        assert!(t0.elapsed() >= Duration::from_millis(550), "returned before the command finished");
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "hi\n");
+        // Told to stop: it stops waiting.
+        let stop = std::sync::atomic::AtomicBool::new(true);
+        assert_eq!(run_in_terminal(&[term.to_string_lossy().into_owned()], "sleep 5", &[], &stop), Ok(false));
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

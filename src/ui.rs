@@ -3,6 +3,7 @@
 //! (markup.rs). Same zones, colours and keys as the C version; the window around it is main.rs's.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -227,8 +228,8 @@ enum Job {
     Prompts(Vec<String>),
     /// A stored transcript, read for the view while the engine resumes it.
     Loaded { blocks: Vec<Block>, what: String, fork: bool },
-    /// The prompt, back from the user's editor (Ctrl+G).
-    Edited(Result<String, String>),
+    /// The prompt, back from the user's editor (Ctrl+G); None: it stopped waiting.
+    Edited(Result<Option<String>, String>),
 }
 
 /// Which way a handoff prompt is asking about.
@@ -326,8 +327,8 @@ pub struct Pane {
     toast: Option<(String, Instant)>,
     /// A slow job's progress ("reading sessions…"), shown on the spinner row.
     status_line: Option<String>,
-    /// The prompt is open in the user's editor (Ctrl+G).
-    editing: bool,
+    /// The prompt is open in the user's editor (Ctrl+G): set it to stop waiting.
+    editing: Option<Arc<std::sync::atomic::AtomicBool>>,
     find: Option<Find>,
     /// The link under the mouse: (view row, first column, end column), underlined.
     hover_link: Option<(usize, i32, i32)>,
@@ -585,7 +586,7 @@ impl Pane {
             jobs: Vec::new(),
             toast: None,
             status_line: None,
-            editing: false,
+            editing: None,
             find: None,
             hover_link: None,
             last_esc: None,
@@ -710,13 +711,14 @@ impl Pane {
             }
             Job::Edited(r) => {
                 self.status_line = None;
-                self.editing = false;
+                self.editing = None;
                 match r {
                     // Editors end the file with a newline; the prompt doesn't want it.
-                    Ok(t) => {
+                    Ok(Some(t)) => {
                         self.ed.set(t.trim_end_matches(['\n', '\r']));
                         self.menu_update();
                     }
+                    Ok(None) => self.note(Kind::Sys, "Stopped waiting for the editor; the prompt is as it was."),
                     Err(e) => self.note(Kind::Error, e),
                 }
             }
@@ -2353,11 +2355,16 @@ impl Pane {
                 Key::Char('l') => return fx,
                 // Ctrl+G: write the prompt in your own editor; it comes back when you close it.
                 Key::Char('g') if !m.shift => {
-                    if !self.editing {
-                        self.editing = true;
-                        self.status_line = Some(format!("Editing the prompt in {} (save and close it to come back)", crate::platform::editor_name()));
-                        let text = self.ed.text().to_string();
-                        self.spawn_job(move || Job::Edited(crate::platform::edit_text(&text)));
+                    match &self.editing {
+                        // Again while it's out: stop waiting.
+                        Some(stop) => stop.store(true, std::sync::atomic::Ordering::Relaxed),
+                        None => {
+                            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                            self.editing = Some(stop.clone());
+                            self.status_line = Some("Editing the prompt in your editor (save and close it to come back; Ctrl+G stops waiting)".into());
+                            let text = self.ed.text().to_string();
+                            self.spawn_job(move || Job::Edited(crate::platform::edit_text(&text, &stop)));
+                        }
                     }
                     return fx;
                 }
