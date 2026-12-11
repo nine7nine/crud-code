@@ -21,10 +21,12 @@ mod grid;
 mod history;
 mod input;
 mod keys;
+mod launcher;
 mod markup;
 mod protocol;
 mod render;
 mod session;
+mod settings;
 mod shadow;
 mod sprites;
 mod theme;
@@ -68,12 +70,16 @@ struct Args {
     cont: bool,
     /// Snapshot test hook: type this into the input (opens menus) before the snapshot.
     type_: Option<String>,
+    /// Start on the launcher (folder and account picker) rather than a tab.
+    pick: bool,
+    /// Start with the settings page open.
+    settings: bool,
 }
 
-const USAGE: &str = "usage: crud-cli [dir] [--account <name>] [-c | -r <name|id>] [--model <m>] [--claude-bin <path>]\n                [--theme <preset>] [--font <family>] [--font-size <pt>] [--size WxH] [--snapshot <out.png>]";
+const USAGE: &str = "usage: crud-cli [dir] [--account <name>] [-c | -r <name|id>] [--model <m>] [--pick] [--settings] [--claude-bin <path>]\n                [--theme <preset>] [--font <family>] [--font-size <pt>] [--size WxH] [--snapshot <out.png>]";
 
 fn args() -> Args {
-    let mut a = Args { theme: "crud-cli".into(), font: "Hack".into(), font_pt: 12.0, snapshot: None, size: (1180, 820), dir: None, account: None, resume: None, model: None, claude_bin: None, send: None, cont: false, type_: None };
+    let mut a = Args { theme: "crud-cli".into(), font: "Hack".into(), font_pt: 12.0, snapshot: None, size: (1180, 820), dir: None, account: None, resume: None, model: None, claude_bin: None, send: None, cont: false, type_: None, pick: false, settings: false };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -93,6 +99,8 @@ fn args() -> Args {
             "--claude-bin" => a.claude_bin = it.next(),
             "--send" => a.send = it.next(),
             "--type" => a.type_ = it.next(),
+            "--pick" => a.pick = true,
+            "--settings" => a.settings = true,
             "-h" | "--help" => {
                 eprintln!("{USAGE}");
                 eprintln!("themes: {}", theme::PRESETS.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", "));
@@ -184,18 +192,24 @@ fn main() {
         None => cfg.account_for(&cwd).clone(),
     };
     let bin = a.claude_bin.clone().or_else(|| std::env::var("CRUD_CLAUDE_BIN").ok()).or_else(|| cfg.claude_bin.clone()).unwrap_or_else(|| "claude".into());
-    let mut first = Session::new(account, cwd, bin.clone(), waker.clone());
-    first.opts.model = a.model.clone();
-    first.start(None, false);
-    let mut first = Pane::new(first, waker.clone());
-    if a.cont || a.resume.is_some() {
-        first.resume_at_start(a.resume.as_deref());
-    }
+    // From the desktop (no folder, started in $HOME) or with --pick: the launcher, no tab yet.
+    let pick = a.pick || (a.dir.is_none() && a.account.is_none() && !a.cont && a.resume.is_none() && cwd == config::home());
+    let first_tab = (!pick).then(|| {
+        let mut first = Session::new(account, cwd, bin.clone(), waker.clone());
+        first.opts.model = a.model.clone();
+        first.start(None, false);
+        let mut first = Pane::new(first, waker.clone());
+        if a.cont || a.resume.is_some() {
+            first.resume_at_start(a.resume.as_deref());
+        }
+        first
+    });
 
+    let no_tab = first_tab.is_none();
     let mut app = App {
         quit: false,
         dirty: true,
-        panes: vec![first],
+        panes: first_tab.into_iter().collect(),
         current: 0,
         chrome: Chrome::from_system(),
         maximized: false,
@@ -213,7 +227,14 @@ fn main() {
         clipboard: video.clipboard(),
         pointer: None,
         cursor: None,
+        page: None,
     };
+    if no_tab {
+        app.open_launcher();
+    }
+    if a.settings {
+        app.toggle_settings();
+    }
     let mut grid = Grid::new(1, 1);
 
     if a.snapshot.is_none() {
@@ -224,7 +245,12 @@ fn main() {
     let mut sent = false;
     while !app.quit {
         // Spinners tick while a turn runs; otherwise sleep until something happens.
-        let busy = app.panes.iter().any(|p| p.animating());
+        let busy = app.panes.iter().any(|p| p.animating())
+            || match &app.page {
+                Some(Page::Settings(st)) => st.animating(),
+                Some(Page::Launcher(l)) => l.animating(),
+                None => false,
+            };
         if !app.dirty {
             let wait = if busy { 100 } else { 500 };
             if let Some(ev) = pump.wait_event_timeout(Duration::from_millis(wait)) {
@@ -269,8 +295,10 @@ fn main() {
         let tabs: Vec<Tab> = app.panes.iter().map(|p| Tab { title: p.s.title(), account: p.s.account.name.clone(), work: p.s.account.is_work(), attention: p.s.attention }).collect();
         let now = Instant::now();
         // The window's title follows the tab (task switchers, docks).
-        let t = &tabs[app.current];
-        let want = format!("{} · {} — crud-cli", t.account, t.title);
+        let want = match tabs.get(app.current) {
+            Some(t) if app.page.is_none() => format!("{} · {} — crud-cli", t.account, t.title),
+            _ => "crud-cli".to_string(),
+        };
         if want != window.title() {
             let _ = window.set_title(&want);
         }
@@ -280,7 +308,14 @@ fn main() {
             let (gx, gy, rows, cols) = layout(pw as f32, ph as f32, app.scale, &app.fonts.m);
             app.grid_at = (gx, gy);
             grid.resize(rows, cols);
-            app.panes[app.current].draw(&mut grid, now);
+            match app.page.as_mut() {
+                Some(Page::Settings(st)) => st.draw(&mut grid, now),
+                Some(Page::Launcher(l)) => l.draw(&mut grid, now),
+                None => match app.panes.get_mut(app.current) {
+                    Some(p) => p.draw(&mut grid, now),
+                    None => grid.erase(),
+                },
+            }
             r.grid(&grid, &mut app.fonts, gx, gy, &grid_theme);
             if !app.fonts.overflowed {
                 break;
@@ -324,6 +359,13 @@ struct App {
     pointer: Option<ui::Pointer>,
     /// The live system cursor (SDL needs it kept).
     cursor: Option<sdl3::mouse::Cursor>,
+    /// A full-window page over the tabs.
+    page: Option<Page>,
+}
+
+enum Page {
+    Settings(Box<settings::Settings>),
+    Launcher(Box<launcher::Launcher>),
 }
 
 impl App {
@@ -341,7 +383,9 @@ impl App {
                     WindowEvent::Restored => self.maximized = false,
                     WindowEvent::FocusGained => {
                         self.focused = true;
-                        self.panes[self.current].s.attention = false;
+                        if let Some(p) = self.panes.get_mut(self.current) {
+                            p.s.attention = false;
+                        }
                     }
                     WindowEvent::FocusLost => self.focused = false,
                     WindowEvent::DisplayChanged(..) | WindowEvent::PixelSizeChanged(..) | WindowEvent::Resized(..) => {
@@ -360,19 +404,88 @@ impl App {
         }
         let Some(inp) = input::translate(&ev, self.density, mods) else { return };
         self.dirty = true;
-        let cur = self.current;
-        // The window's own keys: tabs and quitting. Everything else is the tab's.
-        let fx = match inp {
+        // The window's own keys and the title bar first; then a page if one is open; then the tab.
+        match &inp {
             Input::Key(Key::Char('q'), m) if m.ctrl => {
                 self.quit = true;
                 return;
             }
-            // Ctrl+T: a new tab like this one; Ctrl+Shift+T: the same folder on the other account.
+            Input::Key(Key::Char(','), m) if m.ctrl => {
+                self.toggle_settings();
+                return;
+            }
+            Input::Motion { x, y, .. } => {
+                self.chrome.hover = self.chrome.hit(*x, *y);
+                if self.chrome.hover.is_some() {
+                    self.set_pointer(ui::Pointer::Hand);
+                    return;
+                }
+            }
+            Input::Press { x, y, button: 1, .. } => match self.chrome.hit(*x, *y) {
+                Some(Hit::Button(Button::Close)) => {
+                    self.quit = true;
+                    return;
+                }
+                Some(Hit::Button(Button::Minimize)) => {
+                    window.minimize();
+                    return;
+                }
+                Some(Hit::Button(Button::Maximize)) => {
+                    if self.maximized {
+                        window.restore();
+                    } else {
+                        window.maximize();
+                    }
+                    return;
+                }
+                Some(Hit::Tab(i)) => {
+                    self.page = None;
+                    self.switch(i);
+                    return;
+                }
+                Some(Hit::CloseTab(i)) => {
+                    self.close_tab(i);
+                    return;
+                }
+                Some(Hit::NewTab) => {
+                    self.open_launcher();
+                    return;
+                }
+                Some(Hit::Settings) => {
+                    self.toggle_settings();
+                    return;
+                }
+                None => {}
+            },
+            Input::Press { x, y, button: 2, .. } => {
+                if let Some(Hit::Tab(i) | Hit::CloseTab(i)) = self.chrome.hit(*x, *y) {
+                    self.close_tab(i);
+                    return;
+                }
+            }
+            _ => {}
+        }
+        if self.page.is_some() {
+            self.page_input(inp);
+            return;
+        }
+        if self.panes.is_empty() {
+            self.open_launcher();
+            return;
+        }
+        let cur = self.current;
+        let fx = match inp {
+            // Ctrl+T: the launcher (Enter reopens this tab's folder and account); Ctrl+Shift+T:
+            // the same folder on the other account, right away.
             Input::Key(Key::Char('t'), m) if m.ctrl => {
-                let p = &self.panes[cur];
-                let account = if m.shift { self.cfg.other(&p.s.account.name).clone() } else { p.s.account.clone() };
-                let cwd = p.s.cwd.clone();
-                self.new_tab(account, cwd);
+                if m.shift {
+                    let p = &self.panes[cur];
+                    let account = self.cfg.other(&p.s.account.name).clone();
+                    let cwd = p.s.cwd.clone();
+                    self.new_tab(account, cwd);
+                } else {
+                    self.open_launcher();
+                }
                 return;
             }
             Input::Key(Key::Char('w'), m) if m.ctrl && m.shift => {
@@ -406,9 +519,8 @@ impl App {
             Input::Key(k, m) => self.panes[cur].key(k, m),
             Input::Text(t) => self.panes[cur].text(&t),
             Input::Motion { x, y, held } => {
-                self.chrome.hover = self.chrome.hit(x, y);
                 let (row, col) = self.cell_at(x, y);
-                let shape = if self.chrome.hover.is_some() { ui::Pointer::Hand } else { self.panes[cur].pointer(row, col) };
+                let shape = self.panes[cur].pointer(row, col);
                 self.set_pointer(shape);
                 if !held {
                     self.panes[cur].mouse(Mouse::Hover, row, col)
@@ -416,41 +528,12 @@ impl App {
                     self.panes[cur].mouse(Mouse::Drag, row, col)
                 }
             }
-            Input::Press { x, y, button: 1, clicks, .. } => match self.chrome.hit(x, y) {
-                Some(Hit::Button(Button::Close)) => {
-                    self.quit = true;
-                    return;
-                }
-                Some(Hit::Button(Button::Minimize)) => {
-                    window.minimize();
-                    return;
-                }
-                Some(Hit::Button(Button::Maximize)) => {
-                    if self.maximized {
-                        window.restore();
-                    } else {
-                        window.maximize();
-                    }
-                    return;
-                }
-                Some(Hit::Tab(i)) => {
-                    self.switch(i);
-                    return;
-                }
-                Some(Hit::NewTab) => {
-                    let (account, cwd) = (self.panes[cur].s.account.clone(), self.panes[cur].s.cwd.clone());
-                    self.new_tab(account, cwd);
-                    return;
-                }
-                None => {
-                    let (row, col) = self.cell_at(x, y);
-                    self.panes[cur].mouse(Mouse::Press { clicks }, row, col)
-                }
-            },
-            Input::Press { x, y, button: 2, .. } => {
-                if let Some(Hit::Tab(i)) = self.chrome.hit(x, y) {
-                    self.close_tab(i);
-                } else if let Ok(t) = self.clipboard.primary_selection_text() {
+            Input::Press { x, y, button: 1, clicks, .. } => {
+                let (row, col) = self.cell_at(x, y);
+                self.panes[cur].mouse(Mouse::Press { clicks }, row, col)
+            }
+            Input::Press { button: 2, .. } => {
+                if let Ok(t) = self.clipboard.primary_selection_text() {
                     self.panes[cur].paste_text(&t);
                 }
                 return;
@@ -466,6 +549,138 @@ impl App {
             _ => return,
         };
         self.effects(fx, cur);
+    }
+
+    /// Input for the open page (settings or the launcher).
+    fn page_input(&mut self, inp: Input) {
+        let mouse = |inp: &Input, me: &App| -> Option<(Mouse, i32, i32)> {
+            let at = |x: f32, y: f32| me.cell_at(x, y);
+            match *inp {
+                Input::Motion { x, y, held } => {
+                    let (r, c) = at(x, y);
+                    Some((if held { Mouse::Drag } else { Mouse::Hover }, r, c))
+                }
+                Input::Press { x, y, button: 1, clicks, .. } => {
+                    let (r, c) = at(x, y);
+                    Some((Mouse::Press { clicks }, r, c))
+                }
+                Input::Release { x, y, button: 1 } => {
+                    let (r, c) = at(x, y);
+                    Some((Mouse::Release, r, c))
+                }
+                Input::Wheel { lines, x, y } => {
+                    let (r, c) = at(x, y);
+                    Some((Mouse::Wheel(lines.round() as i32), r, c))
+                }
+                _ => None,
+            }
+        };
+        let m = mouse(&inp, self);
+        let primary = match &inp {
+            Input::Press { button: 2, .. } => self.clipboard.primary_selection_text().ok(),
+            _ => None,
+        };
+        let paste = match &inp {
+            Input::Key(Key::Char('v'), m) if m.ctrl => self.clipboard.clipboard_text().ok(),
+            _ => None,
+        };
+        match self.page.as_mut() {
+            Some(Page::Settings(st)) => {
+                let fx = if let Some(t) = paste.or(primary) {
+                    st.paste(&t);
+                    settings::SetFx::default()
+                } else if let Some((ev, r, c)) = m {
+                    if matches!(ev, Mouse::Hover | Mouse::Drag) {
+                        let shape = st.pointer(r, c);
+                        self.set_pointer(shape);
+                    }
+                    let Some(Page::Settings(st)) = self.page.as_mut() else { return };
+                    st.mouse(ev, r, c)
+                } else {
+                    match inp {
+                        Input::Key(k, m) => st.key(k, m),
+                        Input::Text(t) => st.text(&t),
+                        _ => return,
+                    }
+                };
+                self.settings_effects(fx);
+            }
+            Some(Page::Launcher(l)) => {
+                let fx = if let Some(t) = paste.or(primary) {
+                    l.paste(&t);
+                    launcher::LaunchFx::default()
+                } else if let Some((ev, r, c)) = m {
+                    if matches!(ev, Mouse::Hover | Mouse::Drag) {
+                        let shape = l.pointer(r, c);
+                        self.set_pointer(shape);
+                    }
+                    let Some(Page::Launcher(l)) = self.page.as_mut() else { return };
+                    l.mouse(ev, r, c)
+                } else {
+                    match inp {
+                        Input::Key(k, m) => l.key(k, m),
+                        Input::Text(t) => {
+                            l.text(&t);
+                            launcher::LaunchFx::default()
+                        }
+                        _ => return,
+                    }
+                };
+                if let Some((account, cwd)) = fx.open {
+                    self.page = None;
+                    self.new_tab(account, cwd);
+                } else if fx.close {
+                    self.page = None;
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn open_launcher(&mut self) {
+        let here = self.panes.get(self.current).map(|p| (p.s.account.clone(), p.s.cwd.clone()));
+        let l = launcher::Launcher::new(&self.cfg, here, !self.panes.is_empty(), self.waker.clone());
+        self.page = Some(Page::Launcher(Box::new(l)));
+    }
+
+    /// What every open tab knows about its account, for the settings page.
+    fn live(&self) -> Vec<settings::Live> {
+        let mut v: Vec<settings::Live> = Vec::new();
+        for p in &self.panes {
+            if v.iter().any(|l| l.account == p.s.account.name) {
+                continue;
+            }
+            v.push(settings::Live { account: p.s.account.name.clone(), settings: p.s.settings_detail.clone(), init: p.s.init.clone() });
+        }
+        v
+    }
+
+    fn toggle_settings(&mut self) {
+        if matches!(self.page, Some(Page::Settings(_))) {
+            self.page = None;
+            return;
+        }
+        let st = settings::Settings::new(&self.cfg, self.live(), self.waker.clone());
+        self.page = Some(Page::Settings(Box::new(st)));
+    }
+
+    fn settings_effects(&mut self, fx: settings::SetFx) {
+        if fx.config_changed {
+            let keep_bin = self.bin.clone();
+            self.cfg = Config::load();
+            self.bin = keep_bin;
+        }
+        for name in &fx.accounts_changed {
+            for p in self.panes.iter_mut().filter(|p| &p.s.account.name == name) {
+                p.s.refresh_settings();
+            }
+        }
+        if let Some(path) = fx.open {
+            open_external(&path);
+        }
+        if fx.close {
+            self.page = None;
+        }
     }
 
     fn set_pointer(&mut self, p: ui::Pointer) {
@@ -514,6 +729,9 @@ impl App {
         {
             self.panes[tab].paste_text(&t);
         }
+        if fx.settings {
+            self.toggle_settings();
+        }
         if fx.close {
             self.close_tab(tab);
         }
@@ -522,6 +740,14 @@ impl App {
     /// Take in what every engine said; flash the window when a tab wants the user and they're
     /// elsewhere.
     fn pump_engines(&mut self, window: &mut sdl3::video::Window) {
+        let changed = match self.page.as_mut() {
+            Some(Page::Settings(st)) => st.pump(),
+            Some(Page::Launcher(l)) => l.pump(),
+            None => false,
+        };
+        if changed {
+            self.dirty = true;
+        }
         let mut wants = false;
         for (i, p) in self.panes.iter_mut().enumerate() {
             let was = p.s.attention;
@@ -537,14 +763,25 @@ impl App {
         if wants {
             let _ = window.flash(sdl3::video::FlashOperation::UntilFocused);
         }
+        // Settings shows what the engines report; keep it current.
+        if matches!(self.page, Some(Page::Settings(_))) {
+            let live = self.live();
+            if let Some(Page::Settings(st)) = self.page.as_mut() {
+                st.update_live(live);
+            }
+        }
     }
 
     fn switch(&mut self, i: usize) {
+        if self.panes.is_empty() {
+            return;
+        }
         self.current = i.min(self.panes.len() - 1);
         self.panes[self.current].s.attention = false;
     }
 
     fn new_tab(&mut self, account: config::Account, cwd: PathBuf) {
+        launcher::remember(&account.name, &cwd);
         let mut s = Session::new(account, cwd, self.bin.clone(), self.waker.clone());
         s.start(None, false);
         self.panes.push(Pane::new(s, self.waker.clone()));
@@ -562,6 +799,11 @@ impl App {
             self.current = self.current.saturating_sub(1).min(self.panes.len() - 1);
         }
     }
+}
+
+/// Open a file or folder with the desktop's handler.
+fn open_external(path: &std::path::Path) {
+    let _ = std::process::Command::new("xdg-open").arg(path).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
 }
 
 /// A PNG on the clipboard (Ctrl+V image paste), straight from SDL.

@@ -51,8 +51,9 @@ impl Block {
     }
 }
 
-/// The permission modes Shift+Tab cycles through (bypass only when started with it).
-pub const MODES: [&str; 3] = ["default", "acceptEdits", "plan"];
+/// The permission modes Shift+Tab cycles through; auto only where the model supports it, bypass
+/// never (only a tab started in it has it).
+pub const MODES: [&str; 4] = ["default", "acceptEdits", "plan", "auto"];
 
 pub fn mode_label(m: &str) -> &'static str {
     match m {
@@ -60,6 +61,8 @@ pub fn mode_label(m: &str) -> &'static str {
         "plan" => "plan mode on",
         "bypassPermissions" => "bypass permissions on",
         "auto" => "auto mode on",
+        "dontAsk" => "don't ask (allowed rules only)",
+        "" => "account default",
         _ => "ask each time",
     }
 }
@@ -72,6 +75,8 @@ enum Req {
     Context { show: bool },
     Status,
     Model(String),
+    /// get_settings: effective settings and which file set each.
+    Settings,
 }
 
 pub struct Session {
@@ -124,6 +129,8 @@ pub struct Session {
     pub attention: bool,
     /// The engine's context breakdown (get_context_usage), for /context and the memory panel.
     pub context_detail: Option<Value>,
+    /// The engine's settings (get_settings: `effective`, `sources`, `applied`), for the settings page.
+    pub settings_detail: Option<Value>,
     /// Bumped on every change, for the view's caches.
     pub version: u64,
     next_id: u64,
@@ -132,7 +139,8 @@ pub struct Session {
 
 impl Session {
     pub fn new(account: Account, cwd: PathBuf, bin: String, wake: Waker) -> Session {
-        let opts = SpawnOpts { bin, config_dir: account.config_dir.clone(), cwd: cwd.clone(), permission_mode: "default".into(), ..Default::default() };
+        // No mode: the engine starts in the account's default and says which in its init reply.
+        let opts = SpawnOpts { bin, config_dir: account.config_dir.clone(), cwd: cwd.clone(), permission_mode: String::new(), ..Default::default() };
         Session {
             account,
             cwd,
@@ -143,7 +151,7 @@ impl Session {
             init: None,
             session_id: String::new(),
             model: String::new(),
-            permission_mode: "default".into(),
+            permission_mode: String::new(),
             mcp_servers: Value::Null,
             blocks: Vec::new(),
             cur_text: None,
@@ -168,6 +176,7 @@ impl Session {
             seven_day: None,
             attention: false,
             context_detail: None,
+            settings_detail: None,
             version: 0,
             next_id: 0,
             pending: HashMap::new(),
@@ -191,6 +200,7 @@ impl Session {
             Req::Usage { .. } => ("usage", None),
             Req::Context { .. } => ("context", None),
             Req::Status => ("status", None),
+            Req::Settings => ("settings", None),
             Req::Model(m) => ("model", Some(m.clone())),
         };
         let id = self.id(what);
@@ -198,6 +208,7 @@ impl Session {
             (Req::Model(_), Some(m)) => protocol::set_model(&id, &m),
             (Req::Usage { .. }, _) => protocol::query(&id, "get_usage"),
             (Req::Context { .. }, _) => protocol::query(&id, "get_context_usage"),
+            (Req::Settings, _) => protocol::query(&id, "get_settings"),
             _ => protocol::query(&id, "get_status"),
         };
         if self.send(&v) {
@@ -218,6 +229,11 @@ impl Session {
     pub fn show_context(&mut self) {
         self.request(Req::Context { show: true });
     }
+    /// Ask the engine for its settings again (after the settings page changed a file).
+    pub fn refresh_settings(&mut self) {
+        self.request(Req::Settings);
+    }
+
     /// /status: the engine's status rows.
     pub fn show_status(&mut self) {
         self.request(Req::Status);
@@ -278,6 +294,7 @@ impl Session {
                 m.push_str(&format!("\n  {:<18} {} ({})", "crud-cli account", self.account.name, crate::config::tilde(&self.account.dir())));
                 self.note(Kind::Sys, m);
             }
+            Req::Settings => self.settings_detail = Some(body),
             Req::Model(value) => {
                 if let Some(m) = body.get("model").and_then(Value::as_str).filter(|m| !m.is_empty()) {
                     self.model = m.to_string();
@@ -322,6 +339,7 @@ impl Session {
                 // Usage and context before the first message, not after it.
                 self.request(Req::Usage { show: false });
                 self.request(Req::Context { show: false });
+                self.request(Req::Settings);
             }
             Err(e) => {
                 self.alive = false;
@@ -445,7 +463,7 @@ impl Session {
             }
             Msg::ControlError { request_id, error } => {
                 // Our background queries failing (an older engine) isn't worth a red line.
-                let quiet = matches!(self.pending.remove(&request_id), Some(Req::Usage { show: false } | Req::Context { show: false }));
+                let quiet = matches!(self.pending.remove(&request_id), Some(Req::Usage { show: false } | Req::Context { show: false } | Req::Settings));
                 if !quiet {
                     self.note(Kind::Error, format!("engine: {error}"));
                 }
@@ -686,10 +704,19 @@ impl Session {
         self.version += 1;
     }
 
-    /// Shift+Tab: default → acceptEdits → plan → default.
+    /// Auto mode is available for the current model.
+    pub fn auto_available(&self) -> bool {
+        let Some(r) = &self.init else { return false };
+        let want = self.opts.model.clone().unwrap_or_else(|| "default".into());
+        r.models.iter().find(|m| m.value == want || (!self.model.is_empty() && m.resolved == self.model)).is_some_and(|m| m.supports_auto)
+    }
+
+    /// Shift+Tab: default → acceptEdits → plan → auto (where available) → default.
     pub fn cycle_mode(&mut self) {
-        let i = MODES.iter().position(|m| *m == self.permission_mode).map(|i| (i + 1) % MODES.len()).unwrap_or(0);
-        self.set_mode(MODES[i]);
+        let modes: Vec<&str> = MODES.iter().copied().filter(|m| *m != "auto" || self.auto_available()).collect();
+        let cur = if self.permission_mode == "manual" { "default" } else { self.permission_mode.as_str() };
+        let i = modes.iter().position(|m| *m == cur).map(|i| (i + 1) % modes.len()).unwrap_or(0);
+        self.set_mode(modes[i]);
     }
 
     /// The permission prompt's options: Yes, each suggestion, No.
@@ -819,7 +846,7 @@ mod tests {
     use std::sync::Arc;
 
     fn session() -> Session {
-        Session::new(Account { name: "personal".into(), config_dir: None }, "/tmp".into(), "claude".into(), Arc::new(|| {}))
+        Session::new(Account { name: "personal".into(), config_dir: None, work: false }, "/tmp".into(), "claude".into(), Arc::new(|| {}))
     }
 
     fn feed(s: &mut Session, v: Value) {

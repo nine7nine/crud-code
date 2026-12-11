@@ -997,7 +997,7 @@ mod tests {
         set_name_in(d, "b", "  ").unwrap();
         assert_eq!(std::fs::read_to_string(d.join(NAMES_FILE)).unwrap(), "a uno\n");
         assert_eq!(read_names(d).get("a").map(String::as_str), Some("uno"));
-        let acct = Account { name: "work".into(), config_dir: Some(d.clone()) };
+        let acct = Account { name: "work".into(), config_dir: Some(d.clone()), work: true };
         let cwd = Path::new("/x/y");
         std::fs::create_dir_all(acct.projects_dir(cwd)).unwrap();
         set_name(&acct, cwd, "s", "per account").unwrap();

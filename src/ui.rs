@@ -19,21 +19,21 @@ use crate::protocol::Image;
 use crate::session::{Block, Kind, Session, mode_label};
 
 // The C palette (crud-cli.c "semantic UI palette").
-const COL_BRAND: u32 = 0x7d9bff;
-const COL_OV_TITLE: u32 = 0x9ab8ff;
-const COL_OV_BORDER: u32 = 0x6f86b8;
-const COL_OV_SELBG: u32 = 0x2f5fb0;
-const COL_OV_ITEM: u32 = 0xc9d2e6;
-const COL_OV_BG: u32 = 0x1d2231;
-const COL_SEP: u32 = 0x39435a;
-const COL_DIM: u32 = 0x8a93a6;
-const COL_OK: u32 = 0x87d787;
-const COL_WARN: u32 = 0xe6c25a;
-const COL_HINT: u32 = 0x6a6a72;
-const COL_ERR: u32 = 0xf38ba8;
-const SEL_BG: u32 = 0x33455f;
+pub(crate) const COL_BRAND: u32 = 0x7d9bff;
+pub(crate) const COL_OV_TITLE: u32 = 0x9ab8ff;
+pub(crate) const COL_OV_BORDER: u32 = 0x6f86b8;
+pub(crate) const COL_OV_SELBG: u32 = 0x2f5fb0;
+pub(crate) const COL_OV_ITEM: u32 = 0xc9d2e6;
+pub(crate) const COL_OV_BG: u32 = 0x1d2231;
+pub(crate) const COL_SEP: u32 = 0x39435a;
+pub(crate) const COL_DIM: u32 = 0x8a93a6;
+pub(crate) const COL_OK: u32 = 0x87d787;
+pub(crate) const COL_WARN: u32 = 0xe6c25a;
+pub(crate) const COL_HINT: u32 = 0x6a6a72;
+pub(crate) const COL_ERR: u32 = 0xf38ba8;
+pub(crate) const SEL_BG: u32 = 0x33455f;
 /// The work account's mark (chrome.rs uses the same).
-const COL_WORK: u32 = crate::chrome::WORK_COLOUR;
+pub(crate) const COL_WORK: u32 = crate::chrome::WORK_COLOUR;
 
 /// The commands crud-cli runs itself, for the / palette (the engine's own are added from its
 /// init reply).
@@ -58,6 +58,7 @@ const CLIENT_COMMANDS: &[(&str, &str)] = &[
     ("agents", "Show available agents"),
     ("memory", "Show memory files and how to add to them"),
     ("diff", "Show uncommitted changes (git)"),
+    ("config", "Open settings (accounts, models, permissions, handoffs…)"),
     ("help", "Show keys and commands"),
     ("quit", "End this session"),
 ];
@@ -144,6 +145,8 @@ pub struct Fx {
     pub paste_text: bool,
     /// Close this tab (the quit confirmation, Ctrl+D on an empty prompt).
     pub close: bool,
+    /// Open the settings page (/config, /settings).
+    pub settings: bool,
 }
 
 /// Mouse events in cell coordinates.
@@ -206,7 +209,7 @@ pub struct Pane {
     wake: Waker,
 }
 
-fn fmt_k(n: f64) -> String {
+pub(crate) fn fmt_k(n: f64) -> String {
     if n >= 1_000_000.0 {
         format!("{:.1}M", n / 1_000_000.0)
     } else if n >= 1000.0 {
@@ -232,7 +235,7 @@ fn fmt_reset(at: i64) -> String {
     }
 }
 
-fn ucol(pct: f64) -> u32 {
+pub(crate) fn ucol(pct: f64) -> u32 {
     if pct > 85.0 {
         COL_ERR
     } else if pct > 60.0 {
@@ -249,7 +252,7 @@ fn spin_word(n: usize) -> &'static str {
 
 /// Palette word-wrap (C pal_wrap): the bytes of `s` that fit in `width` columns, breaking at the
 /// last space; returns (shown, consumed).
-fn pal_wrap(s: &str, width: i32) -> (usize, usize) {
+pub(crate) fn pal_wrap(s: &str, width: i32) -> (usize, usize) {
     if str_width(s) <= width {
         return (s.len(), s.len());
     }
@@ -338,7 +341,7 @@ fn perm_what(name: &str, input: &Value) -> String {
     }
 }
 
-fn hline(g: &mut Grid, row: i32, fg: u32) {
+pub(crate) fn hline(g: &mut Grid, row: i32, fg: u32) {
     let w = g.dim().1;
     g.set_bg_default();
     g.set_fg(fg);
@@ -347,7 +350,7 @@ fn hline(g: &mut Grid, row: i32, fg: u32) {
     }
 }
 
-fn fill(g: &mut Grid, row: i32, x0: i32, x1: i32, bg: u32) {
+pub(crate) fn fill(g: &mut Grid, row: i32, x0: i32, x1: i32, bg: u32) {
     g.set_bg(bg);
     for x in x0..x1 {
         g.put_char_yx(row, x, ' ');
@@ -355,7 +358,7 @@ fn fill(g: &mut Grid, row: i32, x0: i32, x1: i32, bg: u32) {
 }
 
 /// Blank cells with no background of their own (a panel shows through).
-fn clear(g: &mut Grid, row: i32, x0: i32, x1: i32) {
+pub(crate) fn clear(g: &mut Grid, row: i32, x0: i32, x1: i32) {
     g.set_bg_default();
     for x in x0..x1 {
         g.put_char_yx(row, x, ' ');
@@ -363,23 +366,23 @@ fn clear(g: &mut Grid, row: i32, x0: i32, x1: i32) {
 }
 
 /// A raised panel over rows [y0, y1): its edges sit where a box-drawing frame's lines would.
-fn frame(y0: i32, x0: i32, y1: i32, x1: i32, fill: u32, border: u32) -> Panel {
+pub(crate) fn frame(y0: i32, x0: i32, y1: i32, x1: i32, fill: u32, border: u32) -> Panel {
     Panel { y0: y0 as f32 - 0.2, x0: x0 as f32 + 0.5, y1: y1 as f32 + 0.1, x1: x1 as f32 - 0.5, fill, border: Some(border), shadow: true, radius: 0.6 }
 }
 
 /// A flat bordered box whose edges run through the middle of rows `top` and `bot` (where
 /// box-drawing lines would be).
-fn outline(top: i32, x0: i32, bot: i32, x1: i32, fill: u32, border: u32) -> Panel {
+pub(crate) fn outline(top: i32, x0: i32, bot: i32, x1: i32, fill: u32, border: u32) -> Panel {
     Panel { y0: top as f32 + 0.5, x0: x0 as f32 + 0.5, y1: bot as f32 + 0.5, x1: x1 as f32 - 0.5, fill, border: Some(border), shadow: false, radius: 0.55 }
 }
 
 /// A selection pill over rows [y0, y1).
-fn pill(y0: i32, x0: i32, y1: i32, x1: i32, fill: u32) -> Panel {
+pub(crate) fn pill(y0: i32, x0: i32, y1: i32, x1: i32, fill: u32) -> Panel {
     Panel { y0: y0 as f32 + 0.06, x0: x0 as f32, y1: y1 as f32 - 0.06, x1: x1 as f32, fill, border: None, shadow: false, radius: 0.32 }
 }
 
 /// A slim rounded meter on row `y` from column x0, `w` cells long.
-fn meter(g: &mut Grid, y: i32, x0: i32, w: i32, frac: f64, col: u32) {
+pub(crate) fn meter(g: &mut Grid, y: i32, x0: i32, w: i32, frac: f64, col: u32) {
     let (t, b) = (y as f32 + 0.3, y as f32 + 0.7);
     g.panel(Panel { y0: t, x0: x0 as f32, y1: b, x1: (x0 + w) as f32, fill: 0x2b3138, border: None, shadow: false, radius: 0.2 });
     let f = frac.clamp(0.0, 1.0) as f32;
@@ -391,7 +394,7 @@ fn meter(g: &mut Grid, y: i32, x0: i32, w: i32, frac: f64, col: u32) {
 
 /// A bottom-anchored overlay: a raised panel with a title and a hint (C overlay_frame, drawn as
 /// a real shape instead of box characters).
-fn overlay_frame(g: &mut Grid, my: i32, mx: i32, mbot: i32, mw: i32, title: &str, hint: &str) {
+pub(crate) fn overlay_frame(g: &mut Grid, my: i32, mx: i32, mbot: i32, mw: i32, title: &str, hint: &str) {
     for r in my..=mbot {
         clear(g, r, mx, mx + mw);
     }
@@ -409,7 +412,7 @@ fn overlay_frame(g: &mut Grid, my: i32, mx: i32, mbot: i32, mw: i32, title: &str
     }
 }
 
-fn overlay_rowbg(g: &mut Grid, row: i32, mx: i32, mw: i32, sel: bool) {
+pub(crate) fn overlay_rowbg(g: &mut Grid, row: i32, mx: i32, mw: i32, sel: bool) {
     if sel {
         g.panel(pill(row, mx + 1, row + 1, mx + mw - 1, COL_OV_SELBG));
     }
@@ -654,6 +657,7 @@ impl Pane {
             "acceptEdits" => (0x4f8458, COL_OK),
             "plan" => (0x5d77a8, 0x82aaff),
             "bypassPermissions" => (0x8a4a5a, COL_ERR),
+            "auto" => (0x6f5a9e, 0xc3a6ff),
             _ => (0x59657e, 0xb0bcd8),
         };
 
@@ -987,9 +991,16 @@ impl Pane {
                 g.put_str_yx(hy + r as i32, 1, l);
             }
             let tx = 12;
+            // The usage panel takes what's left after ~24 columns of text, up to 32; it shrinks
+            // its bars first, then drops them, then goes (the compact header has the numbers).
+            let panel = (w - 1 - tx - 24).min(32);
+            let panel = if panel >= 16 { panel } else { 0 };
+            let px = w - 1 - panel;
+            let text_w = if panel > 0 { px - tx - 2 } else { w - 1 - tx };
+            let ell = |t: &str| if str_width(t) > text_w { format!("{}…", crate::grid::clip_cols(t, (text_w - 1).max(0))) } else { t.to_string() };
             g.set_fg(0xffffff);
             g.set_styles(BOLD);
-            g.put_cols_yx(hy, tx, w - tx, &format!("Claude Code {version}"));
+            g.put_cols_yx(hy, tx, text_w, &ell(&format!("Claude Code {version}")));
             g.set_styles(0);
             let mut who = format!("{} · {}", self.model_name(), s.account.name);
             if !plan.is_empty() {
@@ -1002,19 +1013,22 @@ impl Pane {
                 who.push_str(&format!(" · effort {e}"));
             }
             g.set_fg(0xbcbcbc);
-            g.put_cols_yx(hy + 1, tx, w - tx, &who);
+            g.put_cols_yx(hy + 1, tx, text_w, &ell(&who));
             g.set_fg(0x8c8c8c);
-            g.put_cols_yx(hy + 2, tx, w - tx, &tilde(&s.cwd));
-            let (panel, px) = (32, w - 1 - 32);
-            if px > tx + 1 {
+            g.put_cols_yx(hy + 2, tx, text_w, &ell(&tilde(&s.cwd)));
+            if panel > 0 {
+                // label (4) · bar · value column (12, right-aligned).
+                let bar = panel - 4 - 13;
                 let row = |g: &mut Grid, y: i32, label: &str, frac: f64, val: &str, reset: &str| {
                     g.set_bg_default();
                     g.set_fg(0xb2b8c2);
                     g.put_str_yx(y, px, label);
-                    meter(g, y, px + 4, 14, frac, ucol(frac * 100.0));
+                    if bar >= 4 {
+                        meter(g, y, px + 4, bar, frac, ucol(frac * 100.0));
+                    }
                     let rl = if reset.is_empty() { 0 } else { str_width(reset) + 3 };
                     let vx = px + panel - str_width(val) - rl;
-                    g.set_fg(0xdadada);
+                    g.set_fg(if bar >= 4 { 0xdadada } else { ucol(frac * 100.0) });
                     g.put_str_yx(y, vx, val);
                     if rl > 0 {
                         g.set_fg(0x7a828c);
@@ -2245,6 +2259,8 @@ impl Pane {
                 self.note(Kind::Sys, m);
             }
             "/help" => self.note(Kind::Sys, HELP),
+            // /config key=value is the engine's; bare /config (and /settings) is the page.
+            "/config" | "/settings" if arg.is_empty() => fx.settings = true,
             c if NOT_HOSTED.contains(&c) && !self.engine_has(c) => {
                 self.note(Kind::Sys, format!("{c} is an interactive screen of the official CLI — run `claude` in a terminal for it, or edit {}/settings.json", tilde(&self.s.account.dir())));
             }

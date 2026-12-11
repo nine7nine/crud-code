@@ -84,7 +84,10 @@ pub type SharedGeom = Arc<Mutex<HitGeom>>;
 pub enum Hit {
     Button(Button),
     Tab(usize),
+    /// A tab's ×.
+    CloseTab(usize),
     NewTab,
+    Settings,
 }
 
 pub struct Chrome {
@@ -142,14 +145,32 @@ impl Chrome {
         let (asc, desc) = fonts.ui_metrics(false);
         let baseline = (cy + (asc + desc) / 2.0).round();
         let mut x = if self.left { strip_end + 18.0 * scale } else { 12.0 * scale };
-        let limit = if self.left { w - 12.0 * scale } else { w - (EDGE_MARGIN + n as f32 * DOT_SPACING) * scale };
+        let right_end = if self.left { w - 12.0 * scale } else { w - (EDGE_MARGIN + n as f32 * DOT_SPACING) * scale };
+        // Settings: a sliders icon at the bar's right end (before the buttons when they're there).
+        let gs = bar_h - 14.0 * scale;
+        let gear = Rect { x0: right_end - gs, y0: cy - gs / 2.0, x1: right_end, y1: cy + gs / 2.0 };
+        if self.hover == Some(Hit::Settings) {
+            r.rounded(gear.x0, gear.y0, gear.x1, gear.y1, gs / 2.0, rgba(p.bars_fg, 0.08));
+        }
+        {
+            let (gx, t) = ((gear.x0 + gear.x1) / 2.0, (1.4 * scale).max(1.0));
+            let half = 6.0 * scale;
+            for (k, knob) in [(-1.0f32, 0.35f32), (0.0, -0.4), (1.0, 0.15)] {
+                let y = cy + k * 4.5 * scale;
+                r.rect(gx - half, y - t / 2.0, gx + half, y + t / 2.0, rgba(p.bars_fg, 0.7));
+                r.circle(gx + knob * half, y, 2.2 * scale, rgba(p.bars_fg, 0.9));
+            }
+        }
+        self.hits.push((gear, Hit::Settings));
+        let limit = gear.x0 - 8.0 * scale;
         let pill_h = bar_h - 12.0 * scale;
         let (py0, py1) = (cy - pill_h / 2.0, cy + pill_h / 2.0);
         for (i, t) in tabs.iter().enumerate() {
             let label = format!("{} · {}", t.account, t.title);
             let dot = 8.0 * scale;
             let text_w = fonts.ui_width(&label, i == current);
-            let tw = (TAB_PAD * 2.0 * scale + dot + 8.0 * scale + text_w).min(TAB_MAX_W * scale);
+            let close_w = 18.0 * scale;
+            let tw = (TAB_PAD * 2.0 * scale + dot + 8.0 * scale + text_w + close_w).min(TAB_MAX_W * scale);
             if x + tw > limit - 40.0 * scale {
                 break;
             }
@@ -166,6 +187,26 @@ impl Chrome {
             let fg_a = if i == current { 1.0 } else if t.attention { 0.95 } else { 0.62 };
             let fg = if t.attention && i != current { p.accent } else { p.bars_fg };
             r.text(fonts, tx + dot + 8.0 * scale, baseline, &label, i == current, rgba(fg, fg_a));
+            // The × shows on the current tab and under the mouse; it's always there to click.
+            let ccx = rect.x1 - TAB_PAD * scale - 4.0 * scale;
+            let cr = Rect { x0: ccx - 8.0 * scale, y0: cy - 8.0 * scale, x1: ccx + 8.0 * scale, y1: cy + 8.0 * scale };
+            let over_x = self.hover == Some(Hit::CloseTab(i));
+            if i == current || hovered || over_x {
+                if over_x {
+                    r.circle(ccx, cy, 8.0 * scale, rgba(p.bars_fg, 0.14));
+                }
+                let a = if over_x { 0.95 } else { 0.55 };
+                let arm = 3.5 * scale;
+                let th = (1.4 * scale).max(1.0);
+                // Two diagonals from short steps (the renderer draws axis-aligned rects).
+                let steps = (arm * 2.0).ceil() as i32;
+                for k in 0..=steps {
+                    let f = -arm + k as f32 * (2.0 * arm / steps as f32);
+                    r.rect(ccx + f - th / 2.0, cy + f - th / 2.0, ccx + f + th / 2.0, cy + f + th / 2.0, rgba(p.bars_fg, a));
+                    r.rect(ccx + f - th / 2.0, cy - f - th / 2.0, ccx + f + th / 2.0, cy - f + th / 2.0, rgba(p.bars_fg, a));
+                }
+            }
+            self.hits.push((cr, Hit::CloseTab(i)));
             self.hits.push((rect, Hit::Tab(i)));
             x += tw + TAB_GAP * scale;
         }

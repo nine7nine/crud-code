@@ -41,8 +41,11 @@ impl SpawnOpts {
     /// The engine's arguments (after the binary).
     pub fn args(&self) -> Vec<String> {
         let mut a: Vec<String> = ["-p", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json", "--include-partial-messages"].map(String::from).to_vec();
-        a.push("--permission-mode".into());
-        a.push(if self.permission_mode.is_empty() { "default".into() } else { self.permission_mode.clone() });
+        // No mode given: the account's own default (permissions.defaultMode, e.g. auto).
+        if !self.permission_mode.is_empty() {
+            a.push("--permission-mode".into());
+            a.push(self.permission_mode.clone());
+        }
         a.push("--permission-prompt-tool".into());
         a.push("stdio".into());
         if let Some(id) = self.resume.as_deref().filter(|s| !s.is_empty()) {
@@ -212,9 +215,9 @@ mod tests {
     }
 
     #[test]
-    fn a_fresh_session_defaults_to_asking() {
+    fn a_fresh_session_uses_the_accounts_default_mode() {
         let a = SpawnOpts::default().args().join(" ");
-        assert!(a.contains("--permission-mode default"));
+        assert!(!a.contains("--permission-mode"), "the account's permissions.defaultMode (e.g. auto) must apply");
         assert!(!a.contains("--resume"));
     }
 }

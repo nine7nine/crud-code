@@ -107,6 +107,8 @@ pub struct ModelInfo {
     pub display: String,
     pub description: String,
     pub efforts: Vec<String>,
+    /// Auto mode (a classifier approves safe actions) works with this model.
+    pub supports_auto: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -350,6 +352,7 @@ pub fn parse(v: Value) -> Msg {
                                         display: s(m, "displayName").unwrap_or_default(),
                                         description: s(m, "description").unwrap_or_default(),
                                         efforts: m.get("supportedEffortLevels").and_then(Value::as_array).map(|e| e.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
+                                        supports_auto: m.get("supportsAutoMode").and_then(Value::as_bool).unwrap_or(false),
                                     })
                                 })
                                 .collect()
