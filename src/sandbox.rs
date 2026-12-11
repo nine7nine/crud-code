@@ -284,6 +284,7 @@ mod tests {
             font_size: None,
             opacity: None,
             reverse_scroll: false,
+            notifications: true,
         }
     }
 

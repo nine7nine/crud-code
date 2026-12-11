@@ -11,6 +11,7 @@
 //!   "folders": { "~/Github/VICINITY": "work" },
 //!   "handoff": { "enabled": true, "approve_out": true, "approve_back": true, "returns": "full" },
 //!   "reverse_scroll": false,
+//!   "notifications": true,
 //!   "sandbox": {
 //!     "work": true,
 //!     "allow": ["~/Work/shared"],
@@ -82,6 +83,8 @@ pub struct Config {
     pub opacity: Option<u8>,
     /// Scroll the other way from the system's setting.
     pub reverse_scroll: bool,
+    /// Desktop notifications when a tab needs you (or finishes) while you're elsewhere.
+    pub notifications: bool,
 }
 
 /// Personal → work handoffs: a personal tab's `ask_work` tool runs a task in a work tab.
@@ -161,6 +164,7 @@ struct Raw {
     font_size: Option<f32>,
     opacity: Option<u8>,
     reverse_scroll: Option<bool>,
+    notifications: Option<bool>,
 }
 
 pub fn home() -> PathBuf {
@@ -286,7 +290,7 @@ impl Config {
             personal_hides_work: sb.personal_hides_work.unwrap_or(false),
             sign_commits: sb.sign_commits.unwrap_or(true),
         };
-        Config { claude_bin: raw.claude_bin, accounts, default_account, folders, handoff, sandbox, theme: raw.theme, font_size: raw.font_size, opacity: raw.opacity.map(|o| o.clamp(crate::theme::MIN_OPACITY, 100)), reverse_scroll: raw.reverse_scroll.unwrap_or(false) }
+        Config { claude_bin: raw.claude_bin, accounts, default_account, folders, handoff, sandbox, theme: raw.theme, font_size: raw.font_size, opacity: raw.opacity.map(|o| o.clamp(crate::theme::MIN_OPACITY, 100)), reverse_scroll: raw.reverse_scroll.unwrap_or(false), notifications: raw.notifications.unwrap_or(true) }
     }
 
     pub fn account(&self, name: &str) -> Option<&Account> {
@@ -322,6 +326,7 @@ mod tests {
             font_size: None,
             opacity: None,
             reverse_scroll: false,
+            notifications: true,
         }
     }
 

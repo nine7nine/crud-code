@@ -250,6 +250,7 @@ enum Act {
     FontSize,
     Opacity,
     ReverseScroll,
+    Notifications,
     OpenFile(usize),
     RestoreBak(usize),
     Confirm,
@@ -1287,6 +1288,10 @@ impl Settings {
         v.push(Row::heading("Mouse"));
         let rev = self.raw_get(&["reverse_scroll"]).and_then(Value::as_bool).unwrap_or(false);
         v.push(Row::control("Reverse scroll direction", "reverse_scroll: the wheel follows the system's setting (natural scrolling included); this flips it.", vec![Widget::Toggle { on: rev, act: Act::ReverseScroll }]));
+        v.push(Row::gap());
+        v.push(Row::heading("Notifications"));
+        let on = self.raw_get(&["notifications"]).and_then(Value::as_bool).unwrap_or(true);
+        v.push(Row::control("Tell me when a tab needs me", "notifications: a desktop notification when Claude asks something, wants permission, has a plan ready, or finishes a long turn, while you're in another tab or app. Click it to go there.", vec![Widget::Toggle { on, act: Act::Notifications }]));
         v
     }
 
@@ -2024,6 +2029,13 @@ impl Settings {
                     }),
                 }
             }
+            Act::Notifications => match toggle(&how) {
+                Some(on) => self.edit_config(&format!("notifications {}", if on { "on" } else { "off" }), |m, _| {
+                    m.insert("notifications".into(), json!(on));
+                    Ok(())
+                }),
+                None => SetFx::default(),
+            },
             Act::ReverseScroll => match toggle(&how) {
                 Some(on) => self.edit_config(&format!("reverse scroll {}", if on { "on" } else { "off" }), |m, _| {
                     m.insert("reverse_scroll".into(), json!(on));
@@ -3457,6 +3469,7 @@ fn check_config(v: &Value) -> Result<(), String> {
     is("theme", Value::is_string)?;
     is("font_size", Value::is_number)?;
     is("reverse_scroll", Value::is_boolean)?;
+    is("notifications", Value::is_boolean)?;
     is("folders", |f| f.as_object().is_some_and(|f| f.values().all(Value::is_string)))?;
     is("accounts", |a| {
         a.as_object().is_some_and(|a| {
@@ -3696,6 +3709,7 @@ mod tests {
             font_size: None,
             opacity: None,
             reverse_scroll: false,
+            notifications: true,
         };
         let paths = Paths { config: t.0.join("xdg/crud-code/config.json"), home: t.0.join("home"), audit: t.0.join("state/handoffs.jsonl"), bin: "/nonexistent/claude".into(), checks: false };
         let s = Settings::with_paths(&cfg, Vec::new(), Arc::new(|| {}), paths);
@@ -4111,6 +4125,7 @@ mod tests {
             font_size: None,
             opacity: None,
             reverse_scroll: false,
+            notifications: true,
         };
         let a = cfg.accounts[0].clone();
         let gh = acct.join("gh");

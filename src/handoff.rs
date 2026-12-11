@@ -340,6 +340,7 @@ impl Handoffs {
             let whence = format!("{} · {}", h.account.name, tilde(&h.folder));
             p.s.push(crate::session::Block::new(if err { Kind::Error } else { Kind::Assistant }, format!("**From work** ({whence}):\n\n{text}")));
             p.s.attention = true;
+            p.s.notice = Some(("Work answered".into(), text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").chars().take(140).collect()));
         }
         if !cfg.handoff.approve_back && !err {
             let choice = if cfg.handoff.return_full { 0 } else { 1 };
@@ -392,6 +393,7 @@ impl Handoffs {
                 }
                 _ => continue,
             };
+            panes[at].s.notice = Some(("Handoff waiting".into(), ask.question.clone()));
             panes[at].handoff = Some(ask);
             panes[at].s.attention = true;
         }

@@ -17,6 +17,7 @@ mod browser;
 mod chrome;
 mod desk;
 mod config;
+mod platform;
 mod editor;
 mod engine;
 mod fonts;
@@ -272,6 +273,7 @@ fn main() {
         opacity_preview: None,
         mru: Vec::new(),
         tab_drag: None,
+        clicked: Arc::new(Mutex::new(Vec::new())),
     };
     if let Some(p) = app.panes.first() {
         app.mru.push(p.id);
@@ -478,6 +480,8 @@ struct App {
     page: Option<Page>,
     /// Note opened folders in the launcher's recents (not for snapshot test runs).
     record: bool,
+    /// Notifications clicked (on their threads): the tab, and the token to come forward with.
+    clicked: Arc<Mutex<Vec<(u64, Option<String>)>>>,
     handoffs: handoff::Handoffs,
     /// The wheel's leftover fraction of a step.
     wheel_acc: f32,
@@ -970,15 +974,48 @@ impl App {
             self.dirty = true;
         }
         let mut wants = false;
+        let mut notes = Vec::new();
         for (i, p) in self.panes.iter_mut().enumerate() {
             let was = p.s.attention;
             if p.pump() {
                 self.dirty = true;
             }
+            let notice = p.s.notice.take();
             if i == self.current && self.focused {
                 p.s.attention = false;
             } else if p.s.attention && !was {
                 wants = true;
+            }
+            // Only for what you're not looking at.
+            if let Some((head, detail)) = notice
+                && p.s.attention
+                && !(i == self.current && self.focused)
+            {
+                notes.push(platform::Note { key: p.id, title: format!("{head} — {} ({})", p.s.title(), p.s.account.name), body: detail });
+            }
+        }
+        if self.cfg.notifications && self.record {
+            for n in notes {
+                let (clicked, wake) = (self.clicked.clone(), self.waker.clone());
+                let key = n.key;
+                platform::notify(n, move |token| {
+                    if let Ok(mut c) = clicked.lock() {
+                        c.push((key, token));
+                    }
+                    wake();
+                });
+            }
+        }
+        // A notification was clicked: that tab, in front.
+        let clicks: Vec<(u64, Option<String>)> = self.clicked.lock().map(|mut c| std::mem::take(&mut *c)).unwrap_or_default();
+        for (id, token) in clicks {
+            if let Some(i) = self.panes.iter().position(|p| p.id == id) {
+                self.page = None;
+                self.switch(i);
+                self.dirty = true;
+            }
+            if !token.as_deref().is_some_and(|t| platform::activate(window.raw(), t)) {
+                window.raise();
             }
         }
         // Handoffs: new asks, cancellations, finished work turns.

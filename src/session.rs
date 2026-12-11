@@ -51,6 +51,34 @@ impl Block {
     }
 }
 
+/// The first line of a reply, short enough for a notification.
+fn first_line(t: &str) -> String {
+    let l = t.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").trim_start_matches(['#', '*', '-', '>', ' ']);
+    if l.chars().count() > 140 { format!("{}…", l.chars().take(139).collect::<String>()) } else { l.to_string() }
+}
+
+/// A permission request as a notification: what Claude wants to do.
+fn perm_notice(p: &protocol::PermissionRequest) -> (String, String) {
+    let get = |k: &str| p.input.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    match p.tool.as_str() {
+        "AskUserQuestion" => {
+            let q = p.input.get("questions").and_then(Value::as_array).and_then(|a| a.first()).and_then(|q| q.get("question")).and_then(Value::as_str).unwrap_or("");
+            ("Claude is asking".into(), first_line(q))
+        }
+        "ExitPlanMode" => ("Plan ready".into(), "Review the plan, then say go or keep planning.".into()),
+        tool => {
+            let what = if !p.description.is_empty() {
+                p.description.clone()
+            } else if !get("command").is_empty() {
+                format!("$ {}", get("command"))
+            } else {
+                get("file_path")
+            };
+            (format!("Allow {tool}?"), first_line(&what))
+        }
+    }
+}
+
 /// The permission modes Shift+Tab cycles through; auto only where the model supports it, bypass
 /// never (only a tab started in it has it).
 pub const MODES: [&str; 4] = ["default", "acceptEdits", "plan", "auto"];
@@ -155,6 +183,8 @@ pub struct Session {
 
     /// Something happened that the user should look at (a question, a finished turn).
     pub attention: bool,
+    /// What it was, for a desktop notification: (headline, detail). Taken by the window.
+    pub notice: Option<(String, String)>,
     /// The engine's context breakdown (get_context_usage), for /context and the memory panel.
     pub context_detail: Option<Value>,
     /// The engine's settings (get_settings: `effective`, `sources`, `applied`), for the settings page.
@@ -218,6 +248,7 @@ impl Session {
             five_hour: None,
             seven_day: None,
             attention: false,
+            notice: None,
             context_detail: None,
             settings_detail: None,
             version: 0,
@@ -693,6 +724,7 @@ impl Session {
                     "AskUserQuestion" => "question for you".into(),
                     _ => "permission?".into(),
                 };
+                self.notice = Some(perm_notice(&p));
                 self.perm = Some(p);
                 self.perm_sel = 0;
                 self.attention = true;
@@ -743,6 +775,8 @@ impl Session {
                     self.dispatch(&text, &images);
                 } else if long {
                     self.attention = true;
+                    let last = self.blocks.iter().rev().take_while(|b| b.kind != Kind::User).find(|b| b.kind == Kind::Assistant).map(|b| b.text.clone()).unwrap_or_default();
+                    self.notice = Some(if is_error { ("Turn stopped".into(), text.clone()) } else { ("Done".into(), first_line(&last)) });
                 }
             }
             Msg::RateLimit { five_hour, seven_day } => {
@@ -1056,11 +1090,21 @@ mod tests {
     }
 
     #[test]
+    fn notices_say_what_claude_wants_in_a_line() {
+        let mut s = session();
+        feed(&mut s, json!({"type":"control_request","request_id":"r2","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Which database?\nMore detail.","options":[]}]}}}));
+        assert_eq!(s.notice.take(), Some(("Claude is asking".to_string(), "Which database?".to_string())));
+        assert_eq!(first_line("\n\n## Done: tests pass\nmore"), "Done: tests pass");
+        assert_eq!(first_line(&"x".repeat(200)).chars().count(), 140);
+    }
+
+    #[test]
     fn permission_options_are_yes_suggestions_no() {
         let mut s = session();
         feed(&mut s, json!({"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"curl x"},"permission_suggestions":[{"type":"setMode","mode":"acceptEdits","destination":"session"}]}}));
         assert_eq!(s.perm_options(), ["Yes", "Yes, and accept all edits this session", "No, and tell Claude what to do differently"]);
         assert!(s.attention);
+        assert_eq!(s.notice, Some(("Allow Bash?".to_string(), "$ curl x".to_string())));
         s.answer(1);
         assert!(s.perm.is_none());
         assert_eq!(s.permission_mode, "acceptEdits");
