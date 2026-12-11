@@ -52,6 +52,8 @@ const CLIENT_COMMANDS: &[(&str, &str)] = &[
     ("effort", "Adjust how much reasoning to spend"),
     ("plan", "Switch into plan mode"),
     ("vim", "Toggle vim editing mode"),
+    ("btw", "Ask a quick side question; the answer doesn't join the conversation"),
+    ("tasks", "Background tasks: see their output or stop them"),
     ("context", "Show current context usage"),
     ("usage", "Show plan usage and limits"),
     ("cost", "Show session cost and duration"),
@@ -68,7 +70,7 @@ const CLIENT_COMMANDS: &[(&str, &str)] = &[
 ];
 
 /// Interactive screens of the official CLI that a headless engine can't host.
-const NOT_HOSTED: &[&str] = &["/statusline", "/install-github-app", "/permissions", "/hooks", "/keybindings", "/terminal-setup", "/tasks", "/release-notes", "/remote-env", "/feedback", "/doctor", "/logout", "/privacy-settings", "/theme"];
+const NOT_HOSTED: &[&str] = &["/statusline", "/install-github-app", "/permissions", "/hooks", "/keybindings", "/terminal-setup", "/release-notes", "/remote-env", "/feedback", "/doctor", "/logout", "/privacy-settings", "/theme"];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ChoiceKind {
@@ -77,6 +79,8 @@ enum ChoiceKind {
     Rewind,
     /// Rewind's second step: the conversation, the code, or both.
     RewindHow,
+    /// /tasks: Enter shows a task's output, Del stops it.
+    Tasks,
 }
 
 enum Overlay {
@@ -1511,9 +1515,19 @@ impl Pane {
             fx += len;
         }
         const STATEW: i32 = 14;
-        let status = if s.alive { s.status.as_str() } else { "no engine" };
+        // Idle with tasks still running in the background: say so (/tasks lists them).
+        let bg = format!("⧗ {} in background", s.tasks.len());
+        let status = if !s.alive {
+            "no engine"
+        } else if s.status == "idle" && !s.tasks.is_empty() {
+            bg.as_str()
+        } else {
+            s.status.as_str()
+        };
         let scol = if s.busy {
             COL_WARN
+        } else if status == bg {
+            0x5fd7d7
         } else if status == "idle" {
             COL_OK
         } else if !s.alive {
@@ -1528,6 +1542,7 @@ impl Pane {
             g.set_fg(0x6b6b73);
             g.put_str_yx(row, sesx, &ses);
         }
+
         if s.cost > 0.0 {
             let cst = if s.cost < 1.0 { format!("${:.4}", s.cost) } else { format!("${:.2}", s.cost) };
             let cx = sesx - str_width(&cst) - 2;
@@ -1985,6 +2000,13 @@ impl Pane {
                         _ => {}
                     }
                 }
+                Overlay::Choice { kind: ChoiceKind::Tasks, items, sel, .. } if k == Key::Del => {
+                    if let Some((label, id)) = items.get(*sel).cloned() {
+                        self.s.stop_task(&id);
+                        self.overlay = None;
+                        self.note(Kind::Sys, format!("⎿ Stopping “{}”…", label.split(" · ").next().unwrap_or("")));
+                    }
+                }
                 Overlay::Choice { items, sel, .. } => {
                     let n = items.len().max(1);
                     match k {
@@ -2067,6 +2089,10 @@ impl Pane {
                 Key::Esc => self.s.answer(n - 1),
                 _ => {}
             }
+            return fx;
+        }
+        // Ctrl+B while a command runs: into the background (else the editor's cursor-left).
+        if m.ctrl && !m.shift && k == Key::Char('b') && self.s.background() {
             return fx;
         }
         // Ctrl+R search owns the keys it knows.
@@ -2733,6 +2759,30 @@ impl Pane {
             }
             "/usage" | "/stats" => self.s.show_usage(),
             "/context" => self.s.show_context(),
+            "/btw" => {
+                if arg.is_empty() {
+                    self.note(Kind::Sys, "/btw <question>: a quick question about the conversation so far. Claude answers here, and neither the question nor the answer joins the conversation.");
+                } else {
+                    self.s.side_question(arg);
+                }
+            }
+            "/tasks" | "/bashes" => {
+                if self.s.tasks.is_empty() {
+                    self.note(Kind::Sys, "Nothing is running in the background.");
+                } else {
+                    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+                    let items = self.s.tasks.iter().map(|t| {
+                        let kind = match t.kind.as_str() {
+                            "local_bash" => "shell",
+                            "local_agent" => "agent",
+                            k => k,
+                        };
+                        let age = if t.started > 0 { format!(" · {}", crate::session::human_secs((now - t.started) as f64 / 1000.0)) } else { String::new() };
+                        (format!("{} · {kind}{age}", t.description), t.id.clone())
+                    }).collect();
+                    self.overlay = Some(Overlay::Choice { kind: ChoiceKind::Tasks, title: "background tasks · enter: output so far · del: stop".into(), items, sel: 0 });
+                }
+            }
             "/cost" => {
                 let s = (self.s.duration_ms / 1000.0) as u64;
                 let turns = self.turn_number();
@@ -2846,6 +2896,7 @@ impl Pane {
                     self.overlay = Some(Overlay::Choice { kind: ChoiceKind::RewindHow, title: format!("rewind to before “{one}”"), items: self.rewind_items(), sel: 0 });
                 }
             }
+            ChoiceKind::Tasks => self.s.task_output(&value),
             ChoiceKind::RewindHow => {
                 if let Some((uuid, _)) = self.rewind_to.take() {
                     match value.as_str() {
@@ -2914,9 +2965,11 @@ const HELP: &str = "Crud-Code — keys & modes
   ctrl+tab     next tab   ·   alt+1…9   tab n   ·   ctrl+shift+w   close tab   ·   ctrl+q   quit
   ctrl+shift+pgup/pgdn  move this tab left/right (or drag tabs along the bar)
   ctrl+shift+r restart this tab's engine
+  ctrl+b       while a command runs: move it to the background (/tasks lists them)
   /            commands   ·   @   files   ·   !cmd   run a shell command   ·   #note   add to ./CLAUDE.md
   /resume [name]  reopen a session   ·   /rename name   ·   /branch   ·   /clear
   /work           (personal tabs) send a message to your work tab; its reply comes back here
+  /btw question   ask on the side: the answer doesn't join the conversation   ·   /tasks
   /model · /effort · /plan · /vim · /context · /usage · /cost · /status · /export · /diff
   start: crud-code [dir] [--account work] [-c | -r <name|id>]";
 

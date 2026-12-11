@@ -54,6 +54,18 @@ impl Block {
     }
 }
 
+/// "12.0s", "3m 5s", "1h 2m".
+pub fn human_secs(s: f64) -> String {
+    let s = s.max(0.0);
+    if s < 60.0 {
+        format!("{s:.1}s")
+    } else if s < 3600.0 {
+        format!("{}m {}s", (s / 60.0) as u64, (s % 60.0) as u64)
+    } else {
+        format!("{}h {}m", (s / 3600.0) as u64, ((s % 3600.0) / 60.0) as u64)
+    }
+}
+
 /// The first line of a reply, short enough for a notification.
 fn first_line(t: &str) -> String {
     let l = t.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").trim_start_matches(['#', '*', '-', '>', ' ']);
@@ -138,6 +150,24 @@ enum Req {
     /// rewind_files for the prompt `uuid` (`dry`: only what would change).
     RewindFiles { uuid: String, dry: bool },
     RewindConversation { uuid: String },
+    /// A background task's output so far, for /tasks.
+    TaskOutput { id: String },
+    StopTask { id: String },
+    /// Ctrl+B: the running command, into the background.
+    Background,
+    /// /btw: a side question, answered without joining the conversation.
+    Side { question: String },
+}
+
+/// A task running in the background (a shell command, a subagent, …), as the engine lists them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Task {
+    pub id: String,
+    /// "local_bash", "local_agent", …
+    pub kind: String,
+    pub description: String,
+    /// Unix milliseconds.
+    pub started: i64,
 }
 
 /// What putting the files back before a prompt would do (rewind_files' dry run).
@@ -208,6 +238,15 @@ pub struct Session {
     pub rewind_info: Option<RewindInfo>,
     /// Text for the input box (a rewound prompt), taken by the view.
     pub prefill: Option<String>,
+    /// Tasks running in the background, as the engine last listed them.
+    pub tasks: Vec<Task>,
+    /// The command running in the foreground (task id, tool use id): what Ctrl+B moves.
+    pub foreground: Option<(String, String)>,
+    /// Ids of tasks that ran in the background (their end gets a note; a foreground one's
+    /// result says it).
+    backgrounded: HashSet<String>,
+    /// /btw's earlier questions and answers, for the next one's context.
+    side_history: Vec<(String, String)>,
     /// The engine's context breakdown (get_context_usage), for /context and the memory panel.
     pub context_detail: Option<Value>,
     /// The engine's settings (get_settings: `effective`, `sources`, `applied`), for the settings page.
@@ -274,6 +313,10 @@ impl Session {
             notice: None,
             rewind_info: None,
             prefill: None,
+            tasks: Vec::new(),
+            foreground: None,
+            backgrounded: HashSet::new(),
+            side_history: Vec::new(),
             context_detail: None,
             settings_detail: None,
             version: 0,
@@ -311,6 +354,10 @@ impl Session {
             Req::Model(m) => ("model", Some(m.clone())),
             Req::RewindFiles { .. } => ("rewind-files", None),
             Req::RewindConversation { .. } => ("rewind", None),
+            Req::TaskOutput { .. } => ("task-output", None),
+            Req::StopTask { .. } => ("stop-task", None),
+            Req::Background => ("background", None),
+            Req::Side { .. } => ("side", None),
         };
         let id = self.id(what);
         let v = match (&r, msg) {
@@ -320,6 +367,10 @@ impl Session {
             (Req::Settings, _) => protocol::query(&id, "get_settings"),
             (Req::RewindFiles { uuid, dry }, _) => protocol::rewind_files(&id, uuid, *dry),
             (Req::RewindConversation { uuid }, _) => protocol::rewind_conversation(&id, uuid),
+            (Req::TaskOutput { id: t }, _) => protocol::control(&id, serde_json::json!({"subtype": "get_task_output", "task_id": t})),
+            (Req::StopTask { id: t }, _) => protocol::control(&id, serde_json::json!({"subtype": "stop_task", "task_id": t})),
+            (Req::Background, _) => protocol::control(&id, serde_json::json!({"subtype": "background_tasks", "tool_use_id": self.foreground.as_ref().map(|f| f.1.clone()).unwrap_or_default()})),
+            (Req::Side { question }, _) => protocol::control(&id, serde_json::json!({"subtype": "side_question", "question": question, "history": self.side_history.iter().map(|(q, a)| serde_json::json!({"question": q, "response": a})).collect::<Vec<_>>()})),
             _ => protocol::query(&id, "get_status"),
         };
         if self.send(&v) {
@@ -353,6 +404,27 @@ impl Session {
     fn reply(&mut self, request_id: &str, body: Value) {
         let Some(r) = self.pending.remove(request_id) else { return };
         match r {
+            Req::TaskOutput { id } => {
+                let out = body.get("output").and_then(Value::as_str).unwrap_or("").trim_end().to_string();
+                let name = self.tasks.iter().find(|t| t.id == id).map(|t| t.description.clone()).unwrap_or(id);
+                let tail: Vec<&str> = out.lines().collect();
+                let shown = tail[tail.len().saturating_sub(40)..].join("\n");
+                let cut = if tail.len() > 40 || body.get("truncated").and_then(Value::as_bool) == Some(true) { " (the last 40 lines)" } else { "" };
+                self.note(Kind::Sys, if out.is_empty() { format!("“{name}” hasn't printed anything yet.") } else { format!("Output of “{name}” so far{cut}:\n\n```\n{shown}\n```") });
+            }
+            Req::StopTask { .. } => {}
+            Req::Background => {
+                if body.get("backgrounded").and_then(Value::as_bool) == Some(true) {
+                    self.note(Kind::Sys, "⎿ Moved to the background: Claude carries on, and /tasks shows it.");
+                } else {
+                    self.note(Kind::Sys, "Nothing could go to the background just then.");
+                }
+            }
+            Req::Side { question } => {
+                let a = body.get("response").and_then(Value::as_str).unwrap_or("(no answer)").to_string();
+                self.note(Kind::Sys, format!("**btw** {question}\n\n{a}"));
+                self.side_history.push((question, a));
+            }
             Req::RewindFiles { uuid, dry: true } => {
                 let files: Vec<String> = body.get("filesChanged").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect()).unwrap_or_default();
                 let can = body.get("canRewind").and_then(Value::as_bool).unwrap_or(false);
@@ -701,6 +773,9 @@ impl Session {
                     }
                     Some(Req::RewindFiles { .. }) => self.note(Kind::Error, format!("The files couldn't go back: {error}")),
                     Some(Req::RewindConversation { .. }) => self.note(Kind::Error, format!("The conversation couldn't be rewound: {error}")),
+                    Some(Req::Background) => self.note(Kind::Sys, format!("Nothing could go to the background just then ({error}).")),
+                    Some(Req::Side { .. }) => self.note(Kind::Error, format!("The side question failed: {error}")),
+                    Some(Req::TaskOutput { .. } | Req::StopTask { .. }) => self.note(Kind::Error, format!("The task: {error}")),
                     _ => self.note(Kind::Error, format!("engine: {error}")),
                 }
             }
@@ -860,6 +935,57 @@ impl Session {
             Msg::ThinkingTokens(t) => self.think_est = t,
             Msg::System { subtype, raw } => match subtype.as_str() {
                 "compact_boundary" => self.note(Kind::Sys, "↯ context compacted"),
+                "background_tasks_changed" => {
+                    let s = |t: &Value, k: &str| t.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+                    self.tasks = raw.get("tasks").and_then(Value::as_array).map(|a| a.iter().map(|t| Task { id: s(t, "task_id"), kind: s(t, "task_type"), description: s(t, "description"), started: t.get("start_time").and_then(Value::as_i64).unwrap_or(0) }).collect()).unwrap_or_default();
+                    self.backgrounded.extend(self.tasks.iter().map(|t| t.id.clone()));
+                    if self.foreground.as_ref().is_some_and(|f| self.backgrounded.contains(&f.0)) {
+                        self.foreground = None;
+                    }
+                    self.version += 1;
+                }
+                "task_started" => {
+                    let id = raw.get("task_id").and_then(Value::as_str).unwrap_or("").to_string();
+                    if raw.get("is_backgrounded").and_then(Value::as_bool) == Some(true) {
+                        self.backgrounded.insert(id);
+                    } else if let Some(tu) = raw.get("tool_use_id").and_then(Value::as_str) {
+                        self.foreground = Some((id, tu.to_string()));
+                    }
+                }
+                "task_notification" => {
+                    let id = raw.get("task_id").and_then(Value::as_str).unwrap_or("");
+                    if self.foreground.as_ref().is_some_and(|f| f.0 == id) {
+                        self.foreground = None;
+                    }
+                    if self.backgrounded.remove(id) {
+                        let what = raw.get("summary").and_then(Value::as_str).filter(|x| !x.is_empty()).unwrap_or("A background task");
+                        let secs = raw.get("duration_ms").and_then(Value::as_f64).map(|ms| format!(" · {}", human_secs(ms / 1000.0))).unwrap_or_default();
+                        let (word, kind) = match raw.get("status").and_then(Value::as_str).unwrap_or("") {
+                            "completed" => ("finished", Kind::Sys),
+                            "stopped" | "killed" => ("stopped", Kind::Sys),
+                            "failed" => ("failed", Kind::Error),
+                            other => (other, Kind::Sys),
+                        };
+                        self.note(kind, format!("⎿ Background: “{what}” {word}{secs}"));
+                    }
+                }
+                "hook_started" => {
+                    let name = raw.get("hook_name").and_then(Value::as_str).unwrap_or("hook");
+                    self.status = format!("hook: {name}");
+                    self.version += 1;
+                }
+                "hook_response" => {
+                    let name = raw.get("hook_name").and_then(Value::as_str).unwrap_or("hook");
+                    let out = raw.get("output").and_then(Value::as_str).unwrap_or("").trim();
+                    let code = raw.get("exit_code").and_then(Value::as_i64).unwrap_or(0);
+                    let ok = raw.get("outcome").and_then(Value::as_str).is_none_or(|o| o == "success") && code == 0;
+                    // Hooks that print nothing and succeed stay out of the way.
+                    if !ok {
+                        self.note(Kind::Error, format!("{name} hook failed (exit {code}){}", if out.is_empty() { String::new() } else { format!(": {out}") }));
+                    } else if !out.is_empty() {
+                        self.note(Kind::Sys, format!("⚓ {name} hook: {out}"));
+                    }
+                }
                 "api_retry" => {
                     let n = raw.get("attempt").and_then(Value::as_u64).unwrap_or(0);
                     self.status = if n > 0 { format!("retrying ({n})") } else { "retrying".into() };
@@ -1020,6 +1146,29 @@ impl Session {
         self.version += 1;
     }
 
+    /// /tasks: a background task's output so far (it arrives as a note).
+    pub fn task_output(&mut self, id: &str) {
+        self.request(Req::TaskOutput { id: id.to_string() });
+    }
+
+    pub fn stop_task(&mut self, id: &str) {
+        self.request(Req::StopTask { id: id.to_string() });
+    }
+
+    /// Ctrl+B: move the running command to the background. False when none is running.
+    pub fn background(&mut self) -> bool {
+        if self.foreground.is_none() {
+            return false;
+        }
+        self.request(Req::Background);
+        true
+    }
+
+    /// /btw: ask a side question, answered from the conversation so far without joining it.
+    pub fn side_question(&mut self, q: &str) {
+        self.request(Req::Side { question: q.to_string() });
+    }
+
     /// /rewind, first step: ask what putting the files back before prompt `uuid` would change.
     pub fn rewind_preview(&mut self, uuid: &str) {
         self.rewind_info = Some(RewindInfo { uuid: uuid.to_string(), ..Default::default() });
@@ -1176,6 +1325,29 @@ mod tests {
         assert_eq!(s.blocks[2].tool.as_deref(), Some("Bash"));
         assert!(!s.busy);
         assert_eq!(s.session_id, "s1");
+    }
+
+    #[test]
+    fn background_tasks_are_listed_and_their_end_noted() {
+        let mut s = session();
+        feed(&mut s, json!({"type":"system","subtype":"task_started","task_id":"f1","tool_use_id":"tu1","description":"sleep","is_backgrounded":false,"task_type":"local_bash"}));
+        assert_eq!(s.foreground, Some(("f1".to_string(), "tu1".to_string())));
+        feed(&mut s, json!({"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b1","task_type":"local_bash","description":"Run the tests","start_time":1}]}));
+        assert_eq!(s.tasks.len(), 1);
+        feed(&mut s, json!({"type":"system","subtype":"task_notification","task_id":"f1","status":"completed","summary":"sleep","duration_ms":10}));
+        assert_eq!(s.foreground, None);
+        assert!(s.blocks.is_empty(), "a foreground command's result says it");
+        feed(&mut s, json!({"type":"system","subtype":"task_notification","task_id":"b1","status":"completed","summary":"Run the tests","duration_ms":12005}));
+        feed(&mut s, json!({"type":"system","subtype":"background_tasks_changed","tasks":[]}));
+        assert!(s.tasks.is_empty());
+        assert_eq!(s.blocks.last().unwrap().text, "⎿ Background: “Run the tests” finished · 12.0s");
+        // Hooks: quiet when they succeed silently; a line when they print or fail.
+        let n = s.blocks.len();
+        feed(&mut s, json!({"type":"system","subtype":"hook_response","hook_name":"Stop","output":"","exit_code":0,"outcome":"success"}));
+        assert_eq!(s.blocks.len(), n);
+        feed(&mut s, json!({"type":"system","subtype":"hook_response","hook_name":"PreToolUse:Bash","output":"blocked rm -rf\n","exit_code":2,"outcome":"error"}));
+        assert_eq!(s.blocks.last().unwrap().text, "PreToolUse:Bash hook failed (exit 2): blocked rm -rf");
+        assert_eq!(human_secs(185.0), "3m 5s");
     }
 
     #[test]

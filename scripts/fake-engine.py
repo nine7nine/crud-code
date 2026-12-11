@@ -9,7 +9,7 @@ picks a scene by its first word:
   edit   an edit to a file (so /rewind has code to put back)
   (else) a short reply
 
-It also answers /rewind's requests (rewind_files, rewind_conversation) as the real one does.
+It also answers /rewind's, /tasks' and /btw's requests as the real one does.
 
 It answers every control request (initialize, usage, context, …) with an empty success. It
 reads and writes nothing but stdin and stdout.
@@ -124,6 +124,8 @@ def main():
             elif sub == "rewind_conversation":
                 u = m["request"].get("target_message_uuid")
                 ok(m["request_id"], {"rewound": True, "targetMessageUuid": u, "prefillText": prompts.get(u, ""), "removedUserMessageUuids": [u]})
+            elif sub == "side_question":
+                ok(m["request_id"], {"response": "It reads the TTL from `CACHE_TTL`, falling back to 300 seconds.", "synthetic": False})
             elif sub == "stop_task":
                 ok(m["request_id"])
                 system("task_notification", task_id=m["request"].get("task_id"), status="stopped", summary="stopped", output_file="")
