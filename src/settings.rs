@@ -29,11 +29,11 @@ use serde_json::{Map, Value, json};
 use crate::config::{self, Account, Config};
 use crate::editor::Editor;
 use crate::engine::{SCRUBBED_ENV, Waker};
-use crate::grid::{BOLD, Grid, Panel, char_width, clip_cols, str_width};
+use crate::desk::{BIG, BODY, Btn, Desk, Look, Rect, SMALL, TITLE, mix};
 use crate::keys::{Key, Mods};
 use crate::protocol::InitReply;
 use crate::theme::PRESETS;
-use crate::ui::{COL_BRAND, COL_DIM, COL_ERR, COL_HINT, COL_OK, COL_OV_BG, COL_OV_ITEM, COL_OV_SELBG, COL_OV_TITLE, COL_WARN, COL_WORK, Mouse, Pointer, frame, pill};
+use crate::ui::{COL_BRAND, COL_DIM, COL_ERR, COL_HINT, COL_OK, COL_OV_ITEM, COL_WARN, COL_WORK, Mouse, Pointer};
 
 /// What a running tab knows about its account, for the page (effective settings and where each
 /// came from, the account's plan): one per account that has a tab open.
@@ -77,16 +77,6 @@ impl SetFx {
         SetFx { open: Some(p), ..SetFx::default() }
     }
 }
-
-// ------------------------------------------------------------------------------ colours ---
-
-/// The focus ring around a widget.
-const FOCUS: u32 = 0x9ab8ff;
-/// The focused row's band.
-const ROW_HI: u32 = 0x252d40;
-const PANEL_BORDER: u32 = 0x3a4a6e;
-const FIELD_BG: u32 = 0x151922;
-const RULE: u32 = 0x2c3448;
 
 // ------------------------------------------------------------------------------- paths ---
 
@@ -454,36 +444,26 @@ enum Part {
     Opt(usize),
     Prev,
     Next,
+    /// A dropdown's face (opens its list).
+    Menu,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 enum Target {
     Nav(usize),
-    NavStep(i32),
     W { row: usize, w: usize, part: Part },
+    Close,
+    /// The open dropdown's items, and the rest of the page (a click there closes it).
+    MenuItem(usize),
+    MenuOutside,
 }
 
+/// An open dropdown: the widget's (row, widget), the item lit.
 #[derive(Clone, Debug)]
-struct Hit {
-    y: i32,
-    x0: i32,
-    x1: i32,
-    t: Target,
-}
-
-/// Where a row's parts go on screen.
-struct Lay {
-    h: i32,
-    /// Each widget: (line, x, width, compact).
-    ws: Vec<(i32, i32, i32, bool)>,
-    value_x: i32,
-    /// The line the value and the first widgets start on (1 when a long label took line 0).
-    value_dy: i32,
-    /// Columns the label may take.
-    label_room: i32,
-    /// The note: (line, x, width).
-    note: Option<(i32, i32, i32)>,
-    lines: Vec<String>,
+struct Menu {
+    row: usize,
+    w: usize,
+    hi: usize,
 }
 
 pub struct Settings {
@@ -508,8 +488,8 @@ pub struct Settings {
     nav: bool,
     /// Per section: (row, widget) with focus.
     focus: [(usize, usize); 6],
-    /// Per section: first line shown.
-    scroll: [i32; 6],
+    /// Per section: how far down it's scrolled (pixels).
+    scroll: [f32; 6],
     /// Bring the focused row into view on the next draw.
     follow: bool,
     /// The Claude Code section's account (== accounts.len(): side by side).
@@ -519,11 +499,18 @@ pub struct Settings {
     confirm: Option<Act>,
     status: Option<(String, u32, Instant)>,
     hover: Option<Target>,
-    hits: Vec<Hit>,
-    /// The content rows on screen (first, last), and how many lines a page is.
-    body: (i32, i32),
-    /// The field being edited: (y, x of its text, first column shown).
-    field_at: Option<(i32, i32, i32)>,
+    /// Last frame: what's where, for the mouse.
+    hits: Vec<(Rect, Target)>,
+    /// The scrolled part of the page, and how many rows a page is (PgUp/PgDn).
+    view: Rect,
+    page_rows: i32,
+    /// The field being edited: its rect and each char boundary's x (empty: it overflows).
+    field_at: Option<(Rect, Vec<(usize, f32)>)>,
+    /// An open dropdown, and where its face was drawn.
+    menu: Option<Menu>,
+    menu_anchor: Option<Rect>,
+    /// The choices drawn as dropdowns last frame, (row, widget).
+    dropdowns: Vec<(usize, usize)>,
     started: Instant,
 }
 
@@ -531,10 +518,13 @@ impl Settings {
     pub fn new(cfg: &Config, live: Vec<Live>, wake: Waker) -> Settings {
         let mut s = Settings::with_paths(cfg, live, wake, Paths::system(cfg));
         // Snapshot test hook: CRUD_SETTINGS_PAGE=<section 1-6>[:<rows down>[:<presses of →>[:<of
-        // Enter>]]] opens on a section with the focus that many rows in, then presses keys
-        // (`--settings --snapshot`). Keys can change files: use it with XDG_CONFIG_HOME and
-        // accounts in temp dirs.
+        // Enter>[:1 to open a dropdown]]]] opens on a section with the focus that many rows in, then presses keys
+        // (`--settings --snapshot`). Keys can change files, so they're pressed only when the
+        // config and every account's folder are in the temp dir (XDG_CONFIG_HOME and
+        // accounts there).
         if let Ok(v) = std::env::var("CRUD_SETTINGS_PAGE") {
+            let tmp = std::env::temp_dir();
+            let safe = s.paths.config.starts_with(&tmp) && s.cfg.accounts.iter().all(|a| s.acct_dir(a).starts_with(&tmp));
             let mut it = v.split(':').map(|p| p.trim().parse::<usize>().ok());
             if let Some(Some(n)) = it.next() {
                 s.go_sec(n.saturating_sub(1).min(SECS.len() - 1));
@@ -549,9 +539,21 @@ impl Settings {
             }
             for k in [Key::Right, Key::Enter] {
                 if let Some(Some(r)) = it.next() {
+                    if !safe {
+                        eprintln!("crud-cli: CRUD_SETTINGS_PAGE: not pressing keys; the config and accounts aren't in {}", tmp.display());
+                        break;
+                    }
                     for _ in 0..r {
                         let _ = s.key(k, Mods::default());
                     }
+                }
+            }
+            // A fifth number: open the focused choice's list (dropdowns are known only once drawn).
+            if let Some(Some(1)) = it.next() {
+                let rows = s.rows();
+                let (row, w) = s.focus[s.sec];
+                if let Some(Widget::Pills { sel, .. }) = s.focused(&rows) {
+                    s.menu = Some(Menu { row, w, hi: sel.unwrap_or(0) });
                 }
             }
         }
@@ -578,7 +580,7 @@ impl Settings {
             sec: 0,
             nav: true,
             focus: [(0, 0); 6],
-            scroll: [0; 6],
+            scroll: [0.0; 6],
             follow: false,
             cc_pick,
             draft: Draft::default(),
@@ -587,8 +589,12 @@ impl Settings {
             status: None,
             hover: None,
             hits: Vec::new(),
-            body: (0, 0),
+            view: Rect::default(),
+            page_rows: 10,
             field_at: None,
+            menu: None,
+            menu_anchor: None,
+            dropdowns: Vec::new(),
             started: Instant::now(),
         };
         s.reload();
@@ -901,7 +907,7 @@ impl Settings {
             (String::new(), COL_DIM)
         } else {
             match self.new_account_check() {
-                Ok((_, _, dir)) => (format!("→ {}{}", self.tilde(&dir), if dir.is_dir() { "" } else { " (log in to set it up)" }), COL_DIM),
+                Ok((_, _, dir)) => (format!("Its folder: {}{}", self.tilde(&dir), if dir.is_dir() { "" } else { " (made when you log in)" }), COL_DIM),
                 Err(e) => (e, COL_WARN),
             }
         };
@@ -963,7 +969,7 @@ impl Settings {
             } else {
                 let a = self.cfg.account_for(&p);
                 let via = self.cfg.folders.iter().find(|(f, _)| p.starts_with(f));
-                (format!("→ {}  {}", a.name, via.map_or("(the default account)".to_string(), |(f, _)| format!("(via {})", self.tilde(f)))), if a.work { COL_WORK } else { COL_BRAND })
+                (format!("Opens on {}, {}", a.name, via.map_or("the default account".to_string(), |(f, _)| format!("because of {}", self.tilde(f)))), if a.work { COL_WORK } else { COL_BRAND })
             }
         };
         v.push(Row::control("", "Type any folder to see which account a tab there would open on.", vec![Widget::field(&self.draft.probe, "any folder", 0, Act::TryFolder)]).note(res, col).after());
@@ -1116,7 +1122,7 @@ impl Settings {
             _ => None,
         };
         if let Some(a) = applied.filter(|a| !a.is_empty()) {
-            note = format!("{note} → {a}");
+            note = format!("{note} · now using {a}");
         }
         let mut help = key.help.to_string();
         if key.path == ["permissions", "defaultMode"] && file.as_ref().and_then(Value::as_str) == Some("bypassPermissions") {
@@ -1139,7 +1145,7 @@ impl Settings {
             let p = src.get("settings").and_then(|s| s.get("permissions"));
             let n = count(p, "allow") + count(p, "deny") + count(p, "ask");
             if n > 0 {
-                extra.push(format!("+{n} {}", source_word(name)));
+                extra.push(format!("+{n} in {}", source_word(name)));
             }
         }
         if !extra.is_empty() {
@@ -1219,12 +1225,12 @@ impl Settings {
         let cur = self.cfg.theme.as_deref().and_then(|t| PRESETS.iter().position(|(n, _)| n.eq_ignore_ascii_case(t)));
         for (i, (name, ap)) in PRESETS.iter().enumerate() {
             let on = cur.unwrap_or(0) == i;
-            let note = if i == 0 { "default" } else { "" };
+            let note = if i == 0 { "the default" } else { "" };
             v.push(Row::control("", "theme: the window's colours (glass, title bar, accent).", vec![Widget::Radio { label: name.to_string(), on, swatch: [ap.background, ap.bars, ap.accent], act: Act::Theme(i) }]).note(note, COL_HINT));
         }
         v.push(Row::gap());
         let fs = self.cfg.font_size;
-        v.push(Row::control("Font size", "font_size: the text size in points. ←→ step by half a point; Enter types one.", vec![Widget::Stepper { value: fmt_pt(fs.unwrap_or(12.0)), act: Act::FontSize }]).note(if fs.is_none() { "default" } else { "" }, COL_HINT));
+        v.push(Row::control("Font size", "font_size: the text size in points. ←→ step by half a point; Enter types one.", vec![Widget::Stepper { value: fmt_pt(fs.unwrap_or(12.0)), act: Act::FontSize }]).note(if fs.is_none() { "Default" } else { "" }, COL_HINT));
         v.push(Row::hint("Theme and font size apply when crud-cli restarts; the --theme and --font-size flags override them."));
         v.push(Row::gap());
         v.push(Row::heading("Mouse"));
@@ -1281,8 +1287,8 @@ impl Settings {
                 FileKind::Local => "Local overrides of this account's settings.",
                 FileKind::Main => "Claude Code's own state (MCP servers, projects). crud-cli never writes it; edit it only with Claude Code closed.",
             };
+            note.insert(0, self.tilde(&f.path));
             v.push(Row::control(f.label.clone(), help, b).note(note.join(" · "), col).tint(if f.kind == FileKind::Main { COL_DIM } else { COL_OV_ITEM }));
-            v.push(Row::info("", self.tilde(&f.path)).indent(2).value_col(COL_HINT));
         }
         v.push(Row::gap());
         v.push(Row::hint("Every write keeps the previous version as <file>.bak. Restoring swaps the file and its .bak, so a restore can be undone the same way."));
@@ -1351,6 +1357,29 @@ impl Settings {
     // -------------------------------------------------------------------- input ---
 
     pub fn key(&mut self, k: Key, m: Mods) -> SetFx {
+        if self.menu.is_some() {
+            let rows = self.rows();
+            let Some(menu) = self.menu.as_mut() else { return SetFx::default() };
+            let n = match rows.get(menu.row).and_then(|r| r.widgets.get(menu.w)) {
+                Some(Widget::Pills { opts, .. }) => opts.len(),
+                _ => 0,
+            };
+            match k {
+                Key::Up => menu.hi = menu.hi.saturating_sub(1),
+                Key::Down => menu.hi = (menu.hi + 1).min(n.saturating_sub(1)),
+                Key::Home => menu.hi = 0,
+                Key::End => menu.hi = n.saturating_sub(1),
+                Key::Enter => {
+                    let (row, w, hi) = (menu.row, menu.w, menu.hi);
+                    self.menu = None;
+                    if let Some(wd) = rows.get(row).and_then(|r| r.widgets.get(w)).cloned() {
+                        return self.use_widget(wd, Part::Opt(hi));
+                    }
+                }
+                _ => self.menu = None,
+            }
+            return SetFx::default();
+        }
         if self.editing.is_some() {
             return self.edit_key(k, m);
         }
@@ -1396,7 +1425,7 @@ impl Settings {
             }
             return SetFx::default();
         }
-        let page = (self.body.1 - self.body.0).max(2) / 2;
+        let page = self.page_rows.max(2) / 2;
         match k {
             Key::Up => self.move_row(&rows, -1),
             Key::Down => self.move_row(&rows, 1),
@@ -1472,6 +1501,14 @@ impl Settings {
     /// Enter or Space on the focused widget.
     fn activate(&mut self, rows: &[Row]) -> SetFx {
         let Some(w) = self.focused(rows).cloned() else { return SetFx::default() };
+        // A dropdown opens its list (last frame drew it as one).
+        let (row, wi) = self.focus[self.sec];
+        if let Widget::Pills { sel, .. } = &w
+            && self.dropdowns.contains(&(row, wi))
+        {
+            self.menu = Some(Menu { row, w: wi, hi: sel.unwrap_or(0) });
+            return SetFx::default();
+        }
         self.use_widget(w, Part::Whole)
     }
 
@@ -1614,22 +1651,37 @@ impl Settings {
         self.editing = None;
     }
 
-    pub fn mouse(&mut self, ev: Mouse, row: i32, col: i32) -> SetFx {
+    /// The mouse at (x, y), window pixels.
+    pub fn mouse(&mut self, ev: Mouse, x: f32, y: f32) -> SetFx {
         match ev {
             Mouse::Hover | Mouse::Drag => {
-                self.hover = self.hit(row, col).map(|h| h.t.clone());
+                let h = self.hit(x, y);
+                if let (Some(m), Some(Target::MenuItem(i))) = (self.menu.as_mut(), &h) {
+                    m.hi = *i;
+                }
+                self.hover = h;
                 SetFx::default()
             }
             Mouse::Wheel(n) => {
-                if row >= self.body.0 && row <= self.body.1 {
-                    self.scroll[self.sec] = (self.scroll[self.sec] - n * 3).max(0);
+                if self.menu.is_none() && self.view.contains(x, y) {
+                    self.scroll[self.sec] -= n as f32 * self.view.h.min(52.0 * 3.0) / 3.0;
                     self.follow = false;
                 }
                 SetFx::default()
             }
             Mouse::Release => SetFx::default(),
             Mouse::Press { .. } => {
-                let hit = self.hit(row, col).map(|h| h.t.clone());
+                let hit = self.hit(x, y);
+                // The dropdown's list is open: a pick, or a click anywhere else closes it.
+                if let Some(m) = self.menu.take() {
+                    if let Some(Target::MenuItem(i)) = hit {
+                        let rows = self.rows();
+                        if let Some(wd) = rows.get(m.row).and_then(|r| r.widgets.get(m.w)).cloned() {
+                            return self.use_widget(wd, Part::Opt(i));
+                        }
+                    }
+                    return SetFx::default();
+                }
                 let mut fx = SetFx::default();
                 // A click in the field being edited moves its cursor; anywhere else keeps the edit.
                 if let Some(e) = &self.editing {
@@ -1638,7 +1690,7 @@ impl Settings {
                         _ => false,
                     };
                     if same {
-                        self.click_cursor(col);
+                        self.click_cursor(x);
                         return fx;
                     }
                     fx = self.commit_edit();
@@ -1648,54 +1700,48 @@ impl Settings {
                         self.go_sec(i);
                         self.nav = true;
                     }
-                    Some(Target::NavStep(d)) => {
-                        let n = SECS.len() as i32;
-                        self.go_sec(((self.sec as i32 + d + n) % n) as usize);
-                        self.nav = true;
-                    }
+                    Some(Target::Close) => fx.close = true,
                     Some(Target::W { row, w, part }) => {
                         let rows = self.rows();
                         if let Some(wd) = rows.get(row).and_then(|r| r.widgets.get(w)).cloned() {
                             self.nav = false;
                             self.focus[self.sec] = (row, w);
-                            fx = fx.and(self.use_widget(wd, part));
+                            if part == Part::Menu {
+                                let hi = if let Widget::Pills { sel, .. } = &wd { sel.unwrap_or(0) } else { 0 };
+                                self.menu = Some(Menu { row, w, hi });
+                            } else {
+                                fx = fx.and(self.use_widget(wd, part));
+                            }
                         }
                     }
-                    None => {}
+                    _ => {}
                 }
                 fx
             }
         }
     }
 
-    fn click_cursor(&mut self, col: i32) {
-        let Some((_, x, off)) = self.field_at else { return };
+    fn click_cursor(&mut self, x: f32) {
+        let Some((_, xs)) = &self.field_at else { return };
         let Some(e) = self.editing.as_mut() else { return };
-        let want = col - x + off;
-        let text = e.ed.text().to_string();
-        let mut w = 0;
-        let mut at = text.len();
-        for (i, ch) in text.char_indices() {
-            let cw = char_width(ch).max(1);
-            if w + cw > want {
-                at = i;
-                break;
-            }
-            w += cw;
-        }
+        let at = if xs.is_empty() {
+            e.ed.text().len()
+        } else {
+            xs.iter().min_by(|a, b| (a.1 - x).abs().total_cmp(&(b.1 - x).abs())).map_or(0, |p| p.0)
+        };
         e.ed.set_cursor(at);
     }
 
-    fn hit(&self, row: i32, col: i32) -> Option<&Hit> {
-        self.hits.iter().rev().find(|h| h.y == row && col >= h.x0 && col < h.x1)
+    fn hit(&self, x: f32, y: f32) -> Option<Target> {
+        self.hits.iter().rev().find(|(r, _)| r.contains(x, y)).map(|h| h.1.clone())
     }
 
-    pub fn pointer(&self, row: i32, col: i32) -> Pointer {
-        match self.hit(row, col).map(|h| &h.t) {
-            None => Pointer::Arrow,
-            Some(Target::W { row, w, part }) => match self.rows().get(*row).and_then(|r| r.widgets.get(*w)) {
+    pub fn pointer(&self, x: f32, y: f32) -> Pointer {
+        match self.hit(x, y) {
+            None | Some(Target::MenuOutside) => Pointer::Arrow,
+            Some(Target::W { row, w, part }) => match self.rows().get(row).and_then(|r| r.widgets.get(w)) {
                 Some(Widget::Field { .. }) => Pointer::Text,
-                Some(Widget::Stepper { .. }) if *part == Part::Whole => Pointer::Text,
+                Some(Widget::Stepper { .. }) if part == Part::Whole => Pointer::Text,
                 _ => Pointer::Hand,
             },
             Some(_) => Pointer::Hand,
@@ -2299,639 +2345,771 @@ impl Settings {
 
     // --------------------------------------------------------------------- draw ---
 
-    pub fn draw(&mut self, g: &mut Grid, now: Instant) {
-        g.erase();
+    /// Draw in `area` (the window below the title bar), desktop-style (desk.rs): the sections in a
+    /// sidebar, the page's rows grouped into cards (in columns when the window is wide), the
+    /// focused row's help and the keys along the bottom.
+    pub fn draw(&mut self, d: &mut Desk, area: Rect, now: Instant) {
         self.hits.clear();
         self.field_at = None;
-        let (h, w) = g.dim();
+        self.menu_anchor = None;
+        self.dropdowns.clear();
         if self.status.as_ref().is_some_and(|s| now.saturating_duration_since(s.2) > Duration::from_secs(10)) {
             self.status = None;
         }
-        if h < 7 || w < 30 {
-            g.set_fg(COL_DIM);
-            g.put_cols_yx(0, 0, w, "Settings: the window is too small · esc closes");
+        let l = d.look;
+        if area.w < d.u(340.0) || area.h < d.u(260.0) {
+            d.text(area.x + d.u(16.0), area.y + d.u(20.0), "Settings: the window is too small. Esc closes.", BODY, false, l.dim);
             return;
         }
         let rows = self.rows();
         self.clamp_focus(&rows);
         let sec = SECS[self.sec];
 
-        // ---- title ----
-        g.set_fg(COL_OV_TITLE);
-        g.set_styles(BOLD);
-        g.put_str_yx(0, 1, "Settings");
-        g.set_styles(0);
-        let close = "esc closes";
-        if w > 30 {
-            g.set_fg(COL_DIM);
-            g.put_str_yx(0, w - 1 - str_width(close), close);
-        }
-
-        // ---- sections ----
-        let side = w >= 80 && h >= 12;
-        let nav_w = 19;
-        let (px0, top) = if side { (nav_w, 2) } else { (0, 2) };
-        if side {
-            let gap = if h >= 26 { 2 } else { 1 };
+        // ---- the sections: a sidebar, or a strip along the top in a narrow window ----
+        let side = area.w >= d.u(780.0);
+        let (cx0, mut top) = if side {
+            let sw = d.u(232.0);
+            let sx = area.x + d.u(14.0);
+            let mut y = area.y + d.u(20.0);
+            d.text(sx + d.u(12.0), y + d.u(14.0), "Settings", BIG, true, l.fg);
+            y += d.u(44.0);
+            let rh = d.u(40.0);
             for (i, s) in SECS.iter().enumerate() {
-                let y = 2 + i as i32 * gap;
-                if y >= h - 1 {
+                let r = Rect::new(sx, y, sw - d.u(28.0), rh);
+                let sel = i == self.sec;
+                if sel {
+                    d.fill(r, d.u(8.0), l.sel);
+                } else if self.hover == Some(Target::Nav(i)) {
+                    d.fill(r, d.u(8.0), l.hover);
+                }
+                if sel && self.nav {
+                    d.fill(Rect::new(r.x, r.y + d.u(9.0), d.u(3.0), r.h - d.u(18.0)), d.u(1.5), l.accent);
+                }
+                d.text(r.x + d.u(14.0), r.cy(), s.name(), BODY, sel, l.fg);
+                self.hits.push((r, Target::Nav(i)));
+                y += rh + d.u(4.0);
+            }
+            d.fill(Rect::new(area.x + sw, area.y, d.u(1.0).max(1.0), area.h), 0.0, l.sep);
+            (area.x + sw + d.u(32.0), area.y + d.u(22.0))
+        } else {
+            let mut x = area.x + d.u(16.0);
+            let cy = area.y + d.u(26.0);
+            for (i, s) in SECS.iter().enumerate() {
+                let sel = i == self.sec;
+                let w = d.width(s.short(), BODY, sel) + d.u(26.0);
+                if x + w > area.r() - d.u(16.0) {
                     break;
                 }
-                let sel = i == self.sec;
-                let hov = self.hover == Some(Target::Nav(i));
-                if sel {
-                    g.panel(pill(y, 0, y + 1, nav_w - 1, if self.nav { COL_OV_SELBG } else { 0x2a3550 }));
-                } else if hov {
-                    g.panel(pill(y, 0, y + 1, nav_w - 1, 0x232a3a));
+                let r = Rect::new(x, cy - d.u(16.0), w, d.u(32.0));
+                if sel && self.nav {
+                    d.focus_ring(r, d.u(16.0), l.bg);
                 }
-                g.set_fg(if sel { 0xffffff } else { COL_OV_ITEM });
-                g.put_cols_yx(y, 2, nav_w - 4, s.name());
-                self.hits.push(Hit { y, x0: 0, x1: nav_w - 1, t: Target::Nav(i) });
+                if sel {
+                    d.fill(r, d.u(16.0), l.sel);
+                } else if self.hover == Some(Target::Nav(i)) {
+                    d.fill(r, d.u(16.0), l.hover);
+                }
+                d.text(r.x + d.u(13.0), cy, s.short(), BODY, sel, l.fg);
+                self.hits.push((r, Target::Nav(i)));
+                x = r.r() + d.u(4.0);
             }
-        } else {
-            self.draw_strip(g, 1, w);
-        }
+            (area.x + d.u(20.0), area.y + d.u(58.0))
+        };
+        let cx1 = area.r() - d.u(if side { 32.0 } else { 20.0 });
 
-        // ---- the section's panel ----
-        let pbot = h - 2;
-        g.panel(frame(top, px0, pbot + 1, w, COL_OV_BG, PANEL_BORDER));
-        let cx = px0 + 2;
-        let cw = (w - 2 - cx).max(8);
+        // ---- the page's title and what it's for; Close ----
         let mut title = sec.name().to_string();
         if sec == Sec::Claude {
-            if let Some(a) = self.cfg.accounts.get(self.cc_pick) {
-                title.push_str(&format!(" · {}", a.name));
+            title.push_str(&match self.cfg.accounts.get(self.cc_pick) {
+                Some(a) => format!(" · {}", a.name),
+                None => " · side by side".into(),
+            });
+        }
+        let th = d.line_h(TITLE);
+        let bw = d.button_w("Close");
+        let close = Rect::new(cx1 - bw, top + th / 2.0 - d.u(17.0), bw, d.u(34.0));
+        d.button(close, "Close", Btn::Normal, self.hover == Some(Target::Close));
+        self.hits.push((close, Target::Close));
+        let t = d.fit(&title, TITLE, true, close.x - cx0 - d.u(16.0));
+        d.text(cx0, top + th / 2.0, &t, TITLE, true, l.fg);
+        top += th + d.u(4.0);
+        let blurb = d.fit(sec.blurb(), BODY, false, cx1 - cx0);
+        d.text(cx0, top + d.u(10.0), &blurb, BODY, false, l.dim);
+        top += d.u(34.0);
+
+        // ---- the body: the rows' groups as cards, in columns when there's room ----
+        let foot_h = d.u(46.0);
+        let view = Rect::new(area.x, top, area.w, area.b() - foot_h - top);
+        self.view = view;
+        let width = cx1 - cx0;
+        let gap = d.u(28.0);
+        let ncols = if width >= d.u(1500.0) { 3 } else if width >= d.u(940.0) { 2 } else { 1 };
+        let colw = if ncols == 1 { width.min(d.u(860.0)) } else { (width - gap * (ncols - 1) as f32) / ncols as f32 };
+        let blocks = blocks(&rows);
+        let wide_w = if ncols == 1 { colw } else { width };
+        let lays: Vec<BlockLay> = blocks.iter().map(|b| self.lay_block(d, &rows, b, if b.wide { wide_w } else { colw })).collect();
+        let mut col_y = vec![0.0f32; ncols];
+        let mut at: Vec<(f32, f32, f32)> = Vec::new();
+        for (b, bl) in blocks.iter().zip(&lays) {
+            if b.wide || ncols == 1 {
+                let y = col_y.iter().copied().fold(0.0, f32::max);
+                at.push((cx0, y, if b.wide { wide_w } else { colw }));
+                col_y.iter_mut().for_each(|c| *c = y + bl.h + d.u(26.0));
             } else {
-                title.push_str(" · side by side");
+                let c = (0..ncols).min_by(|a, b| col_y[*a].total_cmp(&col_y[*b])).unwrap_or(0);
+                at.push((cx0 + c as f32 * (colw + gap), col_y[c], colw));
+                col_y[c] += bl.h + d.u(26.0);
             }
         }
-        g.set_fg(0xffffff);
-        g.set_styles(BOLD);
-        g.put_cols_yx(top, cx, cw, &title);
-        g.set_styles(0);
-        let blurb = h >= 20;
-        if blurb {
-            g.set_fg(COL_DIM);
-            g.put_cols_yx(top + 1, cx, cw, &ellipsize(sec.blurb(), cw));
-        }
-        let body_top = top + if blurb { 3 } else { 2 };
-        let body_bot = if h >= 22 { pbot - 1 } else { pbot };
-        self.body = (body_top, body_bot);
-        let vis = (body_bot - body_top + 1).max(1);
+        let total = col_y.iter().copied().fold(0.0, f32::max);
+        self.page_rows = ((view.h / d.u(54.0)) as i32).max(2);
 
-        // ---- rows ----
-        let longest = rows.iter().filter(|r| matches!(r.style, Style::Control | Style::Info) && !r.label.is_empty() && (!r.widgets.is_empty() || !r.value.is_empty() || !r.cols.is_empty())).map(|r| str_width(&r.label) + r.indent).max().unwrap_or(10);
-        let lw = (longest + 3).clamp(12, (cw * 2 / 5).max(12));
-        let lays: Vec<Lay> = rows.iter().map(|r| lay(r, cx, cw, lw)).collect();
-        let mut ys = Vec::with_capacity(rows.len());
-        let mut total = 0;
-        for l in &lays {
-            ys.push(total);
-            total += l.h;
-        }
+        // Keep the focused row in view (with its group's title when it's the first).
         let (fr, fw) = self.focus[self.sec];
         let sc = &mut self.scroll[self.sec];
-        if self.follow && !self.nav && fr < rows.len() {
-            let (y0, y1) = (ys[fr], ys[fr] + lays[fr].h);
-            // Show the heading above a focused row too, where there's one close by.
-            let mut ctx = y0;
-            for back in (fr.saturating_sub(2)..fr).rev() {
-                if rows[back].widgets.is_empty() {
-                    ctx = ys[back];
-                } else {
-                    break;
+        if self.follow {
+            if self.nav {
+                *sc = 0.0;
+            } else {
+                for ((b, bl), (_, by, _)) in blocks.iter().zip(&lays).zip(&at) {
+                    if let Some(k) = b.rows.iter().position(|&r| r == fr) {
+                        let ry = by + bl.card_y + bl.rows[k].y;
+                        let y0 = if k == 0 { *by } else { ry };
+                        let y1 = ry + bl.rows[k].h;
+                        if y0 < *sc {
+                            *sc = y0;
+                        }
+                        if y1 > *sc + view.h - d.u(8.0) {
+                            *sc = y1 - view.h + d.u(8.0);
+                        }
+                    }
                 }
             }
-            if ctx < *sc {
-                *sc = ctx;
-            }
-            if y1 > *sc + vis {
-                *sc = y1 - vis;
-            }
         }
-        if self.follow && self.nav {
-            *sc = 0;
-        }
-        *sc = (*sc).clamp(0, (total - vis).max(0));
-        let scroll = *sc;
         self.follow = false;
-        for (ri, (r, l)) in rows.iter().zip(&lays).enumerate() {
-            let y = body_top + ys[ri] - scroll;
-            if y + l.h <= body_top || y > body_bot {
+        *sc = sc.clamp(0.0, (total + d.u(24.0) - view.h).max(0.0));
+        let scroll = *sc;
+        d.clip(Some(view));
+        for ((b, bl), (bx, by, bw)) in blocks.iter().zip(&lays).zip(&at) {
+            let y = view.y + by - scroll;
+            if y > view.b() || y + bl.h < view.y {
                 continue;
             }
-            let focused_row = !self.nav && ri == fr;
-            self.draw_row(g, r, l, ri, y, (body_top, body_bot), cx, cw, lw, if focused_row { Some(fw) } else { None });
+            let focus = if self.nav { None } else { Some((fr, fw)) };
+            self.draw_block(d, &rows, b, bl, *bx, y, *bw, focus, &view);
         }
-        // A slim scrollbar when there's more than fits.
-        if total > vis && vis >= 3 {
-            let n = vis as f32;
-            let thumb = (n * n / total as f32).max(1.5);
-            let t = body_top as f32 + (n - thumb) * (scroll as f32 / (total - vis) as f32);
-            g.panel(Panel { y0: t + 0.1, x0: w as f32 - 1.45, y1: t + thumb - 0.1, x1: w as f32 - 1.15, fill: 0x4a5570, border: None, shadow: false, radius: 0.15 });
+        d.clip(None);
+        d.scrollbar(Rect::new(view.x, view.y + d.u(4.0), view.w - d.u(2.0), view.h - d.u(8.0)), total + d.u(24.0), view.h, scroll);
+
+        // ---- the dropdown's list, over everything ----
+        if let (Some(m), Some(anchor)) = (self.menu.as_ref(), self.menu_anchor) {
+            if let Some(Widget::Pills { opts, sel, .. }) = rows.get(m.row).and_then(|r| r.widgets.get(m.w)) {
+                let ih = d.u(36.0);
+                let pad = d.u(6.0);
+                let mut w = anchor.w.max(d.u(180.0));
+                for o in opts {
+                    w = w.max(d.width(o, BODY, false) + d.u(64.0));
+                }
+                let h = ih * opts.len() as f32 + pad * 2.0;
+                let mut y = anchor.b() + d.u(4.0);
+                if y + h > area.b() - d.u(8.0) {
+                    y = (anchor.y - d.u(4.0) - h).max(area.y + d.u(8.0));
+                }
+                let x = (anchor.r() - w).max(area.x + d.u(8.0));
+                let r = Rect::new(x, y, w, h);
+                self.hits.push((area, Target::MenuOutside));
+                d.shadow(r, d.u(12.0));
+                d.frame(r, d.u(12.0), if l.light { 0xffffff } else { mix(l.bg, l.fg, 0.08) }, l.card_line);
+                for (i, o) in opts.iter().enumerate() {
+                    let ir = Rect::new(r.x + pad, r.y + pad + i as f32 * ih, r.w - pad * 2.0, ih);
+                    if i == m.hi {
+                        d.fill(ir, d.u(8.0), l.sel);
+                    }
+                    d.text(ir.x + d.u(12.0), ir.cy(), o, BODY, *sel == Some(i), l.fg);
+                    if *sel == Some(i) {
+                        d.text_right(ir.r() - d.u(12.0), ir.cy(), "✓", BODY, true, l.accent);
+                    }
+                    self.hits.push((ir, Target::MenuItem(i)));
+                }
+            }
         }
 
-        // ---- footer ----
-        let fy = h - 1;
+        // ---- the bottom: a message (or the focused row's help), and the keys ----
+        let fy = area.b() - foot_h / 2.0;
+        d.fill(Rect::new(area.x + if side { d.u(232.0) } else { 0.0 }, area.b() - foot_h, area.w, d.u(1.0).max(1.0)), 0.0, l.sep);
         let keys = self.keys_hint(&rows);
-        let (msg, col) = match &self.status {
-            Some((s, c, _)) => (s.clone(), *c),
-            None if self.nav => ("↑↓ choose a section · enter goes in".to_string(), COL_DIM),
-            None => (rows.get(fr).map(|r| r.help.clone()).unwrap_or_default(), COL_DIM),
+        let kw: f32 = {
+            let mut w = 0.0;
+            for (k, what) in &keys {
+                w += d.width(k, SMALL, true) + d.u(12.0) + d.u(6.0) + d.width(what, SMALL, false) + d.u(18.0);
+            }
+            w
         };
-        let kw = str_width(&keys);
-        let room = w - 2 - if kw + 4 < w / 2 { kw + 3 } else { 0 };
-        g.set_fg(col);
-        g.put_cols_yx(fy, 1, room, &ellipsize(&msg, room));
-        if kw + 4 < w / 2 {
-            g.set_fg(COL_HINT);
-            g.put_str_yx(fy, w - 1 - kw, &keys);
-        }
+        let (msg, col) = match &self.status {
+            Some((s, c, _)) => (s.clone(), tone(*c, &l)),
+            None if self.nav => ("Choose a section with ↑ ↓, then Enter (or click).".to_string(), l.dim),
+            None => (rows.get(fr).map(|r| plain_help(&r.help)).unwrap_or_default(), l.dim),
+        };
+        let kx = (cx1 - kw).max(cx0 + (cx1 - cx0) / 2.0);
+        let msg = d.fit(&msg, SMALL, false, kx - cx0 - d.u(16.0));
+        d.text(cx0, fy, &msg, SMALL, false, col);
+        d.key_hints(kx, fy, &keys, cx1 + d.u(20.0));
     }
 
-    fn keys_hint(&self, rows: &[Row]) -> String {
+    fn keys_hint(&self, rows: &[Row]) -> Vec<(&'static str, &'static str)> {
+        if self.menu.is_some() {
+            return vec![("↑ ↓", "choose"), ("Enter", "pick"), ("Esc", "close")];
+        }
         if self.editing.is_some() {
-            return "enter keeps · esc drops".into();
+            return vec![("Enter", "keep"), ("Esc", "drop")];
         }
         if self.confirm.is_some() {
-            return "enter · esc cancels".into();
+            return vec![("Enter", "confirm"), ("Esc", "cancel")];
         }
         if self.nav {
-            return "↑↓ · enter".into();
+            return vec![("↑ ↓", "section"), ("Enter", "go in"), ("Esc", "close")];
         }
-        match self.focused(rows) {
-            Some(Widget::Toggle { .. }) => "enter toggles",
-            Some(Widget::Pills { .. }) => "←→ choose",
-            Some(Widget::Field { .. }) => "type to edit",
-            Some(Widget::Stepper { .. }) => "←→ step",
-            _ => "enter",
-        }
-        .to_string()
+        let mut v = match self.focused(rows) {
+            Some(Widget::Toggle { .. }) => vec![("Enter", "switch")],
+            Some(Widget::Pills { .. }) if self.dropdowns.contains(&self.focus[self.sec]) => vec![("Enter", "open"), ("← →", "choose")],
+            Some(Widget::Pills { .. }) => vec![("← →", "choose")],
+            Some(Widget::Field { .. }) => vec![("Type", "to edit")],
+            Some(Widget::Stepper { .. }) => vec![("← →", "step")],
+            _ => vec![("Enter", "press")],
+        };
+        v.push(("Tab", "next"));
+        v.push(("Esc", "close"));
+        v
     }
 
-    /// The narrow window's sections: a strip of names (or ‹ name › when even that won't fit).
-    fn draw_strip(&mut self, g: &mut Grid, y: i32, w: i32) {
-        let full: i32 = SECS.iter().map(|s| str_width(s.short()) + 2).sum();
-        if full <= w - 2 {
-            let mut x = 1;
-            for (i, s) in SECS.iter().enumerate() {
-                let sw = str_width(s.short()) + 2;
-                let sel = i == self.sec;
-                if sel {
-                    g.panel(pill(y, x, y + 1, x + sw, if self.nav { COL_OV_SELBG } else { 0x2a3550 }));
-                } else if self.hover == Some(Target::Nav(i)) {
-                    g.panel(pill(y, x, y + 1, x + sw, 0x232a3a));
+    /// A widget's width on a row (`room`: what a flexible field may take).
+    fn widget_w(&self, d: &mut Desk, wd: &Widget, room: f32) -> f32 {
+        match wd {
+            Widget::Toggle { .. } => d.u(46.0),
+            Widget::Pills { opts, .. } => {
+                if segmented(d, opts) {
+                    opts.iter().map(|o| d.width(o, BODY, true) + d.u(26.0)).sum::<f32>() + d.u(4.0)
+                } else {
+                    let mut w: f32 = 0.0;
+                    for o in opts {
+                        w = w.max(d.width(o, BODY, false));
+                    }
+                    w + d.u(52.0)
                 }
-                g.set_fg(if sel { 0xffffff } else { COL_OV_ITEM });
-                g.put_str_yx(y, x + 1, s.short());
-                self.hits.push(Hit { y, x0: x, x1: x + sw, t: Target::Nav(i) });
-                x += sw;
             }
-        } else {
-            let name = SECS[self.sec].short();
-            let sw = str_width(name) + 2;
-            g.set_fg(COL_OV_ITEM);
-            g.put_str_yx(y, 1, "‹");
-            g.panel(pill(y, 3, y + 1, 3 + sw, if self.nav { COL_OV_SELBG } else { 0x2a3550 }));
-            g.set_fg(0xffffff);
-            g.put_str_yx(y, 4, name);
-            g.set_fg(COL_OV_ITEM);
-            g.put_str_yx(y, 4 + sw, "›");
-            g.set_fg(COL_DIM);
-            g.put_str_yx(y, 7 + sw, &format!("{}/{}", self.sec + 1, SECS.len()));
-            self.hits.push(Hit { y, x0: 0, x1: 3, t: Target::NavStep(-1) });
-            self.hits.push(Hit { y, x0: 3, x1: 3 + sw, t: Target::Nav(self.sec) });
-            self.hits.push(Hit { y, x0: 3 + sw, x1: 6 + sw, t: Target::NavStep(1) });
+            Widget::Field { width, .. } => {
+                if *width > 0 {
+                    (*width as f32 * d.u(9.0)).clamp(d.u(160.0), d.u(320.0))
+                } else {
+                    room.clamp(d.u(200.0), d.u(460.0))
+                }
+            }
+            Widget::Button { label, .. } => d.button_w(label),
+            Widget::Stepper { .. } => d.u(150.0),
+            Widget::Radio { .. } => room.max(d.u(200.0)),
+        }
+    }
+
+    /// Where a row's parts go, for a card `w` wide.
+    fn lay_row(&self, d: &mut Desk, r: &Row, w: f32) -> RowLay {
+        let pad = d.u(16.0);
+        let inner = w - pad * 2.0;
+        let gap = d.u(8.0);
+        let (sub, sub_col) = row_sub(r);
+        let mut lay = RowLay { h: d.u(50.0), stacked: false, ws: Vec::new(), sub, sub_col, y: 0.0 };
+        match r.style {
+            Style::Card => {
+                lay.h = d.u(64.0);
+                return lay;
+            }
+            Style::Info if !r.cols.is_empty() => {
+                lay.h = d.u(40.0);
+                return lay;
+            }
+            Style::Info => {
+                let lw = d.width(&r.label, BODY, false);
+                let vw = d.width(&r.value, BODY, false);
+                if !r.label.is_empty() && lw + vw + d.u(32.0) > inner {
+                    lay.stacked = true;
+                    lay.h = d.u(62.0);
+                } else if !lay.sub.is_empty() {
+                    lay.h = d.u(58.0);
+                }
+                return lay;
+            }
+            _ => {}
+        }
+        let has_label = !r.label.is_empty();
+        if !has_label && matches!(r.widgets.as_slice(), [Widget::Radio { .. }]) {
+            lay.h = d.u(50.0);
+            lay.ws.push((pad, 0.0, inner));
+            return lay;
+        }
+        let fixed: f32 = r.widgets.iter().filter(|w| !flexible(w)).map(|w| self.widget_w(d, w, 0.0)).sum::<f32>() + gap * r.widgets.len().saturating_sub(1) as f32;
+        let label_w = if has_label { d.width(&r.label, BODY, false).max(d.width(&lay.sub, SMALL, false).min(inner * 0.5)).min(inner * 0.55) } else { 0.0 };
+        let flex_room = inner - fixed - if has_label { label_w + d.u(24.0) } else { 0.0 };
+        let ws: Vec<f32> = r.widgets.iter().map(|w| if flexible(w) { self.widget_w(d, w, flex_room) } else { self.widget_w(d, w, 0.0) }).collect();
+        let sum: f32 = ws.iter().sum::<f32>() + gap * ws.len().saturating_sub(1) as f32;
+        let line_h = d.u(50.0);
+        let wh = d.u(36.0);
+        if has_label && label_w + d.u(24.0) + sum <= inner {
+            // One line: the label left, the widgets right.
+            lay.h = if lay.sub.is_empty() { line_h } else { d.u(60.0) };
+            let mut x = inner - sum;
+            for w in ws {
+                lay.ws.push((pad + x, 0.0, w));
+                x += w + gap;
+            }
+            return lay;
+        }
+        // The widgets from the left, wrapping; under the label when there's one.
+        lay.stacked = has_label;
+        let head = if has_label { if lay.sub.is_empty() { d.u(34.0) } else { d.u(52.0) } } else { 0.0 };
+        let (mut x, mut line) = (0.0, 0usize);
+        for w in ws {
+            if x > 0.0 && x + w > inner {
+                x = 0.0;
+                line += 1;
+            }
+            lay.ws.push((pad + x, head + line as f32 * (wh + gap), w.min(inner)));
+            x += w + gap;
+        }
+        let lines = line as f32 + 1.0;
+        let tail = if !has_label && !lay.sub.is_empty() { d.u(22.0) } else { 0.0 };
+        lay.h = head + lines * wh + (lines - 1.0) * gap + d.u(14.0) * 2.0 + tail;
+        lay
+    }
+
+    fn lay_block(&self, d: &mut Desk, rows: &[Row], b: &Block, w: f32) -> BlockLay {
+        let mut y = 0.0;
+        let title_h = if b.title.is_some() { d.u(30.0) } else { 0.0 };
+        y += title_h;
+        let mut desc = Vec::new();
+        for &h in &b.desc {
+            desc.extend(d.wrap(&rows[h].label, BODY, false, w));
+        }
+        y += desc.len() as f32 * d.u(21.0) + if desc.is_empty() { 0.0 } else { d.u(8.0) };
+        let card_y = y;
+        let mut lays = Vec::new();
+        for &ri in &b.rows {
+            let mut rl = self.lay_row(d, &rows[ri], w);
+            rl.y = y - card_y;
+            y += rl.h;
+            lays.push(rl);
+        }
+        let card_h = y - card_y;
+        let mut foot = Vec::new();
+        for &h in &b.foot {
+            foot.extend(d.wrap(&rows[h].label, SMALL, false, w));
+        }
+        if !foot.is_empty() {
+            y += d.u(10.0) + foot.len() as f32 * d.u(18.0);
+        }
+        BlockLay { h: y, card_y, card_h, rows: lays, desc, foot }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_block(&mut self, d: &mut Desk, rows: &[Row], b: &Block, bl: &BlockLay, x: f32, y: f32, w: f32, focus: Option<(usize, usize)>, view: &Rect) {
+        let l = d.look;
+        let mut ty = y;
+        if let Some(t) = &b.title {
+            d.text(x + d.u(2.0), ty + d.u(12.0), t, BODY, true, l.accent);
+            ty += d.u(30.0);
+        }
+        for line in &bl.desc {
+            d.text(x + d.u(2.0), ty + d.u(10.0), line, BODY, false, l.dim);
+            ty += d.u(21.0);
+        }
+        if bl.card_h > 0.0 {
+            let card = Rect::new(x, y + bl.card_y, w, bl.card_h);
+            d.card(card);
+            for (k, (&ri, rl)) in b.rows.iter().zip(&bl.rows).enumerate() {
+                let rr = Rect::new(x, card.y + rl.y, w, rl.h);
+                if k > 0 {
+                    d.row_line(rr.x, rr.r(), rr.y);
+                }
+                if rr.b() < view.y || rr.y > view.b() {
+                    continue;
+                }
+                let fw = focus.filter(|f| f.0 == ri).map(|f| f.1);
+                self.draw_row(d, &rows[ri], rl, ri, rr, fw, view);
+            }
+        }
+        let mut fy = y + bl.card_y + bl.card_h + d.u(10.0);
+        for line in &bl.foot {
+            d.text(x + d.u(2.0), fy + d.u(9.0), line, SMALL, false, l.faint);
+            fy += d.u(18.0);
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_row(&mut self, g: &mut Grid, r: &Row, l: &Lay, ri: usize, y: i32, clip: (i32, i32), cx: i32, cw: i32, lw: i32, focus: Option<usize>) {
-        let shown = |yy: i32| yy >= clip.0 && yy <= clip.1;
-        let right = cx + cw;
-        let lx = cx + r.indent;
-        if focus.is_some() {
-            let (a, b) = (y.max(clip.0), (y + l.h - 1).min(clip.1));
-            if a <= b {
-                g.panel(Panel { y0: a as f32 + 0.04, x0: cx as f32 - 1.0, y1: b as f32 + 0.96, x1: (right + 1) as f32, fill: ROW_HI, border: None, shadow: false, radius: 0.35 });
-            }
-        }
-        g.set_bg_default();
+    fn draw_row(&mut self, d: &mut Desk, r: &Row, rl: &RowLay, ri: usize, rr: Rect, focus: Option<usize>, view: &Rect) {
+        let l = d.look;
+        let pad = d.u(16.0);
+        let (x0, x1) = (rr.x + pad, rr.r() - pad);
+        let label_col = r.tint.map_or(l.fg, |c| tone(c, &l));
         match r.style {
-            Style::Gap => return,
-            Style::Heading => {
-                if shown(y) {
-                    g.set_fg(COL_OV_TITLE);
-                    g.set_styles(BOLD);
-                    let n = g.put_cols_yx(y, lx, right - lx, &r.label);
-                    g.set_styles(0);
-                    g.set_fg(RULE);
-                    for x in lx + n + 1..right {
-                        g.put_str_yx(y, x, "─");
-                    }
+            Style::Card => {
+                // An account's title: its dot and name, its role; how its login stands at the right.
+                let c = r.tint.map_or(l.accent, |c| tone(c, &l));
+                d.fill(Rect::new(x0, rr.cy() - d.u(13.0), d.u(10.0), d.u(10.0)), d.u(5.0), c);
+                d.text(x0 + d.u(20.0), rr.cy() - d.u(8.0), &r.label, BIG, true, l.fg);
+                d.text(x0 + d.u(20.0), rr.cy() + d.u(13.0), &r.value, SMALL, false, l.dim);
+                if !r.note.is_empty() {
+                    d.text_right(x1, rr.cy(), &r.note, BODY, false, r.note_col.map_or(l.dim, |c| tone(c, &l)));
                 }
                 return;
             }
-            Style::Hint => {
-                g.set_fg(COL_DIM);
-                for (i, line) in l.lines.iter().enumerate() {
-                    if shown(y + i as i32) {
-                        g.put_cols_yx(y + i as i32, lx, right - lx, line);
+            Style::Info if !r.cols.is_empty() => {
+                // Side by side: the label, then a column per account.
+                let lw = (rr.w * 0.36).min(d.u(260.0));
+                let label = d.fit(&r.label, BODY, false, lw - d.u(12.0));
+                d.text(x0, rr.cy(), &label, BODY, false, l.fg);
+                let n = r.cols.len().max(1) as f32;
+                let cw = (x1 - x0 - lw) / n;
+                for (i, (t, c)) in r.cols.iter().enumerate() {
+                    let head = r.label.is_empty();
+                    let t = d.fit(t, BODY, head, cw - d.u(10.0));
+                    d.text(x0 + lw + i as f32 * cw, rr.cy(), &t, BODY, head, tone(*c, &l));
+                }
+                return;
+            }
+            Style::Info => {
+                let vc = r.value_col.map_or(l.dim, |c| tone(c, &l));
+                if r.label.is_empty() {
+                    let v = d.fit_start(&r.value, BODY, false, x1 - x0);
+                    d.text(x0, rr.cy(), &v, BODY, false, vc);
+                } else if rl.stacked {
+                    d.text(x0, rr.y + d.u(20.0), &r.label, BODY, false, label_col);
+                    let v = d.fit_start(&r.value, BODY, false, x1 - x0);
+                    d.text(x0, rr.y + d.u(42.0), &v, BODY, false, vc);
+                } else {
+                    let cy = if rl.sub.is_empty() { rr.cy() } else { rr.cy() - d.u(9.0) };
+                    let lw = d.text(x0, cy, &r.label, BODY, false, label_col);
+                    let v = d.fit_start(&r.value, BODY, false, x1 - x0 - lw - d.u(24.0));
+                    d.text_right(x1, cy, &v, BODY, false, vc);
+                    if !rl.sub.is_empty() {
+                        let s = d.fit(&rl.sub, SMALL, false, x1 - x0);
+                        d.text(x0, rr.cy() + d.u(11.0), &s, SMALL, false, tone(rl.sub_col, &l));
                     }
                 }
                 return;
             }
             _ => {}
         }
-        // The label.
-        if shown(y) && !r.label.is_empty() {
-            let col = r.tint.unwrap_or(if focus.is_some() { 0xffffff } else { COL_OV_ITEM });
-            g.set_fg(col);
-            if r.style == Style::Card {
-                g.set_styles(BOLD);
-                g.put_cols_yx(y, lx, right - lx, &r.label);
-                g.set_styles(0);
+        // The label (and the grey line under it), then the widgets.
+        let first_w = rl.ws.first().map_or(x1, |w| rr.x + w.0);
+        let room = if rl.stacked || r.label.is_empty() { x1 - x0 } else { first_w - x0 - d.u(16.0) };
+        if !r.label.is_empty() {
+            let (ly, sy) = if rl.stacked {
+                (rr.y + d.u(22.0), rr.y + d.u(42.0))
+            } else if rl.sub.is_empty() {
+                (rr.cy(), 0.0)
             } else {
-                let room = if r.cols.is_empty() { l.label_room } else { cx + lw - lx - 2 };
-                g.put_cols_yx(y, lx, room, &ellipsize(&r.label, room));
-            }
-        }
-        // The value.
-        let vy = y + l.value_dy;
-        if shown(vy) && !r.value.is_empty() {
-            let end = match (l.ws.first(), l.note) {
-                (Some(&(dy, x, _, _)), _) if dy == l.value_dy => x - 1,
-                (_, Some((dy, nx, _))) if dy == l.value_dy => nx - 2,
-                _ => right,
+                (rr.cy() - d.u(9.0), rr.cy() + d.u(11.0))
             };
-            g.set_fg(r.value_col.unwrap_or(if r.style == Style::Card { COL_DIM } else { COL_OV_ITEM }));
-            let room = end - l.value_x;
-            if room > 0 {
-                g.put_cols_yx(vy, l.value_x, room, &ellipsize(&r.value, room));
+            let label = d.fit(&r.label, BODY, false, room);
+            d.text(x0, ly, &label, BODY, false, label_col);
+            if !rl.sub.is_empty() {
+                let s = d.fit(&rl.sub, SMALL, false, room);
+                d.text(x0, sy, &s, SMALL, false, tone(rl.sub_col, &l));
             }
+        } else if let (Some(Widget::Radio { label, on, .. }), false) = (r.widgets.first(), rl.sub.is_empty()) {
+            // Beside the theme's name.
+            let x = x0 + d.u(32.0) + d.width(label, BODY, *on) + d.u(12.0);
+            let s = d.fit(&rl.sub, SMALL, false, x1 - x - d.u(110.0));
+            d.text(x, rr.cy(), &s, SMALL, false, tone(rl.sub_col, &l));
+        } else if !rl.sub.is_empty() {
+            let s = d.fit(&rl.sub, SMALL, false, x1 - x0);
+            d.text(x0, rr.b() - d.u(20.0), &s, SMALL, false, tone(rl.sub_col, &l));
         }
-        // Side-by-side columns.
-        if shown(y) && !r.cols.is_empty() {
-            let x0 = cx + lw;
-            let cwid = ((right - x0) / r.cols.len() as i32).max(4);
-            for (i, (t, c)) in r.cols.iter().enumerate() {
-                g.set_fg(*c);
-                g.put_cols_yx(y, x0 + i as i32 * cwid, cwid - 1, &ellipsize(t, cwid - 1));
-            }
-        }
-        // The widgets.
-        for (wi, (wd, &(dy, x, ww, compact))) in r.widgets.iter().zip(&l.ws).enumerate() {
-            if !shown(y + dy) {
-                continue;
-            }
-            self.draw_widget(g, wd, ri, wi, y + dy, x, ww, compact, focus == Some(wi));
-        }
-        // The note.
-        if let Some((dy, x, nw)) = l.note
-            && shown(y + dy)
-        {
-            g.set_bg_default();
-            g.set_fg(r.note_col.unwrap_or(COL_DIM));
-            g.put_cols_yx(y + dy, x, nw, &ellipsize(&r.note, nw));
+        let wh = d.u(36.0);
+        let base_y = if rl.stacked || (r.label.is_empty() && rl.ws.len() > 1) || (r.label.is_empty() && !matches!(r.widgets.as_slice(), [Widget::Radio { .. }])) { rr.y + d.u(14.0) } else { rr.cy() - wh / 2.0 };
+        for (wi, (wx, wy, ww)) in rl.ws.iter().enumerate() {
+            let Some(wd) = r.widgets.get(wi) else { continue };
+            let wr = Rect::new(rr.x + wx, base_y + wy, *ww, wh);
+            self.draw_widget(d, wd, ri, wi, wr, focus == Some(wi), view);
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_widget(&mut self, g: &mut Grid, wd: &Widget, ri: usize, wi: usize, y: i32, x: i32, ww: i32, compact: bool, foc: bool) {
+    fn draw_widget(&mut self, d: &mut Desk, wd: &Widget, ri: usize, wi: usize, r: Rect, foc: bool, view: &Rect) {
+        let l = d.look;
         let hov = |me: &Settings, part: Part| me.hover == Some(Target::W { row: ri, w: wi, part });
-        let yf = y as f32;
-        let ring = |g: &mut Grid| g.panel(Panel { y0: yf + 0.0, x0: x as f32 - 0.4, y1: yf + 1.0, x1: (x + ww) as f32 + 0.4, fill: ROW_HI, border: Some(FOCUS), shadow: false, radius: 0.45 });
-        let hit = |me: &mut Settings, x0: i32, x1: i32, part: Part| me.hits.push(Hit { y, x0, x1, t: Target::W { row: ri, w: wi, part } });
-        let field_like = matches!(wd, Widget::Field { .. }) || (matches!(wd, Widget::Stepper { .. }) && self.editing.as_ref().is_some_and(|e| &e.act == wd.act()));
-        g.set_bg_default();
+        let push = |me: &mut Settings, rect: Rect, part: Part| {
+            let c = rect.and(view);
+            if c.w > 0.0 && c.h > 0.0 {
+                me.hits.push((c, Target::W { row: ri, w: wi, part }));
+            }
+        };
+        let editing = self.editing.as_ref().filter(|e| &e.act == wd.act()).map(|e| (e.ed.text().to_string(), e.ed.cursor()));
+        if foc && editing.is_none() {
+            let (fr, rad) = match wd {
+                Widget::Toggle { .. } => (Rect::new(r.r() - d.u(46.0), r.cy() - d.u(13.0), d.u(46.0), d.u(26.0)), d.u(13.0)),
+                Widget::Radio { .. } => (Rect::new(r.x - d.u(8.0), r.y, r.w + d.u(16.0), r.h), d.u(8.0)),
+                _ => (r, d.u(8.0)),
+            };
+            d.focus_ring(fr, rad, l.card);
+        }
         match wd {
             Widget::Toggle { on, .. } => {
-                let hv = hov(self, Part::Whole);
-                let fill = match (on, hv) {
-                    (true, false) => 0x2f7a4f,
-                    (true, true) => 0x3a8f5e,
-                    (false, false) => 0x2b3242,
-                    (false, true) => 0x374056,
-                };
-                g.panel(Panel { y0: yf + 0.1, x0: x as f32, y1: yf + 0.9, x1: (x + 7) as f32, fill, border: foc.then_some(FOCUS), shadow: false, radius: 0.4 });
-                if *on {
-                    g.set_fg(0xffffff);
-                    g.put_str_yx(y, x + 1, "on");
-                    g.put_str_yx(y, x + 5, "●");
-                } else {
-                    g.set_fg(0x8a93a6);
-                    g.put_str_yx(y, x + 1, "●");
-                    g.put_str_yx(y, x + 3, "off");
+                let s = d.switch(r.r(), r.cy(), if *on { 1.0 } else { 0.0 }, true);
+                push(self, s, Part::Whole);
+            }
+            Widget::Pills { opts, sel, .. } if segmented(d, opts) => {
+                // Linked buttons: the choice is lit.
+                let rad = d.u(8.0);
+                d.frame(r, rad, l.card, l.card_line);
+                let mut x = r.x + d.u(2.0);
+                for (i, o) in opts.iter().enumerate() {
+                    let ow = d.width(o, BODY, true) + d.u(26.0);
+                    let or = Rect::new(x, r.y + d.u(2.0), ow, r.h - d.u(4.0));
+                    let lit = *sel == Some(i);
+                    if lit {
+                        d.fill(or, d.u(6.0), l.accent);
+                    } else if hov(self, Part::Opt(i)) {
+                        d.fill(or, d.u(6.0), l.hover);
+                    }
+                    let tw = d.width(o, BODY, lit);
+                    d.text(or.x + (or.w - tw) / 2.0, or.cy(), o, BODY, lit, if lit { l.on_accent } else { l.fg });
+                    push(self, or, Part::Opt(i));
+                    x += ow;
                 }
-                hit(self, x, x + 7, Part::Whole);
             }
             Widget::Pills { opts, sel, .. } => {
-                if foc {
-                    ring(g);
+                // A dropdown: the value and ▾; a click opens the list.
+                let rad = d.u(8.0);
+                let hot = hov(self, Part::Menu) || self.menu.as_ref().is_some_and(|m| m.row == ri && m.w == wi);
+                d.frame(r, rad, if hot { l.hover } else { l.card }, l.card_line);
+                let v = sel.and_then(|i| opts.get(i)).map_or("—", String::as_str);
+                let v = d.fit(v, BODY, false, r.w - d.u(44.0));
+                d.text(r.x + d.u(12.0), r.cy(), &v, BODY, false, l.fg);
+                d.chevron_down(r.r() - d.u(18.0), r.cy(), l.fg);
+                if self.menu.as_ref().is_some_and(|m| m.row == ri && m.w == wi) {
+                    self.menu_anchor = Some(r);
                 }
-                if compact {
-                    let label = sel.and_then(|i| opts.get(i)).map_or("—", String::as_str);
-                    g.panel(Panel { y0: yf + 0.1, x0: x as f32, y1: yf + 0.9, x1: (x + ww) as f32, fill: if foc { 0x3b6fd0 } else { COL_OV_SELBG }, border: None, shadow: false, radius: 0.4 });
-                    g.set_fg(if hov(self, Part::Prev) { 0xffffff } else { 0xbcd0ff });
-                    g.put_str_yx(y, x + 1, "‹");
-                    g.set_fg(if hov(self, Part::Next) { 0xffffff } else { 0xbcd0ff });
-                    g.put_str_yx(y, x + ww - 2, "›");
-                    g.set_fg(0xffffff);
-                    let room = ww - 6;
-                    let t = ellipsize(label, room);
-                    g.put_cols_yx(y, x + 3 + (room - str_width(&t)) / 2, room, &t);
-                    hit(self, x, x + 2, Part::Prev);
-                    hit(self, x + 2, x + ww - 2, Part::Whole);
-                    hit(self, x + ww - 2, x + ww, Part::Next);
-                } else {
-                    let mut px = x;
-                    for (i, o) in opts.iter().enumerate() {
-                        let ow = str_width(o) + 2;
-                        let s = *sel == Some(i);
-                        let hv = hov(self, Part::Opt(i));
-                        let fill = if s {
-                            if foc { 0x3b6fd0 } else { COL_OV_SELBG }
-                        } else if hv {
-                            0x343e57
-                        } else {
-                            0x242b3b
-                        };
-                        g.panel(Panel { y0: yf + 0.1, x0: px as f32, y1: yf + 0.9, x1: (px + ow) as f32, fill, border: None, shadow: false, radius: 0.4 });
-                        g.set_fg(if s || hv { 0xffffff } else { COL_OV_ITEM });
-                        g.put_cols_yx(y, px + 1, ow - 2, o);
-                        hit(self, px, px + ow, Part::Opt(i));
-                        px += ow + 1;
-                    }
-                }
+                self.dropdowns.push((ri, wi));
+                push(self, r, Part::Menu);
             }
-            // A field, or a stepper being typed into.
-            _ if field_like => {
-                let act = wd.act();
-                let edit = self.editing.as_ref().filter(|e| &e.act == act);
-                let border = if edit.is_some() {
-                    COL_BRAND
-                } else if foc {
-                    0x8fa3d0
-                } else if hov(self, Part::Whole) {
-                    0x5b6884
-                } else {
-                    0x3a4458
-                };
-                g.panel(Panel { y0: yf + 0.06, x0: x as f32, y1: yf + 0.94, x1: (x + ww) as f32, fill: FIELD_BG, border: Some(border), shadow: false, radius: 0.3 });
-                let iw = (ww - 2).max(1);
-                if let Some(e) = edit {
-                    let text = e.ed.text();
-                    let cur = e.ed.cursor();
-                    let before = str_width(&text[..cur]);
-                    let off = (before - iw + 1).max(0);
-                    let mut col = 0;
-                    g.set_fg(0xffffff);
-                    for ch in text.chars() {
-                        let cw = char_width(ch).max(1);
-                        if col >= off && col - off + cw <= iw {
-                            g.put_char_yx(y, x + 1 + col - off, ch);
-                        }
-                        col += cw;
+            Widget::Field { value, placeholder, .. } => {
+                match &editing {
+                    Some((t, cur)) => {
+                        let chars = t[..*cur].chars().count();
+                        d.field(r, t, placeholder, true, Some(chars));
+                        self.note_field(d, r, t);
                     }
-                    let cx = x + 1 + before - off;
-                    let under = text[cur..].chars().next().unwrap_or(' ');
-                    g.set_fg(0x10131a);
-                    g.set_bg(0xc7d0e0);
-                    g.put_char_yx(y, cx, under);
-                    g.set_bg_default();
-                    self.field_at = Some((y, x + 1, off));
-                } else {
-                    let (v, ph) = match wd {
-                        Widget::Field { value, placeholder, .. } => (value.as_str(), placeholder.as_str()),
-                        Widget::Stepper { value, .. } => (value.as_str(), ""),
-                        _ => ("", ""),
-                    };
-                    if v.is_empty() {
-                        g.set_fg(COL_HINT);
-                        g.put_cols_yx(y, x + 1, iw, &ellipsize(ph, iw));
-                    } else {
-                        g.set_fg(if foc { 0xffffff } else { COL_OV_ITEM });
-                        g.put_cols_yx(y, x + 1, iw, &ellipsize(v, iw));
+                    None => {
+                        d.field(r, value, placeholder, false, None);
                     }
                 }
-                hit(self, x, x + ww, Part::Whole);
+                push(self, r, Part::Whole);
+            }
+            Widget::Button { label, tone: t, .. } => {
+                let kind = match t {
+                    Tone::Normal => Btn::Normal,
+                    Tone::Primary => Btn::Suggested,
+                    Tone::Danger => Btn::Danger,
+                };
+                d.button(r, label, kind, hov(self, Part::Whole) || foc);
+                push(self, r, Part::Whole);
             }
             Widget::Stepper { value, .. } => {
-                g.panel(Panel { y0: yf + 0.06, x0: x as f32, y1: yf + 0.94, x1: (x + ww) as f32, fill: FIELD_BG, border: Some(if foc { 0x8fa3d0 } else { 0x3a4458 }), shadow: false, radius: 0.3 });
-                for (part, px, glyph) in [(Part::Prev, x, "−"), (Part::Next, x + ww - 3, "+")] {
-                    if hov(self, part) || foc {
-                        g.panel(Panel { y0: yf + 0.16, x0: px as f32 + 0.3, y1: yf + 0.84, x1: (px + 3) as f32 - 0.3, fill: if hov(self, part) { 0x3d5590 } else { 0x2a3550 }, border: None, shadow: false, radius: 0.3 });
+                let bw = d.u(36.0);
+                let minus = Rect::new(r.x, r.y, bw, r.h);
+                let plus = Rect::new(r.r() - bw, r.y, bw, r.h);
+                let mid = Rect::new(minus.r() + d.u(4.0), r.y, r.w - 2.0 * bw - d.u(8.0), r.h);
+                d.button(minus, "−", Btn::Normal, hov(self, Part::Prev));
+                d.button(plus, "+", Btn::Normal, hov(self, Part::Next));
+                match &editing {
+                    Some((t, cur)) => {
+                        let chars = t[..*cur].chars().count();
+                        d.field(mid, t, "", true, Some(chars));
+                        self.note_field(d, mid, t);
                     }
-                    g.set_fg(0xffffff);
-                    g.put_str_yx(y, px + 1, glyph);
-                    hit(self, px, px + 3, part);
+                    None => {
+                        let tw = d.width(value, BODY, true);
+                        d.text(mid.x + (mid.w - tw) / 2.0, mid.cy(), value, BODY, true, l.fg);
+                    }
                 }
-                g.set_fg(if foc { 0xffffff } else { COL_OV_ITEM });
-                let room = ww - 6;
-                g.put_cols_yx(y, x + 3 + (room - str_width(value)).max(0) / 2, room, value);
-                hit(self, x + 3, x + ww - 3, Part::Whole);
-            }
-            Widget::Button { label, tone, .. } => {
-                let hv = hov(self, Part::Whole);
-                let (fill, fg) = match tone {
-                    Tone::Normal => (
-                        if foc {
-                            0x3d5590
-                        } else if hv {
-                            0x34436a
-                        } else {
-                            0x2a3550
-                        },
-                        if foc || hv { 0xffffff } else { COL_OV_ITEM },
-                    ),
-                    Tone::Primary => (
-                        if foc {
-                            0x4a7fd8
-                        } else if hv {
-                            0x3a6cc0
-                        } else {
-                            COL_OV_SELBG
-                        },
-                        0xffffff,
-                    ),
-                    Tone::Danger => (
-                        if foc {
-                            0x7a3446
-                        } else if hv {
-                            0x5e2c3a
-                        } else {
-                            0x41222c
-                        },
-                        if foc || hv { 0xffffff } else { 0xf0a0b4 },
-                    ),
-                };
-                g.panel(Panel { y0: yf + 0.08, x0: x as f32, y1: yf + 0.92, x1: (x + ww) as f32, fill, border: foc.then_some(FOCUS), shadow: false, radius: 0.4 });
-                g.set_fg(fg);
-                g.put_cols_yx(y, x + 1, ww - 2, &ellipsize(label, ww - 2));
-                hit(self, x, x + ww, Part::Whole);
+                push(self, minus, Part::Prev);
+                push(self, plus, Part::Next);
+                push(self, mid, Part::Whole);
             }
             Widget::Radio { label, on, swatch, .. } => {
-                let hv = hov(self, Part::Whole);
-                if foc || hv {
-                    g.panel(Panel { y0: yf + 0.04, x0: x as f32 - 0.4, y1: yf + 0.96, x1: (x + ww) as f32 + 0.4, fill: if hv && !foc { 0x2a3246 } else { ROW_HI }, border: foc.then_some(FOCUS), shadow: false, radius: 0.45 });
+                // A check row: the radio, the name, and the theme's colours.
+                let hot = hov(self, Part::Whole);
+                let row = Rect::new(r.x - d.u(8.0), r.y, r.w + d.u(16.0), r.h);
+                if hot {
+                    d.fill(row, d.u(8.0), l.hover);
                 }
-                g.set_fg(if *on { COL_BRAND } else { COL_DIM });
-                g.put_str_yx(y, x, if *on { "◉" } else { "○" });
-                g.set_fg(if *on { 0xffffff } else { COL_OV_ITEM });
-                let lwid = str_width(label);
-                g.put_cols_yx(y, x + 2, ww - 2, label);
-                let sx = x + 2 + lwid + 1;
-                for (i, c) in swatch.iter().enumerate() {
-                    let x0 = (sx + i as i32 * 2) as f32;
-                    if sx + i as i32 * 2 + 2 <= x + ww {
-                        g.panel(Panel { y0: yf + 0.22, x0: x0 + 0.2, y1: yf + 0.78, x1: x0 + 1.8, fill: *c, border: Some(0x56617c), shadow: false, radius: 0.2 });
-                    }
+                let cy = r.cy();
+                let rad = d.u(10.0);
+                d.fill(Rect::new(r.x, cy - rad, rad * 2.0, rad * 2.0), rad, if *on { l.accent } else { l.field_line });
+                d.fill(Rect::new(r.x + d.u(2.0), cy - rad + d.u(2.0), rad * 2.0 - d.u(4.0), rad * 2.0 - d.u(4.0)), rad - d.u(2.0), l.card);
+                if *on {
+                    d.fill(Rect::new(r.x + d.u(5.0), cy - rad + d.u(5.0), rad * 2.0 - d.u(10.0), rad * 2.0 - d.u(10.0)), rad, l.accent);
                 }
-                hit(self, x, x + ww, Part::Whole);
+                d.text(r.x + rad * 2.0 + d.u(12.0), cy, label, BODY, *on, l.fg);
+                let sw = d.u(22.0);
+                let mut sx = r.r() - 3.0 * (sw + d.u(6.0));
+                for c in swatch {
+                    let s = Rect::new(sx, cy - sw / 2.0, sw, sw);
+                    d.frame(s, sw / 2.0, *c, l.card_line);
+                    sx += sw + d.u(6.0);
+                }
+                push(self, row, Part::Whole);
             }
-            // Drawn by the field arm above.
-            Widget::Field { .. } => {}
         }
-        g.set_bg_default();
+    }
+
+    /// Where the field being edited is, for clicks that move its cursor: each char boundary's x.
+    fn note_field(&mut self, d: &mut Desk, r: Rect, text: &str) {
+        let x0 = r.x + d.u(12.0);
+        if d.width(text, BODY, false) > r.w - d.u(24.0) {
+            self.field_at = Some((r, Vec::new()));
+            return;
+        }
+        let mut v = vec![(0usize, x0)];
+        let mut x = x0;
+        for (i, ch) in text.char_indices() {
+            x += d.width(ch.encode_utf8(&mut [0; 4]), BODY, false);
+            v.push((i + ch.len_utf8(), x));
+        }
+        self.field_at = Some((r, v));
     }
 }
 
 // -------------------------------------------------------------------------- layout ---
 
-/// The natural width of a widget given `avail` columns, and whether it's drawn compact.
-fn fit(w: &Widget, avail: i32) -> (i32, bool) {
-    match w {
-        Widget::Toggle { .. } => (7, false),
-        Widget::Button { label, .. } => (str_width(label) + 2, false),
-        Widget::Stepper { value, .. } => (str_width(value).max(4) + 8, false),
-        Widget::Radio { label, .. } => (2 + str_width(label) + 1 + 6, false),
-        Widget::Field { width, .. } if *width > 0 => ((*width).min(avail).max(10), false),
-        Widget::Field { .. } => (avail.clamp(10, 44), false),
-        Widget::Pills { opts, .. } => {
-            let full: i32 = opts.iter().map(|o| str_width(o) + 3).sum::<i32>() - 1;
-            if full <= avail { (full, false) } else { (opts.iter().map(|o| str_width(o)).max().unwrap_or(4).min(24) + 6, true) }
-        }
-    }
+/// A group of rows drawn as one card: its title, the hints under the title (description), the
+/// rows, the hints after them (footnotes). `wide`: spans the columns (a page's picker on top).
+struct Block {
+    title: Option<String>,
+    desc: Vec<usize>,
+    rows: Vec<usize>,
+    foot: Vec<usize>,
+    wide: bool,
 }
 
-/// The least a widget can take.
-fn min_w(w: &Widget) -> i32 {
-    match w {
-        Widget::Field { .. } => 10,
-        Widget::Pills { .. } => fit(w, 0).0,
-        _ => fit(w, i32::MAX).0,
-    }
+struct RowLay {
+    h: f32,
+    /// The label on its own line, the widgets under it.
+    stacked: bool,
+    /// Each widget: (x from the row's left, y from the widgets' first line, width).
+    ws: Vec<(f32, f32, f32)>,
+    /// The grey line under the label: where a value comes from, a state, a question.
+    sub: String,
+    sub_col: u32,
+    /// From the card's top.
+    y: f32,
 }
 
-fn lay(r: &Row, cx: i32, cw: i32, lw: i32) -> Lay {
-    let right = cx + cw;
-    let lx = cx + r.indent;
-    let mut l = Lay { h: 1, ws: Vec::new(), value_x: lx, value_dy: 0, label_room: right - lx, note: None, lines: Vec::new() };
-    match r.style {
-        Style::Hint => {
-            l.lines = wrap(&r.label, (right - lx).max(8));
-            l.h = l.lines.len().max(1) as i32;
-            return l;
-        }
-        Style::Gap | Style::Heading => return l,
-        _ => {}
-    }
-    let lab = str_width(&r.label);
-    let widgets: i32 = r.widgets.iter().map(|w| min_w(w) + 1).sum();
-    let mut dy = 0;
-    let mut col = if r.label.is_empty() {
-        lx
-    } else if r.style == Style::Card {
-        lx + lab + 2
-    } else {
-        cx + lw
-    };
-    if !r.label.is_empty() && r.style != Style::Card && (!r.widgets.is_empty() || !r.value.is_empty()) {
-        l.label_room = col - lx - 2;
-        if lab > l.label_room {
-            // A long label: what follows goes after it if it fits there, else on the next line.
-            let need = widgets + if r.value.is_empty() { 0 } else { str_width(&r.value).min(12) + 2 };
-            if lx + lab + 2 + need <= right {
-                col = lx + lab + 2;
-            } else {
-                dy = 1;
+struct BlockLay {
+    h: f32,
+    card_y: f32,
+    card_h: f32,
+    rows: Vec<RowLay>,
+    desc: Vec<String>,
+    foot: Vec<String>,
+}
+
+/// The page's rows as cards: a heading starts one, a gap ends it, hints are its description
+/// (before its rows) or footnotes (after).
+fn blocks(rows: &[Row]) -> Vec<Block> {
+    let mut v: Vec<Block> = Vec::new();
+    let mut open = false;
+    for (i, r) in rows.iter().enumerate() {
+        match r.style {
+            Style::Heading => {
+                v.push(Block { title: Some(r.label.clone()), desc: Vec::new(), rows: Vec::new(), foot: Vec::new(), wide: false });
+                open = true;
             }
-            l.label_room = (right - lx).min(lab);
+            Style::Gap => open = false,
+            Style::Hint => {
+                match v.last_mut() {
+                    Some(b) if open && b.rows.is_empty() => b.desc.push(i),
+                    Some(b) if open || !b.rows.is_empty() => b.foot.push(i),
+                    _ => v.push(Block { title: None, desc: vec![i], rows: Vec::new(), foot: Vec::new(), wide: false }),
+                }
+            }
+            _ => {
+                if !open {
+                    v.push(Block { title: None, desc: Vec::new(), rows: Vec::new(), foot: Vec::new(), wide: false });
+                    open = true;
+                }
+                if let Some(b) = v.last_mut() {
+                    // A hint already under the rows means a new card for these.
+                    if !b.foot.is_empty() {
+                        v.push(Block { title: None, desc: Vec::new(), rows: vec![i], foot: Vec::new(), wide: false });
+                    } else {
+                        b.rows.push(i);
+                    }
+                }
+            }
         }
     }
-    l.value_x = col;
-    l.value_dy = dy;
-    let mut x = col;
-    if !r.value.is_empty() && !r.widgets.is_empty() {
-        x += (str_width(&r.value) + 2).min((right - col - widgets).max((right - col) / 3));
+    // The page's own picker (an untitled first card holding a choice of account) spans the
+    // columns, and so does a side-by-side table.
+    if let Some(b) = v.first_mut()
+        && b.title.is_none()
+        && b.rows.iter().any(|&i| rows[i].widgets.iter().any(|w| matches!(w.act(), Act::CcAccount | Act::DefaultAccount)))
+    {
+        b.wide = true;
     }
-    let wrap_x = if r.label.is_empty() { lx } else { col.min(cx + cw / 2) };
-    for (i, w) in r.widgets.iter().enumerate() {
-        let rest: i32 = r.widgets[i + 1..].iter().map(|w| min_w(w) + 1).sum();
-        let mut f = fit(w, right - x - rest);
-        if x + f.0 > right && x > wrap_x {
-            dy += 1;
-            x = wrap_x;
-            f = fit(w, right - x - rest);
+    for b in &mut v {
+        if b.rows.iter().any(|&i| !rows[i].cols.is_empty()) {
+            b.wide = true;
         }
-        let ww = f.0.min(right - x).max(1);
-        l.ws.push((dy, x, ww, f.1));
-        x += ww + 1;
+    }
+    v
+}
+
+/// A field that takes what's left of its line.
+fn flexible(w: &Widget) -> bool {
+    matches!(w, Widget::Field { width: 0, .. } | Widget::Radio { .. })
+}
+
+/// Few, short choices are linked buttons; others a dropdown.
+fn segmented(d: &mut Desk, opts: &[String]) -> bool {
+    opts.len() <= 4 && opts.iter().map(|o| d.width(o, BODY, true) + d.u(26.0)).sum::<f32>() <= d.u(380.0)
+}
+
+/// A row's grey line: its value and note, in words.
+fn row_sub(r: &Row) -> (String, u32) {
+    let mut parts: Vec<String> = Vec::new();
+    if matches!(r.style, Style::Control) && !r.value.is_empty() {
+        parts.push(r.value.clone());
     }
     if !r.note.is_empty() {
-        let nw = str_width(&r.note);
-        let end = if !r.widgets.is_empty() {
-            x + 1
-        } else if !r.value.is_empty() {
-            col + str_width(&r.value) + 2
-        } else {
-            col
-        };
-        if end + nw <= right {
-            l.note = Some((dy, if r.note_after { end } else { right - nw }, nw));
-        } else {
-            // On a line of its own, under the value or the widgets.
-            let nx = if r.widgets.is_empty() { col } else { wrap_x };
-            dy += 1;
-            l.note = Some((dy, nx, right - nx));
-        }
+        parts.push(r.note.clone());
     }
-    l.h = dy + 1;
-    l
+    (parts.join(" · "), r.note_col.filter(|_| !r.note.is_empty()).unwrap_or(COL_DIM))
 }
 
-/// Word-wrap `s` to `width` columns.
-fn wrap(s: &str, width: i32) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut line = String::new();
-    for word in s.split_whitespace() {
-        let need = str_width(&line) + if line.is_empty() { 0 } else { 1 } + str_width(word);
-        if need > width && !line.is_empty() {
-            out.push(std::mem::take(&mut line));
-        }
-        if !line.is_empty() {
-            line.push(' ');
-        }
-        if str_width(word) > width {
-            line.push_str(clip_cols(word, width));
-        } else {
-            line.push_str(word);
-        }
+/// crud-cli's grid colours, in the page's theme.
+fn tone(c: u32, l: &Look) -> u32 {
+    match c {
+        COL_ERR => l.err,
+        COL_WARN => l.warn,
+        COL_OK => l.ok,
+        COL_WORK => l.work,
+        COL_BRAND => l.accent,
+        COL_OV_ITEM => l.fg,
+        _ => l.dim,
     }
-    if !line.is_empty() || out.is_empty() {
-        out.push(line);
-    }
-    out
 }
 
-fn ellipsize(s: &str, w: i32) -> String {
-    if str_width(s) <= w {
-        s.to_string()
-    } else if w <= 1 {
-        clip_cols(s, w.max(0)).to_string()
-    } else {
-        format!("{}…", clip_cols(s, w - 1))
+/// A row's help without the key it's about in front ("model: the default…" → "The default…").
+fn plain_help(h: &str) -> String {
+    match h.split_once(": ") {
+        Some((k, rest)) if !k.contains(' ') && (k.contains('.') || k.chars().any(|c| c.is_ascii_uppercase()) || k.chars().all(|c| c.is_ascii_lowercase() || c == '_')) => {
+            let mut c = rest.chars();
+            match c.next() {
+                Some(f) => format!("{}{}  ({k})", f.to_uppercase(), c.as_str()),
+                None => h.to_string(),
+            }
+        }
+        _ => h.to_string(),
     }
 }
 
@@ -3009,23 +3187,26 @@ fn rank(s: &str) -> u8 {
     }
 }
 
+/// A settings source, in words.
 fn source_word(s: &str) -> &str {
     match s {
-        "userSettings" => "user",
-        "projectSettings" => "project",
-        "localSettings" => "local",
-        "flagSettings" => "flag",
-        "policySettings" => "policy",
+        "userSettings" => "this account's settings.json",
+        "projectSettings" => "the project's .claude/settings.json",
+        "localSettings" => "the project's settings.local.json",
+        "flagSettings" => "a command-line flag",
+        "policySettings" => "your organisation's policy",
         other => other.strip_suffix("Settings").unwrap_or(other),
     }
 }
 
-/// Where the value in force comes from, for the note beside a key: the user's own file, a source
-/// that overrides it (project, local, flags, policy), or the default. `file_has`: the account's
+/// Where the value in force comes from, for the line under a key: this account's file, a source
+/// that overrides it (the project, a flag, policy), or the default. `file_has`: the account's
 /// settings.json sets it (read fresh, so it's right even before the engine re-reads the file).
 fn origin_note(detail: Option<&Value>, path: &[&str], file_has: bool, fmt: impl Fn(&Value) -> String) -> (String, u32) {
+    const MINE: &str = "Set in settings.json";
+    const DEFAULT: &str = "Default";
     let Some(d) = detail else {
-        return if file_has { ("set in the file".into(), COL_DIM) } else { ("default".into(), COL_HINT) };
+        return if file_has { (MINE.into(), COL_DIM) } else { (DEFAULT.into(), COL_HINT) };
     };
     let mut set: Vec<String> = d.get("sources").and_then(Value::as_array).map(|a| a.iter().filter(|s| s.get("settings").and_then(|st| get_path(st, path)).is_some()).filter_map(|s| s.get("source").and_then(Value::as_str).map(String::from)).filter(|s| s != "userSettings").collect()).unwrap_or_default();
     set.sort_by_key(|s| rank(s));
@@ -3035,11 +3216,11 @@ fn origin_note(detail: Option<&Value>, path: &[&str], file_has: bool, fmt: impl 
         Some(top) if rank(top) > 1 => {
             let col = if top == "policySettings" { COL_ERR } else { COL_WARN };
             let who = source_word(top);
-            if file_has { (format!("{who} overrides: {val}"), col) } else { (format!("{who}: {val}"), col) }
+            if file_has { (format!("Overridden by {who}: {val}"), col) } else { (format!("Set by {who}: {val}"), col) }
         }
-        _ if file_has => ("user".into(), COL_DIM),
-        Some(other) => (format!("{}: {val}", source_word(other)), COL_DIM),
-        None => ("default".into(), COL_HINT),
+        _ if file_has => (MINE.into(), COL_DIM),
+        Some(other) => (format!("Set by {}: {val}", source_word(other)), COL_DIM),
+        None => (DEFAULT.into(), COL_HINT),
     }
 }
 
@@ -3350,6 +3531,10 @@ mod tests {
         (t, s)
     }
 
+    fn desk(f: &mut crate::fonts::Fonts) -> Desk<'_> {
+        Desk::new(f, Look::new(&crate::theme::palette(&crate::theme::Appearance::default())), 1.0)
+    }
+
     fn key_index(path: &[&str]) -> usize {
         CC_KEYS.iter().position(|k| k.path == path).unwrap()
     }
@@ -3574,13 +3759,13 @@ mod tests {
         });
         let k = &CC_KEYS[key_index(&["permissions", "defaultMode"])];
         let (n, c) = origin_note(Some(&d), k.path, true, |v| fmt_val(k, Some(v)));
-        assert_eq!((n.as_str(), c), ("project overrides: plan", COL_WARN));
+        assert_eq!((n.as_str(), c), ("Overridden by the project's .claude/settings.json: plan", COL_WARN));
         let (n, _) = origin_note(Some(&d), &["model"], true, plain);
-        assert_eq!(n, "user");
+        assert_eq!(n, "Set in settings.json");
         let (n, _) = origin_note(Some(&d), &["effortLevel"], false, plain);
-        assert_eq!(n, "default");
+        assert_eq!(n, "Default");
         let (n, _) = origin_note(None, &["model"], true, plain);
-        assert_eq!(n, "set in the file");
+        assert_eq!(n, "Set in settings.json");
     }
 
     #[test]
@@ -3610,18 +3795,24 @@ mod tests {
         s.draft.folder = "/srv/x".into();
         s.run(Act::AddFolder, How::Press);
         s.reload();
-        for (h, w) in [(17, 53), (20, 60), (40, 115), (8, 30)] {
+        let mut f = crate::desk::test_fonts();
+        for (w, h) in [(560.0, 380.0), (720.0, 600.0), (1180.0, 820.0), (1700.0, 1000.0), (300.0, 200.0)] {
+            let area = Rect::new(0.0, 40.0, w, h - 40.0);
             for (sec, name) in SECS.iter().enumerate() {
                 for pick in 0..=2 {
                     s.sec = sec;
                     s.cc_pick = pick;
                     s.nav = false;
-                    let mut g = Grid::new(h, w);
-                    s.draw(&mut g, Instant::now());
-                    for (i, a) in s.hits.iter().enumerate() {
-                        assert!(a.y >= 0 && a.y < h && a.x0 >= 0 && a.x1 <= w && a.x0 < a.x1, "{h}x{w} {name:?} off the grid: {a:?}");
-                        for b in &s.hits[i + 1..] {
-                            assert!(a.y != b.y || a.x1 <= b.x0 || b.x1 <= a.x0, "{h}x{w} {name:?}: {a:?} overlaps {b:?}");
+                    let mut d = desk(&mut f);
+                    s.draw(&mut d, area, Instant::now());
+                    let inside = |r: &Rect| r.x >= area.x - 0.5 && r.y >= area.y - 0.5 && r.r() <= area.r() + 0.5 && r.b() <= area.b() + 0.5 && r.w > 0.0 && r.h > 0.0;
+                    for (i, (a, ta)) in s.hits.iter().enumerate() {
+                        assert!(inside(a), "{w}x{h} {name:?} off the page: {a:?} {ta:?}");
+                        // A widget's own parts may touch; different widgets, nav and Close mustn't.
+                        for (b, tb) in &s.hits[i + 1..] {
+                            let same = matches!((ta, tb), (Target::W { row: r1, w: w1, .. }, Target::W { row: r2, w: w2, .. }) if r1 == r2 && w1 == w2);
+                            let apart = a.r() <= b.x + 0.5 || b.r() <= a.x + 0.5 || a.b() <= b.y + 0.5 || b.b() <= a.y + 0.5;
+                            assert!(same || apart, "{w}x{h} {name:?}: {a:?} {ta:?} overlaps {b:?} {tb:?}");
                         }
                     }
                 }
@@ -3635,9 +3826,10 @@ mod tests {
         let no = Mods::default();
         for _ in 0..SECS.len() {
             s.key(Key::Enter, no);
+            let mut f = crate::desk::test_fonts();
             for _ in 0..60 {
-                let mut g = Grid::new(24, 100);
-                s.draw(&mut g, Instant::now());
+                let mut d = desk(&mut f);
+                s.draw(&mut d, Rect::new(0.0, 40.0, 1000.0, 600.0), Instant::now());
                 s.key(Key::Tab, no);
             }
             s.nav = true;
@@ -3664,17 +3856,30 @@ mod tests {
     fn clicks_toggle_and_the_pointer_matches() {
         let (t, mut s) = setup("mouse");
         s.go_sec(2);
-        let mut g = Grid::new(40, 115);
-        s.draw(&mut g, Instant::now());
+        let mut f = crate::desk::test_fonts();
+        let area = Rect::new(0.0, 40.0, 1180.0, 1400.0);
+        s.draw(&mut desk(&mut f), area, Instant::now());
         let k = key_index(&["enableWorkflows"]);
         let rows = s.rows();
         let ri = rows.iter().position(|r| r.widgets.iter().any(|w| *w.act() == Act::Cc(k))).unwrap();
-        let h = s.hits.iter().find(|h| matches!(h.t, Target::W { row, .. } if row == ri)).unwrap().clone();
-        assert_eq!(s.pointer(h.y, h.x0), Pointer::Hand);
-        let fx = s.mouse(Mouse::Press { clicks: 1 }, h.y, h.x0);
+        let (h, _) = s.hits.iter().find(|h| matches!(h.1, Target::W { row, .. } if row == ri)).unwrap().clone();
+        assert_eq!(s.pointer(h.x + 4.0, h.cy()), Pointer::Hand);
+        let fx = s.mouse(Mouse::Press { clicks: 1 }, h.x + 4.0, h.cy());
         assert_eq!(fx.accounts_changed, vec!["personal".to_string()]);
         assert_eq!(fs::read_to_string(t.0.join("acct-personal/settings.json")).unwrap(), "{\n  \"enableWorkflows\": false\n}\n");
-        let fld = s.hits.iter().find(|h| matches!(&h.t, Target::W { row, w, .. } if matches!(rows.get(*row).and_then(|r| r.widgets.get(*w)), Some(Widget::Field { .. })))).unwrap().clone();
-        assert_eq!(s.pointer(fld.y, fld.x0 + 1), Pointer::Text);
+        let (fld, _) = s.hits.iter().find(|h| matches!(&h.1, Target::W { row, w, .. } if matches!(rows.get(*row).and_then(|r| r.widgets.get(*w)), Some(Widget::Field { .. })))).unwrap().clone();
+        assert_eq!(s.pointer(fld.x + 2.0, fld.cy()), Pointer::Text);
+
+        // A dropdown: a click opens its list, a click on an item picks it.
+        s.draw(&mut desk(&mut f), area, Instant::now());
+        let (dd, t) = s.hits.iter().find(|h| matches!(h.1, Target::W { part: Part::Menu, .. })).unwrap().clone();
+        let Target::W { row, .. } = t else { unreachable!() };
+        assert!(s.rows()[row].widgets.iter().any(|w| matches!(w.act(), Act::Cc(_))));
+        s.mouse(Mouse::Press { clicks: 1 }, dd.x + 4.0, dd.cy());
+        assert!(s.menu.is_some());
+        s.draw(&mut desk(&mut f), area, Instant::now());
+        let (item, _) = s.hits.iter().find(|h| matches!(h.1, Target::MenuItem(1))).unwrap().clone();
+        s.mouse(Mouse::Press { clicks: 1 }, item.x + 4.0, item.cy());
+        assert!(s.menu.is_none());
     }
 }

@@ -379,7 +379,12 @@ fn main() {
             let area = desk::Rect::new(0.0, bar_h, pw as f32, ph as f32 - bar_h);
             let mut ops: Vec<desk::Op> = Vec::new();
             match app.page.as_mut() {
-                Some(Page::Settings(st)) => st.draw(&mut grid, now),
+                Some(Page::Settings(st)) => {
+                    grid.erase();
+                    let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), app.scale);
+                    st.draw(&mut d, area, now);
+                    ops = d.ops;
+                }
                 Some(Page::Launcher(l)) => {
                     grid.erase();
                     let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), app.scale);
@@ -663,30 +668,7 @@ impl App {
             Input::Wheel { lines, .. } => self.wheel_lines(lines),
             _ => 0,
         };
-        let mouse = |inp: &Input, me: &App| -> Option<(Mouse, i32, i32)> {
-            let at = |x: f32, y: f32| me.cell_at(x, y);
-            match *inp {
-                Input::Motion { x, y, held } => {
-                    let (r, c) = at(x, y);
-                    Some((if held { Mouse::Drag } else { Mouse::Hover }, r, c))
-                }
-                Input::Press { x, y, button: 1, clicks, .. } => {
-                    let (r, c) = at(x, y);
-                    Some((Mouse::Press { clicks }, r, c))
-                }
-                Input::Release { x, y, button: 1 } => {
-                    let (r, c) = at(x, y);
-                    Some((Mouse::Release, r, c))
-                }
-                Input::Wheel { x, y, .. } if wheel != 0 => {
-                    let (r, c) = at(x, y);
-                    Some((Mouse::Wheel(wheel), r, c))
-                }
-                _ => None,
-            }
-        };
-        let m = mouse(&inp, self);
-        // The same, in window pixels (the desktop-style pages).
+        // The mouse in window pixels (the pages are desktop-style).
         let px = match inp {
             Input::Motion { x, y, held } => Some((if held { Mouse::Drag } else { Mouse::Hover }, x, y)),
             Input::Press { x, y, button: 1, clicks, .. } => Some((Mouse::Press { clicks }, x, y)),
@@ -707,13 +689,13 @@ impl App {
                 let fx = if let Some(t) = paste.or(primary) {
                     st.paste(&t);
                     settings::SetFx::default()
-                } else if let Some((ev, r, c)) = m {
+                } else if let Some((ev, x, y)) = px {
                     if matches!(ev, Mouse::Hover | Mouse::Drag) {
-                        let shape = st.pointer(r, c);
+                        let shape = st.pointer(x, y);
                         self.set_pointer(shape);
                     }
                     let Some(Page::Settings(st)) = self.page.as_mut() else { return };
-                    st.mouse(ev, r, c)
+                    st.mouse(ev, x, y)
                 } else {
                     match inp {
                         Input::Key(k, m) => st.key(k, m),

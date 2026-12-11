@@ -16,7 +16,6 @@ use serde_json::{Value, json};
 use crate::config::{self, Account, Config, tilde};
 use crate::desk::{BODY, Btn, Desk, Rect, SMALL, TITLE};
 use crate::engine::Waker;
-use crate::grid::char_width;
 use crate::keys::{Key, Mods};
 use crate::ui::{Mouse, Pointer};
 
@@ -738,21 +737,6 @@ impl Launcher {
     }
 }
 
-/// The last `max` columns of `s`.
-fn tail_cols(s: &str, max: i32) -> &str {
-    let mut w = 0;
-    let mut start = s.len();
-    for (i, ch) in s.char_indices().rev() {
-        let cw = char_width(ch).max(0);
-        if w + cw > max {
-            break;
-        }
-        w += cw;
-        start = i;
-    }
-    &s[start..]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -764,11 +748,5 @@ mod tests {
         let c = fuzzy("cdc", "~/github/crud-cli", "crud-cli").unwrap();
         assert!(a > b && b > c);
         assert!(fuzzy("zz", "~/github/crud-cli", "crud-cli").is_none());
-    }
-
-    #[test]
-    fn tail_keeps_the_end() {
-        assert_eq!(tail_cols("~/Github/crud-cli", 8), "crud-cli");
-        assert_eq!(tail_cols("abc", 10), "abc");
     }
 }

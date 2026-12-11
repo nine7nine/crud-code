@@ -392,32 +392,16 @@ impl<'a> Desk<'a> {
         }
     }
 
-    /// A dropdown's face, its right edge at `right`: the value and a ▾. Returns its rect.
-    pub fn dropdown(&mut self, right: f32, cy: f32, value: &str, hot: bool) -> Rect {
-        let h = self.u(34.0);
-        let pad = self.u(12.0);
-        let w = self.width(value, BODY, false) + pad * 2.0 + self.u(18.0);
-        let r = Rect::new(right - w, (cy - h / 2.0).round(), w, h);
-        let l = self.look;
-        if hot {
-            self.fill(r, self.u(8.0), l.hover);
-        }
-        self.text(r.x + pad, r.cy(), value, BODY, false, l.fg);
-        self.chevron_down(r.r() - pad - self.u(4.0), r.cy(), l.fg);
-        r
-    }
-
-    /// A ring around a focused control.
-    pub fn focus_ring(&mut self, r: Rect, rad: f32) {
+    /// The keyboard focus around `r` (corner radius `rad`), on a surface of colour `under`. Drawn
+    /// before the widget: an accent ring is a rounded rect with the surface inset over it.
+    pub fn focus_ring(&mut self, r: Rect, rad: f32, under: u32) {
         let t = self.u(2.0).max(1.0);
         let g = self.u(2.0);
-        let o = Rect::new(r.x - g - t, r.y - g - t, r.w + 2.0 * (g + t), r.h + 2.0 * (g + t));
         let c = self.look.accent;
-        // Four sides (a ring the renderer can draw: no hollow shapes).
-        self.fill_a(Rect::new(o.x + rad, o.y, o.w - 2.0 * rad, t), 0.0, c, 0.9);
-        self.fill_a(Rect::new(o.x + rad, o.b() - t, o.w - 2.0 * rad, t), 0.0, c, 0.9);
-        self.fill_a(Rect::new(o.x, o.y + rad, t, o.h - 2.0 * rad), 0.0, c, 0.9);
-        self.fill_a(Rect::new(o.r() - t, o.y + rad, t, o.h - 2.0 * rad), 0.0, c, 0.9);
+        let gap = Rect::new(r.x - g, r.y - g, r.w + 2.0 * g, r.h + 2.0 * g);
+        let o = Rect::new(gap.x - t, gap.y - t, gap.w + 2.0 * t, gap.h + 2.0 * t);
+        self.fill(o, rad + g + t, c);
+        self.fill(gap, rad + g, under);
     }
 
     /// A thin overlay scrollbar in `track` for content `total` high, `view` shown from `offset`.
