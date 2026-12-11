@@ -216,6 +216,8 @@ const CC_KEYS: &[CcKey] = &[
 #[derive(Clone, Debug, PartialEq)]
 enum Act {
     Login(usize),
+    /// Log a work account's tabs in to GitHub (their own gh login).
+    GithubLogin(usize),
     Logout(usize),
     MakeDefault(usize),
     OpenDir(usize),
@@ -801,6 +803,36 @@ impl Settings {
         let argv = terminal_argv(&term, &script);
         self.auth.insert(a.name.clone(), AuthState::Terminal(what));
         self.say(format!("{what} for {} is open in {}; this updates when it closes.", a.name, term[0]), COL_DIM);
+        self.spawn_terminal(argv, a.name);
+    }
+
+    /// Log work account `ai`'s tabs in to GitHub, in a terminal: `gh auth login` with a pasted
+    /// token, run inside the account's sandbox (so gh can't reach the login in your keyring, let
+    /// alone replace it), saved in `<account dir>/gh`, where its tabs look (GH_CONFIG_DIR).
+    fn github_login(&mut self, ai: usize) {
+        let Some(a) = self.cfg.accounts.get(ai).cloned() else { return };
+        if !self.cfg.sandbox.work {
+            return self.say("Turn on “Sandbox work tabs” first: outside the sandbox, gh would use the GitHub login in your keyring.", COL_WARN);
+        }
+        if !crate::sandbox::available() {
+            return self.say("bubblewrap (bwrap) isn't installed, so this can't run sandboxed.", COL_ERR);
+        }
+        let gh = self.acct_dir(&a).join("gh");
+        if let Err(e) = fs::create_dir_all(&gh) {
+            return self.say(format!("couldn't make {}: {e}", self.tilde(&gh)), COL_ERR);
+        }
+        let Some(p) = crate::sandbox::policy(&self.cfg, &a, &gh, &[]) else { return };
+        let Some(term) = find_terminal() else {
+            return self.say("No terminal found: set $TERMINAL (konsole, kitty, alacritty, foot, gnome-terminal and xterm were tried).", COL_ERR);
+        };
+        let bwrap = crate::sandbox::bwrap_args(&p, &config::home(), crate::sandbox::uid());
+        let argv = terminal_argv(&term, &github_script(&bwrap, &gh, &a.name));
+        self.say(format!("The GitHub login for {} tabs is open in {}.", a.name, term[0]), COL_DIM);
+        self.spawn_terminal(argv, a.name);
+    }
+
+    /// Run `argv` (a terminal); when it closes, the account's login is checked again.
+    fn spawn_terminal(&mut self, argv: Vec<String>, account: String) {
         let (tx, wake) = (self.tx.clone(), self.wake.clone());
         let _ = std::thread::Builder::new().name("auth-terminal".into()).spawn(move || {
             let mut cmd = Command::new(&argv[0]);
@@ -809,7 +841,7 @@ impl Settings {
                 cmd.env_remove(k);
             }
             let res = cmd.spawn().and_then(|mut c| c.wait()).map(|_| ()).map_err(|e| format!("couldn't open {}: {e}", argv[0]));
-            let _ = tx.send(Msg::Terminal { account: a.name, res });
+            let _ = tx.send(Msg::Terminal { account, res });
             wake();
         });
     }
@@ -1195,6 +1227,16 @@ impl Settings {
         let b = |path: &[&str], d: bool| self.raw_get(path).and_then(Value::as_bool).unwrap_or(d);
         v.push(Row::control("Sandbox work tabs", "sandbox.work: run work engines inside a bwrap sandbox that only sees the work folders.", vec![Widget::Toggle { on: b(&["sandbox", "work"], true), act: Act::Sandbox("work") }]));
         v.push(Row::control("Personal can't see work", "sandbox.personal_hides_work: personal engines get the work account's folder hidden from them.", vec![Widget::Toggle { on: b(&["sandbox", "personal_hides_work"], false), act: Act::Sandbox("personal_hides_work") }]));
+        v.push(Row::control("Sign commits", "sandbox.sign_commits: work tabs sign commits with your gpg key through the gpg-agent outside the sandbox. The key never goes in; if a passphrase is needed, the prompt shows on your desktop as usual.", vec![Widget::Toggle { on: b(&["sandbox", "sign_commits"], true), act: Act::Sandbox("sign_commits") }]));
+        let works: Vec<(usize, &Account)> = self.cfg.accounts.iter().enumerate().filter(|(_, a)| a.is_work()).collect();
+        for &(i, a) in &works {
+            let gh = self.acct_dir(a).join("gh");
+            let set = gh.join("hosts.yml").is_file();
+            let (note, col) = if set { (format!("Logged in · kept in {}", self.tilde(&gh)), COL_OK) } else { ("Not set up: work tabs can't pull or push private repositories".to_string(), COL_WARN) };
+            let label = if works.len() > 1 { format!("GitHub for {}", a.name) } else { "GitHub".to_string() };
+            let help = "Work tabs use their own GitHub login, never the one in your keyring. Log in with a fine-grained token that only reaches your work organisation's repositories.";
+            v.push(Row::control(label, help, vec![Widget::Button { label: if set { "Log in again" } else { "Log in" }.into(), act: Act::GithubLogin(i), tone: if set { Tone::Normal } else { Tone::Primary } }]).note(note, col));
+        }
         for (ro, key, title, help) in [(false, "allow", "Extra folders, read-write", "sandbox.allow: folders work engines may read and write, beyond their own."), (true, "allow_ro", "Extra folders, read-only", "sandbox.allow_ro: folders work engines may read but not change.")] {
             let list: Vec<String> = self.raw_get(&["sandbox", key]).and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
             v.push(Row::info(title, if list.is_empty() { "none" } else { "" }).value_col(COL_DIM));
@@ -1822,6 +1864,10 @@ impl Settings {
         let text = |how: &How| if let How::Text(t) = how { Some(t.clone()) } else { None };
         let toggle = |how: &How| if let How::Toggle(b) = how { Some(*b) } else { None };
         match act {
+            Act::GithubLogin(i) => {
+                self.github_login(i);
+                SetFx::default()
+            }
             Act::Login(i) => {
                 self.open_terminal(i, "login");
                 SetFx::default()
@@ -3573,6 +3619,42 @@ fn auth_script(bin: &str, dir: Option<&Path>, what: &str, name: &str) -> String 
     s
 }
 
+/// The shell line the GitHub login terminal runs: into the work sandbox (`bwrap` are its
+/// arguments), then ask for a fine-grained token and hand it to `gh auth login`, stored in `gh`
+/// as a file (there's no keyring in there).
+fn github_script(bwrap: &[String], gh: &Path, name: &str) -> String {
+    let lines = [
+        format!("crud-cli: GitHub for {name} tabs"),
+        String::new(),
+        "This runs inside the work sandbox: it can't see or change the GitHub login in your keyring.".into(),
+        "Make a fine-grained token at https://github.com/settings/personal-access-tokens/new".into(),
+        "  Resource owner: your work organisation. Repositories: only the ones work tabs need.".into(),
+        "  Permissions: Contents, read and write (and Pull requests, to use gh pr).".into(),
+        String::new(),
+    ];
+    let mut inner = String::new();
+    for l in &lines {
+        inner.push_str(&format!("echo {}; ", sh_quote(l)));
+    }
+    inner.push_str(&format!(
+        "printf '%s' {}; stty -echo 2>/dev/null; read -r t; stty echo 2>/dev/null; echo; \
+         if [ -z \"$t\" ]; then echo 'Nothing pasted, so nothing changed.'; \
+         else printf '%s' \"$t\" | gh auth login --hostname github.com --git-protocol https --insecure-storage --with-token && echo && gh auth status --hostname github.com; fi; \
+         unset t; echo; printf '%s' {}; read _",
+        sh_quote("Paste the token (it won't show) and press Enter: "),
+        sh_quote("Press Enter to close this window. ")
+    ));
+    let gh = gh.to_string_lossy();
+    let mut s = format!("unset {}; exec bwrap", SCRUBBED_ENV.join(" "));
+    for a in bwrap.iter().map(String::as_str).chain(["--setenv", "GH_CONFIG_DIR", &gh, "--chdir", &gh, "/bin/sh", "-c"]) {
+        s.push(' ');
+        s.push_str(&sh_quote(a));
+    }
+    s.push(' ');
+    s.push_str(&sh_quote(&inner));
+    s
+}
+
 // ---------------------------------------------------------------------------- tests ---
 
 #[cfg(test)]
@@ -4003,5 +4085,50 @@ mod tests {
         s.key(Key::Del, Mods::default());
         assert_eq!(s.cfg.opacity, None);
         assert!(!fs::read_to_string(&cfg).unwrap().contains("opacity"));
+    }
+
+    #[test]
+    fn the_github_login_runs_in_the_sandbox_and_stores_a_file() {
+        let s = github_script(&["--ro-bind".into(), "/".into(), "/".into()], Path::new("/h/.claude-work/gh"), "work");
+        assert!(s.contains("exec bwrap '--ro-bind' '/' '/' '--setenv' 'GH_CONFIG_DIR' '/h/.claude-work/gh' '--chdir' '/h/.claude-work/gh' '/bin/sh' '-c'"), "{s}");
+        assert!(s.contains("--insecure-storage --with-token"));
+        assert!(s.contains("stty -echo"));
+    }
+
+    #[test]
+    #[ignore = "asks github.com to check a made-up token (it's refused): cargo test -- --ignored github_login_live"]
+    fn github_login_live_keeps_out_of_the_keyring() {
+        let root = std::env::temp_dir().join(format!("crud-gh-{}", std::process::id()));
+        let acct = root.join("work-acct");
+        fs::create_dir_all(acct.join("gh")).unwrap();
+        let cfg = Config {
+            claude_bin: None,
+            accounts: vec![Account { name: "work".into(), config_dir: Some(acct.clone()), work: true }],
+            default_account: "work".into(),
+            folders: vec![],
+            handoff: Handoff::default(),
+            sandbox: crate::config::Sandbox::default(),
+            theme: None,
+            font_size: None,
+            opacity: None,
+            reverse_scroll: false,
+        };
+        let a = cfg.accounts[0].clone();
+        let gh = acct.join("gh");
+        let p = crate::sandbox::policy(&cfg, &a, &gh, &[]).unwrap();
+        let bwrap = crate::sandbox::bwrap_args(&p, &config::home(), crate::sandbox::uid());
+        // In there, your own GitHub login (in the keyring) isn't found.
+        let o = Command::new("bwrap").args(&bwrap).args(["--setenv", "GH_CONFIG_DIR"]).arg(&gh).args(["gh", "auth", "status"]).output().unwrap();
+        let out = String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr);
+        assert!(!o.status.success() && out.contains("not logged in"), "{out}");
+        // A made-up token is refused, and nothing is stored.
+        let mut c = Command::new("sh").args(["-c", &github_script(&bwrap, &gh, "work")]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        c.stdin.take().unwrap().write_all(b"github_pat_not_a_real_token\n\n").unwrap();
+        let o = c.wait_with_output().unwrap();
+        let out = String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr);
+        assert!(out.contains("inside the work sandbox"), "{out}");
+        assert!(!gh.join("hosts.yml").exists() || !fs::read_to_string(gh.join("hosts.yml")).unwrap().contains("oauth_token"), "{out}");
+        eprintln!("{out}");
+        fs::remove_dir_all(&root).unwrap();
     }
 }

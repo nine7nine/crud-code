@@ -6,6 +6,12 @@
 //! config and `sandbox.allow_ro` read-only. Its processes get their own PID namespace: without it,
 //! `/proc/<pid>/cwd` of a personal engine would reach past the mounts.
 //!
+//! Commits are signed as outside (`sandbox.sign_commits`): gpg-agent's restricted ("extra")
+//! socket is bound in where gpg looks for the agent, with the public keyring and gpg's options
+//! read-only. The agent outside does the signing and asks for the passphrase on the desktop; the
+//! secret keys never enter the sandbox, and the extra socket can't export or change them.
+//! The session bus and ssh-agent stay out (so does the keyring behind them).
+//!
 //! A personal engine runs unconfined unless `sandbox.personal_hides_work`: then it sees everything
 //! but the work accounts' directories and folders.
 //!
@@ -57,6 +63,65 @@ pub struct Policy {
     pub rw: Vec<PathBuf>,
     pub ro: Vec<PathBuf>,
     pub hide: Vec<PathBuf>,
+    /// Commit signing through the agent outside.
+    pub gpg: Option<Gpg>,
+}
+
+/// gpg-agent, reached through its restricted socket.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Gpg {
+    /// gpg's home, and the public files in it (bound read-only).
+    pub home: PathBuf,
+    pub public: Vec<PathBuf>,
+    /// Where gpg looks for the agent, and the restricted socket bound there.
+    pub socket: PathBuf,
+    pub extra: PathBuf,
+}
+
+/// From gpg's home: public keys, trust and options. Never `private-keys-v1.d` (the secret keys)
+/// or `openpgp-revocs.d` (revocation certificates).
+const GPG_PUBLIC: &[&str] = &["pubring.kbx", "pubring.gpg", "trustdb.gpg", "gpg.conf", "common.conf", "tofu.db"];
+
+/// The agent's sockets and gpg's public files, if gpg is set up (starting the agent if its
+/// socket isn't there yet).
+pub fn probe_gpg() -> Option<Gpg> {
+    let dirs = || -> Option<Vec<(String, PathBuf)>> {
+        let o = std::process::Command::new("gpgconf").arg("--list-dirs").stderr(std::process::Stdio::null()).output().ok()?;
+        Some(String::from_utf8_lossy(&o.stdout).lines().filter_map(|l| l.split_once(':')).map(|(k, v)| (k.to_string(), PathBuf::from(unescape(v)))).collect())
+    };
+    let d = dirs()?;
+    let get = |k: &str| d.iter().find(|(n, _)| n == k).map(|(_, p)| p.clone());
+    let (home, socket, extra) = (get("homedir")?, get("agent-socket")?, get("agent-extra-socket")?);
+    if !is_socket(&extra) {
+        let _ = std::process::Command::new("gpgconf").args(["--launch", "gpg-agent"]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+    }
+    let public: Vec<PathBuf> = GPG_PUBLIC.iter().map(|f| home.join(f)).filter(|p| p.is_file()).collect();
+    (is_socket(&extra) && public.iter().any(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("pubring")))).then_some(Gpg { home, public, socket, extra })
+}
+
+fn is_socket(p: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    std::fs::metadata(p).is_ok_and(|m| m.file_type().is_socket())
+}
+
+/// gpgconf's `%XX` escapes.
+fn unescape(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let Some(v) = std::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok())
+        {
+            out.push(v);
+            i += 3;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 pub fn available() -> bool {
@@ -82,10 +147,10 @@ fn existing(v: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
 
 /// The sandbox for `account`'s engine in `cwd`, if it gets one.
 pub fn policy(cfg: &Config, account: &Account, cwd: &Path, add_dirs: &[String]) -> Option<Policy> {
-    policy_in(cfg, account, cwd, add_dirs, &home())
+    policy_in(cfg, account, cwd, add_dirs, &home(), probe_gpg)
 }
 
-fn policy_in(cfg: &Config, account: &Account, cwd: &Path, add_dirs: &[String], home: &Path) -> Option<Policy> {
+fn policy_in(cfg: &Config, account: &Account, cwd: &Path, add_dirs: &[String], home: &Path, gpg: impl FnOnce() -> Option<Gpg>) -> Option<Policy> {
     let work_folders = |pred: &dyn Fn(&Account) -> bool| -> Vec<PathBuf> { cfg.folders.iter().filter(|(_, a)| cfg.account(a).is_some_and(pred)).map(|(f, _)| f.clone()).collect() };
     if account.is_work() {
         if !cfg.sandbox.work {
@@ -108,7 +173,8 @@ fn policy_in(cfg: &Config, account: &Account, cwd: &Path, add_dirs: &[String], h
         // Personal folders that aren't under home (home itself is gone already).
         let mut hide = work_folders(&|a: &Account| !a.is_work());
         hide.retain(|f| !f.starts_with(home));
-        Some(Policy { kind: Kind::Allow, rw: existing(rw), ro: existing(ro), hide: existing(hide) })
+        let gpg = if cfg.sandbox.sign_commits { gpg() } else { None };
+        Some(Policy { kind: Kind::Allow, rw: existing(rw), ro: existing(ro), hide: existing(hide), gpg })
     } else if cfg.sandbox.personal_hides_work {
         let mut hide: Vec<PathBuf> = cfg.accounts.iter().filter(|a| a.is_work()).map(|a| a.dir()).collect();
         hide.extend(work_folders(&|a: &Account| a.is_work()));
@@ -118,7 +184,7 @@ fn policy_in(cfg: &Config, account: &Account, cwd: &Path, add_dirs: &[String], h
         if hide.is_empty() {
             return None;
         }
-        Some(Policy { kind: Kind::Hide, rw: Vec::new(), ro: Vec::new(), hide })
+        Some(Policy { kind: Kind::Hide, rw: Vec::new(), ro: Vec::new(), hide, gpg: None })
     } else {
         None
     }
@@ -144,6 +210,18 @@ pub fn bwrap_args(p: &Policy, home: &Path, uid: u32) -> Vec<String> {
             binds.sort_by_key(|(x, rw)| (depth(x), *rw));
             for (x, rw) in binds {
                 a.extend([if rw { "--bind" } else { "--ro-bind" }.into(), s(x), s(x)]);
+            }
+            // The session bus and ssh-agent live in the hidden /run/user: say so plainly.
+            a.extend(["--unsetenv", "DBUS_SESSION_BUS_ADDRESS", "--unsetenv", "SSH_AUTH_SOCK"].map(String::from));
+            if let Some(g) = &p.gpg {
+                // gpg wants its home and the agent's directory private (0700).
+                for d in [Some(g.home.as_path()), g.socket.parent()].into_iter().flatten() {
+                    a.extend(["--perms".into(), "0700".into(), "--dir".into(), s(d)]);
+                }
+                for f in &g.public {
+                    a.extend(["--ro-bind".into(), s(f), s(f)]);
+                }
+                a.extend(["--bind".into(), s(&g.extra), s(&g.socket)]);
             }
         }
         Kind::Hide => {
@@ -173,9 +251,10 @@ pub fn describe(p: &Policy) -> String {
     let list = |v: &[PathBuf]| v.iter().map(|x| tilde(x)).collect::<Vec<_>>().join(", ");
     match p.kind {
         Kind::Allow => format!(
-            "sandboxed: of your files this engine sees only {} (read-write) and {} toolchain/config paths (read-only); the rest of home, /tmp and other processes are hidden. More in config.json → sandbox.allow / allow_ro.",
+            "sandboxed: of your files this engine sees only {} (read-write) and {} toolchain/config paths (read-only); the rest of home, /tmp and other processes are hidden.{} More in Settings → Work & handoffs.",
             list(&p.rw),
-            p.ro.len()
+            p.ro.len(),
+            if p.gpg.is_some() { " Commits are signed by your gpg-agent outside (the key stays out)." } else { "" }
         ),
         Kind::Hide => format!("sandboxed: work's files are hidden from this engine ({})", list(&p.hide)),
     }
@@ -233,7 +312,7 @@ mod tests {
         std::fs::write(home.join("job/repo/code"), "work").unwrap();
         let c = cfg(&home, &home.join(".claude-work"), &personal_out);
         let work = c.account("work").unwrap().clone();
-        let p = policy_in(&c, &work, &home.join("job/repo"), &[], &home).unwrap();
+        let p = policy_in(&c, &work, &home.join("job/repo"), &[], &home, || None).unwrap();
         let h = home.to_string_lossy();
         let (ok, out) = run(&p, &home, &format!("cat {h}/job/repo/code && echo w > {h}/job/repo/new && echo w > {h}/.claude-work/x && echo ok"));
         assert!(ok, "work files: {out}");
@@ -248,12 +327,59 @@ mod tests {
         let mut c2 = c.clone();
         c2.sandbox.personal_hides_work = true;
         let personal = c2.account("personal").unwrap().clone();
-        let p2 = policy_in(&c2, &personal, &home.join("private"), &[], &home).unwrap();
+        let p2 = policy_in(&c2, &personal, &home.join("private"), &[], &home, || None).unwrap();
         let (ok, _) = run(&p2, &home, &format!("cat {h}/private/secret"));
         assert!(ok);
         let (ok, out) = run(&p2, &home, &format!("cat {h}/job/repo/code"));
         assert!(!ok, "work visible to personal: {out}");
         std::fs::remove_dir_all(&root).unwrap();
         assert!(!home.exists());
+    }
+
+    #[test]
+    fn signing_binds_the_restricted_socket_and_public_files_only() {
+        let g = Gpg { home: "/h/.gnupg".into(), public: vec!["/h/.gnupg/pubring.kbx".into(), "/h/.gnupg/trustdb.gpg".into()], socket: "/run/user/7/gnupg/S.gpg-agent".into(), extra: "/run/user/7/gnupg/S.gpg-agent.extra".into() };
+        let p = Policy { kind: Kind::Allow, rw: vec![], ro: vec![], hide: vec![], gpg: Some(g) };
+        let a = bwrap_args(&p, Path::new("/h"), 7).join(" ");
+        assert!(a.contains("--perms 0700 --dir /h/.gnupg --perms 0700 --dir /run/user/7/gnupg"), "{a}");
+        assert!(a.contains("--ro-bind /h/.gnupg/pubring.kbx /h/.gnupg/pubring.kbx"));
+        assert!(a.ends_with("--bind /run/user/7/gnupg/S.gpg-agent.extra /run/user/7/gnupg/S.gpg-agent"), "{a}");
+        assert!(!a.contains("private-keys") && !a.contains("revocs"));
+        // The home and /run/user tmpfs go first, so the binds land on top of them.
+        assert!(a.find("--tmpfs /h").unwrap() < a.find("--dir /h/.gnupg").unwrap());
+        assert!(a.contains("--unsetenv DBUS_SESSION_BUS_ADDRESS --unsetenv SSH_AUTH_SOCK"));
+        // Off: nothing of gpg's.
+        let mut c = cfg(Path::new("/h"), Path::new("/tmp"), Path::new("/nope"));
+        c.sandbox.sign_commits = false;
+        let work = c.account("work").unwrap().clone();
+        let p = policy_in(&c, &work, Path::new("/tmp"), &[], Path::new("/h"), || panic!("not asked when off")).unwrap();
+        assert!(p.gpg.is_none());
+        assert_eq!(unescape("/a%3ab%25c"), "/a:b%c");
+    }
+
+    #[test]
+    #[ignore = "signs a throwaway commit with your real key through your gpg-agent: cargo test -- --ignored signs_commits"]
+    fn a_work_engine_signs_commits_through_the_agent_outside() {
+        let Some(g) = probe_gpg() else {
+            eprintln!("gpg isn't set up here");
+            return;
+        };
+        let home = home();
+        let root = std::env::temp_dir().join(format!("crud-sign-{}", std::process::id()));
+        let (repo, acct) = (root.join("repo"), root.join("acct"));
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&acct).unwrap();
+        let git = |args: &[&str]| assert!(Command::new("git").arg("-C").arg(&repo).args(args).status().unwrap().success());
+        git(&["init", "-q"]);
+        std::fs::write(repo.join("a"), "a").unwrap();
+        git(&["add", "a"]);
+        let c = cfg(&home, &acct, &root.join("none"));
+        let work = c.account("work").unwrap().clone();
+        let p = policy_in(&c, &work, &repo, &[], &home, || Some(g)).unwrap();
+        let (ok, out) = run(&p, &home, "ls ~/.gnupg/private-keys-v1.d ~/.gnupg/openpgp-revocs.d");
+        assert!(!ok, "secret keys visible: {out}");
+        let (ok, out) = run(&p, &home, &format!("cd {} && git commit -q -m signed && git log --show-signature -1", repo.display()));
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(ok && out.contains("Good signature"), "{out}");
     }
 }

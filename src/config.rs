@@ -14,8 +14,9 @@
 //!   "sandbox": {
 //!     "work": true,
 //!     "allow": ["~/Work/shared"],
-//!     "allow_ro": ["~/.ssh", "~/.config/gh"],
-//!     "personal_hides_work": false
+//!     "allow_ro": ["~/Work/reference"],
+//!     "personal_hides_work": false,
+//!     "sign_commits": true
 //!   }
 //! }
 //! ```
@@ -23,7 +24,9 @@
 //! `sandbox` (Linux, bubblewrap): a work account's engine sees the system read-only and, of your
 //! home, only its own config directory, the tab's folder, the folders mapped to it, `allow`
 //! (read-write) and a few toolchain folders plus `allow_ro` (read-only). `personal_hides_work`
-//! hides the work account's directory and folders from personal engines.
+//! hides the work account's directory and folders from personal engines. `sign_commits` lets work
+//! engines sign through gpg-agent outside (the keys stay out). Work engines get their own GitHub
+//! CLI login: `GH_CONFIG_DIR` is `<account dir>/gh` (Settings → Work & handoffs logs it in).
 //!
 //! An account is a Claude Code login: its own config directory (`CLAUDE_CONFIG_DIR`; null is the
 //! default `~/.claude`), so its own credentials, settings, memory and session history. `folders`
@@ -105,11 +108,13 @@ pub struct Sandbox {
     pub allow_ro: Vec<PathBuf>,
     /// Hide the work account's directory and folders from personal engines.
     pub personal_hides_work: bool,
+    /// Work engines sign commits through gpg-agent outside the sandbox.
+    pub sign_commits: bool,
 }
 
 impl Default for Sandbox {
     fn default() -> Sandbox {
-        Sandbox { work: true, allow: Vec::new(), allow_ro: Vec::new(), personal_hides_work: false }
+        Sandbox { work: true, allow: Vec::new(), allow_ro: Vec::new(), personal_hides_work: false, sign_commits: true }
     }
 }
 
@@ -125,6 +130,7 @@ struct RawSandbox {
     allow: Option<Vec<String>>,
     allow_ro: Option<Vec<String>>,
     personal_hides_work: Option<bool>,
+    sign_commits: Option<bool>,
 }
 
 #[derive(Deserialize, Default)]
@@ -238,6 +244,7 @@ impl Config {
             allow: sb.allow.unwrap_or_default().iter().map(|p| expand(p)).collect(),
             allow_ro: sb.allow_ro.unwrap_or_default().iter().map(|p| expand(p)).collect(),
             personal_hides_work: sb.personal_hides_work.unwrap_or(false),
+            sign_commits: sb.sign_commits.unwrap_or(true),
         };
         Config { claude_bin: raw.claude_bin, accounts, default_account, folders, handoff, sandbox, theme: raw.theme, font_size: raw.font_size, opacity: raw.opacity.map(|o| o.clamp(crate::theme::MIN_OPACITY, 100)), reverse_scroll: raw.reverse_scroll.unwrap_or(false) }
     }

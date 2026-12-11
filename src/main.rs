@@ -428,6 +428,11 @@ fn main() {
 fn prepare(s: &mut Session, cfg: &config::Config) {
     s.handoff_tool = !s.account.is_work() && handoff::available(cfg);
     s.sandbox = sandbox::policy(cfg, &s.account, &s.cwd, &s.opts.add_dirs);
+    // Work engines use their own GitHub CLI login (and so git's gh credential helper does too),
+    // never the one in your keyring.
+    if s.account.is_work() && !s.opts.env.iter().any(|(k, _)| k == "GH_CONFIG_DIR") {
+        s.opts.env.push(("GH_CONFIG_DIR".into(), s.account.dir().join("gh").to_string_lossy().into_owned()));
+    }
     s.blocked = (s.sandbox.is_some() && !sandbox::available()).then(|| {
         format!(
             "this {} tab should run sandboxed, but bubblewrap (bwrap) isn't installed. Install it, or turn the sandbox off in ~/.config/crud-cli/config.json (\"sandbox\": {{\"{}\": false}}), then Ctrl+Shift+R.",
