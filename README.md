@@ -8,6 +8,11 @@ mouse selection, vim editing, and session resume/rename.
 > Unofficial, third-party project — not affiliated with or endorsed by Anthropic. It uses your
 > existing Claude Code installation through the official `claude` CLI.
 
+> **Rewrite in progress** (branch `rust-rewrite`): crud-cli is becoming a standalone SDL window app
+> in Rust (repo root: `scripts/sdl.sh fetch` once, then `cargo build`), with a tab per session and
+> personal + work accounts side by side. The C/notcurses version described below now lives in
+> `legacy/` (`make -C legacy`) until the Rust one does everything it does.
+
 ## Requirements
 
 - The official **`claude`** CLI on your `PATH` (or point at it with `--claude-bin` / `$CRUD_CLAUDE_BIN`)
@@ -17,14 +22,14 @@ mouse selection, vim editing, and session resume/rename.
 ## Build
 
 ```sh
-make            # release build  → ./crud-cli
-make asan       # ASan/UBSan build → ./crud-cli-asan
+make -C legacy            # release build  → legacy/crud-cli
+make -C legacy asan       # ASan/UBSan build → legacy/crud-cli-asan
 ```
 
 ## Install
 
 ```sh
-sudo make install PREFIX=/usr     # → /usr/bin/crud-cli
+sudo make -C legacy install PREFIX=/usr     # → /usr/bin/crud-cli
 ```
 
 ## Usage

@@ -1,7 +1,13 @@
-# build artifacts (produced by `make`)
-/crud-cli
-/crud-cli-asan
-/spikes/p1_perm
+# Rust build output
+/target
+
+# The SDL tree scripts/sdl.sh fetches (the patch is tracked)
+/third_party/SDL/
+
+# legacy C build artifacts (make -C legacy)
+/legacy/crud-cli
+/legacy/crud-cli-asan
+/legacy/spikes/p1_perm
 *.o
 
 # large local directories, not part of this project

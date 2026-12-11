@@ -1,0 +1,311 @@
+//! The window's own decorations: a borderless glass window with a title bar holding the window
+//! buttons (coloured dots, on the side the desktop puts them) and one tab per session, each marked
+//! with its account. Move and resize go through SDL's hit-test, so the compositor runs them.
+//!
+//! The button layout and hit-test follow CodeName's csd.rs (same owner; it came from
+//! teams-sdl-cef's), the look AzVPNlx's title bar.
+
+use std::sync::{Arc, Mutex};
+
+use sdl3::video::HitTestResult;
+
+use crate::fonts::Fonts;
+use crate::render::{Renderer, rgba};
+use crate::theme::Palette;
+
+/// Logical sizes (multiplied by the display scale).
+pub const BAR_H: f32 = 40.0;
+pub const WINDOW_RADIUS: f32 = 10.0;
+const RESIZE_BORDER: f32 = 6.0;
+const CORNER_GRAB: f32 = 20.0;
+const DOT_R: f32 = 7.0;
+const DOT_SPACING: f32 = 22.0;
+const EDGE_MARGIN: f32 = 18.0;
+const TAB_GAP: f32 = 6.0;
+const TAB_PAD: f32 = 14.0;
+const TAB_MAX_W: f32 = 260.0;
+
+const CLOSE: u32 = 0xe0606a;
+const MIN: u32 = 0xebcb8b;
+const MAX: u32 = 0xa3be8c;
+
+/// The work account's mark; the personal account's is the theme's accent.
+pub const WORK_COLOUR: u32 = 0xe0a35a;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Button {
+    Close,
+    Minimize,
+    Maximize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Account {
+    Personal,
+    Work,
+}
+
+impl Account {
+    pub fn label(self) -> &'static str {
+        match self {
+            Account::Personal => "personal",
+            Account::Work => "work",
+        }
+    }
+}
+
+pub struct Tab {
+    pub title: String,
+    pub account: Account,
+    /// Something happened in it while it wasn't the current tab.
+    pub attention: bool,
+}
+
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Rect {
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+}
+
+impl Rect {
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.x0 && x < self.x1 && y >= self.y0 && y < self.y1
+    }
+}
+
+/// What the hit-test callback needs (pixels), refreshed every frame.
+#[derive(Default)]
+pub struct HitGeom {
+    pub w: f32,
+    pub h: f32,
+    pub bar_h: f32,
+    /// Clickable things in the bar: they take clicks, not drags.
+    pub controls: Vec<Rect>,
+    pub density: f32,
+    pub scale: f32,
+    pub maximized: bool,
+}
+
+pub type SharedGeom = Arc<Mutex<HitGeom>>;
+
+/// What a click in the bar landed on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Hit {
+    Button(Button),
+    Tab(usize),
+    NewTab,
+}
+
+pub struct Chrome {
+    pub buttons: Vec<Button>,
+    pub left: bool,
+    pub hover: Option<Hit>,
+    /// This frame's clickable rectangles.
+    hits: Vec<(Rect, Hit)>,
+}
+
+impl Chrome {
+    pub fn from_system() -> Chrome {
+        let (left, buttons) = kde_layout().or_else(gnome_layout).unwrap_or((true, vec![Button::Close, Button::Minimize, Button::Maximize]));
+        Chrome { buttons, left, hover: None, hits: Vec::new() }
+    }
+
+    pub fn hit(&self, x: f32, y: f32) -> Option<Hit> {
+        self.hits.iter().find(|(r, _)| r.contains(x, y)).map(|(_, h)| *h)
+    }
+
+    /// Draw the glass and the title bar for a `w`×`h` window; record what's clickable.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw(&mut self, r: &mut Renderer, fonts: &mut Fonts, p: &Palette, w: f32, h: f32, scale: f32, maximized: bool, tabs: &[Tab], current: usize) {
+        self.hits.clear();
+        let rad = if maximized { 0.0 } else { WINDOW_RADIUS * scale };
+        let bar_h = (BAR_H * scale).round();
+        // The bar (a little more opaque) and the glass below it, side by side; then a divider.
+        r.rounded_top(0.0, 0.0, w, bar_h, rad, rgba(p.bars, p.bars_alpha));
+        r.rounded_bottom(0.0, bar_h, w, h, rad, rgba(p.background, p.body_alpha));
+        r.rect(0.0, bar_h, w, bar_h + scale.max(1.0).round(), rgba(p.divider, 0.9));
+
+        // Window buttons.
+        let cy = bar_h / 2.0;
+        let n = self.buttons.len();
+        let mut strip_end = 0.0f32;
+        for (i, &b) in self.buttons.iter().enumerate() {
+            let cx = if self.left { (EDGE_MARGIN + i as f32 * DOT_SPACING) * scale } else { w - (EDGE_MARGIN + (n - 1 - i) as f32 * DOT_SPACING) * scale };
+            let col = match b {
+                Button::Close => CLOSE,
+                Button::Minimize => MIN,
+                Button::Maximize => MAX,
+            };
+            r.circle(cx, cy, DOT_R * scale, rgba(col, 1.0));
+            if self.hover == Some(Hit::Button(b)) {
+                r.circle(cx, cy, 2.5 * scale, rgba(0x000000, 0.55));
+            }
+            let g = (DOT_R + 4.0) * scale;
+            self.hits.push((Rect { x0: cx - g, y0: cy - g, x1: cx + g, y1: cy + g }, Hit::Button(b)));
+            if self.left {
+                strip_end = strip_end.max(cx + DOT_R * scale);
+            }
+        }
+
+        // Tabs: after the buttons (or from the left edge when the buttons are on the right).
+        let (asc, desc) = fonts.ui_metrics(false);
+        let baseline = (cy + (asc + desc) / 2.0).round();
+        let mut x = if self.left { strip_end + 18.0 * scale } else { 12.0 * scale };
+        let limit = if self.left { w - 12.0 * scale } else { w - (EDGE_MARGIN + n as f32 * DOT_SPACING) * scale };
+        let pill_h = bar_h - 12.0 * scale;
+        let (py0, py1) = (cy - pill_h / 2.0, cy + pill_h / 2.0);
+        for (i, t) in tabs.iter().enumerate() {
+            let label = format!("{} · {}", t.account.label(), t.title);
+            let dot = 8.0 * scale;
+            let text_w = fonts.ui_width(&label, i == current);
+            let tw = (TAB_PAD * 2.0 * scale + dot + 8.0 * scale + text_w).min(TAB_MAX_W * scale);
+            if x + tw > limit - 40.0 * scale {
+                break;
+            }
+            let rect = Rect { x0: x, y0: py0, x1: x + tw, y1: py1 };
+            let hovered = self.hover == Some(Hit::Tab(i));
+            if i == current {
+                r.rounded(rect.x0, rect.y0, rect.x1, rect.y1, pill_h / 2.0, rgba(p.bars_fg, 0.10));
+            } else if hovered {
+                r.rounded(rect.x0, rect.y0, rect.x1, rect.y1, pill_h / 2.0, rgba(p.bars_fg, 0.05));
+            }
+            let mark = match t.account {
+                Account::Personal => p.accent,
+                Account::Work => WORK_COLOUR,
+            };
+            let tx = x + TAB_PAD * scale;
+            r.circle(tx + dot / 2.0, cy, dot / 2.0, rgba(mark, 1.0));
+            let fg_a = if i == current { 1.0 } else if t.attention { 0.95 } else { 0.62 };
+            let fg = if t.attention && i != current { p.accent } else { p.bars_fg };
+            r.text(fonts, tx + dot + 8.0 * scale, baseline, &label, i == current, rgba(fg, fg_a));
+            self.hits.push((rect, Hit::Tab(i)));
+            x += tw + TAB_GAP * scale;
+        }
+        // New tab.
+        let plus = Rect { x0: x, y0: py0, x1: x + pill_h, y1: py1 };
+        if self.hover == Some(Hit::NewTab) {
+            r.rounded(plus.x0, plus.y0, plus.x1, plus.y1, pill_h / 2.0, rgba(p.bars_fg, 0.08));
+        }
+        let (pcx, arm, t) = (x + pill_h / 2.0, 5.0 * scale, (1.5 * scale).max(1.0));
+        r.rect(pcx - arm, cy - t / 2.0, pcx + arm, cy + t / 2.0, rgba(p.bars_fg, 0.7));
+        r.rect(pcx - t / 2.0, cy - arm, pcx + t / 2.0, cy + arm, rgba(p.bars_fg, 0.7));
+        self.hits.push((plus, Hit::NewTab));
+    }
+
+    /// The bar's clickable rectangles, for the hit-test.
+    pub fn controls(&self) -> Vec<Rect> {
+        self.hits.iter().map(|(r, _)| *r).collect()
+    }
+}
+
+/// SDL hit-test: resize edges, a draggable bar, everything else normal. `p` is in points.
+pub fn hit_test(geom: &SharedGeom, px: i32, py: i32) -> HitTestResult {
+    let Ok(g) = geom.lock() else { return HitTestResult::Normal };
+    let (x, y) = (px as f32 * g.density, py as f32 * g.density);
+    if !g.maximized {
+        let rb = RESIZE_BORDER * g.scale;
+        let cg = CORNER_GRAB * g.scale;
+        let (l, r, t, b) = (x < rb, x >= g.w - rb, y < rb, y >= g.h - rb);
+        let (lc, rc, tc, bc) = (x < cg, x >= g.w - cg, y < cg, y >= g.h - cg);
+        if (t && lc) || (l && tc) {
+            return HitTestResult::ResizeTopLeft;
+        }
+        if (t && rc) || (r && tc) {
+            return HitTestResult::ResizeTopRight;
+        }
+        if (b && lc) || (l && bc) {
+            return HitTestResult::ResizeBottomLeft;
+        }
+        if (b && rc) || (r && bc) {
+            return HitTestResult::ResizeBottomRight;
+        }
+        if l {
+            return HitTestResult::ResizeLeft;
+        }
+        if r {
+            return HitTestResult::ResizeRight;
+        }
+        if t {
+            return HitTestResult::ResizeTop;
+        }
+        if b {
+            return HitTestResult::ResizeBottom;
+        }
+    }
+    if y < g.bar_h && !g.controls.iter().any(|c| c.contains(x, y)) {
+        return HitTestResult::Draggable;
+    }
+    HitTestResult::Normal
+}
+
+/// KDE: ~/.config/kwinrc, [org.kde.kdecoration2] ButtonsOnLeft / ButtonsOnRight (X close,
+/// I minimize, A maximize).
+fn kde_layout() -> Option<(bool, Vec<Button>)> {
+    let home = std::env::var_os("HOME")?;
+    let text = std::fs::read_to_string(std::path::Path::new(&home).join(".config/kwinrc")).ok()?;
+    let (mut in_section, mut left_s, mut right_s) = (false, None, None);
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_section = line == "[org.kde.kdecoration2]";
+            continue;
+        }
+        if in_section {
+            if let Some(v) = line.strip_prefix("ButtonsOnLeft=") {
+                left_s = Some(v.to_string());
+            } else if let Some(v) = line.strip_prefix("ButtonsOnRight=") {
+                right_s = Some(v.to_string());
+            }
+        }
+    }
+    let parse = |s: &str| -> Vec<Button> {
+        s.chars()
+            .filter_map(|c| match c {
+                'X' => Some(Button::Close),
+                'I' => Some(Button::Minimize),
+                'A' => Some(Button::Maximize),
+                _ => None,
+            })
+            .collect()
+    };
+    let left = left_s.as_deref().map(parse).unwrap_or_default();
+    let right = right_s.as_deref().map(parse).unwrap_or_default();
+    if !left.is_empty() {
+        Some((true, left))
+    } else if !right.is_empty() {
+        Some((false, right))
+    } else {
+        None
+    }
+}
+
+/// GNOME: gsettings org.gnome.desktop.wm.preferences button-layout ("appmenu:minimize,maximize,close").
+fn gnome_layout() -> Option<(bool, Vec<Button>)> {
+    if std::env::var("XDG_CURRENT_DESKTOP").map(|d| !d.contains("GNOME")).unwrap_or(true) {
+        return None;
+    }
+    let out = std::process::Command::new("gsettings").args(["get", "org.gnome.desktop.wm.preferences", "button-layout"]).output().ok()?;
+    let s = String::from_utf8_lossy(&out.stdout);
+    let s = s.trim().trim_matches('\'');
+    let (lhs, rhs) = s.split_once(':')?;
+    let names = |part: &str| -> Vec<Button> {
+        part.split(',')
+            .filter_map(|t| match t.trim() {
+                "close" => Some(Button::Close),
+                "minimize" => Some(Button::Minimize),
+                "maximize" => Some(Button::Maximize),
+                _ => None,
+            })
+            .collect()
+    };
+    let (left, right) = (names(lhs), names(rhs));
+    if !left.is_empty() {
+        Some((true, left))
+    } else if !right.is_empty() {
+        Some((false, right))
+    } else {
+        None
+    }
+}

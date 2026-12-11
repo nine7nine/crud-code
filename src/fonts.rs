@@ -1,0 +1,358 @@
+//! Fonts, cell metrics and the glyph atlas.
+//!
+//! The grid is drawn in one monospace family (default: the desktop's fixed font, Hack 12) in four
+//! faces. Characters the family lacks come from fallback fonts found through fontconfig, scaled
+//! down if they would spill past their cells. Box-drawing and block characters are drawn by code
+//! (sprites.rs) at the exact cell size, as terminals do, so borders and the sprite join seamlessly.
+//!
+//! Glyphs are rasterised on demand (ab_glyph) into one R8 atlas the renderer samples. The atlas
+//! keeps a white block for solid fills, so everything draws with one texture and one shader
+//! (CodeName's src/text.rs approach).
+
+use ab_glyph::{Font, FontVec, GlyphId, PxScale, point};
+use std::collections::HashMap;
+use std::process::Command;
+
+use crate::grid::{BOLD, ITALIC};
+use crate::sprites;
+
+pub const ATLAS: usize = 2048;
+/// The white block for solid fills sits at the atlas origin.
+pub const WHITE_UV: [f32; 2] = [1.5 / ATLAS as f32, 1.5 / ATLAS as f32];
+const PAD: usize = 1;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Glyph {
+    /// Atlas rectangle, in texels (x, y, w, h).
+    pub tex: [u16; 4],
+    /// Offset of the bitmap's top-left from the cell's top-left, in pixels.
+    pub off: [f32; 2],
+}
+
+/// Cell size and baseline in pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Metrics {
+    pub cw: i32,
+    pub ch: i32,
+    pub baseline: f32,
+}
+
+struct Face {
+    font: FontVec,
+    /// The PxScale that gives this font the configured em size.
+    scale: f32,
+}
+
+impl Face {
+    fn load(path: &str, index: u32, em_px: f32) -> Option<Face> {
+        let data = std::fs::read(path).ok()?;
+        let font = FontVec::try_from_vec_and_index(data, index).ok()?;
+        let upem = font.units_per_em().unwrap_or(1000.0);
+        let scale = em_px * font.height_unscaled() / upem;
+        Some(Face { font, scale })
+    }
+    fn k(&self) -> f32 {
+        self.scale / self.font.height_unscaled()
+    }
+    fn has(&self, ch: char) -> bool {
+        self.font.glyph_id(ch) != GlyphId(0)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Key {
+    /// (face index, glyph id, cells, styles that were synthesised)
+    Glyph(u16, u16, u8),
+    Sprite(char, u8),
+    /// UI text: (face index, glyph id).
+    Ui(u16, u16),
+}
+
+pub struct Fonts {
+    /// The family's faces, then fallbacks as they are found.
+    faces: Vec<Face>,
+    /// Which face draws each style: regular, bold, italic, bold italic.
+    style_face: [usize; 4],
+    /// The UI's proportional faces (the desktop's sans): regular, bold.
+    ui_face: [usize; 2],
+    paths: HashMap<(String, u32), usize>,
+    /// Which face draws a character that the family lacks (None: nothing does).
+    fallback: HashMap<char, Option<usize>>,
+    em_px: f32,
+    pub m: Metrics,
+    glyphs: HashMap<Key, Option<Glyph>>,
+    pub pixels: Vec<u8>,
+    /// Rows changed since the last upload (y0..y1), if any.
+    pub dirty: Option<(usize, usize)>,
+    shelf_x: usize,
+    shelf_y: usize,
+    shelf_h: usize,
+    /// The atlas filled up and was cleared mid-frame: the caller draws the frame again.
+    pub overflowed: bool,
+}
+
+/// fontconfig's pick for a pattern: (file, index) candidates, best first.
+fn fc_match(pattern: &str, sorted: bool) -> Vec<(String, u32)> {
+    let mut cmd = Command::new("fc-match");
+    if sorted {
+        cmd.arg("-s");
+    }
+    let out = match cmd.args(["-f", "%{file}|%{index}\n", pattern]).output() {
+        Ok(o) if o.status.success() => o.stdout,
+        _ => return Vec::new(),
+    };
+    String::from_utf8_lossy(&out)
+        .lines()
+        .filter_map(|l| {
+            let (f, i) = l.rsplit_once('|')?;
+            Some((f.to_string(), i.trim().parse().unwrap_or(0)))
+        })
+        .take(if sorted { 12 } else { 1 })
+        .collect()
+}
+
+impl Fonts {
+    /// `family` in `points` at `scale` (the window's display scale; 12 pt is 16 px at 1.0).
+    /// UI text in the desktop's sans at `ui_points`.
+    pub fn new(family: &str, points: f32, ui_points: f32, scale: f32) -> Fonts {
+        let em_px = (points * 96.0 / 72.0 * scale).max(4.0);
+        let mut f = Fonts {
+            faces: Vec::new(),
+            style_face: [0; 4],
+            ui_face: [0; 2],
+            paths: HashMap::new(),
+            fallback: HashMap::new(),
+            em_px,
+            m: Metrics { cw: 8, ch: 16, baseline: 12.0 },
+            glyphs: HashMap::new(),
+            pixels: vec![0; ATLAS * ATLAS],
+            dirty: None,
+            shelf_x: 0,
+            shelf_y: 0,
+            shelf_h: 0,
+            overflowed: false,
+        };
+        let mut slots = [None; 4];
+        for (n, style) in ["Regular", "Bold", "Italic", "Bold Italic"].iter().enumerate() {
+            let pat = format!("{family}:style={style}");
+            slots[n] = fc_match(&pat, false).into_iter().next().and_then(|(p, i)| f.face_at(&p, i));
+        }
+        let regular = slots[0]
+            .or_else(|| f.face_at("/usr/share/fonts/TTF/DejaVuSansMono.ttf", 0))
+            .unwrap_or_else(|| panic!("no usable monospace font (fc-match {family})"));
+        // A style the family lacks is drawn in its regular face.
+        f.style_face = slots.map(|s| s.unwrap_or(regular));
+        let ui_em = (ui_points * 96.0 / 72.0 * scale).max(4.0);
+        let mut ui = [regular; 2];
+        for (n, style) in ["Regular", "Bold"].iter().enumerate() {
+            let pat = format!("sans-serif:style={style}");
+            if let Some(i) = fc_match(&pat, false).into_iter().next().and_then(|(p, i)| f.face_at_em(&p, i, ui_em)) {
+                ui[n] = i;
+            }
+        }
+        f.ui_face = ui;
+        let r = &f.faces[regular];
+        let k = r.k();
+        let adv = r.font.h_advance_unscaled(r.font.glyph_id('M')) * k;
+        let (asc, desc, gap) = (r.font.ascent_unscaled() * k, r.font.descent_unscaled() * k, r.font.line_gap_unscaled() * k);
+        let cw = adv.round().max(1.0) as i32;
+        let ch = (asc - desc + gap).round().max(1.0) as i32;
+        let baseline = (asc + (ch as f32 - (asc - desc)) / 2.0).round();
+        f.m = Metrics { cw, ch, baseline };
+        f.reset();
+        f
+    }
+
+    /// Load (or find) the face at `path`; its index in `faces`.
+    fn face_at(&mut self, path: &str, index: u32) -> Option<usize> {
+        self.face_at_em(path, index, self.em_px)
+    }
+
+    /// The face at `path` scaled to `em` pixels (faces are per size: the grid's and the UI's).
+    fn face_at_em(&mut self, path: &str, index: u32, em: f32) -> Option<usize> {
+        let key = (format!("{path}@{em}"), index);
+        if let Some(&i) = self.paths.get(&key) {
+            return Some(i);
+        }
+        let face = Face::load(path, index, em)?;
+        self.faces.push(face);
+        let i = self.faces.len() - 1;
+        self.paths.insert(key, i);
+        Some(i)
+    }
+
+    /// The UI font's ascent and descent (negative) in pixels.
+    pub fn ui_metrics(&self, bold: bool) -> (f32, f32) {
+        let f = &self.faces[self.ui_face[usize::from(bold)]];
+        (f.font.ascent_unscaled() * f.k(), f.font.descent_unscaled() * f.k())
+    }
+
+    /// Width of UI text in pixels.
+    pub fn ui_width(&self, s: &str, bold: bool) -> f32 {
+        let f = &self.faces[self.ui_face[usize::from(bold)]];
+        s.chars().map(|c| f.font.h_advance_unscaled(f.font.glyph_id(c)) * f.k()).sum()
+    }
+
+    /// A UI glyph (offset from the pen on the baseline) and its advance.
+    pub fn ui_glyph(&mut self, ch: char, bold: bool) -> (Option<Glyph>, f32) {
+        let fi = self.ui_face[usize::from(bold)];
+        let (id, adv) = {
+            let f = &self.faces[fi];
+            let id = f.font.glyph_id(ch);
+            (id, f.font.h_advance_unscaled(id) * f.k())
+        };
+        let key = Key::Ui(fi as u16, id.0);
+        if let Some(g) = self.glyphs.get(&key) {
+            return (*g, adv);
+        }
+        let g = {
+            let f = &self.faces[fi];
+            f.font.outline_glyph(id.with_scale_and_position(PxScale::from(f.scale), point(0.0, 0.0))).map(|o| {
+                let b = o.px_bounds();
+                let (w, h) = (b.width().ceil() as usize + 1, b.height().ceil() as usize + 1);
+                let mut bmp = vec![0u8; w * h];
+                o.draw(|x, y, c| {
+                    let (x, y) = (x as usize, y as usize);
+                    if x < w && y < h {
+                        bmp[y * w + x] = (c.clamp(0.0, 1.0) * 255.0) as u8;
+                    }
+                });
+                (bmp, w, h, [b.min.x.round(), b.min.y.round()])
+            })
+        };
+        let g = g.and_then(|(bmp, w, h, off)| self.place(&bmp, w, h, off));
+        self.glyphs.insert(key, g);
+        (g, adv)
+    }
+
+    fn reset(&mut self) {
+        self.pixels.fill(0);
+        for y in 0..4 {
+            for x in 0..4 {
+                self.pixels[y * ATLAS + x] = 255;
+            }
+        }
+        self.glyphs.clear();
+        self.shelf_x = 4 + PAD;
+        self.shelf_y = 0;
+        self.shelf_h = 4;
+        self.dirty = Some((0, ATLAS));
+    }
+
+    /// The face that draws `ch` in `styles`: the family's styled face, else its regular one, else
+    /// a fallback font.
+    fn face_for(&mut self, ch: char, styles: u8) -> Option<usize> {
+        let styled = self.style_face[usize::from(styles & BOLD != 0) + 2 * usize::from(styles & ITALIC != 0)];
+        if self.faces[styled].has(ch) {
+            return Some(styled);
+        }
+        if self.faces[self.style_face[0]].has(ch) {
+            return Some(self.style_face[0]);
+        }
+        if let Some(&hit) = self.fallback.get(&ch) {
+            return hit;
+        }
+        let pat = format!("monospace:charset={:x}", ch as u32);
+        let mut hit = None;
+        for (path, index) in fc_match(&pat, true) {
+            let Some(i) = self.face_at(&path, index) else { continue };
+            // Bitmap-only fonts (colour emoji) have no outline to rasterise: skip them.
+            let f = &self.faces[i];
+            let id = f.font.glyph_id(ch);
+            if id != GlyphId(0) && f.font.outline(id).is_some() {
+                hit = Some(i);
+                break;
+            }
+        }
+        self.fallback.insert(ch, hit);
+        hit
+    }
+
+    /// The glyph for a cell's character spanning `cells` cells, rasterised now if needed.
+    pub fn glyph(&mut self, ch: char, styles: u8, cells: u8) -> Option<Glyph> {
+        if sprites::is_sprite(ch) {
+            let key = Key::Sprite(ch, cells);
+            if let Some(g) = self.glyphs.get(&key) {
+                return *g;
+            }
+            let (w, h) = (self.m.cw as usize * cells as usize, self.m.ch as usize);
+            let g = sprites::draw(ch, w, h).and_then(|bmp| self.place(&bmp, w, h, [0.0, 0.0]));
+            self.glyphs.insert(key, g);
+            return g;
+        }
+        let Some(fi) = self.face_for(ch, styles) else {
+            // No installed font has it: a box, as terminals show.
+            let key = Key::Sprite('\u{fffd}', cells);
+            if let Some(g) = self.glyphs.get(&key) {
+                return *g;
+            }
+            let (w, h) = (self.m.cw as usize * cells as usize, self.m.ch as usize);
+            let g = self.place(&sprites::tofu(w, h), w, h, [0.0, 0.0]);
+            self.glyphs.insert(key, g);
+            return g;
+        };
+        let id = self.faces[fi].font.glyph_id(ch);
+        let key = Key::Glyph(fi as u16, id.0, cells);
+        if let Some(g) = self.glyphs.get(&key) {
+            return *g;
+        }
+        let g = self.rasterise(fi, id, cells);
+        self.glyphs.insert(key, g);
+        g
+    }
+
+    fn rasterise(&mut self, fi: usize, id: GlyphId, cells: u8) -> Option<Glyph> {
+        let span = (self.m.cw * cells as i32) as f32;
+        let family = self.style_face.contains(&fi);
+        let face = &self.faces[fi];
+        let mut scale = face.scale;
+        let mut adv = face.font.h_advance_unscaled(id) * face.k();
+        // A fallback glyph wider than its cells shrinks to fit, and centres (never the family's own).
+        if !family && adv > span * 1.05 {
+            scale *= span / adv;
+            adv = span;
+        }
+        let dx = if family { 0.0 } else { ((span - adv) / 2.0).max(0.0) };
+        let outlined = face.font.outline_glyph(id.with_scale_and_position(PxScale::from(scale), point(0.0, 0.0)))?;
+        let b = outlined.px_bounds();
+        let (w, h) = (b.width().ceil() as usize + 1, b.height().ceil() as usize + 1);
+        let mut bmp = vec![0u8; w * h];
+        outlined.draw(|x, y, c| {
+            let (x, y) = (x as usize, y as usize);
+            if x < w && y < h {
+                bmp[y * w + x] = (c.clamp(0.0, 1.0) * 255.0) as u8;
+            }
+        });
+        let off = [(dx + b.min.x).round(), self.m.baseline + b.min.y.round()];
+        self.place(&bmp, w, h, off)
+    }
+
+    /// Copy a bitmap into the atlas (shelf packing); a full atlas starts over.
+    fn place(&mut self, bmp: &[u8], w: usize, h: usize, off: [f32; 2]) -> Option<Glyph> {
+        if w == 0 || h == 0 || w + PAD >= ATLAS || h + PAD >= ATLAS {
+            return None;
+        }
+        if self.shelf_x + w + PAD > ATLAS {
+            self.shelf_y += self.shelf_h + PAD;
+            self.shelf_x = 0;
+            self.shelf_h = 0;
+        }
+        if self.shelf_y + h + PAD > ATLAS {
+            self.reset();
+            self.overflowed = true;
+            return self.place(bmp, w, h, off);
+        }
+        let (x0, y0) = (self.shelf_x, self.shelf_y);
+        for y in 0..h {
+            let row = (y0 + y) * ATLAS + x0;
+            self.pixels[row..row + w].copy_from_slice(&bmp[y * w..(y + 1) * w]);
+        }
+        self.shelf_x += w + PAD;
+        self.shelf_h = self.shelf_h.max(h);
+        self.dirty = Some(match self.dirty {
+            Some((a, z)) => (a.min(y0), z.max(y0 + h)),
+            None => (y0, y0 + h),
+        });
+        Some(Glyph { tex: [x0 as u16, y0 as u16, w as u16, h as u16], off })
+    }
+}

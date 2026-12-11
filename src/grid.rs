@@ -1,0 +1,223 @@
+//! The character grid: what notcurses' standard plane was to the C version.
+//!
+//! The UI draws into a grid of cells with a "pen" (colors + styles), exactly as the C version drew
+//! into `ncplane`: erase, set the pen, put strings at (row, col). The renderer turns the grid into
+//! pixels. Keeping this model is what lets the screen code port line for line and look the same.
+//!
+//! Widths follow Unicode (East Asian Wide and emoji take two cells), like the terminal did: a wide
+//! character's second cell is a continuation that is never drawn on its own.
+
+use unicode_width::UnicodeWidthChar;
+
+/// Bold and italic, as notcurses' NCSTYLE_* bits.
+pub const BOLD: u8 = 1;
+pub const ITALIC: u8 = 2;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Cell {
+    pub ch: char,
+    /// Foreground, or None for the theme's default (notcurses' "default" channel).
+    pub fg: Option<u32>,
+    /// Background, or None for the theme's default.
+    pub bg: Option<u32>,
+    pub styles: u8,
+    /// 0: a one-cell character. 2: the first cell of a two-cell character. 1: its continuation.
+    pub wide: u8,
+}
+
+impl Cell {
+    pub const BLANK: Cell = Cell { ch: ' ', fg: None, bg: None, styles: 0, wide: 0 };
+}
+
+#[derive(Clone, Copy, Default)]
+struct Pen {
+    fg: Option<u32>,
+    bg: Option<u32>,
+    styles: u8,
+}
+
+pub struct Grid {
+    rows: i32,
+    cols: i32,
+    cells: Vec<Cell>,
+    pen: Pen,
+    cy: i32,
+    cx: i32,
+}
+
+impl Grid {
+    pub fn new(rows: i32, cols: i32) -> Grid {
+        let (rows, cols) = (rows.max(1), cols.max(1));
+        Grid { rows, cols, cells: vec![Cell::BLANK; (rows * cols) as usize], pen: Pen::default(), cy: 0, cx: 0 }
+    }
+
+    /// (rows, cols), as notcurses_term_dim_yx.
+    pub fn dim(&self) -> (i32, i32) {
+        (self.rows, self.cols)
+    }
+
+    pub fn resize(&mut self, rows: i32, cols: i32) {
+        let (rows, cols) = (rows.max(1), cols.max(1));
+        if (rows, cols) != (self.rows, self.cols) {
+            *self = Grid::new(rows, cols);
+        }
+    }
+
+    pub fn cell(&self, y: i32, x: i32) -> &Cell {
+        &self.cells[(y * self.cols + x) as usize]
+    }
+
+    pub fn cells(&self) -> &[Cell] {
+        &self.cells
+    }
+
+    /// Every cell blank in the default colors, the cursor home and the pen reset (ncplane_erase).
+    pub fn erase(&mut self) {
+        self.cells.fill(Cell::BLANK);
+        self.pen = Pen::default();
+        self.cy = 0;
+        self.cx = 0;
+    }
+
+    pub fn set_fg(&mut self, rgb: u32) {
+        self.pen.fg = Some(rgb & 0xff_ffff);
+    }
+    pub fn set_fg_default(&mut self) {
+        self.pen.fg = None;
+    }
+    pub fn set_bg(&mut self, rgb: u32) {
+        self.pen.bg = Some(rgb & 0xff_ffff);
+    }
+    pub fn set_bg_default(&mut self) {
+        self.pen.bg = None;
+    }
+    pub fn set_styles(&mut self, styles: u8) {
+        self.pen.styles = styles;
+    }
+
+    pub fn cursor_move(&mut self, y: i32, x: i32) {
+        self.cy = y;
+        self.cx = x;
+    }
+
+    pub fn cursor(&self) -> (i32, i32) {
+        (self.cy, self.cx)
+    }
+
+    /// Put `s` at (y, x) (-1 keeps the cursor's coordinate) with the pen; the cursor advances by
+    /// display width. Stops at the right edge (no wrap), as a non-scrolling plane does. Returns the
+    /// columns written.
+    pub fn put_str_yx(&mut self, y: i32, x: i32, s: &str) -> i32 {
+        self.put_cols_yx(y, x, i32::MAX, s)
+    }
+
+    /// Like `put_str_yx`, writing at most `max` columns (the C version's `ncplane_putnstr_yx`
+    /// limits were column budgets).
+    pub fn put_cols_yx(&mut self, y: i32, x: i32, max: i32, s: &str) -> i32 {
+        if y >= 0 {
+            self.cy = y;
+        }
+        if x >= 0 {
+            self.cx = x;
+        }
+        let start = self.cx;
+        for ch in s.chars() {
+            let w = char_width(ch);
+            if w == 0 {
+                continue;
+            }
+            if self.cx - start + w > max || !self.put_at(self.cy, self.cx, ch, w) {
+                break;
+            }
+            self.cx += w;
+        }
+        self.cx - start
+    }
+
+    /// Put one character at (y, x) and advance the cursor.
+    pub fn put_char_yx(&mut self, y: i32, x: i32, ch: char) -> i32 {
+        let mut b = [0u8; 4];
+        self.put_str_yx(y, x, ch.encode_utf8(&mut b))
+    }
+
+    fn put_at(&mut self, y: i32, x: i32, ch: char, w: i32) -> bool {
+        if y < 0 || y >= self.rows || x < 0 || x + w > self.cols {
+            return false;
+        }
+        // Writing over half of a wide character blanks its other half.
+        self.unwide(y, x);
+        if w == 2 {
+            self.unwide(y, x + 1);
+        }
+        let p = self.pen;
+        let i = (y * self.cols + x) as usize;
+        self.cells[i] = Cell { ch, fg: p.fg, bg: p.bg, styles: p.styles, wide: if w == 2 { 2 } else { 0 } };
+        if w == 2 {
+            self.cells[i + 1] = Cell { ch: ' ', fg: p.fg, bg: p.bg, styles: p.styles, wide: 1 };
+        }
+        true
+    }
+
+    fn unwide(&mut self, y: i32, x: i32) {
+        let i = (y * self.cols + x) as usize;
+        match self.cells[i].wide {
+            2 if x + 1 < self.cols => self.cells[i + 1] = Cell { wide: 0, ..self.cells[i + 1] },
+            1 if x > 0 => self.cells[i - 1] = Cell { ch: ' ', wide: 0, ..self.cells[i - 1] },
+            _ => {}
+        }
+    }
+}
+
+/// Display width in cells: 0 for controls and combining marks, 2 for wide characters, else 1.
+pub fn char_width(ch: char) -> i32 {
+    if ch == '\t' {
+        return 1;
+    }
+    ch.width().map_or(0, |w| w as i32)
+}
+
+/// Display width of a string in cells.
+pub fn str_width(s: &str) -> i32 {
+    s.chars().map(char_width).sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strings_stop_at_the_edge_and_advance_by_width() {
+        let mut g = Grid::new(2, 6);
+        g.set_fg(0x112233);
+        assert_eq!(g.put_str_yx(0, 0, "ab日c"), 5);
+        assert_eq!(g.cell(0, 2).ch, '日');
+        assert_eq!(g.cell(0, 2).wide, 2);
+        assert_eq!(g.cell(0, 3).wide, 1);
+        assert_eq!(g.cell(0, 4).ch, 'c');
+        assert_eq!(g.put_str_yx(1, 4, "xyz"), 2);
+        assert_eq!(g.cell(1, 5).fg, Some(0x112233));
+    }
+
+    #[test]
+    fn a_wide_char_that_does_not_fit_is_dropped() {
+        let mut g = Grid::new(1, 3);
+        assert_eq!(g.put_str_yx(0, 2, "日"), 0);
+        assert_eq!(g.cell(0, 2).ch, ' ');
+    }
+
+    #[test]
+    fn overwriting_half_a_wide_char_blanks_the_other_half() {
+        let mut g = Grid::new(1, 4);
+        g.put_str_yx(0, 1, "日");
+        g.put_char_yx(0, 2, 'x');
+        assert_eq!(g.cell(0, 1), &Cell { ch: ' ', wide: 0, ..*g.cell(0, 1) });
+        assert_eq!(g.cell(0, 2).ch, 'x');
+    }
+
+    #[test]
+    fn column_budget_limits_output() {
+        let mut g = Grid::new(1, 20);
+        assert_eq!(g.put_cols_yx(0, 0, 4, "hello"), 4);
+        assert_eq!(g.cell(0, 4).ch, ' ');
+    }
+}

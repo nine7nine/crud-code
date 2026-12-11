@@ -1,0 +1,142 @@
+//! SDL keyboard and mouse events, turned into what the UI handles: the C version's notcurses keys
+//! (NCKEY_*) with modifiers, typed text, and mouse events in cell coordinates.
+//!
+//! A window gets what a terminal couldn't deliver reliably: Shift+Enter, Ctrl+Shift chords, key
+//! releases and real clipboard pastes. So there is no "paste burst" guessing as in the C version:
+//! a newline is only ever inserted by an explicit key (or a paste), never inferred.
+
+use sdl3::event::Event;
+use sdl3::keyboard::{Keycode, Mod};
+use sdl3::mouse::MouseButton;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Key {
+    /// A printable key pressed with Ctrl or Alt (lower-case), e.g. Ctrl+C is `Char('c')`.
+    Char(char),
+    Enter,
+    Esc,
+    Tab,
+    Backspace,
+    Del,
+    Insert,
+    Up,
+    Down,
+    Left,
+    Right,
+    Home,
+    End,
+    PgUp,
+    PgDown,
+    F(u8),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Mods {
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+    pub sup: bool,
+}
+
+impl Mods {
+    fn of(m: Mod) -> Mods {
+        Mods {
+            ctrl: m.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD),
+            shift: m.intersects(Mod::LSHIFTMOD | Mod::RSHIFTMOD),
+            alt: m.intersects(Mod::LALTMOD | Mod::RALTMOD),
+            sup: m.intersects(Mod::LGUIMOD | Mod::RGUIMOD),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum Input {
+    Key(Key, Mods),
+    /// Typed text (from the input method: composed characters arrive whole).
+    Text(String),
+    /// A mouse button went down at window pixel (x, y); `clicks` counts multi-clicks.
+    Press { x: f32, y: f32, button: u8, clicks: u8, mods: Mods },
+    Release { x: f32, y: f32, button: u8 },
+    /// The pointer moved; `held` while the left button is down.
+    Motion { x: f32, y: f32, held: bool },
+    /// Wheel lines (positive: away from the user, i.e. scroll up) at window pixel (x, y).
+    Wheel { lines: f32, x: f32, y: f32 },
+}
+
+fn key_of(kc: Keycode) -> Option<Key> {
+    Some(match kc {
+        Keycode::Return | Keycode::KpEnter => Key::Enter,
+        Keycode::Escape => Key::Esc,
+        Keycode::Tab => Key::Tab,
+        Keycode::Backspace => Key::Backspace,
+        Keycode::Delete => Key::Del,
+        Keycode::Insert => Key::Insert,
+        Keycode::Up => Key::Up,
+        Keycode::Down => Key::Down,
+        Keycode::Left => Key::Left,
+        Keycode::Right => Key::Right,
+        Keycode::Home => Key::Home,
+        Keycode::End => Key::End,
+        Keycode::PageUp => Key::PgUp,
+        Keycode::PageDown => Key::PgDown,
+        Keycode::F1 => Key::F(1),
+        Keycode::F2 => Key::F(2),
+        Keycode::F3 => Key::F(3),
+        Keycode::F4 => Key::F(4),
+        Keycode::F5 => Key::F(5),
+        Keycode::F6 => Key::F(6),
+        Keycode::F7 => Key::F(7),
+        Keycode::F8 => Key::F(8),
+        Keycode::F9 => Key::F(9),
+        Keycode::F10 => Key::F(10),
+        Keycode::F11 => Key::F(11),
+        Keycode::F12 => Key::F(12),
+        _ => return None,
+    })
+}
+
+fn button_no(b: MouseButton) -> u8 {
+    match b {
+        MouseButton::Left => 1,
+        MouseButton::Middle => 2,
+        MouseButton::Right => 3,
+        MouseButton::X1 => 4,
+        MouseButton::X2 => 5,
+        _ => 0,
+    }
+}
+
+/// The input for an SDL event, if it is one; window coordinates are converted to pixels with
+/// `density` (SDL reports points). `held_mods`: the keyboard's modifiers now (for clicks).
+pub fn translate(ev: &Event, density: f32, held_mods: Mod) -> Option<Input> {
+    match ev {
+        Event::KeyDown { keycode: Some(kc), keymod, .. } => {
+            let mods = Mods::of(*keymod);
+            if let Some(k) = key_of(*kc) {
+                return Some(Input::Key(k, mods));
+            }
+            // A printable key: plain typing arrives as TextInput; with Ctrl or Alt it's a chord.
+            if mods.ctrl || mods.alt {
+                let code = *kc as u32;
+                if code < 0x4000_0000 {
+                    if let Some(c) = char::from_u32(code).filter(|c| !c.is_control()) {
+                        return Some(Input::Key(Key::Char(c.to_ascii_lowercase()), mods));
+                    }
+                }
+            }
+            None
+        }
+        Event::TextInput { text, .. } => Some(Input::Text(text.clone())),
+        Event::MouseButtonDown { mouse_btn, clicks, x, y, .. } => {
+            let mods = Mods::of(held_mods);
+            Some(Input::Press { x: x * density, y: y * density, button: button_no(*mouse_btn), clicks: *clicks, mods })
+        }
+        Event::MouseButtonUp { mouse_btn, x, y, .. } => Some(Input::Release { x: x * density, y: y * density, button: button_no(*mouse_btn) }),
+        Event::MouseMotion { mousestate, x, y, .. } => Some(Input::Motion { x: x * density, y: y * density, held: mousestate.left() }),
+        Event::MouseWheel { y, mouse_x, mouse_y, direction, .. } => {
+            let lines = if matches!(direction, sdl3::mouse::MouseWheelDirection::Flipped) { -y } else { *y };
+            Some(Input::Wheel { lines, x: mouse_x * density, y: mouse_y * density })
+        }
+        _ => None,
+    }
+}

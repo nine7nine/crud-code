@@ -1,0 +1,733 @@
+diff --git a/src/dynapi/SDL_dynapi.h b/src/dynapi/SDL_dynapi.h
+index 786d86e..c3b135e 100644
+--- a/src/dynapi/SDL_dynapi.h
++++ b/src/dynapi/SDL_dynapi.h
+@@ -43,7 +43,11 @@
+ #include "TargetConditionals.h"
+ #endif
+ 
+-#if defined(SDL_PLATFORM_PRIVATE) // probably not useful on private platforms.
++#if 1 // patchbox (from teams-sdl-cef): a private build linked statically into one program and rebuilt with it, so
++      // no jump table (an indirect call per SDL call) and no SDL3_DYNAMIC_API override that would
++      // load some other SDL into the process.
++#define SDL_DYNAMIC_API 0
++#elif defined(SDL_PLATFORM_PRIVATE) // probably not useful on private platforms.
+ #define SDL_DYNAMIC_API 0
+ #elif defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE // probably not useful on iOS.
+ #define SDL_DYNAMIC_API 0
+diff --git a/src/events/SDL_events.c b/src/events/SDL_events.c
+index 06f1053..077f61d 100644
+--- a/src/events/SDL_events.c
++++ b/src/events/SDL_events.c
+@@ -1591,6 +1591,20 @@ static Sint64 SDL_events_get_polling_interval(void)
+     return poll_intervalNS;
+ }
+ 
++/* patchbox (from teams-sdl-cef): is there anything a wakeup would have been sent for (see SDL_WaitEventTimeout_Device)? */
++static bool SDL_WakeupWorkPending(void)
++{
++    bool pending;
++
++    if (SDL_GetAtomicInt(&SDL_EventQ.count) > SDL_GetAtomicInt(&SDL_sentinel_pending)) {
++        return true;
++    }
++    SDL_LockMutex(SDL_main_callbacks_lock);
++    pending = (SDL_main_callbacks_head != NULL);
++    SDL_UnlockMutex(SDL_main_callbacks_lock);
++    return pending;
++}
++
+ static int SDL_WaitEventTimeout_Device(SDL_VideoDevice *_this, SDL_Window *wakeup_window, SDL_Event *event, Uint64 start, Sint64 timeoutNS)
+ {
+     Sint64 loop_timeoutNS = timeoutNS;
+@@ -1632,6 +1646,14 @@ static int SDL_WaitEventTimeout_Device(SDL_VideoDevice *_this, SDL_Window *wakeu
+             }
+         }
+         SDL_SetAtomicPointer(&_this->wakeup_window, wakeup_window);
++        /* patchbox (from teams-sdl-cef): an event pushed (or a main-thread callback queued) by another thread between
++         * the SDL_PeepEvents above and this store found no wakeup_window, so it sent no wakeup, and
++         * the wait slept through it until the timeout (up to 33 ms in our main loop: a late CEF
++         * message loop, a late bridge reply). Pushes wake us from here on; look once more. */
++        if (SDL_WakeupWorkPending()) {
++            SDL_SetAtomicPointer(&_this->wakeup_window, NULL);
++            continue;
++        }
+         status = _this->WaitEventTimeout(_this, loop_timeoutNS);
+         SDL_SetAtomicPointer(&_this->wakeup_window, NULL);
+         if (status == 0 && poll_intervalNS != SDL_MAX_SINT64 && loop_timeoutNS == poll_intervalNS) {
+diff --git a/src/video/miniz.h b/src/video/miniz.h
+index ed4a9bc..c4f514e 100644
+--- a/src/video/miniz.h
++++ b/src/video/miniz.h
+@@ -1519,7 +1519,11 @@ tinfl_status tinfl_decompress(tinfl_decompressor *r, const mz_uint8 *pIn_buf_nex
+   static const int s_length_extra[31]= { 0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0,0,0 };
+   static const int s_dist_base[32] = { 1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193, 257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577,0,0};
+   static const int s_dist_extra[32] = { 0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13};
++#if !defined(STB_IMAGE_IMPLEMENTATION) || defined(STBI_NO_ZLIB) /* codename: with stb_image, its table (no identical copy) */
+   static const mz_uint8 s_length_dezigzag[19] = { 16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15 };
++#else
++#define s_length_dezigzag stbi__length_dezigzag
++#endif
+   static const int s_min_table_sizes[3] = { 257, 1, 4 };
+ 
+   tinfl_status status = TINFL_STATUS_FAILED; mz_uint32 num_bits, dist, counter, num_extra; tinfl_bit_buf_t bit_buf;
+@@ -2029,7 +2033,11 @@ static void tdefl_optimize_huffman_table(tdefl_compressor *d, int table_num, int
+   } rle_z_count = 0; } \
+ } MZ_MACRO_END
+ 
+-static mz_uint8 s_tdefl_packed_code_size_syms_swizzle[] = { 16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15 };
++#if !defined(STB_IMAGE_IMPLEMENTATION) || defined(STBI_NO_ZLIB) /* codename: with stb_image, its table (no identical copy) */
++static const mz_uint8 s_tdefl_packed_code_size_syms_swizzle[] = { 16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15 };
++#else
++#define s_tdefl_packed_code_size_syms_swizzle stbi__length_dezigzag
++#endif
+ 
+ static void tdefl_start_dynamic_block(tdefl_compressor *d)
+ {
+@@ -2111,7 +2119,11 @@ static void tdefl_start_static_block(tdefl_compressor *d)
+   TDEFL_PUT_BITS(1, 2);
+ }
+ 
++#if !defined(STB_IMAGE_IMPLEMENTATION) || defined(STBI_NO_JPEG) /* codename: with stb_image, its table (no identical copy) */
+ static const mz_uint mz_bitmasks[17] = { 0x0000, 0x0001, 0x0003, 0x0007, 0x000F, 0x001F, 0x003F, 0x007F, 0x00FF, 0x01FF, 0x03FF, 0x07FF, 0x0FFF, 0x1FFF, 0x3FFF, 0x7FFF, 0xFFFF };
++#else
++#define mz_bitmasks stbi__bmask
++#endif
+ 
+ #if MINIZ_USE_UNALIGNED_LOADS_AND_STORES && MINIZ_LITTLE_ENDIAN && MINIZ_HAS_64BIT_REGISTERS
+ static mz_bool tdefl_compress_lz_codes(tdefl_compressor *d)
+diff --git a/src/video/stb_image.h b/src/video/stb_image.h
+index fed28a0..62891d6 100644
+--- a/src/video/stb_image.h
++++ b/src/video/stb_image.h
+@@ -4584,9 +4584,13 @@ static int stbi__parse_huffman_block(stbi__zbuf *a)
+    }
+ }
+ 
++/* codename: file scope, so miniz.h (compiled with it in SDL_stb.c) shares it rather than keeping an
++   identical copy (two copies merged by the optimizer read as an ODR violation under ASan). */
++static const stbi_uc stbi__length_dezigzag[19] = { 16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15 };
++
+ static int stbi__compute_huffman_codes(stbi__zbuf *a)
+ {
+-   static const stbi_uc length_dezigzag[19] = { 16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15 };
++   /* codename: the table at file scope (stbi__length_dezigzag), shared with miniz.h in SDL_stb.c */
+    stbi__zhuffman z_codelength;
+    stbi_uc lencodes[286+32+137];//padding for maximum single op
+    stbi_uc codelength_sizes[19];
+@@ -4600,7 +4604,7 @@ static int stbi__compute_huffman_codes(stbi__zbuf *a)
+    memset(codelength_sizes, 0, sizeof(codelength_sizes));
+    for (i=0; i < hclen; ++i) {
+       int s = stbi__zreceive(a,3);
+-      codelength_sizes[length_dezigzag[i]] = (stbi_uc) s;
++      codelength_sizes[stbi__length_dezigzag[i]] = (stbi_uc) s;
+    }
+    if (!stbi__zbuild_huffman(&z_codelength, codelength_sizes, 19)) return 0;
+ 
+diff --git a/src/video/wayland/SDL_waylanddatamanager.h b/src/video/wayland/SDL_waylanddatamanager.h
+index 74fc991..8a05533 100644
+--- a/src/video/wayland/SDL_waylanddatamanager.h
++++ b/src/video/wayland/SDL_waylanddatamanager.h
+@@ -97,6 +97,8 @@ struct SDL_WaylandDataDevice
+     const char *mime_type;
+     bool has_mime_file, has_mime_text;
+     SDL_Window *dnd_window;
++    // codename: the drag over us is the app's own (SDL_waylandevents.c, CodeName_WaylandStartDrag).
++    bool codename_drag;
+ 
+     // Clipboard and Primary Selection
+     SDL_WaylandDataSource *selection_source;
+diff --git a/src/video/wayland/SDL_waylandevents.c b/src/video/wayland/SDL_waylandevents.c
+index 8456f01..a446c78 100644
+--- a/src/video/wayland/SDL_waylandevents.c
++++ b/src/video/wayland/SDL_waylandevents.c
+@@ -21,6 +21,9 @@
+ 
+ #include "SDL_internal.h"
+ 
++#include <poll.h> // patchbox (from teams-sdl-cef): Wayland_WaitDisplayOrWakeup
++#include <unistd.h>
++
+ #ifdef SDL_VIDEO_DRIVER_WAYLAND
+ 
+ #include "../../core/unix/SDL_poll.h"
+@@ -93,6 +96,37 @@
+ #define WAYLAND_TIMER_ROLLOVER_INTERVAL_LOW  (SDL_MAX_UINT32 / 16U)
+ #define WAYLAND_TIMER_ROLLOVER_INTERVAL_HIGH (WAYLAND_TIMER_ROLLOVER_INTERVAL_LOW * 15U)
+ 
++/* codename: a drag between the app's own windows (an effect from one window's sidebar onto
++ * another window's effects). A Wayland drag-and-drop of a private MIME type carrying no data
++ * (the app knows what is held): the compositor gives it to whichever surface is under the
++ * pointer, live, where a pointer drag stays with the window it began in. The app starts it with
++ * CodeName_WaylandStartDrag and reads it with CodeName_WaylandDragState; each change wakes its
++ * event loop (an SDL_EVENT_DROP_POSITION). */
++#define CODENAME_DRAG_MIME "application/x-codename-drag"
++
++static struct
++{
++    int phase;          // 0 none, 1 held, 2 dropped (over, x, y: where), 3 cancelled
++    bool entered;       // a window of ours has had it (the compositor took the drag)
++    bool left_origin;   // the window it began in lost the pointer to it
++    Uint32 changes;
++    SDL_WindowID over;  // the window of ours under it (0: none)
++    float x, y;         // there, in its window's coordinates
++    struct wl_data_source *source;
++} codename_drag;
++
++static void codename_drag_changed(void)
++{
++    SDL_Event event;
++    ++codename_drag.changes;
++    SDL_zero(event);
++    event.type = SDL_EVENT_DROP_POSITION;
++    event.drop.windowID = codename_drag.over;
++    event.drop.x = codename_drag.x;
++    event.drop.y = codename_drag.y;
++    SDL_PushEvent(&event);
++}
++
+ // Scoped function declarations
+ static void Wayland_SeatUpdateKeyboardGrab(SDL_WaylandSeat *seat);
+ 
+@@ -495,12 +529,60 @@ void Wayland_SendWakeupEvent(SDL_VideoDevice *_this, SDL_Window *window)
+ {
+     SDL_VideoData *d = _this->internal;
+ 
++    /* patchbox (from teams-sdl-cef): wake the waiting thread directly. The sync below costs a round trip through
++     * the compositor, so every wakeup (each CEF message-loop request and bridge reply posted while
++     * the main loop idles) waited on the compositor's own scheduling. */
++    if (d->wakeup_fd >= 0) {
++        const Uint64 one = 1;
++        if (write(d->wakeup_fd, &one, sizeof(one)) == sizeof(one)) {
++            return;
++        }
++    }
++
+     // Queue a sync event to unblock the main event queue if it's being waited on.
+     struct wl_callback *cb = wl_display_sync(d->display);
+     wl_callback_add_listener(cb, &sync_listener, NULL);
+     WAYLAND_wl_display_flush(d->display);
+ }
+ 
++/* patchbox (from teams-sdl-cef): wait for the display fd (readable, or writable with `write`) or the wakeup eventfd
++ * (Wayland_SendWakeupEvent), to the nanosecond like SDL_IOReady. Returns 1 when the display is
++ * ready, 2 when only the wakeup fired (drained), 0 on timeout, -1 on error with errno set (EINTR
++ * included, as SDL_IOR_NO_RETRY would). */
++static int Wayland_WaitDisplayOrWakeup(SDL_VideoData *d, int display_fd, bool write, Sint64 timeoutNS)
++{
++    const short display_events = write ? POLLOUT : POLLIN;
++
++    if (d->wakeup_fd < 0) {
++        return SDL_IOReady(display_fd, (write ? SDL_IOR_WRITE : SDL_IOR_READ) | SDL_IOR_NO_RETRY, timeoutNS);
++    }
++
++    struct pollfd fds[2];
++    fds[0].fd = display_fd;
++    fds[0].events = display_events;
++    fds[0].revents = 0;
++    fds[1].fd = d->wakeup_fd;
++    fds[1].events = POLLIN;
++    fds[1].revents = 0;
++    struct timespec timeout;
++    if (timeoutNS >= 0) {
++        timeout.tv_sec = (time_t)(timeoutNS / SDL_NS_PER_SECOND);
++        timeout.tv_nsec = (long)(timeoutNS % SDL_NS_PER_SECOND);
++    }
++    const int ret = ppoll(fds, 2, timeoutNS >= 0 ? &timeout : NULL, NULL);
++    if (ret <= 0) {
++        return ret;
++    }
++    if (fds[1].revents & POLLIN) {
++        Uint64 count;
++        (void)read(d->wakeup_fd, &count, sizeof(count));
++        if (!(fds[0].revents & (display_events | POLLERR | POLLHUP))) {
++            return 2;
++        }
++    }
++    return 1;
++}
++
+ int Wayland_WaitEventTimeout(SDL_VideoDevice *_this, Sint64 timeoutNS)
+ {
+     SDL_VideoData *d = _this->internal;
+@@ -525,7 +607,11 @@ int Wayland_WaitEventTimeout(SDL_VideoDevice *_this, Sint64 timeoutNS)
+     wl_list_for_each (seat, &d->seat_list, link) {
+         if (keyboard_repeat_is_set(&seat->keyboard.repeat)) {
+             const Uint64 elapsed = start - seat->keyboard.repeat.sdl_press_time_ns;
+-            const Uint64 next_repeat_wait_time = (seat->keyboard.repeat.next_repeat_ns - elapsed) + 1;
++            /* patchbox (from teams-sdl-cef): a repeat already due (the thread was preempted between the pump and this
++             * wait) wrapped the unsigned subtraction, so the wait ran its full timeout and the held
++             * key then fired a burst. */
++            const Uint64 next_repeat_wait_time = elapsed < seat->keyboard.repeat.next_repeat_ns ?
++                (seat->keyboard.repeat.next_repeat_ns - elapsed) + 1 : 0;
+             if (timeoutNS < 0 || next_repeat_wait_time <= timeoutNS) {
+                 timeoutNS = next_repeat_wait_time;
+                 poll_alarm_set = true;
+@@ -545,7 +631,12 @@ int Wayland_WaitEventTimeout(SDL_VideoDevice *_this, Sint64 timeoutNS)
+ 
+         if (ret == -1 && errno == EAGAIN) {
+             // Unable to write to the socket; poll until the socket can be written to, it times out, or is interrupted.
+-            ret = SDL_IOReady(display_fd, SDL_IOR_WRITE | SDL_IOR_NO_RETRY, timeoutNS);
++            ret = Wayland_WaitDisplayOrWakeup(d, display_fd, true, timeoutNS);
++            if (ret == 2) {
++                // patchbox (from teams-sdl-cef): woken by another thread (a pushed event) while the compositor reads slowly.
++                WAYLAND_wl_display_cancel_read(d->display);
++                return 1;
++            }
+ 
+             if (ret <= 0) {
+                 // The poll operation timed out or experienced an error, so see if there are any events to read without waiting.
+@@ -567,7 +658,12 @@ int Wayland_WaitEventTimeout(SDL_VideoDevice *_this, Sint64 timeoutNS)
+         }
+ 
+         // Use SDL_IOR_NO_RETRY to catch EINTR.
+-        ret = SDL_IOReady(display_fd, SDL_IOR_READ | SDL_IOR_NO_RETRY, timeoutNS);
++        ret = Wayland_WaitDisplayOrWakeup(d, display_fd, false, timeoutNS);
++        if (ret == 2) {
++            // patchbox (from teams-sdl-cef): another thread woke us (it pushed an event); no display events to read.
++            WAYLAND_wl_display_cancel_read(d->display);
++            return 1;
++        }
+         if (ret <= 0) {
+             // Timeout or error, cancel the read.
+             WAYLAND_wl_display_cancel_read(d->display);
+@@ -591,6 +687,25 @@ int Wayland_WaitEventTimeout(SDL_VideoDevice *_this, Sint64 timeoutNS)
+     return 1;
+ }
+ 
++/* patchbox (from teams-sdl-cef): after a dispatch, drop the selection offer of each seat that left our windows
++ * and did not enter another (see keyboard_handle_leave). */
++static void Wayland_DropLeftSelectionOffers(SDL_VideoData *d)
++{
++    SDL_WaylandSeat *seat;
++
++    wl_list_for_each (seat, &d->seat_list, link) {
++        if (!seat->keyboard.selection_offer_left) {
++            continue;
++        }
++        seat->keyboard.selection_offer_left = false;
++        if (!seat->keyboard.focus && seat->data_device && seat->data_device->selection_offer) {
++            Wayland_data_offer_destroy(seat->data_device->selection_offer);
++            seat->data_device->selection_offer = NULL;
++            Wayland_data_offer_notify_from_mimes(NULL, false);
++        }
++    }
++}
++
+ void Wayland_PumpEvents(SDL_VideoDevice *_this)
+ {
+     SDL_VideoData *d = _this->internal;
+@@ -658,6 +773,8 @@ void Wayland_PumpEvents(SDL_VideoDevice *_this)
+     }
+ 
+     if (ret >= 0) {
++        Wayland_DropLeftSelectionOffers(d);
++
+         // Synthesize key repeat events.
+         wl_list_for_each (seat, &d->seat_list, link) {
+             if (keyboard_repeat_is_set(&seat->keyboard.repeat)) {
+@@ -865,6 +982,11 @@ static void pointer_handle_leave(void *data, struct wl_pointer *pointer,
+         return;
+     }
+ 
++    // codename: our own drag began (the pointer is the drag's now).
++    if (codename_drag.phase == 1) {
++        codename_drag.left_origin = true;
++    }
++
+     // Clear the capture flag and raise all buttons
+     window->sdlwindow->flags &= ~SDL_WINDOW_MOUSE_CAPTURE;
+ 
+@@ -1001,6 +1123,7 @@ static void pointer_handle_button_common(SDL_WaylandSeat *seat, uint32_t serial,
+ 
+         if (state) {
+             Wayland_UpdateImplicitGrabSerial(seat, serial);
++            seat->pointer.press_serial = serial;
+             seat->pointer.buttons_pressed |= SDL_BUTTON_MASK(sdl_button);
+ 
+             if (sdl_button == SDL_BUTTON_LEFT && Wayland_ProcessHitTest(seat, seat->last_implicit_grab_serial)) {
+@@ -1236,6 +1359,10 @@ static void pointer_dispatch_axis(SDL_WaylandSeat *seat)
+         break;
+     }
+ 
++    // patchbox (from teams-sdl-cef) (from Paneless): a leave in the same pointer frame clears the focus; the scroll has no window.
++    if (!seat->pointer.focus) {
++        return;
++    }
+     SDL_SendMouseWheel(seat->pointer.pending_frame.timestamp_ns,
+                        seat->pointer.focus->sdlwindow, seat->pointer.sdl_id, x, y, direction);
+ }
+@@ -2152,12 +2279,13 @@ static void keyboard_handle_leave(void *data, struct wl_keyboard *keyboard,
+         SDL_SetMouseFocus(NULL);
+     }
+ 
+-    // The spec says that data offers are no longer valid when keyboard focus is lost.
+-    if (seat->data_device->selection_offer) {
+-        Wayland_data_offer_destroy(seat->data_device->selection_offer);
+-        seat->data_device->selection_offer = NULL;
+-        Wayland_data_offer_notify_from_mimes(NULL, false);
+-    }
++    /* patchbox (from teams-sdl-cef): the spec says the selection offer is no longer valid once the *client* loses
++     * keyboard focus, but a leave is also sent when focus moves to another of our own windows (a
++     * popup, a second window), with an enter on that one right after, and the compositor resends
++     * no selection within a client (KWin). Destroying the offer here (3.4.18) left every later
++     * paste in any of our windows empty until the clipboard changed. Decided after the dispatch
++     * instead (Wayland_DropLeftSelectionOffers): dropped only if no window of ours has focus. */
++    seat->keyboard.selection_offer_left = true;
+ }
+ 
+ static bool keyboard_input_get_text(char text[8], const SDL_WaylandSeat *seat, uint32_t key, bool down, bool *handled_by_ime)
+@@ -2604,6 +2732,128 @@ static const struct wl_data_source_listener data_source_listener = {
+     data_source_handle_action,             // Version 3
+ };
+ 
++// codename: our own drag's source (no data: a request for it gets none).
++static void codename_source_end(struct wl_data_source *source)
++{
++    if (codename_drag.source == source) {
++        codename_drag.source = NULL;
++        if (codename_drag.phase == 1) {
++            codename_drag.phase = 3;
++            codename_drag.over = 0;
++            codename_drag_changed();
++        }
++    }
++    wl_data_source_destroy(source);
++}
++
++static void codename_source_target(void *data, struct wl_data_source *source, const char *mime_type)
++{
++}
++
++static void codename_source_send(void *data, struct wl_data_source *source, const char *mime_type, int32_t fd)
++{
++    close(fd);
++}
++
++static void codename_source_cancelled(void *data, struct wl_data_source *source)
++{
++    codename_source_end(source);
++}
++
++static void codename_source_dnd_drop_performed(void *data, struct wl_data_source *source)
++{
++}
++
++static void codename_source_dnd_finished(void *data, struct wl_data_source *source)
++{
++    codename_source_end(source);
++}
++
++static void codename_source_action(void *data, struct wl_data_source *source, uint32_t dnd_action)
++{
++}
++
++static const struct wl_data_source_listener codename_source_listener = {
++    codename_source_target,
++    codename_source_send,
++    codename_source_cancelled,
++    codename_source_dnd_drop_performed, // Version 3
++    codename_source_dnd_finished,       // Version 3
++    codename_source_action,             // Version 3
++};
++
++/* codename: the drag held in `window` (a button down there) handed to the compositor, at (x, y)
++ * in it. True when the compositor took it (the pointer left the window for it, or a window of
++ * ours had it); false, with nothing changed, when it didn't (the pointer drag goes on). */
++bool CodeName_WaylandStartDrag(SDL_Window *window, float x, float y)
++{
++    const char *driver = SDL_GetCurrentVideoDriver();
++    if (!window || !window->internal || !driver || SDL_strcmp(driver, "wayland") != 0 || codename_drag.phase == 1) {
++        return false;
++    }
++    SDL_WindowData *wind = window->internal;
++    SDL_VideoData *vid = wind->waylandData;
++    SDL_WaylandSeat *seat = vid ? vid->last_implicit_grab_seat : NULL;
++    if (!seat || !vid->data_device_manager || !seat->data_device || !seat->data_device->data_device ||
++        !seat->pointer.buttons_pressed || seat->pointer.focus != wind) {
++        return false;
++    }
++
++    struct wl_data_source *source = wl_data_device_manager_create_data_source(vid->data_device_manager);
++    if (!source) {
++        return false;
++    }
++    wl_data_source_add_listener(source, &codename_source_listener, NULL);
++    wl_data_source_offer(source, CODENAME_DRAG_MIME);
++    if (wl_data_source_get_version(source) >= WL_DATA_SOURCE_SET_ACTIONS_SINCE_VERSION) {
++        wl_data_source_set_actions(source, WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE);
++    }
++
++    SDL_zero(codename_drag);
++    codename_drag.phase = 1;
++    codename_drag.source = source;
++    codename_drag.over = SDL_GetWindowID(window);
++    codename_drag.x = x;
++    codename_drag.y = y;
++    wl_data_device_start_drag(seat->data_device->data_device, source, wind->surface, NULL, seat->pointer.press_serial);
++
++    // The compositor's answer (the pointer's leave, the drag's enter) before saying.
++    WAYLAND_wl_display_roundtrip(vid->display);
++    if (codename_drag.phase == 1 && !codename_drag.entered && !codename_drag.left_origin) {
++        // Not taken (a stale serial, no drag and drop here): as if never started.
++        codename_drag.source = NULL;
++        wl_data_source_destroy(source);
++        SDL_zero(codename_drag);
++        WAYLAND_wl_display_flush(vid->display);
++        return false;
++    }
++    return codename_drag.phase != 0;
++}
++
++/* codename: our drag: its phase (0 none, 1 held, 2 dropped, 3 cancelled), the window of ours under
++ * it and where in it, how many changes so far. Dropped and cancelled are said once (then none). */
++int CodeName_WaylandDragState(SDL_WindowID *over, float *x, float *y, Uint32 *changes)
++{
++    const int phase = codename_drag.phase;
++    if (over) {
++        *over = codename_drag.over;
++    }
++    if (x) {
++        *x = codename_drag.x;
++    }
++    if (y) {
++        *y = codename_drag.y;
++    }
++    if (changes) {
++        *changes = codename_drag.changes;
++    }
++    if (phase >= 2) {
++        codename_drag.phase = 0;
++        codename_drag.over = 0;
++    }
++    return phase;
++}
++
+ static void primary_selection_source_send(void *data, struct zwp_primary_selection_source_v1 *zwp_primary_selection_source_v1,
+                                           const char *mime_type, int32_t fd)
+ {
+@@ -2771,6 +3021,29 @@ static void data_device_handle_enter(void *data, struct wl_data_device *wl_data_
+         data_device->drag_offer = wl_data_offer_get_user_data(id);
+     }
+ 
++    // codename: our own drag, over a window of ours: taken (no data), where it is said.
++    data_device->codename_drag = false;
++    if (id && data_device->drag_offer && codename_drag.phase == 1 &&
++        Wayland_data_offer_has_mime(data_device->drag_offer, CODENAME_DRAG_MIME)) {
++        data_device->codename_drag = true;
++        data_device->dnd_window = window ? window->sdlwindow : NULL;
++        if (window) {
++            wl_data_offer_accept(id, serial, CODENAME_DRAG_MIME);
++            if (wl_data_offer_get_version(id) >= WL_DATA_OFFER_SET_ACTIONS_SINCE_VERSION) {
++                wl_data_offer_set_actions(id, WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE, WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE);
++            }
++            codename_drag.over = SDL_GetWindowID(window->sdlwindow);
++            codename_drag.x = (float)(wl_fixed_to_double(x) * window->pointer_scale.x);
++            codename_drag.y = (float)(wl_fixed_to_double(y) * window->pointer_scale.y);
++        } else {
++            wl_data_offer_accept(id, serial, NULL);
++            codename_drag.over = 0;
++        }
++        codename_drag.entered = true;
++        codename_drag_changed();
++        return;
++    }
++
+     if (data_device->drag_offer && window && window->accepts_drag_and_drop) {
+         // TODO: SDL Support more mime types
+ #ifdef SDL_USE_LIBDBUS
+@@ -2844,6 +3117,21 @@ static void data_device_handle_leave(void *data, struct wl_data_device *wl_data_
+ {
+     SDL_WaylandDataDevice *data_device = data;
+ 
++    // codename: our own drag gone from this window (to another, or off ours).
++    if (data_device->codename_drag) {
++        data_device->codename_drag = false;
++        if (codename_drag.phase == 1 && data_device->dnd_window && codename_drag.over == SDL_GetWindowID(data_device->dnd_window)) {
++            codename_drag.over = 0;
++            codename_drag_changed();
++        }
++        data_device->dnd_window = NULL;
++        if (data_device->drag_offer) {
++            Wayland_data_offer_destroy(data_device->drag_offer);
++            data_device->drag_offer = NULL;
++        }
++        return;
++    }
++
+     if (data_device->drag_offer) {
+         if (data_device->dnd_window) {
+             SDL_SendDropComplete(data_device->dnd_window);
+@@ -2873,6 +3161,16 @@ static void data_device_handle_motion(void *data, struct wl_data_device *wl_data
+ {
+     SDL_WaylandDataDevice *data_device = data;
+ 
++    // codename: our own drag moving over a window of ours.
++    if (data_device->codename_drag) {
++        if (codename_drag.phase == 1 && data_device->dnd_window) {
++            codename_drag.x = (float)(wl_fixed_to_double(x) * data_device->dnd_window->internal->pointer_scale.x);
++            codename_drag.y = (float)(wl_fixed_to_double(y) * data_device->dnd_window->internal->pointer_scale.y);
++            codename_drag_changed();
++        }
++        return;
++    }
++
+     if (data_device->drag_offer && data_device->dnd_window && (data_device->has_mime_file || data_device->has_mime_text)) {
+         const float dx = (float)(wl_fixed_to_double(x) * data_device->dnd_window->internal->pointer_scale.x);
+         const float dy = (float)(wl_fixed_to_double(y) * data_device->dnd_window->internal->pointer_scale.y);
+@@ -2898,6 +3196,25 @@ static void data_device_handle_drop(void *data, struct wl_data_device *wl_data_d
+ {
+     SDL_WaylandDataDevice *data_device = data;
+ 
++    // codename: our own drag let go over a window of ours: dropped there (finished: nothing to send).
++    if (data_device->codename_drag) {
++        data_device->codename_drag = false;
++        if (codename_drag.phase == 1 && data_device->dnd_window) {
++            codename_drag.over = SDL_GetWindowID(data_device->dnd_window);
++            codename_drag.phase = 2;
++            codename_drag_changed();
++            if (data_device->drag_offer && wl_data_offer_get_version(data_device->drag_offer->offer) >= WL_DATA_OFFER_FINISH_SINCE_VERSION) {
++                wl_data_offer_finish(data_device->drag_offer->offer);
++            }
++        }
++        data_device->dnd_window = NULL;
++        if (data_device->drag_offer) {
++            Wayland_data_offer_destroy(data_device->drag_offer);
++            data_device->drag_offer = NULL;
++        }
++        return;
++    }
++
+     if (data_device->drag_offer && data_device->dnd_window && (data_device->has_mime_file || data_device->has_mime_text)) {
+         SDL_LogTrace(SDL_LOG_CATEGORY_INPUT,
+                      ". In wl_data_device_listener . data_device_handle_drop on data_offer 0x%08x in window %d serial %d",
+diff --git a/src/video/wayland/SDL_waylandevents_c.h b/src/video/wayland/SDL_waylandevents_c.h
+index ad06528..1aba45d 100644
+--- a/src/video/wayland/SDL_waylandevents_c.h
++++ b/src/video/wayland/SDL_waylandevents_c.h
+@@ -138,6 +138,7 @@ typedef struct SDL_WaylandSeat
+         struct zwp_input_timestamps_v1 *timestamps;
+         struct zwp_keyboard_shortcuts_inhibitor_v1 *key_inhibitor;
+         SDL_WindowData *focus;
++        bool selection_offer_left; // patchbox (from teams-sdl-cef): a leave since the last pump (keyboard_handle_leave)
+         SDL_Keymap **sdl_keymap;
+         char *current_locale;
+ 
+@@ -195,6 +196,8 @@ typedef struct SDL_WaylandSeat
+ 
+         Uint64 highres_timestamp_ns;
+         Uint32 enter_serial;
++        // CodeName: the last button press's serial (a drag between our windows starts from it).
++        Uint32 press_serial;
+         SDL_MouseButtonFlags buttons_pressed;
+         SDL_Point last_motion;
+         bool is_confined;
+@@ -299,4 +302,8 @@ extern void Wayland_DisplayRemoveWindowReferencesFromSeats(SDL_VideoData *displa
+  */
+ extern void Wayland_UpdateImplicitGrabSerial(struct SDL_WaylandSeat *seat, Uint32 serial);
+ 
++// codename: a drag between the app's own windows (SDL_waylandevents.c).
++extern bool CodeName_WaylandStartDrag(SDL_Window *window, float x, float y);
++extern int CodeName_WaylandDragState(SDL_WindowID *over, float *x, float *y, Uint32 *changes);
++
+ #endif // SDL_waylandevents_h_
+diff --git a/src/video/wayland/SDL_waylandmouse.c b/src/video/wayland/SDL_waylandmouse.c
+index 2e94c45..daaf965 100644
+--- a/src/video/wayland/SDL_waylandmouse.c
++++ b/src/video/wayland/SDL_waylandmouse.c
+@@ -403,7 +403,7 @@ static int SDLCALL Wayland_CursorThreadFunc(void *data)
+     return 0;
+ }
+ 
+-static bool Wayland_StartCursorThread(SDL_VideoData *data)
++static SDL_UNUSED bool Wayland_StartCursorThread(SDL_VideoData *data) // patchbox (from teams-sdl-cef): unused, see Wayland_InitMouse
+ {
+     if (!cursor_thread_context.thread) {
+         cursor_thread_context.queue = Wayland_DisplayCreateQueue(data->display, "SDL Cursor Surface Queue");
+@@ -1496,9 +1496,12 @@ void Wayland_InitMouse(SDL_VideoData *data)
+     mouse->SetRelativeMouseMode = Wayland_SetRelativeMouseMode;
+     mouse->GetGlobalMouseState = Wayland_GetGlobalMouseState;
+ 
+-    if (!Wayland_StartCursorThread(data)) {
+-        SDL_LogError(SDL_LOG_CATEGORY_VIDEO, "wayland: Failed to start cursor animation event thread");
+-    }
++    /* patchbox (from teams-sdl-cef) (from Paneless): no cursor animation thread. It exists only for animated cursors
++     * (KWin draws the system cursors itself through cursor-shape; CEF's custom cursors are still
++     * images), and it sits in prepare_read on the display fd for the whole session: libwayland then
++     * makes every main-thread read_events wait until this thread wakes and does the read, an extra
++     * wake-up and context switch per batch of input. Without it SDL takes the path it already has
++     * for when the thread cannot start (cursor surfaces on the main queue). */
+ 
+     SDL_HitTestResult r = SDL_HITTEST_NORMAL;
+     while (r <= SDL_HITTEST_RESIZE_LEFT) {
+diff --git a/src/video/wayland/SDL_waylandvideo.c b/src/video/wayland/SDL_waylandvideo.c
+index 2f31581..ea2cd05 100644
+--- a/src/video/wayland/SDL_waylandvideo.c
++++ b/src/video/wayland/SDL_waylandvideo.c
+@@ -40,6 +40,7 @@
+ #include "SDL_waylandwindow.h"
+ 
+ #include <fcntl.h>
++#include <sys/eventfd.h> // patchbox (from teams-sdl-cef): wakeup_fd
+ #include <sys/types.h>
+ #include <unistd.h>
+ #include <errno.h>
+@@ -476,6 +477,9 @@ struct wl_event_queue *Wayland_DisplayCreateQueue(struct wl_display *display, co
+ static void Wayland_DeleteDevice(SDL_VideoDevice *device)
+ {
+     SDL_VideoData *data = device->internal;
++    if (data->wakeup_fd >= 0) {
++        close(data->wakeup_fd);
++    }
+     if (data->display && !data->display_externally_owned) {
+         WAYLAND_wl_display_disconnect(data->display);
+         SDL_ClearProperty(SDL_GetGlobalProperties(), SDL_PROP_GLOBAL_VIDEO_WAYLAND_WL_DISPLAY_POINTER);
+@@ -600,6 +604,9 @@ static SDL_VideoDevice *Wayland_CreateDevice(bool require_preferred_protocols)
+ 
+     data->initializing = true;
+     data->display = display;
++    /* patchbox (from teams-sdl-cef): other threads wake the event wait through this eventfd instead of a
++     * wl_display sync round trip through the compositor (see Wayland_SendWakeupEvent). */
++    data->wakeup_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+     data->display_externally_owned = display_is_external;
+     data->scale_to_display_enabled = SDL_GetHintBoolean(SDL_HINT_VIDEO_WAYLAND_SCALE_TO_DISPLAY, false);
+     WAYLAND_wl_list_init(&data->seat_list);
+@@ -1252,7 +1259,7 @@ static void Wayland_init_xdg_output(SDL_VideoData *d)
+     }
+ }
+ 
+-static void Wayland_InitColorManager(SDL_VideoData *d)
++static SDL_UNUSED void Wayland_InitColorManager(SDL_VideoData *d) // patchbox (from teams-sdl-cef): unused, see handle_registry_global
+ {
+     for (int i = 0; i < d->output_count; ++i) {
+         SDL_DisplayData *disp = d->output_list[i];
+@@ -1349,11 +1356,12 @@ static void handle_registry_global(void *data, struct wl_registry *registry, uin
+         d->wp_alpha_modifier_v1 = wl_registry_bind(d->registry, id, &wp_alpha_modifier_v1_interface, 1);
+     } else if (SDL_strcmp(interface, "xdg_toplevel_icon_manager_v1") == 0) {
+         d->xdg_toplevel_icon_manager_v1 = wl_registry_bind(d->registry, id, &xdg_toplevel_icon_manager_v1_interface, 1);
+-    } else if (SDL_strcmp(interface, "frog_color_management_factory_v1") == 0) {
+-        d->frog_color_management_factory_v1 = wl_registry_bind(d->registry, id, &frog_color_management_factory_v1_interface, 1);
+-    } else if (SDL_strcmp(interface, "wp_color_manager_v1") == 0) {
+-        d->wp_color_manager_v1 = wl_registry_bind(d->registry, id, &wp_color_manager_v1_interface, SDL_min(version, 2));
+-        Wayland_InitColorManager(d);
++    /* patchbox (from teams-sdl-cef) (from Paneless): frog_color_management_factory_v1 and wp_color_manager_v1 are
++     * not bound. SDL uses them only to report HDR/ICC properties of outputs and windows (it never
++     * sets a surface's colour description), which we never read, and it fetches every change with
++     * a synchronous compositor round trip on the main thread, inside event dispatch (a window's
++     * first map, a move to another output, KWin colour or HDR changes). The windows stay sRGB to
++     * the compositor either way. */
+     } else if (SDL_strcmp(interface, "wp_pointer_warp_v1") == 0) {
+         d->wp_pointer_warp_v1 = wl_registry_bind(d->registry, id, &wp_pointer_warp_v1_interface, 1);
+     } else if (SDL_strcmp(interface, "zwp_pointer_gestures_v1") == 0) {
+diff --git a/src/video/wayland/SDL_waylandvideo.h b/src/video/wayland/SDL_waylandvideo.h
+index 1339da8..51fde3a 100644
+--- a/src/video/wayland/SDL_waylandvideo.h
++++ b/src/video/wayland/SDL_waylandvideo.h
+@@ -49,6 +49,7 @@ typedef struct
+ struct SDL_VideoData
+ {
+     struct wl_display *display;
++    int wakeup_fd; // patchbox (from teams-sdl-cef): eventfd that wakes Wayland_WaitEventTimeout from other threads, or -1
+     struct wl_registry *registry;
+     struct wl_compositor *compositor;
+     struct wl_shm *shm;
