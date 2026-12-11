@@ -41,6 +41,7 @@ struct Face {
     font: FontVec,
     /// The PxScale that gives this font the configured em size.
     scale: f32,
+    em: f32,
 }
 
 impl Face {
@@ -49,7 +50,7 @@ impl Face {
         let font = FontVec::try_from_vec_and_index(data, index).ok()?;
         let upem = font.units_per_em().unwrap_or(1000.0);
         let scale = em_px * font.height_unscaled() / upem;
-        Some(Face { font, scale })
+        Some(Face { font, scale, em: em_px })
     }
     fn k(&self) -> f32 {
         self.scale / self.font.height_unscaled()
@@ -75,6 +76,14 @@ pub struct Fonts {
     style_face: [usize; 4],
     /// The UI's proportional faces (the desktop's sans): regular, bold.
     ui_face: [usize; 2],
+    /// Where those come from, and the same faces at other sizes ((tenths of a point, bold) → face),
+    /// for the desktop-style pages' titles and captions.
+    ui_src: [Option<(String, u32)>; 2],
+    ui_sized: HashMap<(u32, bool), usize>,
+    /// For UI text, the face that draws a character the UI face lacks: (char, UI face) → face.
+    ui_fallback: HashMap<(char, usize), usize>,
+    /// Pixels per point at this display scale.
+    px_per_pt: f32,
     paths: HashMap<(String, u32), usize>,
     /// Which face draws a character that the family lacks (None: nothing does).
     fallback: HashMap<char, Option<usize>>,
@@ -120,6 +129,10 @@ impl Fonts {
             faces: Vec::new(),
             style_face: [0; 4],
             ui_face: [0; 2],
+            ui_src: [None, None],
+            ui_sized: HashMap::new(),
+            ui_fallback: HashMap::new(),
+            px_per_pt: 96.0 / 72.0 * scale,
             paths: HashMap::new(),
             fallback: HashMap::new(),
             em_px,
@@ -146,11 +159,17 @@ impl Fonts {
         let mut ui = [regular; 2];
         for (n, style) in ["Regular", "Bold"].iter().enumerate() {
             let pat = format!("sans-serif:style={style}");
-            if let Some(i) = fc_match(&pat, false).into_iter().next().and_then(|(p, i)| f.face_at_em(&p, i, ui_em)) {
+            if let Some((p, idx)) = fc_match(&pat, false).into_iter().next()
+                && let Some(i) = f.face_at_em(&p, idx, ui_em)
+            {
                 ui[n] = i;
+                f.ui_src[n] = Some((p, idx));
             }
         }
         f.ui_face = ui;
+        let tenths = (ui_points * 10.0).round() as u32;
+        f.ui_sized.insert((tenths, false), ui[0]);
+        f.ui_sized.insert((tenths, true), ui[1]);
         let r = &f.faces[regular];
         let k = r.k();
         let adv = r.font.h_advance_unscaled(r.font.glyph_id('M')) * k;
@@ -181,6 +200,69 @@ impl Fonts {
         Some(i)
     }
 
+    /// The UI face at `points` (bold or not), loaded the first time it's asked for.
+    fn ui_at(&mut self, points: f32, bold: bool) -> usize {
+        let key = ((points * 10.0).round() as u32, bold);
+        if let Some(&i) = self.ui_sized.get(&key) {
+            return i;
+        }
+        let em = (points * self.px_per_pt).max(4.0);
+        let i = self.ui_src[usize::from(bold)].clone().and_then(|(p, idx)| self.face_at_em(&p, idx, em)).unwrap_or(self.ui_face[usize::from(bold)]);
+        self.ui_sized.insert(key, i);
+        i
+    }
+
+    /// Ascent and descent (negative) of UI text at `points`, in pixels.
+    pub fn ui_metrics_at(&mut self, points: f32, bold: bool) -> (f32, f32) {
+        let fi = self.ui_at(points, bold);
+        let f = &self.faces[fi];
+        (f.font.ascent_unscaled() * f.k(), f.font.descent_unscaled() * f.k())
+    }
+
+    /// Width of UI text at `points`, in pixels.
+    pub fn ui_width_at(&mut self, s: &str, points: f32, bold: bool) -> f32 {
+        let fi = self.ui_at(points, bold);
+        s.chars()
+            .map(|c| {
+                let k = self.ui_face_for(c, fi);
+                let f = &self.faces[k];
+                f.font.h_advance_unscaled(f.font.glyph_id(c)) * f.k()
+            })
+            .sum()
+    }
+
+    /// The face that draws `ch` for UI face `fi`: itself, else a sans (then any) font that has
+    /// it, at the same size (the desktop's sans often lacks arrows, dots, ✎…).
+    fn ui_face_for(&mut self, ch: char, fi: usize) -> usize {
+        if self.faces[fi].has(ch) || ch.is_control() {
+            return fi;
+        }
+        if let Some(&f) = self.ui_fallback.get(&(ch, fi)) {
+            return f;
+        }
+        let em = self.faces[fi].em;
+        let mut hit = fi;
+        'look: for pat in [format!("sans-serif:charset={:x}", ch as u32), format!("monospace:charset={:x}", ch as u32)] {
+            for (path, index) in fc_match(&pat, true) {
+                let Some(i) = self.face_at_em(&path, index, em) else { continue };
+                let f = &self.faces[i];
+                let id = f.font.glyph_id(ch);
+                if id != GlyphId(0) && f.font.outline(id).is_some() {
+                    hit = i;
+                    break 'look;
+                }
+            }
+        }
+        self.ui_fallback.insert((ch, fi), hit);
+        hit
+    }
+
+    /// A UI glyph at `points` and its advance.
+    pub fn ui_glyph_at(&mut self, ch: char, points: f32, bold: bool) -> (Option<Glyph>, f32) {
+        let fi = self.ui_at(points, bold);
+        self.ui_glyph_face(ch, fi)
+    }
+
     /// The UI font's ascent and descent (negative) in pixels.
     pub fn ui_metrics(&self, bold: bool) -> (f32, f32) {
         let f = &self.faces[self.ui_face[usize::from(bold)]];
@@ -196,6 +278,11 @@ impl Fonts {
     /// A UI glyph (offset from the pen on the baseline) and its advance.
     pub fn ui_glyph(&mut self, ch: char, bold: bool) -> (Option<Glyph>, f32) {
         let fi = self.ui_face[usize::from(bold)];
+        self.ui_glyph_face(ch, fi)
+    }
+
+    fn ui_glyph_face(&mut self, ch: char, fi: usize) -> (Option<Glyph>, f32) {
+        let fi = self.ui_face_for(ch, fi);
         let (id, adv) = {
             let f = &self.faces[fi];
             let id = f.font.glyph_id(ch);

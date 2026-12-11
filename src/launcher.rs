@@ -14,10 +14,11 @@ use std::time::{Instant, SystemTime};
 use serde_json::{Value, json};
 
 use crate::config::{self, Account, Config, tilde};
+use crate::desk::{BODY, Btn, Desk, Rect, SMALL, TITLE};
 use crate::engine::Waker;
-use crate::grid::{BOLD, Grid, Panel, char_width, clip_cols, str_width};
+use crate::grid::char_width;
 use crate::keys::{Key, Mods};
-use crate::ui::{COL_BRAND, COL_DIM, COL_HINT, COL_OV_BG, COL_OV_ITEM, COL_OV_SELBG, COL_OV_TITLE, COL_WORK, Mouse, Pointer, clear, outline, pill};
+use crate::ui::{Mouse, Pointer};
 
 const RECENT_MAX: usize = 100;
 
@@ -186,13 +187,24 @@ pub struct Launcher {
     query: String,
     rows: Vec<Row>,
     sel: usize,
-    top: usize,
+    /// The list scrolled by this many pixels; `follow`: bring the selection into view (keys).
+    scroll: f32,
+    follow: bool,
     /// Tab picked an account: it overrides the folder's own.
     manual: Option<usize>,
-    /// Last frame: screen row → list index, and the account pills' columns.
-    click: Vec<Option<usize>>,
-    pills: Vec<(i32, i32, i32, usize)>,
-    browse_btn: Option<(i32, i32, i32)>,
+    /// Last frame: where things are, for the mouse.
+    hits: Vec<(Rect, Hit)>,
+    hover: Option<Hit>,
+    list_view: Rect,
+    row_h: f32,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Hit {
+    Row(usize),
+    Account(usize),
+    Browse,
+    Back,
 }
 
 impl Launcher {
@@ -218,11 +230,13 @@ impl Launcher {
             query: String::new(),
             rows: Vec::new(),
             sel: 0,
-            top: 0,
+            scroll: 0.0,
+            follow: true,
             manual: None,
-            click: Vec::new(),
-            pills: Vec::new(),
-            browse_btn: None,
+            hits: Vec::new(),
+            hover: None,
+            list_view: Rect::default(),
+            row_h: 1.0,
         };
         l.refilter();
         l
@@ -330,7 +344,8 @@ impl Launcher {
             }));
         }
         self.sel = keep.and_then(|k| self.rows.iter().position(|r| r.path == k)).filter(|_| self.query.is_empty()).unwrap_or(0);
-        self.top = 0;
+        self.scroll = 0.0;
+        self.follow = true;
     }
 
     /// The account a row would open with: Tab's pick, else the folder mapping, else the account
@@ -368,181 +383,169 @@ impl Launcher {
         self.manual = Some(if back { (cur + n - 1) % n } else { (cur + 1) % n });
     }
 
-    fn colour(&self, i: usize) -> u32 {
-        if self.cfg.accounts.get(i).is_some_and(|a| a.is_work()) { COL_WORK } else { COL_BRAND }
+    fn colour(&self, i: usize, d: &Desk) -> u32 {
+        if self.cfg.accounts.get(i).is_some_and(|a| a.is_work()) { d.look.work } else { d.look.accent }
     }
 
-    pub fn draw(&mut self, g: &mut Grid, _now: Instant) {
-        g.erase();
-        let (h, w) = g.dim();
-        self.click = vec![None; h.max(0) as usize];
-        self.pills.clear();
-        self.browse_btn = None;
-        if h < 6 || w < 20 {
+    /// Why the account Enter would use is that one, in words.
+    fn why(&self) -> &'static str {
+        match (self.manual, self.rows.get(self.sel)) {
+            (Some(_), _) => "you picked it",
+            (None, Some(r)) if self.cfg.folders.iter().any(|(f, _)| r.path.starts_with(f)) => "this folder is mapped to it",
+            (None, Some(r)) if r.last.is_some() => "last used in this folder",
+            _ => "the default account",
+        }
+    }
+
+    /// Draw in `area` (the window below the title bar).
+    pub fn draw(&mut self, d: &mut Desk, area: Rect, _now: Instant) {
+        self.hits.clear();
+        if area.w < d.u(200.0) || area.h < d.u(200.0) {
             return;
         }
+        let l = d.look;
         if self.browser.is_some() {
-            // The browser instead of the list, a little wider.
-            let bw = w.min(120);
-            let bx = (w - bw) / 2;
             let target = self.browser.as_ref().map(|b| b.target()).unwrap_or_default();
             let (i, why) = self.account_and_why(&target, None);
-            let opens = crate::browser::Opens { name: self.cfg.accounts[i].name.clone(), colour: self.colour(i), why };
+            let opens = crate::browser::Opens { name: self.cfg.accounts[i].name.clone(), colour: self.colour(i, d), why };
+            let w = (area.w - d.u(48.0)).min(d.u(1040.0));
+            let inner = Rect::new((area.x + (area.w - w) / 2.0).round(), area.y + d.u(24.0), w, area.h - d.u(40.0));
             if let Some(b) = &mut self.browser {
-                b.draw(g, if h > 24 { 1 } else { 0 }, h - if h > 24 { 1 } else { 0 }, bx, bx + bw, &opens);
+                b.draw(d, inner, &opens);
             }
             return;
         }
-        // A centred column, up to 96 wide.
-        let cw = w.min(96);
-        let x0 = (w - cw) / 2;
-        let x1 = x0 + cw;
-        let mut y = if h > 24 { 1 } else { 0 };
-        g.set_fg(COL_OV_TITLE);
-        g.set_styles(BOLD);
-        g.put_str_yx(y, x0 + 1, "New tab");
-        g.set_styles(0);
-        g.set_fg(COL_HINT);
-        let sub = "pick a folder · the account follows it";
-        if x0 + 10 + str_width(sub) < x1 {
-            g.put_str_yx(y, x0 + 10, sub);
-        }
-        y += 2;
+        // A centred column.
+        let w = (area.w - d.u(48.0)).min(d.u(780.0));
+        let x0 = (area.x + (area.w - w) / 2.0).round();
+        let x1 = x0 + w;
+        let mut y = area.y + d.u(26.0);
 
-        // Account pills: the one Enter would use is lit.
-        let cur = self.rows.get(self.sel).map(|r| self.account_for_row(r)).unwrap_or(0);
-        let mut px = x0 + 1;
-        for (i, a) in self.cfg.accounts.iter().enumerate() {
-            let label = format!("● {}", a.name);
-            let lw = str_width(&label) + 2;
-            if px + lw > x1 {
-                break;
+        // Header: the title and what to do; Browse (and Back) at the right.
+        let th = d.line_h(TITLE);
+        d.text(x0, y + th / 2.0, "New tab", TITLE, true, l.fg);
+        let sub_y = y + th + d.u(12.0);
+        d.text(x0, sub_y, "Pick a folder to work in. The account follows the folder.", BODY, false, l.dim);
+        let bh = d.u(36.0);
+        let mut bx = x1;
+        for (label, hit, kind) in [("Browse…", Hit::Browse, Btn::Normal), ("Back", Hit::Back, Btn::Flat)] {
+            if hit == Hit::Back && !self.closable {
+                continue;
             }
-            let lit = i == cur;
-            g.panel(Panel { y0: y as f32 + 0.08, x0: px as f32, y1: y as f32 + 0.92, x1: (px + lw) as f32, fill: if lit { 0x2a3146 } else { 0x1d2231 }, border: Some(if lit { self.colour(i) } else { 0x343b4e }), shadow: false, radius: 0.45 });
-            g.set_fg(self.colour(i));
-            g.put_str_yx(y, px + 1, "●");
-            g.set_fg(if lit { 0xffffff } else { COL_DIM });
-            g.put_str_yx(y, px + 3, &a.name);
-            self.pills.push((y, px, px + lw, i));
-            px += lw + 1;
+            let bw = d.button_w(label);
+            let r = Rect::new(bx - bw, y + (th - bh) / 2.0 + d.u(4.0), bw, bh);
+            d.button(r, label, kind, self.hover == Some(hit));
+            self.hits.push((r, hit));
+            bx = r.x - d.u(8.0);
         }
-        let why = match (self.manual, self.rows.get(self.sel)) {
-            (Some(_), _) => "you picked (tab switches)",
-            (None, Some(r)) if self.cfg.folders.iter().any(|(f, _)| r.path.starts_with(f)) => "from the folder mapping",
-            (None, Some(r)) if r.last.is_some() => "last used here",
-            _ => "default account",
-        };
-        g.set_fg(COL_HINT);
-        if px + 2 + str_width(why) < x1 {
-            g.put_str_yx(y, px + 1, why);
-        }
-        y += 2;
+        y = sub_y + d.u(30.0);
 
-        // The filter box.
-        let (bt, bb) = (y, y + 2);
-        g.panel(outline(bt, x0, bb, x1, 0x1b1f29, if self.query.is_empty() { 0x3a4458 } else { COL_BRAND }));
-        g.set_fg(COL_BRAND);
-        g.put_str_yx(bt + 1, x0 + 2, "›");
-        let fx = x0 + 4;
-        let browse = "browse… ^o";
-        let bx = x1 - 2 - str_width(browse);
-        let fw = bx - fx - 2;
-        if self.query.is_empty() {
-            g.set_fg(COL_HINT);
-            g.put_cols_yx(bt + 1, fx, fw, "type to filter, or a path: ~/… or /…");
-            g.set_fg(0x10131a);
-            g.set_bg(0xc7d0e0);
-            g.put_char_yx(bt + 1, fx, ' ');
-            g.set_bg_default();
-        } else {
-            g.set_fg(0xffffff);
-            let qw = str_width(&self.query);
-            let shown = if qw > fw - 1 {
-                let mut skip = 0;
-                let mut ww = qw;
-                for ch in self.query.chars() {
-                    if ww <= fw - 1 {
-                        break;
-                    }
-                    ww -= char_width(ch).max(1);
-                    skip += ch.len_utf8();
-                }
-                &self.query[skip..]
-            } else {
-                &self.query
-            };
-            let n = g.put_cols_yx(bt + 1, fx, fw, shown);
-            g.set_fg(0x10131a);
-            g.set_bg(0xc7d0e0);
-            g.put_char_yx(bt + 1, fx + n, ' ');
-            g.set_bg_default();
+        // The account: one chip each, the one Enter would use lit.
+        let cur = self.rows.get(self.sel).map(|r| self.account_for_row(r)).unwrap_or(0);
+        let cy = y + d.u(15.0);
+        let mut x = x0 + d.text(x0, cy, "Opens on", BODY, false, l.dim) + d.u(12.0);
+        for (i, a) in self.cfg.accounts.iter().enumerate() {
+            let c = self.colour(i, d);
+            let r = d.chip(x, cy, Some(c), &a.name, i == cur, c);
+            self.hits.push((r, Hit::Account(i)));
+            x = r.r() + d.u(8.0);
         }
-        if bx > fx + 12 {
-            g.set_fg(COL_DIM);
-            g.put_str_yx(bt + 1, bx, browse);
-            self.browse_btn = Some((bt + 1, bx, bx + str_width(browse)));
+        let why = format!("{} · Tab switches", self.why());
+        if x + d.width(&why, SMALL, false) + d.u(8.0) < x1 {
+            d.text(x + d.u(6.0), cy, &why, SMALL, false, l.faint);
         }
-        y = bb + 2;
+        y += d.u(30.0) + d.u(18.0);
 
-        // The list.
-        let hint_row = h - 1;
-        let list_h = (hint_row - 1 - y).max(1) as usize;
-        if self.sel < self.top {
-            self.top = self.sel;
+        // The filter.
+        let fr = Rect::new(x0, y, w, d.u(42.0));
+        d.field(fr, &self.query, "Type to filter, or a path: ~/… or /…", true, Some(self.query.chars().count()));
+        y = fr.b() + d.u(18.0);
+
+        // The list: a card of rows, scrolled inside.
+        let hint_h = d.u(40.0);
+        let card = Rect::new(x0, y, w, (area.b() - hint_h - d.u(10.0) - y).max(d.u(60.0)));
+        d.card(card);
+        let view = card.inset(d.u(1.0), d.u(1.0));
+        self.list_view = view;
+        let row_h = d.u(54.0);
+        self.row_h = row_h;
+        let total = self.rows.len() as f32 * row_h;
+        if self.follow {
+            let top = self.sel as f32 * row_h;
+            if top < self.scroll {
+                self.scroll = top;
+            } else if top + row_h > self.scroll + view.h {
+                self.scroll = top + row_h - view.h;
+            }
+            self.follow = false;
         }
-        if self.sel >= self.top + list_h {
-            self.top = self.sel + 1 - list_h;
-        }
+        self.scroll = self.scroll.clamp(0.0, (total - view.h).max(0.0));
         if self.rows.is_empty() {
-            g.set_fg(COL_HINT);
-            let msg = if self.loading.is_some() { "reading recent folders…" } else if self.query.is_empty() { "no recent folders yet: type a path, or browse" } else { "nothing matches" };
-            g.put_cols_yx(y, x0 + 2, cw - 4, msg);
+            let msg = if self.loading.is_some() {
+                "Reading your recent folders…"
+            } else if self.query.is_empty() {
+                "No recent folders yet. Type a path, or Browse."
+            } else {
+                "Nothing matches."
+            };
+            d.text(view.x + d.u(18.0), view.y + row_h / 2.0, msg, BODY, false, l.dim);
         }
-        for (k, r) in self.rows.iter().enumerate().skip(self.top).take(list_h) {
-            let row = y + (k - self.top) as i32;
+        d.clip(Some(view));
+        let first = (self.scroll / row_h).floor() as usize;
+        let count = (view.h / row_h).ceil() as usize + 1;
+        let rad = d.u(11.0);
+        for k in first..(first + count).min(self.rows.len()) {
+            let r = &self.rows[k];
+            let ry = view.y + k as f32 * row_h - self.scroll;
+            let rr = Rect::new(view.x, ry, view.w, row_h);
             let sel = k == self.sel;
             if sel {
-                g.panel(pill(row, x0, row + 1, x1, COL_OV_SELBG));
+                let (top, bot) = (k == 0, k + 1 == self.rows.len());
+                d.fill(Rect::new(rr.x, rr.y, rr.w, rr.h), if top || bot { rad } else { 0.0 }, l.sel);
+                // Square the corners that aren't the card's.
+                if top && !bot {
+                    d.fill(Rect::new(rr.x, rr.y + rr.h / 2.0, rr.w, rr.h / 2.0), 0.0, l.sel);
+                }
+                if bot && !top {
+                    d.fill(Rect::new(rr.x, rr.y, rr.w, rr.h / 2.0), 0.0, l.sel);
+                }
             }
-            self.click[row as usize] = Some(k);
+            if k + 1 < self.rows.len() && k + 1 != self.sel && !sel {
+                d.row_line(rr.x + d.u(46.0), rr.r(), rr.b() - d.u(1.0));
+            }
             let ai = self.account_for_row(r);
-            let aname = &self.cfg.accounts[ai].name;
+            let c = self.colour(ai, d);
+            let pad = d.u(18.0);
+            d.fill(Rect::new(rr.x + pad, rr.cy() - d.u(5.0), d.u(10.0), d.u(10.0)), d.u(5.0), c);
+            let tx = rr.x + pad + d.u(28.0);
+            // At the right: the account, and when.
             let when = r.at.map(ago).unwrap_or_default();
-            let right = format!("{aname}  {when:>8}");
-            let rw = str_width(&right) + 2;
+            let right = rr.r() - pad;
+            let wx = if when.is_empty() { right } else { d.text_right(right, rr.cy(), &when, SMALL, false, l.faint) - d.u(14.0) };
+            let ax = d.text_right(wx, rr.cy(), &self.cfg.accounts[ai].name, SMALL, true, c);
+            let room = ax - tx - d.u(16.0);
             let name = r.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "/".into());
-            let full = tilde(&r.path);
-            g.set_fg(self.colour(ai));
-            g.put_str_yx(row, x0 + 1, "●");
-            g.set_fg(if sel { 0xffffff } else { COL_OV_ITEM });
-            g.set_styles(BOLD);
-            let nx = x0 + 3;
-            let room = x1 - rw - nx - 1;
-            let nshown = clip_cols(&name, room.min(28));
-            g.put_str_yx(row, nx, nshown);
-            g.set_styles(0);
-            let px = nx + str_width(nshown) + 2;
-            if px < x1 - rw - 2 {
-                g.set_fg(if sel { 0xb9c6e4 } else { COL_DIM });
-                let pw = x1 - rw - px - 1;
-                let p = if str_width(&full) > pw { format!("…{}", tail_cols(&full, pw - 1)) } else { full };
-                g.put_str_yx(row, px, &p);
-            }
-            g.set_fg(if sel { 0xdce6f7 } else { COL_HINT });
-            g.put_str_yx(row, x1 - rw + 1, &right);
+            let name = d.fit(&name, BODY, true, room);
+            d.text(tx, rr.cy() - d.u(9.0), &name, BODY, true, l.fg);
+            let path = d.fit_start(&tilde(&r.path), SMALL, false, room);
+            d.text(tx, rr.cy() + d.u(10.0), &path, SMALL, false, if sel { l.fg } else { l.dim });
+            self.hits.push((rr.and(&view), Hit::Row(k)));
         }
-        if self.rows.len() > list_h {
-            let note = format!("{}/{}", self.sel + 1, self.rows.len());
-            g.set_fg(COL_HINT);
-            g.put_str_yx(hint_row - 1, x1 - str_width(&note) - 1, &note);
+        d.clip(None);
+        d.scrollbar(view, total, view.h, self.scroll);
+
+        // Keys, and where in the list.
+        let hy = area.b() - hint_h / 2.0 - d.u(4.0);
+        let mut hints = vec![("Enter", "open"), ("Tab", "account"), ("↑ ↓", "move"), ("Ctrl+O", "browse")];
+        hints.push(if self.closable { ("Esc", "back") } else { ("Ctrl+Q", "quit") });
+        d.key_hints(x0, hy, &hints, x1 - d.u(90.0));
+        if !self.rows.is_empty() {
+            d.text_right(x1, hy, &format!("{} of {}", self.sel + 1, self.rows.len()), SMALL, false, l.faint);
         }
-        // Keys.
-        clear(g, hint_row, 0, w);
-        g.set_fg(COL_HINT);
-        let keys = if self.closable { "enter open · tab account · ↑↓ move · ctrl+o browse · esc back" } else { "enter open · tab account · ↑↓ move · ctrl+o browse · ctrl+q quit" };
-        g.put_cols_yx(hint_row, x0 + 1, cw - 2, keys);
-        let _ = COL_OV_BG;
+    }
+
+    fn hit(&self, x: f32, y: f32) -> Option<Hit> {
+        self.hits.iter().rev().find(|(r, _)| r.contains(x, y)).map(|h| h.1)
     }
 
     pub fn key(&mut self, k: Key, m: Mods) -> LaunchFx {
@@ -570,8 +573,8 @@ impl Launcher {
             Key::Tab => self.cycle_account(m.shift),
             Key::Up => self.sel = self.sel.saturating_sub(1),
             Key::Down => self.sel = (self.sel + 1).min(self.rows.len().saturating_sub(1)),
-            Key::PgUp => self.sel = self.sel.saturating_sub(10),
-            Key::PgDown => self.sel = (self.sel + 10).min(self.rows.len().saturating_sub(1)),
+            Key::PgUp => self.sel = self.sel.saturating_sub(self.page()),
+            Key::PgDown => self.sel = (self.sel + self.page()).min(self.rows.len().saturating_sub(1)),
             Key::Home if m.ctrl => self.sel = 0,
             Key::End if m.ctrl => self.sel = self.rows.len().saturating_sub(1),
             Key::Right if self.typed_path().is_some() => self.complete(),
@@ -600,7 +603,13 @@ impl Launcher {
             Key::Char('n') if m.ctrl => self.sel = (self.sel + 1).min(self.rows.len().saturating_sub(1)),
             _ => {}
         }
+        self.follow = true;
         LaunchFx::default()
+    }
+
+    /// Rows in a page of the list.
+    fn page(&self) -> usize {
+        ((self.list_view.h / self.row_h) as usize).saturating_sub(1).max(1)
     }
 
     /// → in a typed path: take the selected folder and keep going inside it.
@@ -647,8 +656,8 @@ impl Launcher {
         v.extend(parents.into_iter().take(6).map(|(p, _)| Place { label: tilde(&p), path: p, dot: None }));
         for (f, a) in &self.cfg.folders {
             if f.is_dir() {
-                let i = self.cfg.accounts.iter().position(|x| &x.name == a).unwrap_or(0);
-                v.push(Place { label: tilde(f), path: f.clone(), dot: Some(self.colour(i)) });
+                let work = self.cfg.account(a).is_some_and(|x| x.is_work());
+                v.push(Place { label: tilde(f), path: f.clone(), dot: Some(work) });
             }
         }
         v.push(Place { label: "/".into(), path: PathBuf::from("/"), dot: None });
@@ -687,50 +696,45 @@ impl Launcher {
         self.text(t.lines().next().unwrap_or("").trim());
     }
 
-    pub fn mouse(&mut self, ev: Mouse, row: i32, col: i32) -> LaunchFx {
+    /// The mouse at (x, y), window pixels.
+    pub fn mouse(&mut self, ev: Mouse, x: f32, y: f32) -> LaunchFx {
         if let Some(b) = &mut self.browser {
-            let fx = b.mouse(ev, row, col);
+            let fx = b.mouse(ev, x, y);
             return self.browse_fx(fx);
         }
         match ev {
             Mouse::Wheel(n) => {
-                let n = (n * 3) as i64;
-                self.sel = (self.sel as i64 - n).clamp(0, self.rows.len().saturating_sub(1) as i64) as usize;
+                self.scroll -= n as f32 * self.row_h;
+                // The row under the mouse follows on the next move.
             }
-            Mouse::Hover => {
-                if let Some(Some(i)) = self.click.get(row.max(0) as usize).copied() {
+            Mouse::Hover | Mouse::Drag => {
+                let h = self.hit(x, y);
+                if let Some(Hit::Row(i)) = h {
                     self.sel = i;
                 }
+                self.hover = h;
             }
-            Mouse::Press { clicks } => {
-                if let Some(&(_, _, _, i)) = self.pills.iter().find(|(y, a, b, _)| *y == row && col >= *a && col < *b) {
-                    self.manual = Some(i);
-                    return LaunchFx::default();
-                }
-                if self.browse_btn.is_some_and(|(y, a, b)| y == row && col >= a && col < b) {
-                    self.start_browse();
-                    return LaunchFx::default();
-                }
-                if let Some(Some(i)) = self.click.get(row.max(0) as usize).copied() {
+            Mouse::Press { .. } => match self.hit(x, y) {
+                Some(Hit::Account(i)) => self.manual = Some(i),
+                Some(Hit::Browse) => self.start_browse(),
+                Some(Hit::Back) => return LaunchFx { close: true, ..LaunchFx::default() },
+                // One click opens: this is a launcher, not a file manager.
+                Some(Hit::Row(i)) => {
                     self.sel = i;
-                    // One click opens: this is a launcher, not a file manager.
-                    let _ = clicks;
                     return self.open_selected();
                 }
-            }
+                None => {}
+            },
             _ => {}
         }
         LaunchFx::default()
     }
 
-    pub fn pointer(&self, row: i32, col: i32) -> Pointer {
+    pub fn pointer(&self, x: f32, y: f32) -> Pointer {
         if let Some(b) = &self.browser {
-            return b.pointer(row, col);
+            return b.pointer(x, y);
         }
-        let on_row = self.click.get(row.max(0) as usize).is_some_and(|c| c.is_some());
-        let on_pill = self.pills.iter().any(|(y, a, b, _)| *y == row && col >= *a && col < *b);
-        let on_browse = self.browse_btn.is_some_and(|(y, a, b)| y == row && col >= a && col < b);
-        if on_row || on_pill || on_browse { Pointer::Hand } else { Pointer::Arrow }
+        if self.hit(x, y).is_some() { Pointer::Hand } else { Pointer::Arrow }
     }
 }
 

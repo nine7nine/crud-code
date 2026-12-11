@@ -73,6 +73,8 @@ pub struct Renderer {
     v: Vec<f32>,
     idx_quads: usize,
     size: (u32, u32),
+    /// Where clipping changes: (first quad drawn with it, the clip rect x0,y0,x1,y1 or none).
+    clips: Vec<(usize, Option<[f32; 4]>)>,
 }
 
 impl Renderer {
@@ -101,13 +103,26 @@ impl Renderer {
             gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
             let u_screen = gl.get_uniform_location(prog, "screen");
-            Renderer { gl, prog, vao, vbo, ebo, tex, u_screen, v: Vec::new(), idx_quads: 0, size: (1, 1) }
+            Renderer { gl, prog, vao, vbo, ebo, tex, u_screen, v: Vec::new(), idx_quads: 0, size: (1, 1), clips: Vec::new() }
         }
     }
 
     pub fn begin(&mut self, w: u32, h: u32) {
         self.v.clear();
+        self.clips.clear();
         self.size = (w.max(1), h.max(1));
+    }
+
+    /// Clip what's drawn from now on to (x0, y0, x1, y1); None: no clipping.
+    pub fn clip(&mut self, r: Option<[f32; 4]>) {
+        let at = self.v.len() / (VF * 4);
+        if let Some(last) = self.clips.last_mut()
+            && last.0 == at
+        {
+            last.1 = r;
+            return;
+        }
+        self.clips.push((at, r));
     }
 
     fn quad(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, uv: [f32; 4], c: [f32; 4], shape: Option<f32>) {
@@ -228,6 +243,20 @@ impl Renderer {
         }
     }
 
+    /// UI text at `points` with its baseline at `y`; returns its width.
+    #[allow(clippy::too_many_arguments)]
+    pub fn text_at(&mut self, fonts: &mut Fonts, x: f32, y: f32, s: &str, points: f32, bold: bool, c: [f32; 4]) -> f32 {
+        let mut pen = x;
+        for ch in s.chars() {
+            let (g, adv) = fonts.ui_glyph_at(ch, points, bold);
+            if let Some(g) = g {
+                self.glyph(pen.round(), y.round(), &g, c);
+            }
+            pen += adv;
+        }
+        pen - x
+    }
+
     /// UI text (proportional, the desktop's sans) with its baseline at `y`; returns its width.
     pub fn text(&mut self, fonts: &mut Fonts, x: f32, y: f32, s: &str, bold: bool, c: [f32; 4]) -> f32 {
         let mut pen = x;
@@ -273,7 +302,27 @@ impl Renderer {
                 gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, as_bytes_u32(&idx), glow::STATIC_DRAW);
                 self.idx_quads = n;
             }
-            gl.draw_elements(glow::TRIANGLES, (quads * 6) as i32, glow::UNSIGNED_INT, 0);
+            // In runs, each with its clip (a scissor box; GL's y runs up).
+            let mut cuts: Vec<(usize, Option<[f32; 4]>)> = vec![(0, None)];
+            cuts.extend(self.clips.iter().copied());
+            for k in 0..cuts.len() {
+                let (from, clip) = cuts[k];
+                let to = cuts.get(k + 1).map_or(quads, |c| c.0).min(quads);
+                if to <= from {
+                    continue;
+                }
+                match clip {
+                    Some([x0, y0, x1, y1]) => {
+                        gl.enable(glow::SCISSOR_TEST);
+                        let (x0, y0) = (x0.floor().max(0.0) as i32, y0.floor().max(0.0) as i32);
+                        let (x1, y1) = (x1.ceil() as i32, y1.ceil() as i32);
+                        gl.scissor(x0, h as i32 - y1, (x1 - x0).max(0), (y1 - y0).max(0));
+                    }
+                    None => gl.disable(glow::SCISSOR_TEST),
+                }
+                gl.draw_elements(glow::TRIANGLES, ((to - from) * 6) as i32, glow::UNSIGNED_INT, (from * 6 * 4) as i32);
+            }
+            gl.disable(glow::SCISSOR_TEST);
         }
     }
 

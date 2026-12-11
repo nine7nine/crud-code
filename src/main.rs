@@ -14,6 +14,7 @@
 
 mod browser;
 mod chrome;
+mod desk;
 mod config;
 mod editor;
 mod engine;
@@ -373,15 +374,25 @@ fn main() {
             let (gx, gy, rows, cols) = layout(pw as f32, ph as f32, app.scale, &app.fonts.m);
             app.grid_at = (gx, gy);
             grid.resize(rows, cols);
+            // crud-cli's own pages are drawn desktop-style (desk.rs); the conversation is the grid.
+            let bar_h = (chrome::BAR_H * app.scale).round() + app.scale.max(1.0).round();
+            let area = desk::Rect::new(0.0, bar_h, pw as f32, ph as f32 - bar_h);
+            let mut ops: Vec<desk::Op> = Vec::new();
             match app.page.as_mut() {
                 Some(Page::Settings(st)) => st.draw(&mut grid, now),
-                Some(Page::Launcher(l)) => l.draw(&mut grid, now),
+                Some(Page::Launcher(l)) => {
+                    grid.erase();
+                    let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), app.scale);
+                    l.draw(&mut d, area, now);
+                    ops = d.ops;
+                }
                 None => match app.panes.get_mut(app.current) {
                     Some(p) => p.draw(&mut grid, now),
                     None => grid.erase(),
                 },
             }
             r.grid(&grid, &mut app.fonts, gx, gy, &grid_theme);
+            desk::play(&ops, &mut r, &mut app.fonts);
             if !app.fonts.overflowed {
                 break;
             }
@@ -675,6 +686,14 @@ impl App {
             }
         };
         let m = mouse(&inp, self);
+        // The same, in window pixels (the desktop-style pages).
+        let px = match inp {
+            Input::Motion { x, y, held } => Some((if held { Mouse::Drag } else { Mouse::Hover }, x, y)),
+            Input::Press { x, y, button: 1, clicks, .. } => Some((Mouse::Press { clicks }, x, y)),
+            Input::Release { x, y, button: 1 } => Some((Mouse::Release, x, y)),
+            Input::Wheel { x, y, .. } if wheel != 0 => Some((Mouse::Wheel(wheel), x, y)),
+            _ => None,
+        };
         let primary = match &inp {
             Input::Press { button: 2, .. } => self.clipboard.primary_selection_text().ok(),
             _ => None,
@@ -708,13 +727,13 @@ impl App {
                 let fx = if let Some(t) = paste.or(primary) {
                     l.paste(&t);
                     launcher::LaunchFx::default()
-                } else if let Some((ev, r, c)) = m {
+                } else if let Some((ev, x, y)) = px {
                     if matches!(ev, Mouse::Hover | Mouse::Drag) {
-                        let shape = l.pointer(r, c);
+                        let shape = l.pointer(x, y);
                         self.set_pointer(shape);
                     }
                     let Some(Page::Launcher(l)) = self.page.as_mut() else { return };
-                    l.mouse(ev, r, c)
+                    l.mouse(ev, x, y)
                 } else {
                     match inp {
                         Input::Key(k, m) => l.key(k, m),
