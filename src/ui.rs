@@ -196,6 +196,8 @@ enum Job {
     Prompts(Vec<String>),
     /// A stored transcript, read for the view while the engine resumes it.
     Loaded { blocks: Vec<Block>, what: String, fork: bool },
+    /// The prompt, back from the user's editor (Ctrl+G).
+    Edited(Result<String, String>),
 }
 
 /// Which way a handoff prompt is asking about.
@@ -293,6 +295,8 @@ pub struct Pane {
     toast: Option<(String, Instant)>,
     /// A slow job's progress ("reading sessions…"), shown on the spinner row.
     status_line: Option<String>,
+    /// The prompt is open in the user's editor (Ctrl+G).
+    editing: bool,
     last_esc: Option<Instant>,
     /// What a pending permission would do (the diff, the file, the command), keyed by request
     /// and width.
@@ -547,6 +551,7 @@ impl Pane {
             jobs: Vec::new(),
             toast: None,
             status_line: None,
+            editing: false,
             last_esc: None,
             perm_preview: None,
             geo: Geo::default(),
@@ -665,6 +670,18 @@ impl Pane {
                         self.resume_pick(i, false);
                     }
                     _ => self.overlay = Some(Overlay::Resume { list, sel: 0 }),
+                }
+            }
+            Job::Edited(r) => {
+                self.status_line = None;
+                self.editing = false;
+                match r {
+                    // Editors end the file with a newline; the prompt doesn't want it.
+                    Ok(t) => {
+                        self.ed.set(t.trim_end_matches(['\n', '\r']));
+                        self.menu_update();
+                    }
+                    Err(e) => self.note(Kind::Error, e),
                 }
             }
             Job::Loaded { blocks, what, fork } => {
@@ -2157,6 +2174,16 @@ impl Pane {
         if m.ctrl {
             match k {
                 Key::Char('l') => return fx,
+                // Ctrl+G: write the prompt in your own editor; it comes back when you close it.
+                Key::Char('g') if !m.shift => {
+                    if !self.editing {
+                        self.editing = true;
+                        self.status_line = Some(format!("Editing the prompt in {} (save and close it to come back)", crate::platform::editor_name()));
+                        let text = self.ed.text().to_string();
+                        self.spawn_job(move || Job::Edited(crate::platform::edit_text(&text)));
+                    }
+                    return fx;
+                }
                 Key::Char('o') => {
                     self.expand = !self.expand;
                     self.expanded.clear();
@@ -2984,6 +3011,7 @@ const HELP: &str = "Crud-Code — keys & modes
   ctrl+v       paste an image (or text)   ·   ctrl+shift+v   paste text
   ctrl+c       copy selection / stop the turn / clear the draft / quit
   ctrl+r       search history   ·   ↑/↓   history   ·   pgup/pgdn   scroll
+  ctrl+g       write the prompt in your editor ($VISUAL or $EDITOR)
   ctrl+t       new tab here   ·   ctrl+shift+t   same folder, other account
   ctrl+shift+n scratch chat: not kept unless you /keep it
   ctrl+tab     next tab   ·   alt+1…9   tab n   ·   ctrl+shift+w   close tab   ·   ctrl+q   quit

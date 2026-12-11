@@ -3576,44 +3576,7 @@ fn run_auth_status(bin: &str, dir: Option<&Path>) -> Result<Auth, String> {
     parse_auth(&out)
 }
 
-const TERMINALS: &[&str] = &["konsole", "kitty", "alacritty", "foot", "gnome-terminal", "xterm"];
-
-fn which(prog: &str) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-    let exe = |p: &Path| fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
-    if prog.contains('/') {
-        let p = PathBuf::from(prog);
-        return exe(&p).then_some(p);
-    }
-    std::env::var_os("PATH").and_then(|path| std::env::split_paths(&path).map(|d| d.join(prog)).find(|p| exe(p)))
-}
-
-/// $TERMINAL (with any arguments it carries), else the first known terminal installed.
-fn find_terminal() -> Option<Vec<String>> {
-    if let Ok(t) = std::env::var("TERMINAL") {
-        let parts: Vec<String> = t.split_whitespace().map(String::from).collect();
-        if parts.first().is_some_and(|p| which(p).is_some()) {
-            return Some(parts);
-        }
-    }
-    TERMINALS.iter().find(|t| which(t).is_some()).map(|t| vec![t.to_string()])
-}
-
-/// The command line that runs `script` in terminal `term` and returns when its window closes.
-fn terminal_argv(term: &[String], script: &str) -> Vec<String> {
-    let prog = Path::new(&term[0]).file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
-    let mut v = term.to_vec();
-    let tail: &[&str] = match prog.as_str() {
-        "konsole" => &["--separate", "-e"],
-        "gnome-terminal" => &["--wait", "--"],
-        "kitty" | "foot" => &[],
-        "wezterm" => &["start", "--always-new-process", "--"],
-        _ => &["-e"],
-    };
-    v.extend(tail.iter().map(|s| s.to_string()));
-    v.extend(["sh".to_string(), "-c".to_string(), script.to_string()]);
-    v
-}
+use crate::platform::{find_terminal, terminal_argv};
 
 fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))

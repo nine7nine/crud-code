@@ -366,15 +366,26 @@ fn main() {
                         st.text(&t);
                     }
                     None => {
-                        // Each newline is Enter.
-                        for (k, part) in t.split('\n').enumerate() {
-                            if k > 0 {
-                                let fx = app.panes[0].key(Key::Enter, keys::Mods::default());
-                                app.effects(fx, 0);
+                        // A newline is Enter; another control character is Ctrl+ its letter (\x07: Ctrl+G).
+                        let cur = app.current;
+                        let mut run = String::new();
+                        for c in t.chars().chain(std::iter::once('\0')) {
+                            let key = match c {
+                                '\n' => Some((Key::Enter, keys::Mods::default())),
+                                '\x01'..='\x1a' => Some((Key::Char((b'a' + c as u8 - 1) as char), keys::Mods { ctrl: true, ..keys::Mods::default() })),
+                                '\0' => None,
+                                _ => {
+                                    run.push(c);
+                                    continue;
+                                }
+                            };
+                            if !run.is_empty() {
+                                let fx = app.panes[cur].text(&std::mem::take(&mut run));
+                                app.effects(fx, cur);
                             }
-                            if !part.is_empty() {
-                                let fx = app.panes[0].text(part);
-                                app.effects(fx, 0);
+                            if let Some((k, m)) = key {
+                                let fx = app.panes[cur].key(k, m);
+                                app.effects(fx, cur);
                             }
                         }
                     }
