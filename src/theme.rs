@@ -298,8 +298,10 @@ mod tests {
     #[test]
     fn dark_presets_get_white_text_and_light_ones_dark() {
         for (name, a) in PRESETS {
-            assert_eq!(palette(a).fg, 0xffffff, "{name}");
+            let want = if is_light(a.background) { 0x1c1b22 } else { 0xffffff };
+            assert_eq!(palette(a).fg, want, "{name}");
         }
+        assert!(PRESETS.iter().any(|(_, a)| is_light(a.background)), "Daylight is light");
         let light = Appearance { background: 0xf2eef6, bars: 0xe3dbea, accent: 0x813d9c, opacity: 96 };
         assert_eq!(palette(&light).fg, 0x1c1b22);
     }
