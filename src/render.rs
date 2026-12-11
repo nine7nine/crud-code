@@ -236,8 +236,14 @@ impl Renderer {
                     continue;
                 }
                 let cells = if cell.wide == 2 { 2 } else { 1 };
-                if let Some(g) = fonts.glyph(cell.ch, cell.styles, cells) {
-                    self.glyph(x0 + c as f32 * cw, y, &g, rgba(theme.map.fg(cell.fg.unwrap_or(theme.fg)), 1.0));
+                let fg = rgba(theme.map.fg(cell.fg.unwrap_or(theme.fg)), 1.0);
+                if let Some(g) = fonts.glyph(cell.ch, cell.styles & (crate::grid::BOLD | crate::grid::ITALIC), cells) {
+                    self.glyph(x0 + c as f32 * cw, y, &g, fg);
+                }
+                if cell.styles & crate::grid::UNDERLINE != 0 {
+                    let (x, t) = (x0 + c as f32 * cw, (ch * 0.06).max(1.0).round());
+                    let uy = (y + ch * 0.86).round();
+                    self.rect(x, uy, x + cw * cells as f32, uy + t, fg);
                 }
             }
         }

@@ -17,6 +17,7 @@ mod browser;
 mod chrome;
 mod desk;
 mod config;
+mod links;
 mod platform;
 mod scratch;
 mod editor;
@@ -935,7 +936,7 @@ impl App {
             }
         }
         if let Some(path) = fx.open {
-            open_external(&path);
+            platform::open(path.as_os_str());
         }
         if fx.close {
             self.page = None;
@@ -990,6 +991,9 @@ impl App {
         }
         if fx.settings {
             self.toggle_settings();
+        }
+        if let Some(t) = fx.open_link {
+            platform::open(std::ffi::OsStr::new(&t));
         }
         if let Some((id, choice, show)) = fx.handoff {
             let open = self.handoffs.answer(&self.cfg, &mut self.panes, id, choice, show);
@@ -1237,11 +1241,6 @@ fn forget_scratch(p: Pane) {
             scratch::forget(&dir, &id);
         }
     });
-}
-
-/// Open a file or folder with the desktop's handler.
-fn open_external(path: &std::path::Path) {
-    let _ = std::process::Command::new("xdg-open").arg(path).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
 }
 
 /// A PNG on the clipboard (Ctrl+V image paste), straight from SDL.

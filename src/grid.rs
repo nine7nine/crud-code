@@ -12,6 +12,8 @@ use unicode_width::UnicodeWidthChar;
 /// Bold and italic, as notcurses' NCSTYLE_* bits.
 pub const BOLD: u8 = 1;
 pub const ITALIC: u8 = 2;
+/// A line under the text (a link under the mouse).
+pub const UNDERLINE: u8 = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Cell {
@@ -103,6 +105,16 @@ impl Grid {
         }
         for x in x0.max(0)..x1.min(self.cols) {
             self.cells[(y * self.cols + x) as usize].bg = Some(bg);
+        }
+    }
+
+    /// Add `styles` to cells already drawn (underlining a link).
+    pub fn paint_styles(&mut self, y: i32, x0: i32, x1: i32, styles: u8) {
+        if y < 0 || y >= self.rows {
+            return;
+        }
+        for x in x0.max(0)..x1.min(self.cols) {
+            self.cells[(y * self.cols + x) as usize].styles |= styles;
         }
     }
 

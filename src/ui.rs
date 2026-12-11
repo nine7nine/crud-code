@@ -31,6 +31,8 @@ pub(crate) const COL_DIM: u32 = 0x8a93a6;
 pub(crate) const COL_OK: u32 = 0x87d787;
 pub(crate) const COL_WARN: u32 = 0xe6c25a;
 pub(crate) const COL_HINT: u32 = 0x6a6a72;
+/// A link under the mouse (markup's link colour).
+pub(crate) const COL_LINK: u32 = 0x87afff;
 pub(crate) const COL_ERR: u32 = 0xf38ba8;
 pub(crate) const SEL_BG: u32 = 0x33455f;
 /// The work account's mark (chrome.rs uses the same).
@@ -200,6 +202,8 @@ pub struct Fx {
     pub handoff: Option<(u64, usize, bool)>,
     /// `/work <task>`: hand it to a work tab.
     pub work_task: Option<String>,
+    /// A link clicked in the conversation: open it with the desktop's handler.
+    pub open_link: Option<String>,
 }
 
 /// Mouse events in cell coordinates.
@@ -322,6 +326,8 @@ pub struct Pane {
     /// The prompt is open in the user's editor (Ctrl+G).
     editing: bool,
     find: Option<Find>,
+    /// The link under the mouse: (view row, first column, end column), underlined.
+    hover_link: Option<(usize, i32, i32)>,
     last_esc: Option<Instant>,
     /// What a pending permission would do (the diff, the file, the command), keyed by request
     /// and width.
@@ -578,6 +584,7 @@ impl Pane {
             status_line: None,
             editing: false,
             find: None,
+            hover_link: None,
             last_esc: None,
             perm_preview: None,
             geo: Geo::default(),
@@ -1022,6 +1029,12 @@ impl Pane {
                 let s0 = if li == sl { sc } else { 0 };
                 let s1 = if li == el { ec } else { lw };
                 g.paint_bg(y, s0.max(0), s1.min(lw), SEL_BG);
+            }
+            if let Some((hl, a, b)) = self.hover_link
+                && hl == li
+            {
+                g.paint_styles(y, a, b.min(line.width()), crate::grid::UNDERLINE);
+                g.paint_fg(y, a, b.min(line.width()), COL_LINK);
             }
             if let Some(f) = &self.find {
                 let from = f.hits.partition_point(|h| h.0 < li);
@@ -2492,6 +2505,7 @@ impl Pane {
                 self.sel = Selection { on: true, drag: true, a: (li, c), c: (li, c) };
             }
             Mouse::Hover => {
+                self.hover_link = self.link_at(row, col).map(|(li, a, b, _)| (li, a, b));
                 // Lists follow the mouse (not the permission prompt: Enter answers what's lit).
                 if let Some(Some(idx)) = self.geo.click.get(row.max(0) as usize).copied() {
                     match &mut self.overlay {
@@ -2505,6 +2519,7 @@ impl Pane {
                 }
             }
             Mouse::Drag => {
+                self.hover_link = None;
                 if self.sb_drag {
                     self.scrollbar_to(row);
                     return fx;
@@ -2526,6 +2541,10 @@ impl Pane {
                     self.sel.drag = false;
                     if self.sel.a == self.sel.c {
                         self.sel.on = false;
+                        // A click on a link opens it (a drag from one still selects).
+                        if let Some((_, _, _, t)) = self.link_at(row, col) {
+                            return Fx { open_link: Some(t.open_arg()), ..fx };
+                        }
                         self.toggle_at(row);
                     } else {
                         return Fx { primary: self.selection_text(), ..fx };
@@ -2534,6 +2553,32 @@ impl Pane {
             }
         }
         fx
+    }
+
+    /// The link at a cell of the conversation: (view row, first column, end column, target). A
+    /// web address that runs to the end of a full row carries on at the start of the next.
+    fn link_at(&self, row: i32, col: i32) -> Option<(usize, i32, i32, crate::links::Target)> {
+        use crate::links::{Kind as L, Target, resolve, spans};
+        if self.overlay.is_some() || self.menu.is_some() || row < self.geo.hdr || row >= self.geo.hdr + self.geo.body {
+            return None;
+        }
+        let li = self.geo.first + (row - self.geo.hdr) as usize;
+        let line = self.view.get(li).and_then(|v| self.view_line(*v))?;
+        let mut text = line.text();
+        if col >= line.width() {
+            return None;
+        }
+        if line.width() >= self.laid_w - 2
+            && let Some(next) = self.view.get(li + 1).and_then(|v| self.view_line(*v))
+        {
+            text.push_str(next.text().trim_start());
+        }
+        let sp = spans(&text).into_iter().find(|s| col >= s.c0 && col < s.c1)?;
+        let target = match sp.kind {
+            L::Url(u) => Target::Url(u),
+            L::Path(p, n) => Target::File(resolve(&p, &self.s.cwd, &crate::config::home())?, n),
+        };
+        Some((li, sp.c0, sp.c1, target))
     }
 
     /// What clicking body row `row` would expand or collapse: (blocks, expand?).
@@ -2594,6 +2639,9 @@ impl Pane {
     /// The pointer for a cell: a hand over things that click, an I-beam over text.
     pub fn pointer(&self, row: i32, col: i32) -> Pointer {
         if self.geo.click.get(row.max(0) as usize).is_some_and(|c| c.is_some()) {
+            return Pointer::Hand;
+        }
+        if self.link_at(row, col).is_some() {
             return Pointer::Hand;
         }
         if self.overlay.is_none() && self.menu.is_none() && self.toggle_target(row).is_some() {
@@ -3290,6 +3338,45 @@ mod tests {
         let shown = (row..row + 3).filter_map(|r| id(&top(&g, r, 50))).next();
         assert_eq!(shown.as_deref(), Some(before.as_str()), "after catching up ({frames} frames)");
         assert!(first_frame < std::time::Duration::from_millis(200), "first frame took {first_frame:?}");
+    }
+
+    #[test]
+    fn links_in_the_conversation_underline_and_open() {
+        let d = std::env::temp_dir().join(format!("crud-ui-links-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("src")).unwrap();
+        std::fs::write(d.join("src/cache.rs"), "").unwrap();
+        let account = crate::config::Account { name: "personal".into(), config_dir: Some("/nonexistent".into()), work: false };
+        let mut s = Session::new(account, d.clone(), "true".into(), std::sync::Arc::new(|| {}));
+        s.blocks.push(Block::new(Kind::Assistant, "See https://example.com/docs. Changed src/cache.rs and src/gone.rs."));
+        let mut p = Pane::bare(s, std::sync::Arc::new(|| {}));
+        let (rows, cols) = (20, 100);
+        let mut g = Grid::new(rows, cols);
+        let now = Instant::now();
+        p.draw(&mut g, now);
+        let row = screen(&g, rows, cols).iter().position(|l| l.contains("example.com")).unwrap() as i32;
+        let line = &screen(&g, rows, cols)[row as usize];
+        let col = |s: &str| line.find(s).unwrap() as i32;
+        // The web address: a hand, underlined under the mouse, opened by a click.
+        assert_eq!(p.pointer(row, col("example") + 2), Pointer::Hand);
+        p.mouse(Mouse::Hover, row, col("example") + 2);
+        p.draw(&mut g, now);
+        assert!(g.cell(row, col("example")).styles & crate::grid::UNDERLINE != 0);
+        assert!(g.cell(row, col("See")).styles & crate::grid::UNDERLINE == 0);
+        p.mouse(Mouse::Press { clicks: 1 }, row, col("example"));
+        let fx = p.mouse(Mouse::Release, row, col("example"));
+        assert_eq!(fx.open_link.as_deref(), Some("https://example.com/docs"));
+        // A file that exists opens; one that doesn't isn't a link.
+        p.mouse(Mouse::Press { clicks: 1 }, row, col("cache.rs"));
+        let fx = p.mouse(Mouse::Release, row, col("cache.rs"));
+        assert_eq!(fx.open_link, Some(d.join("src/cache.rs").to_string_lossy().into_owned()));
+        assert_eq!(p.pointer(row, col("gone.rs")), Pointer::Text);
+        p.mouse(Mouse::Press { clicks: 1 }, row, col("gone.rs"));
+        assert!(p.mouse(Mouse::Release, row, col("gone.rs")).open_link.is_none());
+        // Dragging from a link selects instead.
+        p.mouse(Mouse::Press { clicks: 1 }, row, col("example"));
+        p.mouse(Mouse::Drag, row, col("example") + 5);
+        assert!(p.mouse(Mouse::Release, row, col("example") + 5).open_link.is_none());
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

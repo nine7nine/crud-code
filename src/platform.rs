@@ -141,6 +141,17 @@ pub fn activate(_: *mut sdl3::sys::video::SDL_Window, _: &str) -> bool {
 
 // ------------------------------------------------------------- terminals and editors ---
 
+/// Open a file, folder or web address with the desktop's handler.
+pub fn open(target: &std::ffi::OsStr) {
+    #[cfg(target_os = "linux")]
+    let prog = "xdg-open";
+    #[cfg(target_os = "macos")]
+    let prog = "open";
+    #[cfg(windows)]
+    let prog = "explorer";
+    let _ = std::process::Command::new(prog).arg(target).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+}
+
 const TERMINALS: &[&str] = &["konsole", "kitty", "alacritty", "foot", "gnome-terminal", "xterm"];
 
 pub fn which(prog: &str) -> Option<PathBuf> {
