@@ -18,6 +18,7 @@ mod chrome;
 mod desk;
 mod config;
 mod platform;
+mod scratch;
 mod editor;
 mod engine;
 mod fonts;
@@ -79,16 +80,18 @@ struct Args {
     type_: Option<String>,
     /// Start on the launcher (folder and account picker) rather than a tab.
     pick: bool,
+    /// Start on a scratch chat.
+    scratch: bool,
     /// The launcher's folder browser open (with --pick; for snapshots).
     browse: bool,
     /// Start with the settings page open.
     settings: bool,
 }
 
-const USAGE: &str = "usage: crud-code [dir] [--account <name>] [-c | -r <name|id>] [--model <m>] [--pick] [--settings] [--claude-bin <path>]\n                [--theme <preset>] [--font <family>] [--font-size <pt>] [--size WxH] [--snapshot <out.png>]";
+const USAGE: &str = "usage: crud-code [dir] [--account <name>] [-c | -r <name|id>] [--model <m>] [--pick] [--scratch] [--settings] [--claude-bin <path>]\n                [--theme <preset>] [--font <family>] [--font-size <pt>] [--size WxH] [--snapshot <out.png>]";
 
 fn args() -> Args {
-    let mut a = Args { theme: String::new(), font: "Hack".into(), font_pt: 0.0, snapshot: None, size: (1180, 820), dir: None, account: None, resume: None, model: None, claude_bin: None, send: None, cont: false, type_: None, pick: false, browse: false, settings: false };
+    let mut a = Args { theme: String::new(), font: "Hack".into(), font_pt: 0.0, snapshot: None, size: (1180, 820), dir: None, account: None, resume: None, model: None, claude_bin: None, send: None, cont: false, type_: None, pick: false, browse: false, settings: false, scratch: false };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -109,6 +112,7 @@ fn args() -> Args {
             "--send" => a.send = it.next(),
             "--type" => a.type_ = it.next(),
             "--pick" => a.pick = true,
+            "--scratch" => a.scratch = true,
             "--browse" => {
                 a.pick = true;
                 a.browse = true;
@@ -154,6 +158,8 @@ fn themed(name: &str, opacity: Option<u8>) -> (theme::Palette, Theme) {
 fn main() {
     let mut a = args();
     config::migrate();
+    // Scratch sessions left by a run that didn't get to clean up.
+    std::thread::spawn(scratch::sweep);
     let cfg = Config::load();
     // The command line wins; else config.json (the settings page); else Crud-Code's own.
     if a.theme.is_empty() {
@@ -228,15 +234,28 @@ fn main() {
     // (Started from the binary's own folder, as a file manager does, counts as the desktop too.)
     let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(PathBuf::from));
     let plain = a.dir.is_none() && a.account.is_none() && !a.cont && a.resume.is_none();
-    let pick = a.pick || (plain && (cwd == config::home() || exe_dir.as_deref() == Some(cwd.as_path())));
+    let pick = !a.scratch && (a.pick || (plain && (cwd == config::home() || exe_dir.as_deref() == Some(cwd.as_path()))));
+    // --scratch: a scratch chat on --account, else the default account.
+    let account = if a.scratch && a.account.is_none() { cfg.account(&cfg.default_account).cloned().unwrap_or(account) } else { account };
+    let cwd = if a.scratch {
+        let d = scratch::dir_for(&account);
+        let _ = std::fs::create_dir_all(&d);
+        d
+    } else {
+        cwd
+    };
     let first_tab = (!pick).then(|| {
         let mut first = Session::new(account, cwd, bin.clone(), waker.clone());
+        first.scratch = a.scratch;
         first.opts.model = a.model.clone();
         prepare(&mut first, &cfg);
         first.start(None, false);
         let mut first = Pane::new(first, waker.clone());
         if a.cont || a.resume.is_some() {
             first.resume_at_start(a.resume.as_deref());
+        }
+        if a.scratch {
+            first.s.note(session::Kind::Sys, SCRATCH_NOTE);
         }
         first
     });
@@ -384,7 +403,7 @@ fn main() {
         if a.snapshot.is_some() {
             r.offscreen(pw, ph);
         }
-        let tabs: Vec<Tab> = app.panes.iter().map(|p| Tab { title: p.s.title(), account: p.s.account.name.clone(), work: p.s.account.is_work(), attention: p.s.attention }).collect();
+        let tabs: Vec<Tab> = app.panes.iter().map(|p| Tab { title: p.s.title(), account: p.s.account.name.clone(), work: p.s.account.is_work(), scratch: p.s.scratch && !p.s.kept, attention: p.s.attention }).collect();
         let now = Instant::now();
         // The window's title follows the tab (task switchers, docks).
         let want = match tabs.get(app.current) {
@@ -437,10 +456,12 @@ fn main() {
             let (w, h, px) = r.read_pixels();
             write_png(path, w, h, &px);
             eprintln!("crud-code: wrote {path} ({w}x{h}, cell {}x{})", app.fonts.m.cw, app.fonts.m.ch);
+            app.quit_scratch();
             return;
         }
         window.gl_swap_window();
     }
+    app.quit_scratch();
 }
 
 /// What the config says about a tab's engine: the handoff tool, and its sandbox.
@@ -681,6 +702,12 @@ impl App {
                 self.close_tab(cur);
                 return;
             }
+            // Ctrl+Shift+N: a scratch chat, on this tab's account.
+            Input::Key(Key::Char('n'), m) if m.ctrl && m.shift => {
+                let account = self.panes[cur].s.account.clone();
+                self.new_scratch(account);
+                return;
+            }
             Input::Key(Key::Char('r'), m) if m.ctrl && m.shift => {
                 let p = &mut self.panes[cur];
                 // With the config as it is now (the sandbox and handoff settings may have changed).
@@ -822,6 +849,8 @@ impl App {
                 if let Some((account, cwd)) = fx.open {
                     self.page = None;
                     self.new_tab(account, cwd);
+                } else if let Some(account) = fx.scratch {
+                    self.new_scratch(account);
                 } else if fx.close {
                     self.page = None;
                 }
@@ -989,6 +1018,11 @@ impl App {
                 self.dirty = true;
             }
             let notice = p.s.notice.take();
+            // A scratch tab's sessions are written down as soon as they have ids (to delete later).
+            if p.s.scratch && !p.s.kept && !p.s.session_id.is_empty() && !p.s.scratch_ids.contains(&p.s.session_id) {
+                p.s.scratch_ids.push(p.s.session_id.clone());
+                scratch::remember(&p.s.account.dir(), &p.s.session_id);
+            }
             if i == self.current && self.focused {
                 p.s.attention = false;
             } else if p.s.attention && !was {
@@ -1088,6 +1122,38 @@ impl App {
         self.dirty = true;
     }
 
+    /// Quitting: scratch tabs not kept go with the app (here, not on a thread: the process ends).
+    fn quit_scratch(&mut self) {
+        for p in std::mem::take(&mut self.panes) {
+            if p.s.scratch && !p.s.kept {
+                let (dir, ids) = (p.s.account.dir(), p.s.scratch_ids.clone());
+                drop(p);
+                for id in ids {
+                    scratch::forget(&dir, &id);
+                }
+            }
+        }
+    }
+
+    /// A scratch tab: in its own folder, out of the recents, deleted when it closes (unless kept).
+    fn new_scratch(&mut self, account: config::Account) {
+        let cwd = scratch::dir_for(&account);
+        if let Err(e) = std::fs::create_dir_all(&cwd) {
+            eprintln!("crud-code: couldn't make {}: {e}", cwd.display());
+            return;
+        }
+        let mut s = Session::new(account, cwd, self.bin.clone(), self.waker.clone());
+        s.scratch = true;
+        prepare(&mut s, &self.cfg);
+        s.start(None, false);
+        let mut p = Pane::new(s, self.waker.clone());
+        p.s.note(session::Kind::Sys, SCRATCH_NOTE);
+        self.panes.push(p);
+        self.switch(self.panes.len() - 1);
+        self.page = None;
+        self.dirty = true;
+    }
+
     fn new_tab(&mut self, account: config::Account, cwd: PathBuf) {
         if self.record {
             launcher::remember(&account.name, &cwd);
@@ -1131,7 +1197,9 @@ impl App {
             self.quit = true;
             return;
         }
-        let gone = self.panes.remove(i).id;
+        let p = self.panes.remove(i);
+        let gone = p.id;
+        forget_scratch(p);
         self.mru.retain(|t| *t != gone);
         if self.current >= self.panes.len() || self.current > i {
             self.current = self.current.saturating_sub(1).min(self.panes.len() - 1);
@@ -1140,6 +1208,24 @@ impl App {
         let open = self.handoffs.pump(&self.cfg, &mut self.panes, &self.mru);
         self.open_for_handoffs(open);
     }
+}
+
+const SCRATCH_NOTE: &str = "✎ A scratch chat: it isn't kept. Closing the tab deletes it, unless you /keep it (/keep <name> names it too).";
+
+/// A closed scratch tab: stop its engine, then delete its sessions (on another thread), unless
+/// it was kept.
+fn forget_scratch(p: Pane) {
+    if !p.s.scratch || p.s.kept {
+        return;
+    }
+    let dir = p.s.account.dir();
+    let ids = p.s.scratch_ids.clone();
+    drop(p);
+    std::thread::spawn(move || {
+        for id in ids {
+            scratch::forget(&dir, &id);
+        }
+    });
 }
 
 /// Open a file or folder with the desktop's handler.

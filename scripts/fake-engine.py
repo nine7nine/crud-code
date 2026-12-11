@@ -100,9 +100,23 @@ def tasks():
     result("done")
 
 
+def leave_files():
+    """Stand-in session files, as the real engine leaves them (only in a temp account)."""
+    import os
+    d = os.environ.get("CLAUDE_CONFIG_DIR", "")
+    if not d.startswith("/tmp/"):
+        return
+    for rel in [f"projects/-fake/{SESSION}.jsonl", f"projects/-fake/{SESSION}/tool-results/r.txt", f"file-history/{SESSION}/f@v1", f"session-env/{SESSION}/env"]:
+        p = os.path.join(d, rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "w") as f:
+            f.write("fake\n")
+
+
 def main():
     pending = {}
     prompts = {}
+    leave_files()
     out({"type": "system", "subtype": "init", "session_id": SESSION, "model": "claude-fake-1", "cwd": ".",
          "permissionMode": "default", "mcp_servers": [], "tools": [], "slash_commands": []})
     for line in sys.stdin:

@@ -247,6 +247,11 @@ pub struct Session {
     backgrounded: HashSet<String>,
     /// /btw's earlier questions and answers, for the next one's context.
     side_history: Vec<(String, String)>,
+    /// A scratch tab: its sessions are deleted when it closes, unless kept (/keep).
+    pub scratch: bool,
+    pub kept: bool,
+    /// Every session id a scratch tab has had (a /clear starts another).
+    pub scratch_ids: Vec<String>,
     /// The engine's context breakdown (get_context_usage), for /context and the memory panel.
     pub context_detail: Option<Value>,
     /// The engine's settings (get_settings: `effective`, `sources`, `applied`), for the settings page.
@@ -317,6 +322,9 @@ impl Session {
             foreground: None,
             backgrounded: HashSet::new(),
             side_history: Vec::new(),
+            scratch: false,
+            kept: false,
+            scratch_ids: Vec::new(),
             context_detail: None,
             settings_detail: None,
             version: 0,
@@ -1218,6 +1226,9 @@ impl Session {
 
     /// A short title for the tab: the folder's name.
     pub fn title(&self) -> String {
+        if self.scratch {
+            return "scratch".into();
+        }
         self.cwd.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "/".into())
     }
 }

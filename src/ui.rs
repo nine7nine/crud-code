@@ -53,6 +53,7 @@ const CLIENT_COMMANDS: &[(&str, &str)] = &[
     ("plan", "Switch into plan mode"),
     ("vim", "Toggle vim editing mode"),
     ("btw", "Ask a quick side question; the answer doesn't join the conversation"),
+    ("keep", "Keep this scratch chat (it's deleted when the tab closes otherwise)"),
     ("tasks", "Background tasks: see their output or stop them"),
     ("context", "Show current context usage"),
     ("usage", "Show plan usage and limits"),
@@ -1373,7 +1374,14 @@ impl Pane {
             g.set_fg(0xbcbcbc);
             g.put_cols_yx(hy + 1, tx, text_w, &ell(&who));
             g.set_fg(0x8c8c8c);
-            g.put_cols_yx(hy + 2, tx, text_w, &ell(&tilde(&s.cwd)));
+            if s.scratch && !s.kept {
+                g.set_fg(crate::chrome::SCRATCH_COLOUR);
+                g.put_cols_yx(hy + 2, tx, text_w, &ell("✎ scratch · deleted when closed · /keep saves it"));
+            } else if s.scratch {
+                g.put_cols_yx(hy + 2, tx, text_w, &ell("✎ scratch chat · kept"));
+            } else {
+                g.put_cols_yx(hy + 2, tx, text_w, &ell(&tilde(&s.cwd)));
+            }
             if panel > 0 {
                 // label (4) · bar · value column (12, right-aligned).
                 let bar = panel - 4 - 13;
@@ -2759,6 +2767,21 @@ impl Pane {
             }
             "/usage" | "/stats" => self.s.show_usage(),
             "/context" => self.s.show_context(),
+            "/keep" => {
+                if !self.s.scratch {
+                    self.note(Kind::Sys, "This conversation is already kept, like every one that isn't a scratch chat.");
+                } else {
+                    let was = self.s.kept;
+                    self.s.kept = true;
+                    crate::scratch::keep(&self.s.scratch_ids);
+                    if !arg.is_empty() {
+                        self.command(&format!("/rename {arg}"), fx);
+                    }
+                    if !was {
+                        self.note(Kind::Sys, "✓ Kept: it's saved like any other conversation. To find it again, open a scratch chat and /resume.");
+                    }
+                }
+            }
             "/btw" => {
                 if arg.is_empty() {
                     self.note(Kind::Sys, "/btw <question>: a quick question about the conversation so far. Claude answers here, and neither the question nor the answer joins the conversation.");
@@ -2962,6 +2985,7 @@ const HELP: &str = "Crud-Code — keys & modes
   ctrl+c       copy selection / stop the turn / clear the draft / quit
   ctrl+r       search history   ·   ↑/↓   history   ·   pgup/pgdn   scroll
   ctrl+t       new tab here   ·   ctrl+shift+t   same folder, other account
+  ctrl+shift+n scratch chat: not kept unless you /keep it
   ctrl+tab     next tab   ·   alt+1…9   tab n   ·   ctrl+shift+w   close tab   ·   ctrl+q   quit
   ctrl+shift+pgup/pgdn  move this tab left/right (or drag tabs along the bar)
   ctrl+shift+r restart this tab's engine

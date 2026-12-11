@@ -162,15 +162,19 @@ fn ago(ms: i64) -> String {
 #[derive(Default)]
 pub struct LaunchFx {
     pub open: Option<(Account, PathBuf)>,
+    /// A scratch chat, on this account.
+    pub scratch: Option<Account>,
     pub close: bool,
 }
 
-/// A row in the list: a known folder or a directory under a typed path.
+/// A row in the list: a known folder or a directory under a typed path, or the scratch chat.
 #[derive(Clone)]
 struct Row {
     path: PathBuf,
     last: Option<String>,
     at: Option<i64>,
+    /// A scratch chat (not kept unless /keep), in the scratch folder.
+    scratch: bool,
 }
 
 pub struct Launcher {
@@ -291,13 +295,14 @@ impl Launcher {
     }
 
     fn refilter(&mut self) {
-        let keep = self.rows.get(self.sel).map(|r| r.path.clone());
+        // (The scratch chat alone was lit only because the folders hadn't loaded yet.)
+        let keep = self.rows.get(self.sel).filter(|r| !(r.scratch && self.rows.len() == 1)).map(|r| r.path.clone());
         self.rows.clear();
         if let Some((dir, base)) = self.typed_path() {
             // The folder itself first, then its subfolders matching what's typed after the slash.
             let full = config::expand(self.query.trim());
             if full.is_dir() {
-                self.rows.push(Row { path: full.clone(), last: None, at: None });
+                self.rows.push(Row { path: full.clone(), last: None, at: None, scratch: false });
             }
             if let Ok(rd) = std::fs::read_dir(&dir) {
                 let lb = base.to_lowercase();
@@ -312,10 +317,14 @@ impl Launcher {
                     .filter(|p| *p != full)
                     .collect();
                 subs.sort();
-                self.rows.extend(subs.into_iter().take(200).map(|path| Row { path, last: None, at: None }));
+                self.rows.extend(subs.into_iter().take(200).map(|path| Row { path, last: None, at: None, scratch: false }));
             }
         } else {
             let q = self.query.trim().to_lowercase();
+            // A scratch chat is always on offer (and found by typing "scratch").
+            if q.is_empty() || fuzzy(&q, "scratch chat", "scratch").is_some() {
+                self.rows.push(Row { path: crate::scratch::dir(), last: None, at: None, scratch: true });
+            }
             let mut scored: Vec<(i64, usize)> = Vec::new();
             // The current tab's folder leads when nothing's typed.
             let here = self.here.as_ref().map(|(_, p)| p.clone());
@@ -335,16 +344,24 @@ impl Launcher {
                 && let Some(h) = &here
                 && !self.entries.iter().any(|e| &e.path == h)
             {
-                self.rows.push(Row { path: h.clone(), last: self.here.as_ref().map(|(a, _)| a.name.clone()), at: None });
+                self.rows.push(Row { path: h.clone(), last: self.here.as_ref().map(|(a, _)| a.name.clone()), at: None, scratch: false });
             }
             self.rows.extend(scored.into_iter().take(500).map(|(_, i)| {
                 let e = &self.entries[i];
-                Row { path: e.path.clone(), last: e.last.clone(), at: Some(e.at) }
+                Row { path: e.path.clone(), last: e.last.clone(), at: Some(e.at), scratch: false }
             }));
         }
-        self.sel = keep.and_then(|k| self.rows.iter().position(|r| r.path == k)).filter(|_| self.query.is_empty()).unwrap_or(0);
+        // Nothing typed: the first folder (the current tab's) is lit, not the scratch chat above it.
+        let first = usize::from(self.query.is_empty() && self.rows.len() > 1 && self.rows[0].scratch);
+        self.sel = keep.and_then(|k| self.rows.iter().position(|r| r.path == k)).filter(|_| self.query.is_empty()).unwrap_or(first);
         self.scroll = 0.0;
         self.follow = true;
+    }
+
+    /// Ctrl+N: a scratch chat, on the account picked with Tab, else the default one.
+    fn scratch(&self) -> LaunchFx {
+        let i = self.manual.unwrap_or_else(|| self.cfg.accounts.iter().position(|a| a.name == self.cfg.default_account).unwrap_or(0));
+        LaunchFx { scratch: self.cfg.accounts.get(i).cloned(), ..LaunchFx::default() }
     }
 
     /// The account a row would open with: Tab's pick, else the folder mapping, else the account
@@ -373,7 +390,10 @@ impl Launcher {
     fn open_selected(&self) -> LaunchFx {
         let Some(r) = self.rows.get(self.sel) else { return LaunchFx::default() };
         let a = self.cfg.accounts[self.account_for_row(r)].clone();
-        LaunchFx { open: Some((a, r.path.clone())), close: false }
+        if r.scratch {
+            return LaunchFx { scratch: Some(a), ..LaunchFx::default() };
+        }
+        LaunchFx { open: Some((a, r.path.clone())), ..LaunchFx::default() }
     }
 
     fn cycle_account(&mut self, back: bool) {
@@ -424,7 +444,7 @@ impl Launcher {
         let th = d.line_h(TITLE);
         d.text(x0, y + th / 2.0, "New tab", TITLE, true, l.fg);
         let sub_y = y + th + d.u(12.0);
-        d.text(x0, sub_y, "Pick a folder to work in. The account follows the folder.", BODY, false, l.dim);
+        d.text(x0, sub_y, "Pick a folder to work in, or a scratch chat. The account follows the folder.", BODY, false, l.dim);
         let bh = d.u(36.0);
         let mut bx = x1;
         for (label, hit, kind) in [("Browse…", Hit::Browse, Btn::Normal), ("Back", Hit::Back, Btn::Flat)] {
@@ -523,10 +543,11 @@ impl Launcher {
             let wx = if when.is_empty() { right } else { d.text_right(right, rr.cy(), &when, SMALL, false, l.faint) - d.u(14.0) };
             let ax = d.text_right(wx, rr.cy(), &self.cfg.accounts[ai].name, SMALL, true, c);
             let room = ax - tx - d.u(16.0);
-            let name = r.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "/".into());
+            let name = if r.scratch { "Scratch chat".to_string() } else { r.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "/".into()) };
             let name = d.fit(&name, BODY, true, room);
             d.text(tx, rr.cy() - d.u(9.0), &name, BODY, true, l.fg);
-            let path = d.fit_start(&tilde(&r.path), SMALL, false, room);
+            let sub = if r.scratch { d.fit("Quick questions, not kept: closing the tab deletes it, unless you /keep it", SMALL, false, room) } else { d.fit_start(&tilde(&r.path), SMALL, false, room) };
+            let path = sub;
             d.text(tx, rr.cy() + d.u(10.0), &path, SMALL, false, if sel { l.fg } else { l.dim });
             self.hits.push((rr.and(&view), Hit::Row(k)));
         }
@@ -535,7 +556,7 @@ impl Launcher {
 
         // Keys, and where in the list.
         let hy = area.b() - hint_h / 2.0 - d.u(4.0);
-        let mut hints = vec![("Enter", "open"), ("Tab", "account"), ("↑ ↓", "move"), ("Ctrl+O", "browse")];
+        let mut hints = vec![("Enter", "open"), ("Tab", "account"), ("↑ ↓", "move"), ("Ctrl+O", "browse"), ("Ctrl+N", "scratch")];
         hints.push(if self.closable { ("Esc", "back") } else { ("Ctrl+Q", "quit") });
         d.key_hints(x0, hy, &hints, x1 - d.u(90.0));
         if !self.rows.is_empty() {
@@ -598,6 +619,7 @@ impl Launcher {
                 self.refilter();
             }
             Key::Char('o') if m.ctrl => self.start_browse(),
+            Key::Char('n') if m.ctrl => return self.scratch(),
             Key::Char('p') if m.ctrl => self.sel = self.sel.saturating_sub(1),
             Key::Char('n') if m.ctrl => self.sel = (self.sel + 1).min(self.rows.len().saturating_sub(1)),
             _ => {}
@@ -672,7 +694,7 @@ impl Launcher {
             }
             crate::browser::BrowseFx::Open(p) => {
                 let (i, _) = self.account_and_why(&p, None);
-                LaunchFx { open: Some((self.cfg.accounts[i].clone(), p)), close: false }
+                LaunchFx { open: Some((self.cfg.accounts[i].clone(), p)), ..LaunchFx::default() }
             }
         }
     }

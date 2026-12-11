@@ -8,7 +8,7 @@ Icon=utilities-terminal
 Terminal=false
 Categories=Development;
 StartupWMClass=crud-code
-Actions=personal;work;
+Actions=personal;work;scratch;
 
 [Desktop Action personal]
 Name=New personal tab
@@ -17,3 +17,7 @@ Exec=crud-code --pick --account personal
 [Desktop Action work]
 Name=New work tab
 Exec=crud-code --pick --account work
+
+[Desktop Action scratch]
+Name=New scratch chat
+Exec=crud-code --scratch

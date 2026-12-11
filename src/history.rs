@@ -631,6 +631,8 @@ pub fn set_name_in(dir: &Path, id: &str, name: &str) -> std::io::Result<()> {
     if !name.is_empty() {
         out.push_str(&format!("{id} {name}\n"));
     }
+    // Before the engine has written anything here, the folder may not exist yet.
+    std::fs::create_dir_all(dir)?;
     // Write beside it and rename over, so a crash can't leave half a file.
     let tmp = dir.join(format!("{NAMES_FILE}.tmp-{}", std::process::id()));
     std::fs::write(&tmp, out)?;

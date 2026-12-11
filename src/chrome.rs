@@ -31,6 +31,8 @@ const MAX: u32 = 0xa3be8c;
 
 /// The work account's mark; the personal account's is the theme's accent.
 pub const WORK_COLOUR: u32 = 0xe0a35a;
+/// A scratch tab's mark (it goes when the tab closes).
+pub const SCRATCH_COLOUR: u32 = 0xb59cf0;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Button {
@@ -46,6 +48,8 @@ pub struct Tab {
     pub account: String,
     /// Marked in the work colour rather than the accent.
     pub work: bool,
+    /// A scratch tab not kept (deleted when it closes): marked in its own colour.
+    pub scratch: bool,
     /// Something happened in it while it wasn't the current tab.
     pub attention: bool,
 }
@@ -227,7 +231,7 @@ impl Chrome {
         } else if hovered {
             r.rounded(rect.x0, rect.y0, rect.x1, rect.y1, pill_h / 2.0, rgba(p.bars_fg, 0.05));
         }
-        let mark = if t.work { WORK_COLOUR } else { p.accent };
+        let mark = if t.scratch { SCRATCH_COLOUR } else if t.work { WORK_COLOUR } else { p.accent };
         let tx = x + TAB_PAD * scale;
         r.circle(tx + dot / 2.0, cy, dot / 2.0, rgba(mark, 1.0));
         let fg_a = if i == current { 1.0 } else if t.attention { 0.95 } else { 0.62 };

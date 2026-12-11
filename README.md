@@ -43,6 +43,14 @@ Personal is `~/.claude`; work is `~/.claude-work` if it exists. Settings → Acc
 
 Ctrl+Shift+T opens the same folder on the other account.
 
+**Scratch chats.** For quick questions you don't want kept. "Scratch chat" sits at the top of
+the launcher (or press Ctrl+Shift+N, or start with `--scratch`). It works on any account:
+- **Where it runs:** each account has its own scratch folder, so a chat can't touch a project
+  unless you point it at one.
+- **Closing it:** the tab deletes its session (transcript, checkpoints, leftovers). A crash is
+  cleaned up at the next start.
+- **Keeping it:** `/keep [name]` keeps it like any other conversation.
+
 **The work sandbox.** Work tabs run inside bubblewrap.
 - **What they see:** the system read-only, their own folders, and your toolchains. They can't see
   the rest of your home folder, your other processes, or your keyring.
