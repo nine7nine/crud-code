@@ -355,7 +355,7 @@ impl Session {
         }
     }
 
-    fn push(&mut self, b: Block) -> usize {
+    pub fn push(&mut self, b: Block) -> usize {
         self.blocks.push(b);
         self.version += 1;
         self.blocks.len() - 1

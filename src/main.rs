@@ -803,8 +803,14 @@ impl App {
         if fx.settings {
             self.toggle_settings();
         }
-        if let Some((id, choice)) = fx.handoff {
-            let open = self.handoffs.answer(&self.cfg, &mut self.panes, id, choice);
+        if let Some((id, choice, show)) = fx.handoff {
+            let open = self.handoffs.answer(&self.cfg, &mut self.panes, id, choice, show);
+            self.open_for_handoffs(open);
+        }
+        if let Some(task) = fx.work_task
+            && let Some(from) = self.panes.get(tab).map(|p| p.id)
+        {
+            let open = self.handoffs.user_task(&self.cfg, &mut self.panes, &self.mru, from, task);
             self.open_for_handoffs(open);
         }
         if fx.close {

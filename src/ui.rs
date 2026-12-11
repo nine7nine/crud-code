@@ -58,6 +58,7 @@ const CLIENT_COMMANDS: &[(&str, &str)] = &[
     ("agents", "Show available agents"),
     ("memory", "Show memory files and how to add to them"),
     ("diff", "Show uncommitted changes (git)"),
+    ("work", "Hand a task to a work tab; its answer comes back here"),
     ("config", "Open settings (accounts, models, permissions, handoffs…)"),
     ("help", "Show keys and commands"),
     ("quit", "End this session"),
@@ -161,8 +162,10 @@ pub struct Fx {
     pub close: bool,
     /// Open the settings page (/config, /settings).
     pub settings: bool,
-    /// A handoff prompt was answered: (handoff id, option).
-    pub handoff: Option<(u64, usize)>,
+    /// A handoff prompt was answered: (handoff id, option, and switch to the work tab).
+    pub handoff: Option<(u64, usize, bool)>,
+    /// `/work <task>`: hand it to a work tab.
+    pub work_task: Option<String>,
 }
 
 /// Mouse events in cell coordinates.
@@ -521,6 +524,13 @@ impl Pane {
             geo: Geo::default(),
             sb_drag: false,
             wake,
+        }
+    }
+
+    /// Text for Claude to get with the next message (like a `!cmd`'s output).
+    pub fn queue_context(&mut self, text: &str) {
+        if self.bash_ctx.len() < 262_144 {
+            self.bash_ctx.push_str(text);
         }
     }
 
@@ -1802,8 +1812,8 @@ impl Pane {
             match k {
                 Key::Up => h.sel = (h.sel + n - 1) % n,
                 Key::Down | Key::Tab => h.sel = (h.sel + 1) % n,
-                Key::Enter => fx.handoff = Some((h.id, h.sel)),
-                Key::Esc => fx.handoff = Some((h.id, n - 1)),
+                Key::Enter => fx.handoff = Some((h.id, h.sel, m.shift)),
+                Key::Esc => fx.handoff = Some((h.id, n - 1, false)),
                 _ => {}
             }
             return fx;
@@ -2525,6 +2535,16 @@ impl Pane {
                 self.note(Kind::Sys, m);
             }
             "/help" => self.note(Kind::Sys, HELP),
+            "/work" => {
+                if self.s.account.is_work() {
+                    self.note(Kind::Sys, "this is a work tab: /work sends a task from a personal tab to a work one");
+                } else if arg.is_empty() {
+                    self.note(Kind::Sys, "/work <task> — hands the task to a work tab (you pick which when several are open); its answer is shown here, and you choose whether Claude gets it. Claude in this tab can also do it for you: just ask it to have your work session do something.");
+                } else {
+                    self.s.push(Block::new(Kind::User, format!("/work {arg}")));
+                    fx.work_task = Some(arg.to_string());
+                }
+            }
             // /config key=value is the engine's; bare /config (and /settings) is the page.
             "/config" | "/settings" if arg.is_empty() => fx.settings = true,
             c if NOT_HOSTED.contains(&c) && !self.engine_has(c) => {
@@ -2598,6 +2618,7 @@ const HELP: &str = "crud-cli — keys & modes
   ctrl+shift+r restart this tab's engine
   /            commands   ·   @   files   ·   !cmd   run a shell command   ·   #note   add to ./CLAUDE.md
   /resume [name]  reopen a session   ·   /rename name   ·   /branch   ·   /clear
+  /work <task>    (personal tabs) hand a task to a work tab; its answer comes back here
   /model · /effort · /plan · /vim · /context · /usage · /cost · /status · /export · /diff
   start: crud-cli [dir] [--account work] [-c | -r <name|id>]";
 
