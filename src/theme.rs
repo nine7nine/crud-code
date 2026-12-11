@@ -24,7 +24,6 @@ pub const PRESETS: &[(&str, Appearance)] = &[
     // The background is Chiguiro's (the terminal's glass colour, solid).
     ("crud-cli", Appearance { background: 0x111617, bars: 0x111617, accent: 0x7d9bff, opacity: 100 }),
     ("Claude Code", Appearance { background: 0x141414, bars: 0x0c0c0c, accent: 0xd77757, opacity: 100 }),
-    ("Azure", Appearance { background: 0x68277f, bars: 0x18191f, accent: 0xb06ad0, opacity: 92 }),
     ("Dark glass", Appearance { background: 0x1d1e25, bars: 0x141519, accent: 0x3584e4, opacity: 92 }),
     ("Midnight", Appearance { background: 0x1b2b4a, bars: 0x111a2c, accent: 0x62a0ea, opacity: 92 }),
     ("Thurston", Appearance { background: 0x1d3b2a, bars: 0x122219, accent: 0x57e389, opacity: 92 }),
