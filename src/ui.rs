@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
 
+use crate::ask;
 use crate::config::tilde;
 use crate::editor::{Edit, Editor};
 use crate::engine::Waker;
@@ -211,7 +212,8 @@ pub struct HandoffAsk {
     pub sel: usize,
 }
 
-/// The prompt over the input: a handoff, or the engine's permission request.
+/// The prompt over the input: a handoff, Claude's questions, or the engine's permission request.
+#[derive(Default)]
 struct PromptView {
     key: String,
     question: String,
@@ -221,6 +223,13 @@ struct PromptView {
     colours: (u32, u32, u32, u32, u32, u32),
     /// Lets its preview take most of the screen (a plan, a returned answer).
     tall: bool,
+    /// Dim text after each option (what it means).
+    notes: Vec<String>,
+    /// Pages along the question row (several questions), answered or not, and the one shown.
+    tabs: Vec<(String, bool)>,
+    tab: usize,
+    /// The option being typed into (a caret after it).
+    typing: Option<usize>,
 }
 
 static NEXT_TAB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -245,6 +254,8 @@ pub struct Pane {
     pub s: Session,
     /// A handoff waiting on the user here.
     pub handoff: Option<HandoffAsk>,
+    /// Claude's questions (a pending AskUserQuestion), answered in the prompt panel.
+    ask: Option<ask::Ask>,
     /// "Send to work" mode (`/work` alone): the next message goes to a work tab. The text names
     /// where ("work · CMMC (tab 2)"; empty until main says).
     pub to_work: Option<String>,
@@ -504,6 +515,7 @@ impl Pane {
         Pane {
             id: NEXT_TAB.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             handoff: None,
+            ask: None,
             to_work: None,
             s,
             ed: Editor::new(),
@@ -761,6 +773,7 @@ impl Pane {
     }
 
     pub fn draw(&mut self, g: &mut Grid, now: Instant) {
+        self.sync_ask();
         g.erase();
         let (h, w) = g.dim();
         self.geo.click = vec![None; h.max(0) as usize];
@@ -927,8 +940,25 @@ impl Pane {
             g.set_fg(qfg);
             let q = pv.question.clone();
             g.set_styles(BOLD);
-            g.put_cols_yx(perm_top, 2, w - 4, &q);
+            let mut qx = 2 + g.put_cols_yx(perm_top, 2, w - 4, &q);
             g.set_styles(0);
+            // Several questions: a chip for each, then the review.
+            for (i, (label, done)) in pv.tabs.iter().enumerate() {
+                let text = if *done { format!(" ✓ {label} ") } else { format!(" {label} ") };
+                let tw = str_width(&text);
+                if qx + tw > w - 2 {
+                    break;
+                }
+                if i == pv.tab {
+                    g.panel(pill(perm_top, qx, perm_top + 1, qx + tw, selbg));
+                    g.set_fg(selfg);
+                } else {
+                    g.set_fg(if *done { COL_OK } else { ofg });
+                }
+                g.put_cols_yx(perm_top, qx, tw, &text);
+                g.set_bg_default();
+                qx += tw + 1;
+            }
             if prev_n > 0
                 && let Some((_, _, lines)) = &self.perm_preview
             {
@@ -972,7 +1002,15 @@ impl Pane {
                 } else {
                     g.set_fg(ofg);
                 }
-                g.put_cols_yx(row, 2, w - 4, &format!(" {}. {label}", o + 1));
+                let caret = if pv.typing == Some(o) { "▏" } else { "" };
+                let used = g.put_cols_yx(row, 2, w - 4, &format!(" {}. {label}{caret}", o + 1));
+                if let Some(note) = pv.notes.get(o).filter(|n| !n.is_empty()) {
+                    let x = 2 + used + 2;
+                    if x < w - 4 {
+                        g.set_fg(if o == pv.sel { selfg } else { COL_DIM });
+                        g.put_cols_yx(row, x, w - 2 - x, note);
+                    }
+                }
             }
             g.set_bg_default();
         }
@@ -1119,6 +1157,35 @@ impl Pane {
     }
 
     /// Lay out the pending permission's preview (once per request and width); its line count.
+    /// Claude's questions: a state for the pending AskUserQuestion request (dropped with it).
+    fn sync_ask(&mut self) {
+        match &self.s.perm {
+            Some(p) if p.tool == "AskUserQuestion" => {
+                if self.ask.as_ref().is_none_or(|a| a.key != p.request_id) {
+                    self.ask = ask::Ask::parse(&p.request_id, &p.input);
+                }
+            }
+            _ => self.ask = None,
+        }
+    }
+
+    /// What a key did to the questions: send the answers, or tell Claude they were closed.
+    fn ask_step(&mut self, st: ask::Step) {
+        match st {
+            ask::Step::Stay => {}
+            ask::Step::Submit => {
+                if let (Some(a), Some(p)) = (self.ask.take(), &self.s.perm) {
+                    let input = a.answered_input(&p.input);
+                    self.s.answer_input(input);
+                }
+            }
+            ask::Step::Dismiss => {
+                self.ask = None;
+                self.s.refuse(ask::DISMISSED);
+            }
+        }
+    }
+
     /// The prompt to show over the input: a handoff first, else the engine's permission request.
     fn prompt_view(&self) -> Option<PromptView> {
         if let Some(h) = &self.handoff {
@@ -1130,6 +1197,32 @@ impl Pane {
                 // Work's colour: these all send to it or bring something back.
                 colours: (0x231c15, COL_WORK_DIM, COL_WORK, 0xb7834a, 0x17120b, 0xeedcc4),
                 tall: true,
+                ..Default::default()
+            });
+        }
+        if let Some(a) = &self.ask {
+            let (options, notes): (Vec<String>, Vec<String>) = a.rows().into_iter().map(|r| a.label(r)).unzip();
+            let question = if a.review() {
+                "▌ Check your answers".to_string()
+            } else if a.qs.len() > 1 {
+                "▌ ".to_string()
+            } else {
+                format!("▌ {}", a.qs[0].question)
+            };
+            let sel = a.sel[a.cur];
+            return Some(PromptView {
+                key: format!("{}-{}-{sel}", a.key, a.cur),
+                question,
+                options,
+                sel,
+                colours: (0x171d2b, 0x4a5d8c, 0x9fb4ff, 0x6d86c4, 0x0d1220, 0xd4dcef),
+                notes,
+                tabs: if a.qs.len() > 1 { a.tabs() } else { Vec::new() },
+                tab: a.cur,
+                typing: a.typing().then_some(sel),
+                // An option's preview (a config, a mockup) is worth the room.
+                tall: true,
+                ..Default::default()
             });
         }
         let p = self.s.perm.as_ref()?;
@@ -1146,6 +1239,7 @@ impl Pane {
             sel: self.s.perm_sel,
             colours: (0x23221a, 0x6b5a26, 0xf2d765, 0xa3883e, 0x17130a, 0xe7dcb0),
             tall: p.tool == "ExitPlanMode",
+            ..Default::default()
         })
     }
 
@@ -1164,6 +1258,30 @@ impl Pane {
         let mut lines = Vec::new();
         if let Some(h) = &self.handoff {
             lines = markup::block_lines(&Block::new(Kind::Sys, h.body.clone()), w, true);
+        } else if let Some(a) = &self.ask {
+            let mut md = String::new();
+            if a.review() {
+                for (i, q) in a.qs.iter().enumerate() {
+                    md.push_str(&format!("- **{}**: {}\n", q.header, a.answer_of(i).unwrap_or_else(|| "no answer".into())));
+                }
+            } else {
+                let q = &a.qs[a.cur];
+                if a.qs.len() > 1 || str_width(&q.question) + 2 > w {
+                    md.push_str(&format!("**{}**{}\n", q.question, if q.multi { "  (pick any)" } else { "" }));
+                }
+                if !a.preview().is_empty() {
+                    if !md.is_empty() {
+                        md.push('\n');
+                    }
+                    md.push_str(a.preview());
+                }
+            }
+            if !md.trim().is_empty() {
+                lines = markup::block_lines(&Block::new(Kind::Sys, md), w, true);
+                while lines.last().is_some_and(|l| l.width() == 0) {
+                    lines.pop();
+                }
+            }
         } else if let Some(p) = &self.s.perm {
             let shows = matches!(p.tool.as_str(), "Edit" | "MultiEdit" | "Write" | "NotebookEdit" | "ExitPlanMode") || (p.tool == "Bash" && p.input.get("command").and_then(Value::as_str).is_some_and(|c| c.contains('\n') || c.len() > 80));
             if shows {
@@ -1338,7 +1456,30 @@ impl Pane {
             ("esc", COL_WORK),
             (" cancel", COL_HINT),
         ];
-        let segs: &[(&str, u32)] = if s.perm.is_some() {
+        let askseg: [(&str, u32); 14] = [
+            ("? ", 0x9fb4ff),
+            ("Claude is asking", 0x9fb4ff),
+            ("    ", 0),
+            ("↑↓", COL_BRAND),
+            (" choose", COL_HINT),
+            ("   ", 0),
+            ("enter", COL_OK),
+            (" pick", COL_HINT),
+            ("   ", 0),
+            ("←→", COL_BRAND),
+            (" questions", COL_HINT),
+            ("   ", 0),
+            ("esc", COL_WORK),
+            (" don't answer", COL_HINT),
+        ];
+        // One question: no pages to move between.
+        let askone: [(&str, u32); 11] = [askseg[0], askseg[1], askseg[2], askseg[3], askseg[4], askseg[5], askseg[6], askseg[7], askseg[11], askseg[12], askseg[13]];
+        let several = self.ask.as_ref().is_some_and(|a| a.qs.len() > 1);
+        let segs: &[(&str, u32)] = if self.ask.is_some() && several {
+            &askseg
+        } else if self.ask.is_some() {
+            &askone
+        } else if s.perm.is_some() {
             &permseg
         } else if self.to_work.is_some() {
             &workseg
@@ -1742,6 +1883,12 @@ impl Pane {
             }
             return fx;
         }
+        self.sync_ask();
+        if let Some(a) = &mut self.ask {
+            let st = a.text(t);
+            self.ask_step(st);
+            return fx;
+        }
         if self.s.perm.is_some() {
             // A number highlights an option; only Enter answers, so stray typing can't grant.
             if let Some(d) = digit.filter(|d| (1..=self.s.perm_options().len()).contains(d)) {
@@ -1759,6 +1906,12 @@ impl Pane {
 
     /// Pasted text.
     pub fn paste_text(&mut self, t: &str) {
+        if self.handoff.is_none()
+            && let Some(a) = self.ask.as_mut().filter(|a| a.typing())
+        {
+            a.text(t);
+            return;
+        }
         if self.overlay.is_some() || self.s.perm.is_some() || self.handoff.is_some() {
             return;
         }
@@ -1858,6 +2011,25 @@ impl Pane {
                 Key::Esc => fx.handoff = Some((h.id, n - 1, false)),
                 _ => {}
             }
+            return fx;
+        }
+        // Claude's questions.
+        self.sync_ask();
+        if let Some(a) = &mut self.ask {
+            use ask::In;
+            let st = match k {
+                Key::Up => a.key(In::Up),
+                Key::Down => a.key(In::Down),
+                Key::Left => a.key(In::Left),
+                Key::Right => a.key(In::Right),
+                Key::Tab if m.shift => a.key(In::Left),
+                Key::Tab => a.key(In::Right),
+                Key::Enter => a.key(In::Enter),
+                Key::Esc => a.key(In::Esc),
+                Key::Backspace => a.key(In::Backspace),
+                _ => ask::Step::Stay,
+            };
+            self.ask_step(st);
             return fx;
         }
         // The permission prompt: only Enter answers.
@@ -2016,6 +2188,16 @@ impl Pane {
             Mouse::Press { clicks } => {
                 // A row of an overlay, the menu or the permission prompt: select it (double-click: do it).
                 if let Some(Some(idx)) = self.geo.click.get(row.max(0) as usize).copied() {
+                    if self.overlay.is_none()
+                        && self.menu.is_none()
+                        && self.handoff.is_none()
+                        && let Some(a) = &mut self.ask
+                    {
+                        // One click picks: an answer here is a choice, not a grant.
+                        let st = a.click(idx);
+                        self.ask_step(st);
+                        return fx;
+                    }
                     match &mut self.overlay {
                         Some(Overlay::Quit { sel }) => *sel = idx,
                         Some(Overlay::Resume { sel, .. }) => *sel = idx,

@@ -395,6 +395,18 @@ fn result(o: &mut Out, b: &Block, expand: bool) {
         text.push_str("\n… (truncated)");
     }
     o.lead("  ⎿  ", Sty::new(COL_DIM));
+    // Claude's questions: each answer, under the question's chip.
+    if !b.is_error
+        && b.tool.as_deref() == Some("AskUserQuestion")
+        && let Some(pairs) = crate::ask::parse_result(&b.text)
+    {
+        let qs = b.input.as_ref().and_then(|i| i.get("questions")).and_then(Value::as_array).cloned().unwrap_or_default();
+        for (q, a) in pairs {
+            let chip = qs.iter().find(|x| x.get("question").and_then(Value::as_str) == Some(q.as_str())).and_then(|x| x.get("header")).and_then(Value::as_str).map(str::to_string).unwrap_or(q);
+            o.text(&format!("{}: {}", sanitize(&chip), sanitize(&a)), Sty::new(COL_DIM));
+        }
+        return;
+    }
     if text.trim().is_empty() {
         o.text("(no output)", Sty::new(COL_DIM).ital());
         return;
@@ -578,6 +590,7 @@ fn tool(o: &mut Out, b: &Block, expand: bool) {
         }
         "TodoWrite" => named(&mut head, "Update todos", ""),
         "ExitPlanMode" => named(&mut head, "Exit plan mode", ""),
+        "AskUserQuestion" => named(&mut head, "Asked", &crate::ask::summary(&input)),
         "Skill" => named(&mut head, "Skill", &s("skill")),
         _ => {
             let j = sanitize(&input.to_string()).replace('\n', " ");
@@ -2618,6 +2631,20 @@ mod tests {
         assert_eq!(Lang::from_tag("bash"), Lang::Shell);
         assert_eq!(Lang::from_tag(""), Lang::Generic);
         assert_eq!(Lang::from_tag("yml"), Lang::Yaml);
+    }
+
+    #[test]
+    fn answered_questions_show_each_answer_under_its_chip() {
+        let mut t = block(Kind::Tool, "");
+        t.tool = Some("AskUserQuestion".into());
+        t.input = Some(serde_json::json!({"questions": [{"question": "Which colour?", "header": "Colour"}, {"question": "Sizes?"}]}));
+        assert!(texts(&block_lines(&t, 80, false)).join("\n").contains("Asked 2 questions"));
+        let mut r = block(Kind::Result, "The user answered: \"Which colour?\"=\"Blue\", \"Sizes?\"=\"S, L\". Read the answers carefully");
+        r.tool = t.tool.clone();
+        r.input = t.input.clone();
+        let out = texts(&block_lines(&r, 80, false)).join("\n");
+        assert!(out.contains("Colour: Blue") && out.contains("Sizes?: S, L"), "{out}");
+        assert!(!out.contains("Read the answers"), "{out}");
     }
 
     #[test]

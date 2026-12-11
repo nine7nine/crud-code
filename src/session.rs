@@ -442,9 +442,9 @@ impl Session {
     pub fn reindex(&mut self) {
         self.seen_tools = self.blocks.iter().filter_map(|b| b.tool_use_id.clone()).collect();
         self.tool_names = self.blocks.iter().filter(|b| b.kind == Kind::Tool).filter_map(|b| Some((b.tool_use_id.clone()?, b.tool.clone()?))).collect();
-        let reads: HashMap<String, Value> = self.blocks.iter().filter(|b| b.kind == Kind::Tool && matches!(b.tool.as_deref(), Some("Read" | "Bash"))).filter_map(|b| Some((b.tool_use_id.clone()?, b.input.clone()?))).collect();
+        let reads: HashMap<String, Value> = self.blocks.iter().filter(|b| b.kind == Kind::Tool && matches!(b.tool.as_deref(), Some("Read" | "Bash" | "AskUserQuestion"))).filter_map(|b| Some((b.tool_use_id.clone()?, b.input.clone()?))).collect();
         for b in &mut self.blocks {
-            if b.kind == Kind::Result && b.input.is_none() && matches!(b.tool.as_deref(), Some("Read" | "Bash")) {
+            if b.kind == Kind::Result && b.input.is_none() && matches!(b.tool.as_deref(), Some("Read" | "Bash" | "AskUserQuestion")) {
                 b.input = b.tool_use_id.as_ref().and_then(|id| reads.get(id)).cloned();
             }
         }
@@ -667,8 +667,8 @@ impl Session {
                     let mut b = Block::new(Kind::Result, r.text);
                     b.is_error = r.is_error;
                     // A Read's or Bash's result keeps the call's input: its path (or command) picks
-                    // the highlighting.
-                    if matches!(tool.as_deref(), Some("Read" | "Bash")) {
+                    // the highlighting. Answers to Claude's questions find their chips in it.
+                    if matches!(tool.as_deref(), Some("Read" | "Bash" | "AskUserQuestion")) {
                         b.input = self.blocks.iter().rev().find(|t| t.kind == Kind::Tool && t.tool_use_id.as_deref() == Some(r.tool_use_id.as_str())).and_then(|t| t.input.clone());
                     }
                     b.tool = tool;
@@ -688,7 +688,11 @@ impl Session {
                 {
                     self.push(Block::new(Kind::Assistant, format!("Plan\n\n{plan}")));
                 }
-                self.status = if p.tool == "ExitPlanMode" { "plan ready".into() } else { "permission?".into() };
+                self.status = match p.tool.as_str() {
+                    "ExitPlanMode" => "plan ready".into(),
+                    "AskUserQuestion" => "question for you".into(),
+                    _ => "permission?".into(),
+                };
                 self.perm = Some(p);
                 self.perm_sel = 0;
                 self.attention = true;
@@ -907,6 +911,22 @@ impl Session {
         };
         self.send(&msg);
         self.status = if opt == last { "denied".into() } else { "responding".into() };
+        self.version += 1;
+    }
+
+    /// Answer the pending request by running the tool on `input` (Claude's questions, answered).
+    pub fn answer_input(&mut self, input: Value) {
+        let Some(p) = self.perm.take() else { return };
+        self.send(&protocol::allow(&p.request_id, &input, &[]));
+        self.status = "responding".into();
+        self.version += 1;
+    }
+
+    /// Refuse the pending request, telling Claude why.
+    pub fn refuse(&mut self, why: &str) {
+        let Some(p) = self.perm.take() else { return };
+        self.send(&protocol::deny(&p.request_id, why));
+        self.status = "responding".into();
         self.version += 1;
     }
 

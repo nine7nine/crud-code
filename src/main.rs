@@ -12,6 +12,7 @@
 //!            [--theme <preset>] [--font <family>] [--font-size <pt>] [--snapshot <out.png>]
 //!   CRUD_SHADOW=0: no KWin window shadow.  Accounts: ~/.config/crud-code/config.json (config.rs).
 
+mod ask;
 mod browser;
 mod chrome;
 mod desk;
@@ -300,6 +301,7 @@ fn main() {
     let mut pump = sdl.event_pump().expect("event pump");
     let snap_deadline = Instant::now() + Duration::from_secs(if a.send.is_some() { 120 } else { 8 });
     let mut sent = false;
+    let mut typed_at: Option<Instant> = None;
     while !app.quit {
         // Spinners tick while a turn runs; otherwise sleep until something happens.
         let busy = app.panes.iter().any(|p| p.animating())
@@ -331,7 +333,11 @@ fn main() {
                 sent = true;
             }
             let done = a.send.is_none() || (sent && app.panes.iter().all(|p| !p.animating() || p.s.perm.is_some() || p.handoff.is_some()));
+            // After --type, give what it started (an answer sent, a menu) a moment to land.
+            let typed_settled = typed_at.is_none_or(|t| t.elapsed() > Duration::from_millis(600));
+            let done = done && typed_settled;
             if ready && done && let Some(t) = a.type_.take() {
+                typed_at = Some(Instant::now());
                 match app.page.as_mut() {
                     Some(Page::Launcher(l)) => l.text(&t),
                     Some(Page::Settings(st)) => {
@@ -339,10 +345,12 @@ fn main() {
                     }
                     None => {
                         if let Some(p) = app.panes.first_mut() {
-                            p.text(&t);
+                            let fx = p.text(&t);
+                            app.effects(fx, 0);
                         }
                     }
                 }
+                continue;
             }
             if !(ready && done) && Instant::now() < snap_deadline {
                 // Nothing is drawn until then: wait on events rather than spin.

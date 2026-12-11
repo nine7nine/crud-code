@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""A stand-in for `claude -p --input-format stream-json …`, for snapshots and UI checks without
+an account. Point Crud-Code at it with `--claude-bin scripts/fake-engine.py`; the first message
+picks a scene by its first word:
+
+  ask    two questions (a single choice with a preview, and a multi-select)
+  ask1   one question
+  tasks  a background shell task that keeps running, then a hook's output
+  (else) a short reply
+
+It answers every control request (initialize, usage, context, …) with an empty success. It
+reads and writes nothing but stdin and stdout.
+"""
+import json
+import sys
+import uuid
+
+SESSION = str(uuid.uuid4())
+
+
+def out(o):
+    sys.stdout.write(json.dumps(o) + "\n")
+    sys.stdout.flush()
+
+
+def ok(rid, body=None):
+    out({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": body or {}}})
+
+
+def assistant(content):
+    out({"type": "assistant", "uuid": str(uuid.uuid4()), "session_id": SESSION,
+         "message": {"role": "assistant", "model": "claude-fake-1", "content": content,
+                     "usage": {"input_tokens": 1200, "output_tokens": 40, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}}})
+
+
+def result(text):
+    out({"type": "result", "subtype": "success", "is_error": False, "result": text, "session_id": SESSION,
+         "total_cost_usd": 0.001, "duration_ms": 900, "usage": {}})
+
+
+def system(subtype, **kw):
+    out({"type": "system", "subtype": subtype, "session_id": SESSION, "uuid": str(uuid.uuid4()), **kw})
+
+
+QUESTIONS = [
+    {"question": "Which database should the cache use?", "header": "Database", "multiSelect": False, "options": [
+        {"label": "SQLite (Recommended)", "description": "One file, no server; fine for one machine",
+         "preview": "```toml\n[cache]\nkind = \"sqlite\"\npath = \"~/.cache/app/cache.db\"\n```"},
+        {"label": "Redis", "description": "Shared between machines; needs a server running"},
+        {"label": "In memory", "description": "Fastest; gone when the app closes"}]},
+    {"question": "Which platforms should the first release support?", "header": "Platforms", "multiSelect": True, "options": [
+        {"label": "Linux", "description": "x86-64 and arm64"},
+        {"label": "Windows", "description": "10 and 11"},
+        {"label": "macOS", "description": "Apple silicon only"}]},
+]
+
+
+def ask(questions, pending):
+    tid = "toolu_fake_" + uuid.uuid4().hex[:8]
+    assistant([{"type": "text", "text": "A couple of choices before I start."}])
+    assistant([{"type": "tool_use", "id": tid, "name": "AskUserQuestion", "input": {"questions": questions}}])
+    rid = "fake-" + uuid.uuid4().hex[:6]
+    out({"type": "control_request", "request_id": rid, "request": {
+        "subtype": "can_use_tool", "tool_name": "AskUserQuestion", "display_name": "AskUserQuestion",
+        "input": {"questions": questions}, "tool_use_id": tid, "requires_user_interaction": True}})
+    pending[rid] = tid
+
+
+def answered(tid, resp):
+    if resp.get("behavior") == "allow":
+        answers = resp.get("updatedInput", {}).get("answers", {})
+        pairs = ", ".join(f'"{q}"="{a}"' for q, a in answers.items())
+        text = f"The user answered: {pairs}. Read the answers carefully."
+        out({"type": "user", "session_id": SESSION, "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": tid, "content": text}]}})
+        assistant([{"type": "text", "text": "Thanks — going with " + "; ".join(answers.values()) + "."}])
+    else:
+        out({"type": "user", "session_id": SESSION, "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": tid, "is_error": True, "content": resp.get("message", "denied")}]}})
+        assistant([{"type": "text", "text": "No problem; tell me in chat when you know."}])
+    result("done")
+
+
+def tasks():
+    tid = "toolu_fake_" + uuid.uuid4().hex[:8]
+    system("hook_started", hook_id="h1", hook_name="UserPromptSubmit", hook_event="UserPromptSubmit")
+    system("hook_response", hook_id="h1", hook_name="UserPromptSubmit", hook_event="UserPromptSubmit",
+           output="lint: 0 problems\n", stdout="lint: 0 problems\n", stderr="", exit_code=0, outcome="success")
+    assistant([{"type": "tool_use", "id": tid, "name": "Bash", "input": {
+        "command": "cargo watch -x test", "description": "Run the tests on every change", "run_in_background": True}}])
+    task = {"task_id": "bfake01", "run_id": "r1", "task_type": "local_bash", "description": "Run the tests on every change", "start_time": 1797029566106}
+    system("background_tasks_changed", tasks=[task])
+    system("task_started", task_id="bfake01", tool_use_id=tid, description=task["description"], is_backgrounded=True, task_type="local_bash")
+    out({"type": "user", "session_id": SESSION, "message": {"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": tid, "content": "Command running in background with ID: bfake01."}]}})
+    assistant([{"type": "text", "text": "The tests now run on every change, in the background."}])
+    result("done")
+
+
+def main():
+    pending = {}
+    out({"type": "system", "subtype": "init", "session_id": SESSION, "model": "claude-fake-1", "cwd": ".",
+         "permissionMode": "default", "mcp_servers": [], "tools": [], "slash_commands": []})
+    for line in sys.stdin:
+        try:
+            m = json.loads(line)
+        except ValueError:
+            continue
+        t = m.get("type")
+        if t == "control_request":
+            sub = m["request"].get("subtype")
+            if sub == "initialize":
+                ok(m["request_id"], {"commands": [], "models": [], "account": {}, "claude_code_version": "fake"})
+            elif sub == "get_task_output":
+                ok(m["request_id"], {"output": "running 12 tests\ntest result: ok. 12 passed\n", "total_bytes": 44, "truncated": False})
+            elif sub == "stop_task":
+                ok(m["request_id"])
+                system("task_notification", task_id=m["request"].get("task_id"), status="stopped", summary="stopped", output_file="")
+                system("background_tasks_changed", tasks=[])
+            else:
+                ok(m["request_id"])
+        elif t == "control_response":
+            r = m.get("response", {})
+            tid = pending.pop(r.get("request_id"), None)
+            if tid:
+                answered(tid, r.get("response", {}))
+        elif t == "user":
+            c = m.get("message", {}).get("content")
+            text = c if isinstance(c, str) else " ".join(p.get("text", "") for p in c if isinstance(p, dict))
+            word = (text.split() or [""])[0].lower()
+            if word == "ask":
+                ask(QUESTIONS, pending)
+            elif word == "ask1":
+                ask(QUESTIONS[:1], pending)
+            elif word == "tasks":
+                tasks()
+            else:
+                assistant([{"type": "text", "text": "ok"}])
+                result("ok")
+
+
+if __name__ == "__main__":
+    main()
