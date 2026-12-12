@@ -68,7 +68,8 @@ const CLIENT_COMMANDS: &[(&str, &str)] = &[
     ("agents", "Show available agents"),
     ("memory", "Show memory files and how to add to them"),
     ("diff", "Show uncommitted changes (git)"),
-    ("work", "Send a message to your work tab; its reply comes back here"),
+    ("send", "Send a message to another tab, any account; its reply comes back here (@work, @personal, @2…)"),
+    ("work", "Send a message to a work tab (/send @work)"),
     ("config", "Open settings (accounts, models, permissions, handoffs…)"),
     ("help", "Show keys and commands"),
     ("quit", "End this session"),
@@ -202,8 +203,8 @@ pub struct Fx {
     pub settings: bool,
     /// A handoff prompt was answered: (handoff id, option, and switch to the work tab).
     pub handoff: Option<(u64, usize, bool)>,
-    /// `/work <task>`: hand it to a work tab.
-    pub work_task: Option<String>,
+    /// `/send [@only] <message>`: hand it to another tab (an empty message: just say where).
+    pub send: Option<(Option<String>, String)>,
     /// A link clicked in the conversation: open it with the desktop's handler.
     pub open_link: Option<String>,
     /// `/add-dir <path>` (checked against the sandbox's rules by main, which knows them).
@@ -251,6 +252,19 @@ pub struct HandoffAsk {
     pub body: String,
     pub options: Vec<String>,
     pub sel: usize,
+    /// It's about a work account (sending to one, or its answer): coloured as work, else personal.
+    pub work: bool,
+}
+
+/// "Send" mode (`/send` with no message): the next message goes to another tab.
+#[derive(Clone, Debug, Default)]
+pub struct SendMode {
+    /// `/send @only`: an account's name or kind, or a tab's number.
+    pub only: Option<String>,
+    /// Where it goes ("work · CMMC (tab 2)"); empty until main says.
+    pub dest: String,
+    /// It goes to a work account (the input takes work's colour).
+    pub work: bool,
 }
 
 /// The prompt over the input: a handoff, Claude's questions, or the engine's permission request.
@@ -299,9 +313,10 @@ pub struct Pane {
     ask: Option<ask::Ask>,
     /// /rewind's target: the prompt's message id and its text.
     rewind_to: Option<(String, String)>,
-    /// "Send to work" mode (`/work` alone): the next message goes to a work tab. The text names
-    /// where ("work · CMMC (tab 2)"; empty until main says).
-    pub to_work: Option<String>,
+    /// "Send" mode (`/send` alone): the next message goes to another tab.
+    pub sending: Option<SendMode>,
+    /// What `/send @…` can name, for its menu: (`@name`, what it is). Main keeps it current.
+    pub peers: Vec<(String, String)>,
     pub ed: Editor,
     scroll: usize,
     expand: bool,
@@ -407,24 +422,37 @@ pub(crate) fn pal_wrap(s: &str, width: i32) -> (usize, usize) {
 }
 
 /// Where each char of the input sits: (byte index, row, column) for each char, then the end.
+/// Rows break between words: a word that doesn't fit on what's left of a row starts the next one
+/// (one longer than a whole row is split where it reaches the edge).
 fn input_cells(text: &str, lm: i32, cw: i32) -> Vec<(usize, i32, i32)> {
     let mut out = Vec::with_capacity(text.len() + 1);
     let (mut row, mut col) = (0, 0);
     let base = |row: i32| if row == 0 { lm + 2 } else { lm };
+    let mut prev = '\n';
     for (i, ch) in text.char_indices() {
         if ch == '\n' {
             out.push((i, row, base(row) + col));
             row += 1;
             col = 0;
+            prev = ch;
             continue;
         }
         let w = char_width(ch).max(1);
-        if base(row) + col + w > cw && col > 0 {
+        // A space just past a full row hangs there (not drawn), so the next row starts with a word.
+        if ch == ' ' && base(row) + col == cw {
+            out.push((i, row, base(row) + col));
+            col += w;
+            prev = ch;
+            continue;
+        }
+        let word = if ch != ' ' && prev == ' ' && col > 0 { str_width(text[i..].split([' ', '\n']).next().unwrap_or("")) } else { 0 };
+        if (word > 0 && base(row) + col + word > cw && lm + word <= cw) || (base(row) + col + w > cw && col > 0) {
             row += 1;
             col = 0;
         }
         out.push((i, row, base(row) + col));
         col += w;
+        prev = ch;
     }
     if base(row) + col >= cw {
         row += 1;
@@ -559,13 +587,14 @@ impl Pane {
         p
     }
 
-    fn bare(s: Session, wake: Waker) -> Pane {
+    pub(crate) fn bare(s: Session, wake: Waker) -> Pane {
         Pane {
             id: NEXT_TAB.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             handoff: None,
             ask: None,
             rewind_to: None,
-            to_work: None,
+            sending: None,
+            peers: Vec::new(),
             s,
             ed: Editor::new(),
             scroll: 0,
@@ -602,9 +631,11 @@ impl Pane {
         self.cache.clear();
     }
 
-    fn send_to_work(&mut self, text: &str, fx: &mut Fx) {
-        self.s.push(Block::new(Kind::User, format!("⇄ to work: {text}")));
-        fx.work_task = Some(text.to_string());
+    /// `/send`: the message goes to another tab (main and the handoffs ask where).
+    fn send_to(&mut self, only: Option<String>, dest: &str, text: &str, fx: &mut Fx) {
+        let to = if !dest.is_empty() { dest.to_string() } else { only.as_deref().map_or("another tab".into(), |o| if o.parse::<usize>().is_ok() { format!("tab {o}") } else { format!("{o}") }) };
+        self.s.push(Block::new(Kind::User, format!("⇄ to {to}: {text}")));
+        fx.send = Some((only, text.to_string()));
     }
 
     /// Text for Claude to get with the next message (like a `!cmd`'s output).
@@ -964,8 +995,9 @@ impl Pane {
         let r_status = above - 1;
         let body = ((if r_status >= 0 { r_status } else { above }) - hdr).max(0);
         let (bord, modecol) = match self.s.permission_mode.as_str() {
-            // Sending to work: the work account's colour, as on its tab.
-            _ if self.to_work.is_some() => (COL_WORK_DIM, COL_WORK),
+            // Sending: the other account's colour, as on its tab.
+            _ if self.sending.as_ref().is_some_and(|m| m.work) => (COL_WORK_DIM, COL_WORK),
+            _ if self.sending.is_some() => (0x4a5d8c, COL_BRAND),
             "acceptEdits" => (0x4f8458, COL_OK),
             "plan" => (0x5d77a8, 0x82aaff),
             "bypassPermissions" => (0x8a4a5a, COL_ERR),
@@ -1172,10 +1204,10 @@ impl Pane {
         // ---- input box ----
         if bx == 1 {
             g.panel(outline(box_top, 0, box_bot, w, 0x1b1f29, bord));
-            if let Some(dest) = &self.to_work {
-                let label = if dest.is_empty() { " ⇄ to work ".to_string() } else { format!(" ⇄ to {dest} ") };
+            if let Some(m) = &self.sending {
+                let label = if m.dest.is_empty() { " ⇄ send ".to_string() } else { format!(" ⇄ to {} ", m.dest) };
                 g.set_bg(0x1b1f29);
-                g.set_fg(COL_WORK);
+                g.set_fg(if m.work { COL_WORK } else { COL_BRAND });
                 g.put_cols_yx(box_top, 3, w - 6, &label);
                 g.set_bg_default();
             }
@@ -1365,8 +1397,8 @@ impl Pane {
                 question: h.question.clone(),
                 options: h.options.clone(),
                 sel: h.sel,
-                // Work's colour: these all send to it or bring something back.
-                colours: (0x231c15, COL_WORK_DIM, COL_WORK, 0xb7834a, 0x17120b, 0xeedcc4),
+                // The other account's colour: these send to it or bring something back.
+                colours: if h.work { (0x231c15, COL_WORK_DIM, COL_WORK, 0xb7834a, 0x17120b, 0xeedcc4) } else { (0x171d2b, 0x4a5d8c, COL_BRAND, 0x6d86c4, 0x0d1220, 0xd4dcef) },
                 tall: true,
                 ..Default::default()
             });
@@ -1624,12 +1656,13 @@ impl Pane {
             ("esc", COL_WORK),
             (" deny", COL_HINT),
         ];
+        let sendcol = if self.sending.as_ref().is_some_and(|m| m.work) { COL_WORK } else { COL_BRAND };
         let workseg: [(&str, u32); 8] = [
-            ("⇄ ", COL_WORK),
-            ("type what work should do", COL_WORK),
+            ("⇄ ", sendcol),
+            ("type your message", sendcol),
             ("    ", 0),
             ("enter", COL_OK),
-            (" send to work", COL_HINT),
+            (" send it", COL_HINT),
             ("   ", 0),
             ("esc", COL_WORK),
             (" cancel", COL_HINT),
@@ -1674,7 +1707,7 @@ impl Pane {
             &askone
         } else if s.perm.is_some() {
             &permseg
-        } else if self.to_work.is_some() {
+        } else if self.sending.is_some() {
             &workseg
         } else {
             &norm
@@ -1808,7 +1841,7 @@ impl Pane {
             }
             mb += 1;
         }
-        let title = format!(" {} · {} ", if m.kind == '@' { "files" } else { "commands" }, m.items.len());
+        let title = format!(" {} · {} ", match m.kind { '@' => "files", '>' => "send to", _ => "commands" }, m.items.len());
         overlay_frame(g, ptop, px, pbot, pw, &title, "");
         let mut row = ptop + 1;
         for idx in mb..m.items.len() {
@@ -2007,6 +2040,11 @@ impl Pane {
             let mut ranked: Vec<(u8, usize, String, String)> = all.iter().enumerate().filter_map(|(i, (n, d))| rank(n, d).map(|r| (r, i, format!("/{n}"), d.clone()))).collect();
             ranked.sort_by_key(|(r, i, _, _)| (*r, *i));
             items = ranked.into_iter().map(|(_, _, n, d)| (n, d)).collect();
+        } else if let Some(who) = tok.strip_prefix('@').filter(|_| text[..ts].trim_end() == "/send") {
+            // `/send @…`: the accounts and the other tabs, not files.
+            kind = '>';
+            let who = who.to_lowercase();
+            items = self.peers.iter().filter(|(n, _)| n[1..].to_lowercase().starts_with(&who)).cloned().collect();
         } else if let Some(path) = tok.strip_prefix('@') {
             kind = '@';
             let (dir, base) = match path.rfind('/') {
@@ -2054,7 +2092,7 @@ impl Pane {
         let Some((comp, _)) = m.items.get(m.sel) else { return };
         let cur = self.ed.cursor();
         self.ed.replace_range(m.tok_start, cur, comp);
-        if m.kind == '@' && !comp.ends_with('/') {
+        if (m.kind == '@' && !comp.ends_with('/')) || m.kind == '>' {
             self.ed.paste(" ");
         }
         if m.kind == '@' && comp.ends_with('/') {
@@ -2417,8 +2455,8 @@ impl Pane {
                         self.ed.clear();
                         self.images.clear();
                         self.menu = None;
-                    } else if self.to_work.take().is_some() {
-                        self.note(Kind::Sys, "⇄ not sending to work");
+                    } else if self.sending.take().is_some() {
+                        self.note(Kind::Sys, "⇄ not sending");
                     } else if self.last_esc.is_some_and(|t| t.elapsed() < Duration::from_millis(600)) {
                         // Esc Esc on an empty prompt: rewind, as the official CLI.
                         self.last_esc = None;
@@ -2776,9 +2814,11 @@ impl Pane {
             self.overlay = Some(Overlay::Quit { sel: 0 });
             return;
         }
-        if self.to_work.is_some() && !text.starts_with('/') && !text.trim().is_empty() {
-            self.to_work = None;
-            self.send_to_work(text.trim(), fx);
+        if !text.starts_with('/')
+            && !text.trim().is_empty()
+            && let Some(m) = self.sending.take()
+        {
+            self.send_to(m.only, &m.dest, text.trim(), fx);
             return;
         }
         if let Some(cmd) = text.strip_prefix('!').filter(|c| !c.trim().is_empty()) {
@@ -3124,15 +3164,21 @@ impl Pane {
                 self.note(Kind::Sys, m);
             }
             "/help" => self.note(Kind::Sys, HELP),
-            "/work" => {
-                if self.s.account.is_work() {
-                    self.note(Kind::Sys, "This is a work tab already. /work is for personal tabs: it sends a message from there to here.");
-                } else if arg.is_empty() {
-                    // Send-to-work mode; main checks there's somewhere to send and says where.
-                    self.to_work = Some(String::new());
-                    fx.work_task = Some(String::new());
+            "/send" | "/work" => {
+                // `/send @who message`: @who narrows where (an account, work/personal, a tab number).
+                let (only, msg) = match arg.strip_prefix('@') {
+                    Some(rest) if cmd == "/send" => {
+                        let (who, msg) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+                        (Some(who.to_string()).filter(|w| !w.is_empty()), msg.trim())
+                    }
+                    _ => ((cmd == "/work").then(|| "work".to_string()), arg),
+                };
+                if msg.is_empty() {
+                    // Send mode; main checks there's somewhere to send and says where.
+                    self.sending = Some(SendMode { only: only.clone(), dest: String::new(), work: only.as_deref() == Some("work") });
+                    fx.send = Some((only, String::new()));
                 } else {
-                    self.send_to_work(arg, fx);
+                    self.send_to(only, "", msg, fx);
                 }
             }
             // /config key=value is the engine's; bare /config (and /settings) is the page.
@@ -3256,7 +3302,8 @@ const HELP: &str = "Crud-Code — keys & modes
   ctrl+b       while a command runs: move it to the background (/tasks lists them)
   /            commands   ·   @   files   ·   !cmd   run a shell command   ·   #note   add to ./CLAUDE.md
   /resume [name]  reopen a session   ·   /rename name   ·   /branch   ·   /clear
-  /work           (personal tabs) send a message to your work tab; its reply comes back here
+  /send [@who]    send a message to another tab, any account (@work, @personal, @2); the reply
+                  comes back here; you're asked before it goes and before Claude gets the reply
   /btw question   ask on the side: the answer doesn't join the conversation   ·   /tasks
   /model · /effort · /plan · /vim · /context · /usage · /cost · /status · /export · /diff
   start: crud-code [dir] [--account work] [-c | -r <name|id>]";
@@ -3282,6 +3329,20 @@ mod tests {
         assert_eq!(*c.last().unwrap(), (8, 1, 4));
         let c = input_cells("a\nb", 2, 10);
         assert_eq!(c[2], (2, 1, 2));
+        // A word that doesn't fit what's left of the row moves to the next, whole.
+        let c = input_cells("ab cdef", 2, 10);
+        assert_eq!(c[2], (2, 0, 6));
+        assert_eq!(c[3], (3, 1, 2));
+        // A space right at the edge stays behind: the next row starts with the word.
+        let c = input_cells("abcdef ghi", 2, 10);
+        assert_eq!(c[6], (6, 0, 10));
+        assert_eq!(c[7], (7, 1, 2));
+        // ...and typed last, the cursor waits at the next row's start.
+        assert_eq!(*input_cells("abcdef ", 2, 10).last().unwrap(), (7, 1, 2));
+        // A word longer than a row is still split at the edge.
+        let c = input_cells("a bcdefghijkl", 2, 10);
+        assert_eq!(c[2], (2, 0, 6));
+        assert_eq!(c[6], (6, 1, 2));
     }
 
     #[test]
@@ -3296,8 +3357,8 @@ mod tests {
     }
 
     #[test]
-    fn slash_work_alone_sends_the_next_message_to_work_and_esc_cancels() {
-        let account = crate::config::Account { name: "personal".into(), config_dir: Some("/nonexistent".into()), work: false };
+    fn slash_send_alone_sends_the_next_message_and_esc_cancels() {
+        let account = crate::config::Account { name: "work".into(), config_dir: Some("/nonexistent".into()), work: true };
         let s = Session::new(account, "/tmp".into(), "true".into(), std::sync::Arc::new(|| {}));
         let mut p = Pane::bare(s, std::sync::Arc::new(|| {}));
         let none = Mods::default();
@@ -3305,22 +3366,35 @@ mod tests {
             p.ed.set(t);
             p.key(Key::Enter, Mods::default())
         };
-        // /work alone: the mode, and main is asked where it'd go.
-        let fx = typed(&mut p, "/work");
-        assert_eq!(fx.work_task.as_deref(), Some(""));
-        assert!(p.to_work.is_some());
-        // The next message goes to work, not to Claude.
+        // /send alone: the mode, and main is asked where it'd go. Any account can send.
+        let fx = typed(&mut p, "/send");
+        assert_eq!(fx.send, Some((None, String::new())));
+        assert!(p.sending.is_some());
+        // The next message goes to another tab, not to Claude.
         let fx = typed(&mut p, "what's left on the checklist?");
-        assert_eq!(fx.work_task.as_deref(), Some("what's left on the checklist?"));
-        assert!(p.to_work.is_none());
-        assert!(p.s.blocks.last().unwrap().text.contains("to work: what's left"));
+        assert_eq!(fx.send, Some((None, "what's left on the checklist?".to_string())));
+        assert!(p.sending.is_none());
+        assert!(p.s.blocks.last().unwrap().text.contains("to another tab: what's left"));
         // Esc on an empty box leaves the mode; the next message is Claude's again.
-        typed(&mut p, "/work");
+        typed(&mut p, "/send @personal");
+        assert_eq!(p.sending.as_ref().and_then(|m| m.only.as_deref()), Some("personal"));
         p.key(Key::Esc, none);
-        assert!(p.to_work.is_none());
-        // /work with the message right after it still sends at once.
+        assert!(p.sending.is_none());
+        // With the message right after it, it's sent at once; @who narrows where.
+        let fx = typed(&mut p, "/send @2 run the tests");
+        assert_eq!(fx.send, Some((Some("2".to_string()), "run the tests".to_string())));
+        assert!(p.s.blocks.last().unwrap().text.contains("to tab 2: run the tests"));
+        let fx = typed(&mut p, "/send run the tests");
+        assert_eq!(fx.send, Some((None, "run the tests".to_string())));
+        // /work is /send @work, from any tab.
         let fx = typed(&mut p, "/work run the tests");
-        assert_eq!(fx.work_task.as_deref(), Some("run the tests"));
+        assert_eq!(fx.send, Some((Some("work".to_string()), "run the tests".to_string())));
+        // /send @ offers the accounts and tabs main listed, not files.
+        p.peers = vec![("@personal".into(), "personal account".into()), ("@work".into(), "work account".into()), ("@1".into(), "tab 1".into())];
+        p.ed.set("/send @p");
+        p.menu_update();
+        let items: Vec<&str> = p.menu.as_ref().map(|m| m.items.iter().map(|(n, _)| n.as_str()).collect()).unwrap_or_default();
+        assert_eq!(items, vec!["@personal"]);
     }
 
     #[test]

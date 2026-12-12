@@ -60,11 +60,17 @@ its tab's dot is hollow:
   in.
 - **GitHub:** work tabs use their own login (Settings → Work & handoffs → GitHub).
 
-**Handing work over.** A personal tab can send a task to a work tab: Claude can do it with its
-`ask_work` tool, or you can with `/work`. The answer comes back to the personal tab.
-- You approve the task before it leaves, and the answer before it comes back.
+**Sending between tabs.** `/send` sends a message from any tab to another one, on any account:
+personal → work, work → personal, or between two tabs on the same account. The reply comes back
+to the tab that sent it.
+- `/send @work …`, `/send @personal …` or `/send @2 …` narrow where it goes: an account, or a tab
+  by number. Typing `@` lists them. `/send` on its own sends your next message. `/work` is short
+  for `/send @work`.
+- You always see where it's going before it's sent. The reply is shown when it arrives, and
+  Claude only gets it with your next message if you say so.
+- In personal tabs, Claude can also hand a task to work with its `ask_work` tool. It has no way
+  to send anything from work to personal: only you can.
 - Every step is logged to `~/.local/state/crud-code/handoffs.jsonl`.
-- Work tabs have no way to reach personal ones.
 
 ## Keys
 

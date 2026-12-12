@@ -1,14 +1,17 @@
-//! Personal → work handoffs. A task gets from a personal tab to a work tab two ways:
+//! Messages between tabs. Two ways:
 //!
-//! - **`/work <task>`**, typed in a personal tab: it goes to the work tab (with several, the user
-//!   picks which), and work's answer is shown in the personal tab, with a choice to give it to
-//!   Claude there with the next message.
+//! - **`/send <message>`**, typed in any tab: it goes to another tab, on any account (`@name`
+//!   or `@2` narrows it to an account or a tab). It always asks first, showing where it would go,
+//!   and the reply is shown back in the tab that sent it, with a choice to give it to Claude
+//!   there with the next message. `/work` is `/send @work`.
 //! - **The `ask_work` tool** Claude has in personal tabs: the user approves the task (and picks
 //!   the work tab) before it goes, and work's answer before it becomes the tool's result.
 //!
-//! Every step is written to an audit log (`~/.local/state/crud-code/handoffs.jsonl`). Only personal
-//! tabs can send; a work tab has no way to reach personal. A task runs only in a work tab the user
-//! opened or a folder mapped to a work account, never in a personal folder.
+//! Only the user sends between accounts: Claude's only tool for it goes personal → work, so a
+//! work engine has no way to reach personal on its own. An answer coming into a work tab from
+//! another tab is always shown for approval before Claude there gets it. Every step is
+//! written to an audit log (`~/.local/state/crud-code/handoffs.jsonl`). A task runs only in a tab
+//! the user opened or a folder mapped to an account.
 
 use std::path::PathBuf;
 use std::time::SystemTime;
@@ -41,15 +44,16 @@ enum Target {
 
 struct Handoff {
     id: u64,
-    /// The personal tab that asked.
+    /// The tab that asked, and its account.
     from: u64,
+    from_account: Account,
     task: String,
     /// The `ask_work` call it answers; None: the user's own `/work`.
     call: Option<McpCall>,
     /// Where it could go (the outbound prompt's options), the default first-lit one.
     targets: Vec<Target>,
     pick: usize,
-    /// Where it went: the work account and folder, and the tab.
+    /// Where it went: the account and folder, and the tab.
     account: Account,
     folder: PathBuf,
     to: Option<u64>,
@@ -68,6 +72,29 @@ fn state_dir() -> PathBuf {
     config::state_dir()
 }
 
+/// Who a task's targets are for: Claude's `ask_work` (work only, maybe a folder it named), or the
+/// user's `/send` from tab `from` (any other tab; `only`: an account's name or kind, or a tab's
+/// number).
+enum Who<'a> {
+    Tool(Option<&'a str>),
+    User { from: u64, only: Option<&'a str> },
+}
+
+/// Does `only` (from `/send @only`) pick tab `p` (number `n`, 1-based)?
+fn picks(cfg: &Config, only: &str, a: &Account, n: Option<usize>) -> bool {
+    if let Ok(k) = only.parse::<usize>() {
+        return n == Some(k);
+    }
+    if cfg.accounts.iter().any(|x| x.name.eq_ignore_ascii_case(only)) {
+        return a.name.eq_ignore_ascii_case(only);
+    }
+    match only.to_ascii_lowercase().as_str() {
+        "work" => a.is_work(),
+        "personal" => !a.is_work(),
+        _ => false,
+    }
+}
+
 pub fn audit_path() -> PathBuf {
     state_dir().join("handoffs.jsonl")
 }
@@ -80,6 +107,7 @@ fn audit(event: &str, h: &Handoff, from: Option<&Session>, extra: Value) {
         "event": event,
         "by": if h.call.is_some() { "claude" } else { "you" },
         "to": {"account": h.account.name, "folder": h.folder.to_string_lossy()},
+        "from_account": h.from_account.name,
     });
     if let Some(s) = from {
         line["from"] = json!({"account": s.account.name, "folder": s.cwd.to_string_lossy(), "session": s.session_id});
@@ -138,30 +166,49 @@ impl Handoffs {
         Handoffs { list: Vec::new(), next: now, switch_to: None }
     }
 
-    /// Where a task can go — the open work tabs (most recently used first), then the folders mapped
-    /// to a work account that no work tab has open — and which one is the default. `folder`: the
-    /// one Claude named, which must be one of those (never a personal folder).
-    fn targets(cfg: &Config, panes: &[Pane], mru: &[u64], folder: Option<&str>) -> Result<(Vec<Target>, usize), String> {
-        if !cfg.accounts.iter().any(|a| a.is_work()) {
+    /// Where a task can go, and which one is the default. Claude's (`Who::Tool`): the open work
+    /// tabs (most recently used first), then the folders mapped to a work account that no work tab
+    /// has open; a folder it named must be one of those (never a personal folder). The user's
+    /// (`Who::User`): every other open tab, then the mapped folders with no tab, narrowed by `only`.
+    fn targets(cfg: &Config, panes: &[Pane], mru: &[u64], who: Who) -> Result<(Vec<Target>, usize), String> {
+        let tool = matches!(who, Who::Tool(_));
+        if tool && !cfg.accounts.iter().any(|a| a.is_work()) {
             return Err("Crud-Code has no work account configured, so there is no work session to hand this to.".into());
         }
-        let mut tabs: Vec<&Pane> = mru.iter().rev().filter_map(|id| panes.iter().find(|p| p.id == *id && p.s.account.is_work())).collect();
-        for p in panes.iter().filter(|p| p.s.account.is_work()) {
+        let (from, only) = match &who {
+            Who::User { from, only } => (Some(*from), *only),
+            Who::Tool(_) => (None, None),
+        };
+        let number = |id: u64| panes.iter().position(|p| p.id == id).map(|i| i + 1);
+        let fits = |a: &Account, id: Option<u64>| -> bool {
+            if tool {
+                return a.is_work();
+            }
+            if id.is_some() && id == from {
+                return false;
+            }
+            only.is_none_or(|o| picks(cfg, o, a, id.and_then(number)))
+        };
+        let mut tabs: Vec<&Pane> = mru.iter().rev().filter_map(|id| panes.iter().find(|p| p.id == *id && fits(&p.s.account, Some(p.id)))).collect();
+        for p in panes.iter().filter(|p| fits(&p.s.account, Some(p.id))) {
             if !tabs.iter().any(|t| t.id == p.id) {
                 tabs.push(p);
             }
         }
         let mut v: Vec<Target> = tabs.iter().map(|p| Target::Tab(p.id, p.s.account.clone(), p.s.cwd.clone())).collect();
-        for (f, a) in &cfg.folders {
-            if let Some(acc) = cfg.account(a).filter(|a| a.is_work())
-                && f.is_dir()
-                && !tabs.iter().any(|p| &p.s.cwd == f)
-            {
-                v.push(Target::Folder(acc.clone(), f.clone()));
+        // A tab number names a tab, not a folder.
+        if only.is_none_or(|o| o.parse::<usize>().is_err()) {
+            for (f, a) in &cfg.folders {
+                if let Some(acc) = cfg.account(a).filter(|a| fits(a, None))
+                    && f.is_dir()
+                    && !panes.iter().any(|p| &p.s.cwd == f && p.s.account.name == acc.name)
+                {
+                    v.push(Target::Folder(acc.clone(), f.clone()));
+                }
             }
         }
         let mut pick = 0;
-        if let Some(f) = folder {
+        if let Who::Tool(Some(f)) = who {
             let path = config::expand(f);
             let path = std::fs::canonicalize(&path).unwrap_or(path);
             let at = v.iter().position(|t| match t {
@@ -181,58 +228,72 @@ impl Handoffs {
             }
         }
         if v.is_empty() {
-            return Err("No work tab is open and no folder is mapped to the work account: open a work tab (Ctrl+T, pick a folder, Tab to choose work) or map a work folder in Settings → Folders, then try again.".into());
+            return Err(match (tool, only) {
+                (true, _) => "No work tab is open and no folder is mapped to the work account: open a work tab (Ctrl+T, pick a folder, Tab to choose work) or map a work folder in Settings → Folders, then try again.".into(),
+                (false, Some(o)) if o.parse::<usize>().is_ok() => format!("There's no other tab {o} to send to."),
+                (false, Some(o)) => format!("No other {o} tab is open (and no folder is mapped to it). Open one with +, then send again."),
+                (false, None) => "There's no other tab to send to. Open one with +, then send again.".into(),
+            });
         }
         Ok((v, pick))
     }
 
-    fn add(&mut self, from: u64, task: String, call: Option<McpCall>, targets: Vec<Target>, pick: usize) -> u64 {
+    fn add(&mut self, from: (u64, Account), task: String, call: Option<McpCall>, targets: Vec<Target>, pick: usize) -> u64 {
         self.next += 1;
         let (account, folder) = match targets.get(pick) {
             Some(Target::Tab(_, a, f)) | Some(Target::Folder(a, f)) => (a.clone(), f.clone()),
             None => (Account { name: String::new(), config_dir: None, work: true }, PathBuf::new()),
         };
-        self.list.push(Handoff { id: self.next, from, task, call, targets, pick, account, folder, to: None, answer: None, state: State::AskOut });
+        self.list.push(Handoff { id: self.next, from: from.0, from_account: from.1, task, call, targets, pick, account, folder, to: None, answer: None, state: State::AskOut });
         self.next
+    }
+
+    /// Must the user approve `h`'s answer before Claude in the sending tab gets it? Always for
+    /// the user's own `/send`; for Claude's `ask_work`, as the settings say.
+    fn must_ask(cfg: &Config, h: &Handoff) -> bool {
+        h.call.is_none() || cfg.handoff.approve_back
     }
 
     fn get(&self, id: u64) -> Option<&Handoff> {
         self.list.iter().find(|h| h.id == id)
     }
 
-    /// `/work` alone in personal tab `from`: say where its next message would go, in the tab's
-    /// input box, or why it can't go anywhere.
-    pub fn where_to(&self, cfg: &Config, panes: &mut [Pane], mru: &[u64], from: u64) {
-        let res = Self::targets(cfg, panes, mru, None);
+    /// `/send` alone in tab `from`: say where its next message would go, in the tab's input box,
+    /// or why it can't go anywhere.
+    pub fn where_to(&self, cfg: &Config, panes: &mut [Pane], mru: &[u64], from: u64, only: Option<&str>) {
+        let res = Self::targets(cfg, panes, mru, Who::User { from, only });
         let Some(p) = panes.iter().position(|p| p.id == from) else { return };
         match res {
             Ok((targets, _)) => {
-                let dest = match targets.as_slice() {
+                let (dest, work) = match targets.as_slice() {
                     [Target::Tab(id, a, _)] => match panes.iter().position(|q| q.id == *id) {
-                        Some(i) => format!("{} · {} (tab {})", a.name, panes[i].s.title(), i + 1),
-                        None => a.name.clone(),
+                        Some(i) => (format!("{} · {} (tab {})", a.name, panes[i].s.title(), i + 1), a.is_work()),
+                        None => (a.name.clone(), a.is_work()),
                     },
-                    [Target::Folder(a, f)] => format!("a new {} tab in {}", a.name, tilde(f)),
-                    _ => "work (you'll pick the tab)".into(),
+                    [Target::Folder(a, f)] => (format!("a new {} tab in {}", a.name, tilde(f)), a.is_work()),
+                    many => (
+                        match only {
+                            Some(o) => format!("a {o} tab (you'll pick which)"),
+                            None => "another tab (you'll pick which)".into(),
+                        },
+                        many.iter().all(|t| matches!(t, Target::Tab(_, a, _) | Target::Folder(a, _) if a.is_work())),
+                    ),
                 };
-                panes[p].s.note(Kind::Sys, format!("⇄ Type what you want your work session to do, in plain words, and press Enter. It goes to **{dest}**, and the reply comes back here. Esc cancels."));
-                panes[p].to_work = Some(dest);
+                panes[p].s.note(Kind::Sys, format!("⇄ Type your message and press Enter. It goes to **{dest}**, and the reply comes back here. Esc cancels."));
+                panes[p].sending = Some(crate::ui::SendMode { only: only.map(String::from), dest, work });
             }
-            Err(_) if !cfg.accounts.iter().any(|a| a.is_work()) => {
-                panes[p].to_work = None;
-                panes[p].s.note(Kind::Error, "There's no work account set up in Crud-Code yet (Settings → Accounts).");
-            }
-            Err(_) => {
-                panes[p].to_work = None;
-                panes[p].s.note(Kind::Error, "There's no work tab open to send to. Open one with + (choose its folder and the work account), then type /work here again.");
+            Err(why) => {
+                panes[p].sending = None;
+                panes[p].s.note(Kind::Error, format!("⇄ {why}"));
             }
         }
     }
 
-    /// `/work <task>` from personal tab `from`. Straight to the work tab when there's one place
-    /// to go; otherwise the user picks. Returns tabs to open (see `pump`).
-    pub fn user_task(&mut self, cfg: &Config, panes: &mut [Pane], mru: &[u64], from: u64, task: String) -> Vec<(Account, PathBuf, u64)> {
-        match Self::targets(cfg, panes, mru, None) {
+    /// `/send <message>` from tab `from` (`only`: as in `/send @only`). The user always says
+    /// where (or whether) it goes, even when there's one place. Returns tabs to open (see `pump`).
+    pub fn user_task(&mut self, cfg: &Config, panes: &mut [Pane], mru: &[u64], from: u64, only: Option<&str>, task: String) -> Vec<(Account, PathBuf, u64)> {
+        let Some(from_account) = panes.iter().find(|p| p.id == from).map(|p| p.s.account.clone()) else { return Vec::new() };
+        match Self::targets(cfg, panes, mru, Who::User { from, only }) {
             Err(why) => {
                 if let Some(p) = pane_by_id(panes, from) {
                     p.s.note(Kind::Error, format!("⇄ {why}"));
@@ -240,14 +301,12 @@ impl Handoffs {
                 Vec::new()
             }
             Ok((targets, pick)) => {
-                let one = targets.len() == 1;
-                let id = self.add(from, task, None, targets, pick);
+                let id = self.add((from, from_account), task, None, targets, pick);
                 if let Some(p) = panes.iter().find(|p| p.id == from) {
                     audit("requested", self.get(id).unwrap(), Some(&p.s), json!({"task": self.get(id).unwrap().task}));
                 }
-                let open = if one { self.send(id, 0, panes, false).into_iter().collect() } else { Vec::new() };
                 self.show_prompts(cfg, panes);
-                open
+                Vec::new()
             }
         }
     }
@@ -260,8 +319,8 @@ impl Handoffs {
         for i in 0..panes.len() {
             let calls = std::mem::take(&mut panes[i].s.mcp_calls);
             for call in calls {
-                let from = panes[i].id;
-                match Self::targets(cfg, panes, mru, call.folder.as_deref()) {
+                let from = (panes[i].id, panes[i].s.account.clone());
+                match Self::targets(cfg, panes, mru, Who::Tool(call.folder.as_deref())) {
                     Err(why) => {
                         panes[i].s.mcp_result(&call, &why, true);
                         panes[i].s.note(Kind::Sys, format!("⇄ handoff refused: {why}"));
@@ -304,7 +363,7 @@ impl Handoffs {
                 h.state = State::AskBack;
                 let hid = h.id;
                 let h = self.get(hid).unwrap();
-                audit("answered", h, None, json!({"from_work_session": panes[i].s.session_id, "chars": h.answer.as_ref().map_or(0, |a| a.0.chars().count()), "error": err}));
+                audit("answered", h, None, json!({"from_session": panes[i].s.session_id, "chars": h.answer.as_ref().map_or(0, |a| a.0.chars().count()), "error": err}));
                 self.arrived(cfg, hid, panes);
             }
         }
@@ -314,9 +373,9 @@ impl Handoffs {
         for h in self.list.iter_mut().filter(|h| h.state != State::Done) {
             if !live.contains(&h.from) {
                 h.state = State::Done;
-                audit("abandoned", h, None, json!({"why": "the personal tab was closed"}));
+                audit("abandoned", h, None, json!({"why": "the tab that sent it was closed"}));
             } else if h.state == State::Running && h.to.is_some_and(|t| !live.contains(&t)) {
-                h.answer = Some(("The work tab was closed before it finished.".into(), true));
+                h.answer = Some(("The tab it went to was closed before it finished.".into(), true));
                 h.state = State::AskBack;
                 lost.push(h.id);
             }
@@ -329,20 +388,21 @@ impl Handoffs {
         open
     }
 
-    /// Work answered handoff `id`: a `/work` answer is shown in the personal tab right away; with
-    /// no return approval, it goes back as the settings say.
+    /// Handoff `id` was answered: a `/send` answer is shown in the tab that sent it right away;
+    /// when it needn't be approved, it goes back as the settings say.
     fn arrived(&mut self, cfg: &Config, id: u64, panes: &mut [Pane]) {
         let Some(h) = self.get(id) else { return };
         let (text, err) = h.answer.clone().unwrap_or_default();
-        if h.call.is_none()
-            && let Some(p) = pane_by_id(panes, h.from)
-        {
-            let whence = format!("{} · {}", h.account.name, tilde(&h.folder));
-            p.s.push(crate::session::Block::new(if err { Kind::Error } else { Kind::Assistant }, format!("**From work** ({whence}):\n\n{text}")));
+        let ask = Self::must_ask(cfg, h);
+        if h.call.is_none() && panes.iter().any(|p| p.id == h.from) {
+            let tab = h.to.and_then(|t| panes.iter().position(|q| q.id == t));
+            let whence = tab.map_or_else(|| tilde(&h.folder), |i| format!("{}, tab {}", panes[i].s.title(), i + 1));
+            let Some(p) = pane_by_id(panes, h.from) else { return };
+            p.s.push(crate::session::Block::new(if err { Kind::Error } else { Kind::Assistant }, format!("**From {}** ({whence}):\n\n{text}", h.account.name)));
             p.s.attention = true;
-            p.s.notice = Some(("Work answered".into(), text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").chars().take(140).collect()));
+            p.s.notice = Some((format!("{} answered", h.account.name), text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").chars().take(140).collect()));
         }
-        if !cfg.handoff.approve_back && !err {
+        if !ask && !err {
             let choice = if cfg.handoff.return_full { 0 } else { 1 };
             self.give_back(id, choice, panes);
         }
@@ -364,23 +424,30 @@ impl Handoffs {
                     HandoffAsk {
                         id: h.id,
                         kind: AskKind::Out,
-                        question: if h.call.is_some() { "▌ Send this task to work?  (shift+enter: send and show the tab)".into() } else { "▌ Which work tab?  (shift+enter: send and show it)".into() },
+                        question: match (h.call.is_some(), h.targets.len()) {
+                            (true, _) => "▌ Send this task to work?  (shift+enter: send and show the tab)".into(),
+                            (false, 1) => "▌ Send it?  (shift+enter: send and show the tab)".into(),
+                            (false, _) => "▌ Send it to which tab?  (shift+enter: send and show it)".into(),
+                        },
                         body: h.task.clone(),
                         options,
                         sel: h.pick,
+                        // Coloured as work when it can only go to work.
+                        work: h.targets.iter().all(|t| matches!(t, Target::Tab(_, a, _) | Target::Folder(a, _) if a.is_work())),
                     }
                 }
-                State::AskBack if cfg.handoff.approve_back || h.answer.as_ref().is_some_and(|a| a.1) => {
+                State::AskBack if Self::must_ask(cfg, h) || h.answer.as_ref().is_some_and(|a| a.1) => {
                     let (text, err) = h.answer.clone().unwrap_or_default();
                     let mine = h.call.is_none();
+                    let who = h.account.name.clone();
                     HandoffAsk {
                         id: h.id,
                         kind: AskKind::Back,
                         question: match (err, mine) {
                             (true, false) => "▌ The work turn didn't finish cleanly. Tell Claude?".into(),
-                            (true, true) => "▌ The work turn didn't finish cleanly (shown above).".into(),
+                            (true, true) => format!("▌ The {who} turn didn't finish cleanly (shown above)."),
                             (false, false) => format!("▌ Return work's answer to this conversation?  ({} chars)", text.chars().count()),
-                            (false, true) => format!("▌ Work answered (shown above, {} chars). Give it to Claude too?", text.chars().count()),
+                            (false, true) => format!("▌ {who} answered (shown above, {} chars). Give it to Claude here too?", text.chars().count()),
                         },
                         body: if mine { String::new() } else if text.trim().is_empty() { "(no answer)".into() } else { text },
                         options: if mine {
@@ -389,6 +456,7 @@ impl Handoffs {
                             vec!["Return the full answer".into(), "Return only its first paragraph".into(), "Don't return it".into()]
                         },
                         sel: if mine && err { 2 } else if cfg.handoff.return_full { 0 } else { 1 },
+                        work: h.account.is_work(),
                     }
                 }
                 _ => continue,
@@ -415,7 +483,7 @@ impl Handoffs {
                     if let Some(call) = &call {
                         p.s.mcp_result(call, "The user declined to send this task to the work session.", true);
                     }
-                    p.s.note(Kind::Sys, "⇄ not sent to work");
+                    p.s.note(Kind::Sys, "⇄ not sent");
                     audit("declined", self.get(id).unwrap(), Some(&p.s), json!({}));
                 }
                 if let Some(h) = self.list.iter_mut().find(|h| h.id == id) {
@@ -468,13 +536,19 @@ impl Handoffs {
         let Some(h) = self.list.iter_mut().find(|h| h.id == id) else { return };
         h.to = Some(to);
         h.state = State::Running;
-        let (from, task) = (h.from, h.task.clone());
-        let from_where = pane_by_id(panes, from).map(|p| tilde(&p.s.cwd)).unwrap_or_default();
+        let (from, task, tool, from_name) = (h.from, h.task.clone(), h.call.is_some(), h.from_account.name.clone());
+        let from_at = panes.iter().position(|p| p.id == from);
+        let from_where = from_at.map(|i| format!("{} · {}, tab {}", from_name, panes[i].s.title(), i + 1)).unwrap_or_default();
         let to_at = panes.iter().position(|p| p.id == to);
         let to_where = to_at.map(|i| format!("{} · {}, tab {}", panes[i].s.account.name, panes[i].s.title(), i + 1)).unwrap_or_default();
         if let Some(w) = pane_by_id(panes, to) {
-            w.s.note(Kind::Sys, format!("⇄ task from your personal tab ({from_where}); its answer goes back there"));
-            w.s.submit_tagged(&format!("[Handed over from my personal Claude Code session via Crud-Code. Reply with the complete answer; it is returned to that session.]\n\n{task}"), Vec::new(), id);
+            w.s.note(Kind::Sys, format!("⇄ {} from your {from_where}; its answer goes back there", if tool { "task" } else { "message" }));
+            let head = if tool {
+                "[Handed over from my personal Claude Code session via Crud-Code. Reply with the complete answer; it is returned to that session.]".to_string()
+            } else {
+                format!("[Sent from my {from_name} Claude Code session via Crud-Code. Reply with the complete answer; it is returned to that session.]")
+            };
+            w.s.submit_tagged(&format!("{head}\n\n{task}"), Vec::new(), id);
         }
         if let Some(h) = self.list.iter_mut().find(|h| h.id == id)
             && let Some(w) = panes.iter().find(|p| p.id == to)
@@ -484,13 +558,13 @@ impl Handoffs {
         }
         let h = self.get(id).unwrap();
         if let Some(p) = pane_by_id(panes, from) {
-            p.s.note(Kind::Sys, format!("⇄ sent to work ({to_where}); waiting for its answer"));
+            p.s.note(Kind::Sys, format!("⇄ sent to {to_where}; waiting for its answer"));
             audit("sent", h, Some(&p.s), json!({}));
         }
     }
 
-    /// Work's answer back to the personal tab: 0 all of it, 1 its first paragraph, 2 nothing. For
-    /// Claude's `ask_work`, it's the tool's result; for `/work`, context for the next message.
+    /// The answer back to the tab that sent it: 0 all of it, 1 its first paragraph, 2 nothing. For
+    /// Claude's `ask_work`, it's the tool's result; for `/send`, context for the next message.
     fn give_back(&mut self, id: u64, choice: usize, panes: &mut [Pane]) {
         let Some(h) = self.list.iter_mut().find(|h| h.id == id) else { return };
         h.state = State::Done;
@@ -509,13 +583,32 @@ impl Handoffs {
                 p.s.note(Kind::Sys, format!("⇄ returned {what} from work ({} chars)", if choice >= 2 { 0 } else { out.chars().count() }));
             }
             None if choice < 2 => {
-                p.queue_context(&format!("[My work Claude Code session's answer to \"{}\" ({} · {})]\n{out}\n\n", h.task, h.account.name, tilde(&h.folder)));
+                p.queue_context(&format!("[The answer from my {} Claude Code session to \"{}\"]\n{out}\n\n", h.account.name, h.task));
                 p.s.note(Kind::Sys, format!("⇄ Claude gets {what} with your next message"));
             }
             None => p.s.note(Kind::Sys, "⇄ kept here only; Claude doesn't see it"),
         }
         audit("returned", h, Some(&p.s), json!({"returned": what, "text": if choice >= 2 { String::new() } else { out.clone() }}));
     }
+}
+
+/// What `/send @…` can name from tab `from`, for its menu: the accounts, then the other tabs by
+/// number.
+pub fn peers(cfg: &Config, panes: &[Pane], from: u64) -> Vec<(String, String)> {
+    let mut v = Vec::new();
+    for a in &cfg.accounts {
+        let n = panes.iter().filter(|p| p.id != from && p.s.account.name == a.name).count();
+        let open = match n {
+            0 => "no other tab open".to_string(),
+            1 => "1 tab open".to_string(),
+            n => format!("{n} tabs open, you'll pick"),
+        };
+        v.push((format!("@{}", a.name), format!("{} account · {open}", if a.is_work() { "work" } else { "personal" })));
+    }
+    for (i, p) in panes.iter().enumerate().filter(|(_, p)| p.id != from) {
+        v.push((format!("@{}", i + 1), format!("tab {} · {} · {}", i + 1, p.s.account.name, p.s.title())));
+    }
+    v
 }
 
 /// True if handoffs are possible at all: on, and a work account to hand to.
@@ -526,6 +619,53 @@ pub fn available(cfg: &Config) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tab(name: &str, work: bool, cwd: &str) -> Pane {
+        let a = Account { name: name.into(), config_dir: Some("/nonexistent".into()), work };
+        Pane::bare(Session::new(a, cwd.into(), "true".into(), std::sync::Arc::new(|| {})), std::sync::Arc::new(|| {}))
+    }
+
+    fn names(v: &[Target], panes: &[Pane]) -> Vec<String> {
+        v.iter()
+            .map(|t| match t {
+                Target::Tab(id, a, _) => format!("{} tab {}", a.name, panes.iter().position(|p| p.id == *id).unwrap() + 1),
+                Target::Folder(a, f) => format!("{} in {}", a.name, f.display()),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn send_goes_anywhere_but_claude_only_to_work() {
+        let dir = std::env::temp_dir().join(format!("crud-send-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mapped = dir.join("acme");
+        std::fs::create_dir_all(&mapped).unwrap();
+        let path = dir.join("config.json");
+        let body = json!({"accounts": {"personal": {}, "work": {}, "side": {"role": "personal"}}, "folders": {mapped.to_string_lossy(): "work"}});
+        std::fs::write(&path, body.to_string()).unwrap();
+        let cfg = Config::load_from(&path);
+        let panes = vec![tab("personal", false, "/tmp"), tab("work", true, "/tmp"), tab("personal", false, "/"), tab("side", false, "/tmp")];
+        let ids: Vec<u64> = panes.iter().map(|p| p.id).collect();
+        let user = |from: usize, only: Option<&str>| Handoffs::targets(&cfg, &panes, &[], Who::User { from: ids[from], only }).map(|(v, _)| names(&v, &panes));
+        let acme = format!("work in {}", mapped.display());
+        // From a work tab: every other tab, any account, and the mapped folder; never itself.
+        assert_eq!(user(1, None).unwrap(), vec!["personal tab 1".to_string(), "personal tab 3".into(), "side tab 4".into(), acme.clone()]);
+        // Narrowed: by account name, by kind, by tab number.
+        assert_eq!(user(0, Some("personal")).unwrap(), vec!["personal tab 3"]);
+        assert_eq!(user(1, Some("side")).unwrap(), vec!["side tab 4"]);
+        assert_eq!(user(0, Some("work")).unwrap(), vec!["work tab 2".to_string(), acme.clone()]);
+        assert_eq!(user(0, Some("4")).unwrap(), vec!["side tab 4"]);
+        // Nowhere to go: said plainly.
+        assert!(user(0, Some("1")).unwrap_err().contains("no other tab 1"));
+        assert!(user(3, Some("side")).unwrap_err().contains("No other side tab"));
+        // Claude's ask_work still only reaches work, from wherever.
+        let tool = Handoffs::targets(&cfg, &panes, &[], Who::Tool(None)).map(|(v, _)| names(&v, &panes)).unwrap();
+        assert_eq!(tool, vec!["work tab 2".to_string(), acme]);
+        // The @ menu: the accounts, then the other tabs.
+        let peers: Vec<String> = peers(&cfg, &panes, ids[0]).into_iter().map(|(n, _)| n).collect();
+        assert_eq!(peers, vec!["@personal", "@side", "@work", "@2", "@3", "@4"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn summary_takes_the_first_paragraph() {

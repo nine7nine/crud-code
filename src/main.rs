@@ -76,7 +76,8 @@ struct Args {
     send: Option<String>,
     /// -c: continue the most recent session here.
     cont: bool,
-    /// Snapshot test hook: type this into the input (opens menus) before the snapshot; a newline
+    /// Snapshot test hook: type this into the input (opens menus) before the snapshot (\x1e: wait,
+    /// then type the rest into what's in front then); a newline
     /// presses Enter.
     type_: Option<String>,
     /// Start on the launcher (folder and account picker) rather than a tab.
@@ -379,43 +380,41 @@ fn main() {
             // After --type, give what it started (an answer sent, a menu) a moment to land.
             let typed_settled = typed_at.is_none_or(|t| t.elapsed() > Duration::from_millis(600));
             let done = done && typed_settled;
-            if ready && done && let Some(t) = a.type_.take() {
-                typed_at = Some(Instant::now());
-                match app.page.as_mut() {
-                    // A page: as typed, a newline being Enter.
-                    Some(_) => {
-                        for (k, part) in t.split('\n').enumerate() {
-                            if k > 0 {
-                                app.page_input(Input::Key(Key::Enter, keys::Mods::default()));
-                            }
-                            if !part.is_empty() {
-                                app.page_input(Input::Text(part.to_string()));
-                            }
-                        }
+            if ready && done && let Some(all) = a.type_.take() {
+                // \x1e separates stages: each is typed into whatever is in front once things settle.
+                let t = match all.split_once('\x1e') {
+                    Some((t, rest)) => {
+                        a.type_ = Some(rest.to_string());
+                        t.to_string()
                     }
-                    None => {
-                        // A newline is Enter; another control character is Ctrl+ its letter (\x07: Ctrl+G).
-                        let cur = app.current;
-                        let mut run = String::new();
-                        for c in t.chars().chain(std::iter::once('\0')) {
-                            let key = match c {
-                                '\n' => Some((Key::Enter, keys::Mods::default())),
-                                '\x01'..='\x1a' => Some((Key::Char((b'a' + c as u8 - 1) as char), keys::Mods { ctrl: true, ..keys::Mods::default() })),
-                                '\0' => None,
-                                _ => {
-                                    run.push(c);
-                                    continue;
-                                }
-                            };
-                            if !run.is_empty() {
-                                let fx = app.panes[cur].text(&std::mem::take(&mut run));
-                                app.effects(fx, cur);
-                            }
-                            if let Some((k, m)) = key {
-                                let fx = app.panes[cur].key(k, m);
-                                app.effects(fx, cur);
-                            }
+                    None => all,
+                };
+                typed_at = Some(Instant::now());
+                // As if typed: a newline is Enter; another control character is Ctrl+ its letter
+                // (\x07: Ctrl+G, \x14: Ctrl+T); \x1b then a character is Alt+ it (\x1b1: Alt+1);
+                // all of it through the window, as real keys go.
+                let mut run = String::new();
+                let mut alt = false;
+                for c in t.chars().chain(std::iter::once('\0')) {
+                    let key = match c {
+                        '\x1b' => {
+                            alt = true;
+                            None
                         }
+                        c if std::mem::take(&mut alt) => Some((Key::Char(c), keys::Mods { alt: true, ..keys::Mods::default() })),
+                        '\n' => Some((Key::Enter, keys::Mods::default())),
+                        '\x01'..='\x1a' => Some((Key::Char((b'a' + c as u8 - 1) as char), keys::Mods { ctrl: true, ..keys::Mods::default() })),
+                        '\0' => None,
+                        _ => {
+                            run.push(c);
+                            continue;
+                        }
+                    };
+                    if !run.is_empty() {
+                        app.input(Input::Text(std::mem::take(&mut run)), &mut window);
+                    }
+                    if let Some((k, m)) = key {
+                        app.input(Input::Key(k, m), &mut window);
                     }
                 }
                 continue;
@@ -616,8 +615,13 @@ impl App {
             _ => {}
         }
         let Some(inp) = input::translate(&ev, self.density, mods) else { return };
+        self.input(inp, window);
+    }
+
+    /// Input from the user (or a snapshot's --type): the window's own keys and the title bar
+    /// first; then a page if one is open; then the tab.
+    fn input(&mut self, inp: Input, window: &mut sdl3::video::Window) {
         self.dirty = true;
-        // The window's own keys and the title bar first; then a page if one is open; then the tab.
         match &inp {
             Input::Key(Key::Char('q'), m) if m.ctrl => {
                 self.quit = true;
@@ -723,6 +727,9 @@ impl App {
             return;
         }
         let cur = self.current;
+        // What `/send @…` can name (the accounts, the other tabs), for its menu.
+        let peers = handoff::peers(&self.cfg, &self.panes, self.panes[cur].id);
+        self.panes[cur].peers = peers;
         let fx = match inp {
             // Ctrl+T: the launcher (Enter reopens this tab's folder and account); Ctrl+Shift+T:
             // the same folder on the other account, right away.
@@ -1029,13 +1036,13 @@ impl App {
             let open = self.handoffs.answer(&self.cfg, &mut self.panes, id, choice, show);
             self.open_for_handoffs(open);
         }
-        if let Some(task) = fx.work_task
+        if let Some((only, task)) = fx.send
             && let Some(from) = self.panes.get(tab).map(|p| p.id)
         {
             if task.is_empty() {
-                self.handoffs.where_to(&self.cfg, &mut self.panes, &self.mru, from);
+                self.handoffs.where_to(&self.cfg, &mut self.panes, &self.mru, from, only.as_deref());
             } else {
-                let open = self.handoffs.user_task(&self.cfg, &mut self.panes, &self.mru, from, task);
+                let open = self.handoffs.user_task(&self.cfg, &mut self.panes, &self.mru, from, only.as_deref(), task);
                 self.open_for_handoffs(open);
             }
         }
