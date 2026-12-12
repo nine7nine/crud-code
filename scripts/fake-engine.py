@@ -224,7 +224,7 @@ def main():
     prompts = {}
     leave_files()
     out({"type": "system", "subtype": "init", "session_id": SESSION, "model": "claude-fake-1", "cwd": ".",
-         "permissionMode": "default", "mcp_servers": [], "tools": [], "slash_commands": []})
+         "permissionMode": sys.argv[sys.argv.index("--permission-mode") + 1] if "--permission-mode" in sys.argv else "default", "mcp_servers": [], "tools": [], "slash_commands": []})
     for line in sys.stdin:
         try:
             m = json.loads(line)

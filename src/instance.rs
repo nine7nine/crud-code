@@ -34,6 +34,29 @@ pub struct Request {
     pub settings: bool,
     /// The desktop's activation token, so the window may come to the front (Wayland).
     pub token: Option<String>,
+    /// How the tab starts: the CLI's own flags, and a first message.
+    #[serde(default)]
+    pub start: Start,
+}
+
+/// A new tab's start, as `claude` takes it (crud-cli's flags).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Start {
+    pub effort: Option<String>,
+    /// The permission mode (default, acceptEdits, plan, …).
+    pub mode: Option<String>,
+    /// The session's name, once it has an id.
+    pub name: Option<String>,
+    pub agent: Option<String>,
+    pub add_dirs: Vec<String>,
+    /// Sent as the first message.
+    pub prompt: Option<String>,
+}
+
+impl Start {
+    pub fn any(&self) -> bool {
+        *self != Start::default()
+    }
 }
 
 /// Where the running Crud-Code listens.

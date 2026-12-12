@@ -47,7 +47,7 @@ mod textarea;
 mod theme;
 mod ui;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -99,9 +99,11 @@ struct Args {
     size_given: bool,
     /// --new-window: a window of its own, even with Crud-Code already running.
     new_window: bool,
+    /// The first tab's start: crud-cli's flags and a first message.
+    start: instance::Start,
 }
 
-const USAGE: &str = "usage: crud-code [dir] [--account <name>] [-c | -r <name|id>] [--model <m>] [--pick] [--scratch] [--settings] [--claude-bin <path>]\n                [--theme <preset>] [--font <family>] [--font-size <pt>] [--size WxH] [--new-window] [--snapshot <out.png>]\n\nWith Crud-Code already running, it opens what was asked for in that window (--new-window: a window of its own).";
+const USAGE: &str = "usage: crud-code [dir] [message…] [--account <name>] [-c | -r <name|id>] [--model <m>] [--effort <level>] [--permission-mode <mode>]\n                [-n <name>] [--agent <agent>] [--add-dir <dir>]… [--pick] [--scratch] [--settings] [--claude-bin <path>]\n                [--theme <preset>] [--font <family>] [--font-size <pt>] [--size WxH] [--new-window] [--snapshot <out.png>]\n\nWith Crud-Code already running, it opens what was asked for in that window (--new-window: a window of its own).";
 
 fn args() -> Args {
     let mut a = Args {
@@ -124,7 +126,9 @@ fn args() -> Args {
         scratch: false,
         size_given: false,
         new_window: false,
+        start: instance::Start::default(),
     };
+    let mut words: Vec<String> = Vec::new();
     let mut it = std::env::args().skip(1).peekable();
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -142,7 +146,12 @@ fn args() -> Args {
             "--resume" | "-r" => a.resume = it.next(),
             "--continue" | "-c" => a.cont = true,
             "--model" => a.model = it.next(),
-            "--claude-bin" => a.claude_bin = it.next(),
+            "--effort" => a.start.effort = it.next(),
+            "--permission-mode" => a.start.mode = it.next(),
+            "-n" | "--name" => a.start.name = it.next(),
+            "--agent" => a.start.agent = it.next(),
+            "--add-dir" => a.start.add_dirs.extend(it.next()),
+            "--claude-bin" | "--bin" => a.claude_bin = it.next(),
             "--send" => a.send = it.next(),
             "--type" => a.type_ = it.next(),
             "--pick" => a.pick = true,
@@ -158,11 +167,58 @@ fn args() -> Args {
                 eprintln!("themes: {}", theme::PRESETS.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", "));
                 std::process::exit(0);
             }
-            d if !d.starts_with('-') && a.dir.is_none() => a.dir = Some(PathBuf::from(d)),
+            // The folder first (one that exists), then the words of a first message, as
+            // crud-cli took them. Something written as a path that isn't a folder is a mistake.
+            d if !d.starts_with('-') && a.dir.is_none() && words.is_empty() && (Path::new(d).is_dir() || d.starts_with(['/', '~', '.'])) => {
+                if !config::expand(d).is_dir() {
+                    eprintln!("crud-code: {d} isn't a folder");
+                    std::process::exit(2);
+                }
+                a.dir = Some(config::expand(d));
+            }
+            w if !w.starts_with('-') => words.push(w.to_string()),
             other => eprintln!("crud-code: ignoring {other}"),
         }
     }
+    a.start.prompt = (!words.is_empty()).then(|| words.join(" "));
+    // crud-cli's: the model when --model isn't given.
+    if a.model.is_none() {
+        a.model = std::env::var("CRUD_MODEL").ok().filter(|m| !m.trim().is_empty());
+    }
     a
+}
+
+/// A new tab's start flags, on its session before it starts (checked as a tab checks them:
+/// an effort the engine takes, folders its sandbox allows). What was refused is said in the tab.
+fn apply_start(s: &mut Session, cfg: &config::Config, model: Option<String>, st: &instance::Start) {
+    if model.is_some() {
+        s.opts.model = model;
+    }
+    if let Some(e) = &st.effort {
+        if ["low", "medium", "high", "xhigh", "max"].contains(&e.as_str()) {
+            s.opts.effort = Some(e.clone());
+        } else {
+            s.note(session::Kind::Error, format!("--effort {e}: it's one of low, medium, high, xhigh, max"));
+        }
+    }
+    if let Some(m) = &st.mode {
+        s.opts.permission_mode = m.clone();
+        s.permission_mode = m.clone();
+    }
+    if st.agent.is_some() {
+        s.opts.agent = st.agent.clone();
+    }
+    for d in &st.add_dirs {
+        let raw = config::expand(d);
+        let raw = if raw.is_absolute() { raw } else { s.cwd.join(raw) };
+        match std::fs::canonicalize(&raw) {
+            Ok(p) if p.is_dir() => match sandbox::may_add(cfg, &s.account, &p) {
+                Ok(()) => s.opts.add_dirs.push(p.to_string_lossy().into_owned()),
+                Err(why) => s.note(session::Kind::Error, format!("--add-dir: {why}")),
+            },
+            _ => s.note(session::Kind::Error, format!("--add-dir: {} isn't a folder", config::tilde(&raw))),
+        }
+    }
 }
 
 /// The event a worker thread posts to wake the main loop (an engine has output, a lookup finished).
@@ -231,6 +287,7 @@ fn main() {
             pick,
             settings: a.settings,
             token: std::env::var("XDG_ACTIVATION_TOKEN").ok().filter(|t| !t.is_empty()),
+            start: a.start.clone(),
         };
         if instance::hand_over(&req) {
             return;
@@ -335,10 +392,12 @@ fn main() {
     let first_tab = (!pick).then(|| {
         let mut first = Session::new(account, cwd, bin.clone(), waker.clone());
         first.scratch = a.scratch;
-        first.opts.model = a.model.clone();
+        apply_start(&mut first, &cfg, a.model.clone(), &a.start);
         prepare(&mut first, &cfg);
         first.start(None, false);
         let mut first = Pane::new(first, waker.clone());
+        first.pending_name = a.start.name.clone();
+        first.first_prompt = a.start.prompt.clone();
         if a.cont || a.resume.is_some() {
             first.resume_at_start(a.resume.as_deref());
         }
@@ -454,7 +513,7 @@ fn main() {
         if a.snapshot.is_some() {
             // Snapshots wait for the engine's handshake, so the header shows real data, and with
             // --send for the turn to end or stop on a question.
-            let ready = app.panes.iter().all(|p| (p.s.settled() && !p.status_line_pending()) || !p.s.alive)
+            let ready = app.panes.iter().all(|p| (p.s.settled() && !p.status_line_pending() && p.first_prompt.is_none() && !p.s.busy) || !p.s.alive)
                 && !matches!(&app.page, Some(Page::Launcher(l)) if !l.settled())
                 && !matches!(&app.page, Some(Page::Settings(st)) if st.animating());
             if ready
@@ -1224,9 +1283,18 @@ impl App {
         }
         let mut wants = false;
         let mut notes = Vec::new();
+        let mut first_msgs = Vec::new();
         for (i, p) in self.panes.iter_mut().enumerate() {
             let was = p.s.attention;
             if p.pump() {
+                self.dirty = true;
+            }
+            // A start's first message, once the engine has answered (as if typed and entered).
+            if p.s.init.is_some()
+                && let Some(t) = p.first_prompt.take()
+            {
+                p.paste_text(&t);
+                first_msgs.push((i, p.key(Key::Enter, keys::Mods::default())));
                 self.dirty = true;
             }
             let notice = p.s.notice.take();
@@ -1247,6 +1315,9 @@ impl App {
             {
                 notes.push(platform::Note { key: p.id, title: format!("{head} — {} ({})", p.s.title(), p.s.account.name), body: detail });
             }
+        }
+        for (i, fx) in first_msgs {
+            self.effects(fx, i);
         }
         if self.cfg.notifications && self.record {
             for n in notes {
@@ -1395,15 +1466,17 @@ impl App {
         } else if let Some(dir) = r.dir.filter(|d| d.is_dir() && !r.pick) {
             let a = account.unwrap_or_else(|| self.cfg.account_for(&dir).clone());
             self.page = None;
-            if r.cont || r.resume.is_some() || r.model.is_some() {
+            if r.cont || r.resume.is_some() || r.model.is_some() || r.start.any() {
                 if self.record {
                     launcher::remember(&a.name, &dir);
                 }
                 let mut s = Session::new(a, dir, self.bin.clone(), self.waker.clone());
-                s.opts.model = r.model.clone();
+                apply_start(&mut s, &self.cfg, r.model.clone(), &r.start);
                 prepare(&mut s, &self.cfg);
                 s.start(None, false);
                 let mut p = Pane::new(s, self.waker.clone());
+                p.pending_name = r.start.name.clone();
+                p.first_prompt = r.start.prompt.clone();
                 if r.cont || r.resume.is_some() {
                     p.resume_at_start(r.resume.as_deref());
                 }

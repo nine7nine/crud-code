@@ -376,6 +376,10 @@ pub struct Pane {
     status_line: Option<String>,
     /// The account's own status line (settings.json `statusLine`), under the input box.
     sl: crate::statusline::StatusLine,
+    /// `--name`: the session's name, given once it has an id.
+    pub pending_name: Option<String>,
+    /// A start's first message (words after the folder), sent once the engine has answered.
+    pub first_prompt: Option<String>,
     /// Snapshot test hook (CRUD_SELECT=<n>): select the conversation's last n rows when drawn.
     pub select_tail: Option<usize>,
     /// The grid's size when last drawn: COLUMNS and LINES for the status line command (None
@@ -670,6 +674,8 @@ impl Pane {
             sl: Default::default(),
             sl_size: None,
             select_tail: None,
+            pending_name: None,
+            first_prompt: None,
             sl_busy: false,
             editing: None,
             find: None,
@@ -749,6 +755,16 @@ impl Pane {
             changed = true;
         }
         if self.pump_status_line() {
+            changed = true;
+        }
+        // --name: as /rename does, once the session has an id.
+        if !self.s.session_id.is_empty()
+            && let Some(n) = self.pending_name.take()
+        {
+            match history::set_name(&self.s.account, &self.s.cwd, &self.s.session_id.clone(), &n) {
+                Ok(()) => self.s.renamed(&n),
+                Err(e) => self.note(Kind::Error, format!("couldn't name the session “{n}”: {e}")),
+            }
             changed = true;
         }
         // A rewound conversation: its blocks went, and the prompt is back to edit.
@@ -2481,7 +2497,9 @@ impl Pane {
                     match k {
                         Key::Up | Key::Down | Key::Left | Key::Right | Key::Tab => *sel ^= 1,
                         Key::Enter if *sel == 0 => fx.close = true,
+                        Key::Char('1' | 'y' | 'Y') if !m.ctrl && !m.alt => fx.close = true,
                         Key::Enter | Key::Esc => self.overlay = None,
+                        Key::Char('2' | 'n' | 'N') if !m.ctrl && !m.alt => self.overlay = None,
                         _ => {}
                     }
                 }
@@ -2496,6 +2514,11 @@ impl Pane {
                             let s = *sel;
                             self.resume_pick(s, false);
                         }
+                        // A copy of it: its own session, the original left as it was.
+                        Key::Char('f' | 'F') if !m.ctrl && !m.alt => {
+                            let s = *sel;
+                            self.resume_pick(s, true);
+                        }
                         Key::Esc => self.overlay = None,
                         _ if quitkey => self.overlay = None,
                         _ => {}
@@ -2508,7 +2531,7 @@ impl Pane {
                         self.note(Kind::Sys, format!("⎿ Stopping “{}”…", label.split(" · ").next().unwrap_or("")));
                     }
                 }
-                Overlay::Choice { items, sel, .. } => {
+                Overlay::Choice { kind, items, sel, .. } => {
                     let n = items.len().max(1);
                     match k {
                         Key::Up => *sel = (*sel + n - 1) % n,
@@ -2516,6 +2539,13 @@ impl Pane {
                         Key::PgUp => *sel = sel.saturating_sub(5),
                         Key::PgDown => *sel = (*sel + 5).min(n - 1),
                         Key::Enter => fx.edit = self.choice_apply(),
+                        // 1-9 pick that one at once (logging out only selects: Enter does it).
+                        Key::Char(d @ '1'..='9') if !m.ctrl && !m.alt && (d as usize - '1' as usize) < items.len() => {
+                            *sel = d as usize - '1' as usize;
+                            if *kind != ChoiceKind::Logout {
+                                fx.edit = self.choice_apply();
+                            }
+                        }
                         Key::Esc => self.overlay = None,
                         _ if quitkey => self.overlay = None,
                         _ => {}
