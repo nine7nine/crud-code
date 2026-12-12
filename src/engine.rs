@@ -44,6 +44,8 @@ pub struct SpawnOpts {
     pub env: Vec<(String, String)>,
     /// Run it under `bwrap` with these arguments (see sandbox.rs).
     pub sandbox: Option<Vec<String>>,
+    /// More arguments, last.
+    pub extra_args: Vec<String>,
 }
 
 impl SpawnOpts {
@@ -111,6 +113,7 @@ impl SpawnOpts {
             a.push("--add-dir".into());
             a.push(d.clone());
         }
+        a.extend(self.extra_args.iter().cloned());
         a
     }
 }

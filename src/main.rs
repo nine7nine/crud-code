@@ -46,6 +46,7 @@ mod statusline;
 mod textarea;
 mod theme;
 mod ui;
+mod usage;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};

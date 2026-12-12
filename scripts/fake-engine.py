@@ -280,7 +280,7 @@ def main():
             sub = m["request"].get("subtype")
             if sub == "initialize":
                 import os
-                ok(m["request_id"], {"commands": [], "models": [], "account": {}, "claude_code_version": "fake",
+                ok(m["request_id"], {"commands": [], "models": [], "account": {"subscriptionType": os.environ.get("FAKE_PLAN", "Claude Max")}, "claude_code_version": "fake",
                                      "remote_control_available": rc_available(), "remote_control_auto_enable": os.environ.get("FAKE_RC_AUTO") == "1"})
             elif sub == "remote_control":
                 if m["request"].get("enabled"):
@@ -325,6 +325,14 @@ def main():
                 hit = [w for w in SLOW["waiting"] if w["uuid"] == u]
                 SLOW["waiting"] = [w for w in SLOW["waiting"] if w["uuid"] != u]
                 ok(m["request_id"], {"cancelled": bool(hit)})
+            elif sub == "get_usage":
+                import datetime, os
+                soon = lambda h: (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=h)).isoformat()
+                five, week = (float(x) for x in os.environ.get("FAKE_USAGE", "42,67").split(","))
+                ok(m["request_id"], {"subscription_type": "max", "rate_limits_available": True, "rate_limits": {
+                    "five_hour": {"utilization": round(five), "utilization_precise": five, "resets_at": soon(2.3)},
+                    "seven_day": {"utilization": round(week), "utilization_precise": week, "resets_at": soon(61)},
+                    "seven_day_opus": None}})
             elif sub == "mcp_status":
                 ok(m["request_id"], {"mcpServers": MCP})
             elif sub == "mcp_toggle":

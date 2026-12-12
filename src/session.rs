@@ -1721,7 +1721,7 @@ fn k(n: f64) -> String {
     }
 }
 
-fn until(at: i64) -> String {
+pub(crate) fn until(at: i64) -> String {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
     let s = (at - now).max(0);
     if s >= 86_400 { format!("{}d {}h", s / 86_400, (s % 86_400) / 3600) } else { format!("{}h {}m", s / 3600, (s % 3600) / 60) }
@@ -1738,12 +1738,12 @@ fn usage_text(body: &Value, five: Option<Window>, week: Option<Window>) -> Strin
             m.push_str(&format!("\n  {label}  {}  {:>3.0}%   resets in {}", bar20(w.used), w.used * 100.0, until(w.resets_at)));
         }
     }
+    // What this session changed (a plan's use is the bars above: no money figure).
     let sess = &body["session"];
-    if let Some(c) = sess.get("total_cost_usd").and_then(Value::as_f64) {
-        let added = sess.get("total_lines_added").and_then(Value::as_u64).unwrap_or(0);
-        let removed = sess.get("total_lines_removed").and_then(Value::as_u64).unwrap_or(0);
-        m.push_str(&format!("\n  this session      ${c:.4} · +{added} -{removed} lines"));
+    if let (Some(added), Some(removed)) = (sess.get("total_lines_added").and_then(Value::as_u64), sess.get("total_lines_removed").and_then(Value::as_u64)) {
+        m.push_str(&format!("\n  this session      +{added} -{removed} lines"));
     }
+    m.push_str("\n  Every account's: the Sessions page (Ctrl+T), Plan usage.");
     m
 }
 

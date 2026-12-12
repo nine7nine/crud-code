@@ -160,6 +160,10 @@ and each account's settings.json, CLAUDE.md and settings.local.json. Edit opens 
   until then. ↑ takes back the last one to edit it, and Esc puts back whatever Claude hasn't
   read. If the turn ends first, Claude answers it in a turn of its own. Commands and handoff tasks
   still wait for the turn's end.
+- **Plan usage on every account:** the Sessions page (Ctrl+T) has a "Plan usage" tab: each
+  account's session and week limits, how much is used and when each resets, without a tab open on
+  it. Checking starts each account's Claude Code for a moment (with its hooks and MCP servers
+  off, and a work account's in its sandbox) and sends no prompt, so it uses none of the plan.
 - **MCP servers:** `/mcp` lists this tab's servers with their state, tools and where each comes
   from. Enter reconnects one (or opens its sign-in page, or turns it back on); Space turns one off
   or on for the folder, which Claude Code remembers. `/mcp add …`, `/mcp remove …` and the other
