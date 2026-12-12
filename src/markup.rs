@@ -8,6 +8,8 @@ use serde_json::Value;
 use crate::grid::{BOLD, ITALIC, char_width, str_width};
 use crate::session::{Block, Kind};
 
+pub(crate) mod report;
+
 /// A run of text in one style.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Span {
@@ -560,6 +562,14 @@ fn result(o: &mut Out, b: &Block, expand: bool) {
         o.browser();
         return;
     }
+    // A report (show_report): the card, from what Claude sent.
+    if !b.is_error
+        && b.tool.as_deref() == Some(report::TOOL)
+        && let Some(input) = &b.input
+    {
+        report::draw(o, input);
+        return;
+    }
     // Pictures (a Read of an image, a screenshot): any text with them, then them, not "[image]".
     if !b.pics.is_empty() {
         // (A Write's "File created successfully at …": its call names the file already.)
@@ -786,6 +796,7 @@ fn tool(o: &mut Out, b: &Block, expand: bool) {
         "AskUserQuestion" => named(&mut head, "Asked", &crate::ask::summary(&input)),
         "Skill" => named(&mut head, "Skill", &s("skill")),
         crate::thumbs::SHOW_TOOL => named(&mut head, "Show files", &sanitize(&crate::thumbs::summary(&input))),
+        report::TOOL => named(&mut head, "Report", &report::title(&input)),
         crate::gitview::GIT_TOOL => {
             let what = if input.get("changes").and_then(Value::as_bool) == Some(true) { "Show changes" } else { "Show git history" };
             named(&mut head, what, &sanitize(&crate::config::tilde(std::path::Path::new(&s("path")))))
@@ -1387,7 +1398,17 @@ fn table(o: &mut Out, rows: &[Vec<String>], align: &[Align], base: Sty) {
                 .collect()
         })
         .collect();
-    let mut widths: Vec<i32> = (0..ncols).map(|c| rendered.iter().map(|r| cells_width(&r[c])).max().unwrap_or(0).max(1)).collect();
+    table_cells(o, &rendered, align, true, base);
+}
+
+/// A table of cells already styled, `ncols` wide (rows short of it padded); `header`: the first
+/// row is one, ruled off under it.
+fn table_cells(o: &mut Out, rendered: &[Vec<Vec<Cell>>], align: &[Align], header: bool, base: Sty) {
+    let ncols = rendered.iter().map(Vec::len).max().unwrap_or(1).max(1);
+    fn at(r: &[Vec<Cell>], c: usize) -> &[Cell] {
+        r.get(c).map_or(&[], Vec::as_slice)
+    }
+    let mut widths: Vec<i32> = (0..ncols).map(|c| rendered.iter().map(|r| cells_width(at(r, c))).max().unwrap_or(0).max(1)).collect();
     let sepw = 3 * (ncols as i32 - 1);
     let avail = o.avail(0);
     // Too wide: take a column from the widest until it fits (cells then wrap inside themselves).
@@ -1400,7 +1421,7 @@ fn table(o: &mut Out, rows: &[Vec<String>], align: &[Align], base: Sty) {
     }
     let sep = Sty::new(COL_SEP);
     for (ri, r) in rendered.iter().enumerate() {
-        let wrapped: Vec<Vec<(usize, usize)>> = (0..ncols).map(|c| wrap_ranges(&r[c], widths[c])).collect();
+        let wrapped: Vec<Vec<(usize, usize)>> = (0..ncols).map(|c| wrap_ranges(at(r, c), widths[c])).collect();
         let h = wrapped.iter().map(Vec::len).max().unwrap_or(1);
         for line in 0..h {
             let mut row = Vec::new();
@@ -1408,7 +1429,7 @@ fn table(o: &mut Out, rows: &[Vec<String>], align: &[Align], base: Sty) {
                 if c > 0 {
                     push(&mut row, " │ ", sep);
                 }
-                let seg: &[Cell] = wrapped[c].get(line).map(|&(a, b)| &r[c][a..b]).unwrap_or(&[]);
+                let seg: &[Cell] = wrapped[c].get(line).map(|&(a, b)| &at(r, c)[a..b]).unwrap_or(&[]);
                 let pad = (widths[c] - cells_width(seg)).max(0) as usize;
                 let (lp, rp) = match align.get(c).copied().unwrap_or(Align::Left) {
                     Align::Left => (0, pad),
@@ -1421,7 +1442,7 @@ fn table(o: &mut Out, rows: &[Vec<String>], align: &[Align], base: Sty) {
             }
             o.put(&[], &[], &row, None, None);
         }
-        if ri == 0 {
+        if ri == 0 && header {
             let mut row = Vec::new();
             for (c, w) in widths.iter().enumerate() {
                 if c > 0 {

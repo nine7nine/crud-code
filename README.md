@@ -198,6 +198,12 @@ it too.
   (Ctrl+E) lets you change it; Ctrl+S saves, asking first if the file changed on disk since, and
   keeps the version before in Crud-Code's state folder (the last 100). Keys and credential files
   aren't opened here, and nothing of a file goes to Claude unless you quote it.
+- **Reports:** when Claude sums up work (an overnight run, builds, tests, benchmarks, fixes),
+  it can use Crud-Code's `show_report` tool rather than long Markdown: a status and a summary,
+  key figures side by side, then sections of bullets (each with a ✓, ✗ or ! if it has one),
+  tables (figures set right; cells with a status, a bar or a sparkline) and progress bars. It's
+  drawn as text in the conversation's own colours, so it follows the text colours and copies like
+  the rest, and it costs about what the same thing in Markdown would.
 - **Files and folders to look through:** ask Claude to show you a folder or some files ("show
   me my Downloads") and it uses Crud-Code's own `show_files` tool: a small file browser in the
   conversation. A path bar (a click on a folder in it goes there), then the folders and files,

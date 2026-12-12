@@ -127,6 +127,17 @@ pub struct McpCall {
     pub folder: Option<String>,
 }
 
+/// A tool's result that keeps its call's input: a Read's or Bash's path or command picks the
+/// highlighting, a question's answers find their chips in it, a report is drawn from it.
+fn keeps_input(tool: Option<&str>) -> bool {
+    matches!(tool, Some("Read" | "Bash" | "AskUserQuestion" | crate::markup::report::TOOL))
+}
+
+/// Crud-Code's tools that only show the user something, asking nothing of them.
+pub fn only_shows(tool: &str) -> bool {
+    matches!(tool, crate::thumbs::SHOW_TOOL | crate::gitview::GIT_TOOL | crate::markup::report::TOOL)
+}
+
 fn show_files_tool() -> Value {
     serde_json::json!({
         "name": "show_files",
@@ -980,14 +991,10 @@ impl Session {
     pub fn reindex(&mut self) {
         self.seen_tools = self.blocks.iter().filter_map(|b| b.tool_use_id.clone()).collect();
         self.tool_names = self.blocks.iter().filter(|b| b.kind == Kind::Tool).filter_map(|b| Some((b.tool_use_id.clone()?, b.tool.clone()?))).collect();
-        let reads: HashMap<String, Value> = self
-            .blocks
-            .iter()
-            .filter(|b| b.kind == Kind::Tool && matches!(b.tool.as_deref(), Some("Read" | "Bash" | "AskUserQuestion")))
-            .filter_map(|b| Some((b.tool_use_id.clone()?, b.input.clone()?)))
-            .collect();
+        let reads: HashMap<String, Value> =
+            self.blocks.iter().filter(|b| b.kind == Kind::Tool && keeps_input(b.tool.as_deref())).filter_map(|b| Some((b.tool_use_id.clone()?, b.input.clone()?))).collect();
         for b in &mut self.blocks {
-            if b.kind == Kind::Result && b.input.is_none() && matches!(b.tool.as_deref(), Some("Read" | "Bash" | "AskUserQuestion")) {
+            if b.kind == Kind::Result && b.input.is_none() && keeps_input(b.tool.as_deref()) {
                 b.input = b.tool_use_id.as_ref().and_then(|id| reads.get(id)).cloned();
             }
         }
@@ -1074,7 +1081,7 @@ impl Session {
                 "serverInfo": {"name": "crud-code", "version": env!("CARGO_PKG_VERSION")}
             })),
             ("tools/list", _) => {
-                let mut tools = vec![show_files_tool(), show_git_tool()];
+                let mut tools = vec![show_files_tool(), show_git_tool(), crate::markup::report::definition()];
                 if self.handoff_tool {
                     tools.push(ask_work_tool());
                 }
@@ -1104,6 +1111,11 @@ impl Session {
                     text.push_str(&format!(" {} skipped (relative paths: give them absolute or ~/…; or past {}).", given - paths.len(), crate::thumbs::MOST_SHOWN));
                 }
                 reply(serde_json::json!({"content": [{"type": "text", "text": text}], "isError": paths.len() == missing.len()}))
+            }
+            // Drawn from the call itself as its result comes in.
+            ("tools/call", Some(_)) if m["params"]["name"] == "show_report" => {
+                let (text, bad) = crate::markup::report::reply(&m["params"]["arguments"]);
+                reply(serde_json::json!({"content": [{"type": "text", "text": text}], "isError": bad}))
             }
             // The window opens it (only for the user to see).
             ("tools/call", Some(_)) if m["params"]["name"] == "show_git" => {
@@ -1371,7 +1383,7 @@ impl Session {
                     }
                     // A Read's or Bash's result keeps the call's input: its path (or command) picks
                     // the highlighting. Answers to Claude's questions find their chips in it.
-                    if matches!(tool.as_deref(), Some("Read" | "Bash" | "AskUserQuestion")) {
+                    if keeps_input(tool.as_deref()) {
                         b.input = self.blocks.iter().rev().find(|t| t.kind == Kind::Tool && t.tool_use_id.as_deref() == Some(r.tool_use_id.as_str())).and_then(|t| t.input.clone());
                     }
                     b.tool = tool;
@@ -1382,8 +1394,8 @@ impl Session {
             }
             Msg::Mcp { request_id, server, message } => self.mcp(request_id, server, message),
             // Crud-Code's own tools are gated by Crud-Code (the handoff prompt), whatever the mode.
-            // (show_files and show_git only show the user something: nothing to ask.)
-            Msg::Permission(p) if p.tool == crate::thumbs::SHOW_TOOL || p.tool == crate::gitview::GIT_TOOL || (self.handoff_tool && p.tool.starts_with("mcp__crud__")) => {
+            // (show_files, show_git and the like only show the user something: nothing to ask.)
+            Msg::Permission(p) if only_shows(&p.tool) || (self.handoff_tool && p.tool.starts_with("mcp__crud__")) => {
                 self.send(&protocol::allow(&p.request_id, &p.input, &[]));
             }
             Msg::Permission(p) => {
