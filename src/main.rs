@@ -1038,8 +1038,6 @@ impl App {
                 } else if let Some((account, cwd, id)) = fx.copy {
                     self.page = None;
                     self.open_copy(account, cwd, &id);
-                } else if fx.web {
-                    platform::open(std::ffi::OsStr::new(devices::WEB));
                 } else if fx.close {
                     self.page = None;
                 }
@@ -1104,8 +1102,8 @@ impl App {
                     self.open_copy(a, l.cwd, &l.session);
                 }
             }
-            // Only the Claude app and claude.ai/code can open another device's session.
-            Act::Other(_) => platform::open(std::ffi::OsStr::new(devices::WEB)),
+            // Listed only (its row takes no click).
+            Act::Other(_) => {}
             Act::Find => self.running.borrow_mut().load_remote(&self.cfg, &self.bin, self.waker.clone()),
         }
     }

@@ -10,8 +10,8 @@
 //! - This computer's come from `claude agents --json` on each account. Enter goes to the one
 //!   that's a Crud-Code tab, or opens a copy of another (a fork: the original keeps running).
 //! - Other devices' (their Remote Control sessions) come from a lookup you start (devices.rs).
-//!   Crud-Code can't connect to one, so Enter opens claude.ai/code in the browser, where it can be
-//!   seen and carried on. A cloud session the lookup finds shows under "Cloud", the same way.
+//!   They're listed only: Claude Code can't open, show or join a session on another device, so
+//!   Enter does nothing on one. A cloud session the lookup finds shows under "Cloud", the same way.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -186,8 +186,6 @@ pub struct LaunchFx {
     pub switch_to: Option<usize>,
     /// Open a copy of a running session: (its account, its folder, its session id).
     pub copy: Option<(Account, PathBuf, String)>,
-    /// Open claude.ai/code in the browser (where another device's session can be opened).
-    pub web: bool,
 }
 
 /// A row on the Devices tab.
@@ -495,7 +493,8 @@ impl Launcher {
                 let Some(a) = self.cfg.accounts.get(l.account) else { return LaunchFx::default() };
                 LaunchFx { copy: Some((a.clone(), l.cwd.clone(), l.session.clone())), ..LaunchFx::default() }
             }
-            Some(Item::Other(_)) => LaunchFx { web: true, ..LaunchFx::default() },
+            // Listed only: nothing here can open it.
+            Some(Item::Other(_)) => LaunchFx::default(),
             Some(Item::Find) => {
                 self.load_remote();
                 LaunchFx::default()
@@ -960,13 +959,14 @@ impl Launcher {
 
         let hy = area.b() - hint_h / 2.0 - d.u(4.0);
         let enter = match self.live_rows.get(self.live_sel).copied() {
-            Some(Item::Here(i)) if self.tab_of(&self.live(i)).is_some() => "go to its tab",
-            Some(Item::Here(_)) => "open a copy here",
-            Some(Item::Other(_)) => "open claude.ai/code",
-            Some(Item::Find) => "look",
-            None => "open",
+            Some(Item::Here(i)) if self.tab_of(&self.live(i)).is_some() => Some("go to its tab"),
+            Some(Item::Here(_)) => Some("open a copy here"),
+            Some(Item::Other(_)) => None,
+            Some(Item::Find) => Some("look"),
+            None => Some("open"),
         };
-        let mut hints = vec![("Enter", enter), ("↑ ↓", "move"), ("Ctrl+R", "refresh"), ("Ctrl+Tab", self.view.next().label())];
+        let mut hints: Vec<(&str, &str)> = enter.map(|e| ("Enter", e)).into_iter().collect();
+        hints.extend([("↑ ↓", "move"), ("Ctrl+R", "refresh"), ("Ctrl+Tab", self.view.next().label())]);
         hints.push(if self.closable { ("Esc", "back") } else { ("Ctrl+Q", "quit") });
         d.key_hints(x0, hy, &hints, x1);
     }
@@ -1358,12 +1358,11 @@ mod tests {
         l.refilter_live();
         // The offline one after the one that's on; the one that's on is lit.
         assert_eq!(l.live_rows, vec![Item::Here(0), Item::Here(1), Item::Other(1), Item::Other(0), Item::Other(2)]);
-        // Enter on any of them (offline or in the cloud too) opens claude.ai/code: nothing else,
-        // no tab or scratch chat.
+        // Enter on any of them (offline or in the cloud too) does nothing: no tab, no scratch chat.
         for k in 2..5 {
             l.live_sel = k;
             let fx = l.key(Key::Enter, Mods::default());
-            assert!(fx.web && fx.scratch.is_none() && fx.switch_to.is_none() && fx.copy.is_none() && !fx.close);
+            assert!(fx.scratch.is_none() && fx.switch_to.is_none() && fx.copy.is_none() && fx.open.is_none() && !fx.close);
         }
         // Still looking: the Find row stays, between other devices' and the cloud's.
         run.borrow_mut().remote_loading_for_test();

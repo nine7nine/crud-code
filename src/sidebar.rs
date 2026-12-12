@@ -7,8 +7,8 @@
 //!   any cloud session the lookup finds).
 //!
 //! Other devices' sessions come from the lookup the Sessions page uses too (running.rs), started
-//! by a click on "Find sessions". Crud-Code can't connect to one, so a click opens claude.ai/code
-//! in the browser, where it can be seen and carried on.
+//! by a click on "Find sessions". They're listed only: Claude Code can't open, show or join a
+//! session on another device, so a click on one does nothing.
 //!
 //! Its background is the window's own glass in a tint of its own, as see-through as the window
 //! (Settings → Opacity): the title bar draws it (chrome.rs), with `panel` for the tint.
@@ -54,7 +54,8 @@ pub enum Act {
     New,
     /// A session running on this computer (an index into `Running::live`): a copy in a new tab.
     Here(usize),
-    /// A session on another device or in the cloud (an index into `Running::remote`): a message.
+    /// A session on another device or in the cloud (an index into `Running::remote`): listed
+    /// only, it takes no click.
     Other(usize),
     /// Look up the other devices' sessions.
     Find,
@@ -190,7 +191,9 @@ impl Sidebar {
                         // A folder keeps its end; anything else, its start.
                         let sub = if *path { d.fit_start(sub, SMALL, false, right - tx) } else { d.fit(sub, SMALL, false, right - tx) };
                         d.text(tx, cy + d.u(10.0), &sub, SMALL, false, if *current { l.fg } else { l.dim });
-                        self.hits.push((rr.and(&view), *act));
+                        if !matches!(act, Act::Other(_)) {
+                            self.hits.push((rr.and(&view), *act));
+                        }
                     }
                 }
             }
@@ -233,9 +236,6 @@ impl Sidebar {
         // Other devices': what the lookup found, or its Find row; then why an account couldn't.
         let devices = |v: &mut Vec<Entry>, d: &mut Desk| {
             let n = found(v, false);
-            if n > 0 {
-                v.push(Entry::Note("A click opens claude.ai/code.".into()));
-            }
             if !run.remote_looked || looking {
                 let name = if looking { format!("Looking on {}…", crate::running::accounts(cfg, &run.remote_pending)) } else { "Find sessions".into() };
                 v.push(Entry::Row { act: Act::Find, mark: Mark::Plus, name, sub: "Turns Remote Control on for a moment".into(), badge: String::new(), hot: false, current: false, path: false, off: false });

@@ -39,7 +39,7 @@ Personal is `~/.claude`; work is `~/.claude-work` if it exists. Settings → Acc
 every session, to switch between them. Pills at its top pick what it lists:
 - Tabs: your tabs, then "New session…".
 - Devices: the Claude sessions running on this computer outside Crud-Code (a click opens a
-  copy), then other devices' (a click opens claude.ai/code), and any cloud ones found.
+  copy), then other devices' (listed only), and any cloud ones found.
 
 Other devices' sessions come from the same lookup as the Sessions page. While it runs it names
 the accounts it's still waiting on, and afterwards the accounts it looked on. The sidebar is as
@@ -75,13 +75,11 @@ elsewhere (Ctrl+R looks again):
   the work sandbox.
 - Claude Code doesn't say which device each session is on, so they're listed together.
 
-Crud-Code can't connect to another device's session (only the Claude app and claude.ai/code
-can), so Enter or a click on one opens claude.ai/code in your browser, where you can open it and
-carry on. Nothing is started or created here. Sessions whose device is offline are listed last,
-dimmed.
+They're listed only: Claude Code can't open, show or join a session on another device, so Enter
+or a click on one does nothing. Sessions whose device is offline are listed last, dimmed.
 
 If the lookup finds any of your cloud sessions (Claude Code on the web), they show under "Cloud",
-and open the same way. (claude.ai chats aren't Claude Code sessions:
+the same way. (claude.ai chats aren't Claude Code sessions:
 Claude Code can't list them.)
 
 Ctrl+R refreshes the list.
