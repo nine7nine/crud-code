@@ -28,6 +28,7 @@ mod grid;
 mod handoff;
 mod history;
 mod instance;
+mod running;
 mod input;
 mod keys;
 mod launcher;
@@ -277,8 +278,10 @@ fn main() {
         None => cfg.account_for(&cwd).clone(),
     };
     let bin = a.claude_bin.clone().or_else(|| std::env::var("CRUD_CLAUDE_BIN").ok()).or_else(|| cfg.claude_bin.clone()).unwrap_or_else(|| "claude".into());
-    // --scratch: a scratch chat on --account, else the default account.
-    let account = if a.scratch && a.account.is_none() { cfg.account(&cfg.default_account).cloned().unwrap_or(account) } else { account };
+    // --scratch: a scratch chat on --account, else the account the last one started on, else the
+    // default account.
+    // (The account the last scratch chat started on, else the default one.)
+    let account = if a.scratch && a.account.is_none() { launcher::last_scratch(&cfg).or_else(|| cfg.account(&cfg.default_account).cloned()).unwrap_or(account) } else { account };
     let cwd = if a.scratch {
         scratch::open(&account).unwrap_or_else(|e| {
             eprintln!("crud-code: couldn't make a scratch folder: {e}");
@@ -338,6 +341,7 @@ fn main() {
         tab_drag: None,
         clicked: Arc::new(Mutex::new(Vec::new())),
         instance_rx,
+        running: running::Running::shared(),
     };
     if let Some(p) = app.panes.first() {
         app.mru.push(p.id);
@@ -582,6 +586,9 @@ struct App {
     record: bool,
     /// Notifications clicked (on their threads): the tab, and the token to come forward with.
     clicked: Arc<Mutex<Vec<(u64, Option<String>)>>>,
+    /// The sessions running outside the tabs (this computer's, other devices', the cloud's),
+    /// shared by the Sessions page and the sidebar.
+    running: running::Shared,
     /// What later starts of Crud-Code handed over (see instance.rs).
     instance_rx: Option<std::sync::mpsc::Receiver<instance::Request>>,
     handoffs: handoff::Handoffs,
@@ -931,6 +938,9 @@ impl App {
                     self.page = None;
                     self.new_tab(account, cwd);
                 } else if let Some(account) = fx.scratch {
+                    if self.record {
+                        launcher::remember_scratch(&account.name);
+                    }
                     self.new_scratch(account);
                 } else if let Some(t) = fx.switch_to {
                     self.page = None;
@@ -954,7 +964,7 @@ impl App {
     fn open_launcher(&mut self) {
         let here = self.panes.get(self.current).map(|p| (p.s.account.clone(), p.s.cwd.clone()));
         let tabs = self.panes.iter().enumerate().filter(|(_, p)| !p.s.session_id.is_empty()).map(|(i, p)| (p.s.session_id.clone(), i)).collect();
-        let l = launcher::Launcher::new(&self.cfg, here, !self.panes.is_empty(), self.waker.clone(), &self.bin, tabs);
+        let l = launcher::Launcher::new(&self.cfg, here, !self.panes.is_empty(), self.waker.clone(), &self.bin, tabs, self.running.clone());
         self.page = Some(Page::Launcher(Box::new(l)));
     }
 
@@ -1101,6 +1111,10 @@ impl App {
     /// Take in what every engine said; flash the window when a tab wants the user and they're
     /// elsewhere.
     fn pump_engines(&mut self, window: &mut sdl3::video::Window) {
+        // The running sessions first: the launcher rebuilds its rows from them.
+        if self.running.borrow_mut().pump() {
+            self.dirty = true;
+        }
         let changed = match self.page.as_mut() {
             Some(Page::Settings(st)) => st.pump(),
             Some(Page::Launcher(l)) => l.pump(),
@@ -1276,7 +1290,7 @@ impl App {
                 self.toggle_settings();
             }
         } else if r.scratch {
-            if let Some(a) = account.or_else(|| self.cfg.account(&self.cfg.default_account).cloned()) {
+            if let Some(a) = account.or_else(|| launcher::last_scratch(&self.cfg)).or_else(|| self.cfg.account(&self.cfg.default_account).cloned()) {
                 self.new_scratch(a);
             }
         } else if let Some(dir) = r.dir.filter(|d| d.is_dir() && !r.pick) {

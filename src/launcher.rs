@@ -21,6 +21,8 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Instant, SystemTime};
 
+use crate::running::Live;
+
 use serde_json::{Value, json};
 
 use crate::config::{self, Account, Config, tilde};
@@ -71,6 +73,29 @@ pub fn remember(account: &str, cwd: &Path) {
     if std::fs::write(&tmp, serde_json::to_string_pretty(&Value::Array(out)).unwrap_or_default()).is_ok() {
         let _ = std::fs::rename(&tmp, &path);
     }
+}
+
+fn scratch_account_path() -> PathBuf {
+    state_dir().join("scratch-account")
+}
+
+/// A scratch chat was started on `account`: the next one starts there too. (Only the account's
+/// name is kept: scratch chats themselves leave no trace.)
+pub fn remember_scratch(account: &str) {
+    let path = scratch_account_path();
+    if let Some(d) = path.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, account).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+/// The account the last scratch chat started on, if it's still one of `cfg`'s.
+pub fn last_scratch(cfg: &Config) -> Option<Account> {
+    let name = std::fs::read_to_string(scratch_account_path()).ok()?;
+    cfg.account(name.trim()).cloned()
 }
 
 #[derive(Clone, Debug)]
@@ -233,103 +258,6 @@ impl View {
     }
 }
 
-/// A Claude session running on this computer, as `claude agents --json` lists it.
-#[derive(Clone, Debug, PartialEq)]
-struct Live {
-    /// Which of Crud-Code's accounts listed it.
-    account: usize,
-    session: String,
-    name: String,
-    cwd: PathBuf,
-    /// "interactive", "background", …
-    kind: String,
-    /// "idle", "busy", …
-    status: String,
-    started: i64,
-}
-
-/// One account's `claude agents --json`.
-fn parse_live(account: usize, json: &str) -> Vec<Live> {
-    let Ok(Value::Array(a)) = serde_json::from_str::<Value>(json) else { return Vec::new() };
-    let s = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-    a.iter()
-        .filter(|v| !s(v, "sessionId").is_empty())
-        .map(|v| Live {
-            account,
-            session: s(v, "sessionId"),
-            name: s(v, "name"),
-            cwd: PathBuf::from(s(v, "cwd")),
-            kind: s(v, "kind"),
-            status: s(v, "status"),
-            started: v.get("startedAt").and_then(Value::as_i64).unwrap_or(0),
-        })
-        .collect()
-}
-
-/// Every account's running sessions, newest first, and what went wrong asking (per account).
-/// Runs Claude Code's own `claude agents --json` with each account's config folder.
-fn list_running(bin: &str, accounts: &[Account]) -> (Vec<Live>, Vec<String>) {
-    use std::io::Read;
-    use std::process::{Command, Stdio};
-    let (mut all, mut errors) = (Vec::new(), Vec::new());
-    for (i, a) in accounts.iter().enumerate() {
-        let mut c = Command::new(bin);
-        // From the account's own folder: not home, whose .claude a work account would otherwise
-        // read as project settings.
-        let dir = a.dir();
-        c.args(["agents", "--json"]).current_dir(if dir.is_dir() { dir } else { PathBuf::from("/") }).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
-        for k in crate::engine::SCRUBBED_ENV {
-            c.env_remove(k);
-        }
-        match &a.config_dir {
-            Some(d) => c.env("CLAUDE_CONFIG_DIR", d),
-            None => c.env_remove("CLAUDE_CONFIG_DIR"),
-        };
-        let mut child = match c.spawn() {
-            Ok(ch) => ch,
-            Err(e) => {
-                errors.push(format!("{}: couldn't run {bin} ({e})", a.name));
-                continue;
-            }
-        };
-        let mut out = String::new();
-        let mut so = child.stdout.take();
-        let reader = std::thread::spawn(move || {
-            let mut s = String::new();
-            if let Some(o) = so.as_mut() {
-                let _ = o.read_to_string(&mut s);
-            }
-            s
-        });
-        let t0 = Instant::now();
-        let ok = loop {
-            match child.try_wait() {
-                Ok(Some(st)) => break st.success(),
-                Ok(None) if t0.elapsed() < std::time::Duration::from_secs(20) => std::thread::sleep(std::time::Duration::from_millis(30)),
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break false;
-                }
-            }
-        };
-        if let Ok(s) = reader.join() {
-            out = s;
-        }
-        if !ok {
-            errors.push(format!("{}: Claude Code didn't list its sessions", a.name));
-        }
-        for l in parse_live(i, &out) {
-            // (Two accounts sharing a config folder list the same sessions.)
-            if !all.iter().any(|x: &Live| x.session == l.session) {
-                all.push(l);
-            }
-        }
-    }
-    all.sort_by_key(|l| std::cmp::Reverse(l.started));
-    (all, errors)
-}
-
 /// A row in the list: a known folder or a directory under a typed path, or the scratch chat.
 #[derive(Clone)]
 struct Row {
@@ -347,21 +275,14 @@ pub struct Launcher {
     /// The claude binary (for `claude agents --json`), and the tabs' sessions: (session id, tab).
     bin: String,
     tabs: Vec<(String, usize)>,
-    live: Vec<Live>,
-    live_errors: Vec<String>,
-    live_loading: Option<Receiver<(Vec<Live>, Vec<String>)>>,
-    live_loaded: bool,
+    /// The sessions running elsewhere (shared with the sidebar), and the last change seen.
+    run: crate::running::Shared,
+    run_gen: u64,
+    /// This computer's list has arrived once (the first one lights its first row).
+    live_seen: bool,
     /// The rows the filter keeps, and the lit one.
     live_rows: Vec<Item>,
     live_sel: usize,
-    /// Other devices' sessions, once looked up (and what went wrong, per account).
-    remote: Vec<crate::devices::Remote>,
-    /// Why an account's lookup failed: (the account, why).
-    remote_errors: Vec<(usize, String)>,
-    /// A lookup running: each account's answer as it comes, and how many are still to come.
-    remote_loading: Option<(Receiver<(usize, Result<Vec<crate::devices::Remote>, String>)>, usize)>,
-    /// Some account has answered a lookup.
-    remote_looked: bool,
     /// This computer's name, for its group's title.
     host: Option<String>,
     cfg: Config,
@@ -381,6 +302,8 @@ pub struct Launcher {
     follow: bool,
     /// Tab picked an account: it overrides the folder's own.
     manual: Option<usize>,
+    /// The account the last scratch chat started on (the scratch row's, until one's picked).
+    scratch_last: Option<usize>,
     /// Last frame: where things are, for the mouse.
     hits: Vec<(Rect, Hit)>,
     hover: Option<Hit>,
@@ -401,7 +324,7 @@ enum Hit {
 impl Launcher {
     /// `here`: the current tab's account and folder (Enter right away reopens it). `closable`:
     /// there are tabs to go back to. `bin`: the claude binary; `tabs`: the open tabs' sessions.
-    pub fn new(cfg: &Config, here: Option<(Account, PathBuf)>, closable: bool, wake: Waker, bin: &str, tabs: Vec<(String, usize)>) -> Launcher {
+    pub fn new(cfg: &Config, here: Option<(Account, PathBuf)>, closable: bool, wake: Waker, bin: &str, tabs: Vec<(String, usize)>, run: crate::running::Shared) -> Launcher {
         let (tx, rx) = channel();
         let c = cfg.clone();
         let w = wake.clone();
@@ -409,20 +332,19 @@ impl Launcher {
             let _ = tx.send(gather(&c));
             w();
         });
+        let (run_gen, live_seen) = {
+            let r = run.borrow();
+            (r.version, r.live_loaded)
+        };
         let mut l = Launcher {
             view: View::Folders,
             bin: bin.to_string(),
             tabs,
-            live: Vec::new(),
-            live_errors: Vec::new(),
-            live_loading: None,
-            live_loaded: false,
+            run_gen,
+            live_seen,
+            run,
             live_rows: Vec::new(),
             live_sel: 0,
-            remote: Vec::new(),
-            remote_errors: Vec::new(),
-            remote_loading: None,
-            remote_looked: false,
             host: crate::platform::hostname(),
             cfg: cfg.clone(),
             here,
@@ -438,6 +360,7 @@ impl Launcher {
             scroll: 0.0,
             follow: true,
             manual: None,
+            scratch_last: last_scratch(cfg).and_then(|a| cfg.accounts.iter().position(|x| x.name == a.name)),
             hits: Vec::new(),
             hover: None,
             list_view: Rect::default(),
@@ -466,38 +389,20 @@ impl Launcher {
             }
             changed = true;
         }
-        if let Some(rx) = &self.live_loading
-            && let Ok((v, errors)) = rx.try_recv()
-        {
-            self.live = v;
-            self.live_errors = errors;
-            self.live_loading = None;
-            self.live_loaded = true;
+        // The running sessions changed (the window takes what arrives, for the sidebar too).
+        let (version, loaded, looking) = {
+            let r = self.run.borrow();
+            (r.version, r.live_loaded, r.remote_loading())
+        };
+        if version != self.run_gen {
+            self.run_gen = version;
             // The Find row was lit only because nothing had loaded yet.
-            let first_load = self.live_rows.len() == 1 && self.remote_loading.is_none();
+            let first_load = loaded && !self.live_seen && !looking;
+            self.live_seen |= loaded;
             self.refilter_live();
             if first_load {
                 self.live_sel = 0;
             }
-            changed = true;
-        }
-        // Each account's answer shows as it comes (a slow or failing one doesn't hold the rest up).
-        while let Some((rx, left)) = &mut self.remote_loading
-            && let Ok((i, got)) = rx.try_recv()
-        {
-            *left -= 1;
-            if *left == 0 {
-                self.remote_loading = None;
-            }
-            self.remote.retain(|r| r.account != i);
-            self.remote_errors.retain(|e| e.0 != i);
-            match got {
-                Ok(v) => self.remote.extend(v),
-                Err(e) => self.remote_errors.push((i, e)),
-            }
-            self.remote_errors.sort();
-            self.remote_looked = true;
-            self.refilter_live();
             changed = true;
         }
         if let Some(b) = &mut self.browser {
@@ -508,38 +413,23 @@ impl Launcher {
 
     /// Ask each account which sessions are running (again).
     fn load_live(&mut self) {
-        if self.live_loading.is_some() {
-            return;
-        }
-        let (tx, rx) = channel();
-        let (bin, accounts, w) = (self.bin.clone(), self.cfg.accounts.clone(), self.wake.clone());
-        std::thread::spawn(move || {
-            let _ = tx.send(list_running(&bin, &accounts));
-            w();
-        });
-        self.live_loading = Some(rx);
+        self.run.borrow_mut().load_live(&self.bin, &self.cfg.accounts, self.wake.clone());
     }
 
-    /// Look up the sessions on your other devices and in the cloud, on every account at once
-    /// (devices.rs). Each account's answer arrives on its own.
+    /// Look up the sessions on your other devices and in the cloud (running.rs).
     fn load_remote(&mut self) {
-        if self.remote_loading.is_some() {
-            return;
-        }
-        let (tx, rx) = channel();
-        let dir = state_dir().join("lookup");
-        let _ = std::fs::create_dir_all(&dir);
-        let n = self.cfg.accounts.len();
-        for i in 0..n {
-            let (bin, cfg, dir, tx, w) = (self.bin.clone(), self.cfg.clone(), dir.clone(), tx.clone(), self.wake.clone());
-            std::thread::spawn(move || {
-                let got = crate::devices::lookup(&cfg, &bin, i, &dir);
-                let _ = tx.send((i, got));
-                w();
-            });
-        }
-        self.remote_loading = (n > 0).then_some((rx, n));
+        self.run.borrow_mut().load_remote(&self.cfg, &self.bin, self.wake.clone());
+        self.run_gen = self.run.borrow().version;
         self.refilter_live();
+    }
+
+    /// A running session on this computer, and one elsewhere, by index.
+    fn live(&self, i: usize) -> Live {
+        self.run.borrow().live[i].clone()
+    }
+
+    fn remote(&self, i: usize) -> crate::devices::Remote {
+        self.run.borrow().remote[i].clone()
     }
 
     /// Show the folders or the running sessions (the filter starts empty on each).
@@ -554,7 +444,7 @@ impl Launcher {
         if v == View::Folders {
             self.refilter();
         } else {
-            if v == View::Devices && !self.live_loaded {
+            if v == View::Devices && !self.run.borrow().live_loaded {
                 self.load_live();
             }
             self.refilter_live();
@@ -567,9 +457,11 @@ impl Launcher {
     }
 
     fn refilter_live(&mut self) {
+        let run = self.run.clone();
+        let run = run.borrow();
         let q = self.query.trim().to_lowercase();
         let keep = self.live_rows.get(self.live_sel).copied().map(|it| self.item_key(it));
-        let mut scored: Vec<(i64, usize)> = if self.view == View::Cloud { &[][..] } else { &self.live[..] }
+        let mut scored: Vec<(i64, usize)> = if self.view == View::Cloud { &[][..] } else { &run.live[..] }
             .iter()
             .enumerate()
             .filter_map(|(i, l)| {
@@ -578,15 +470,15 @@ impl Launcher {
             })
             .collect();
         if !q.is_empty() {
-            scored.sort_by_key(|&(s, i)| (std::cmp::Reverse(s), std::cmp::Reverse(self.live[i].started)));
+            scored.sort_by_key(|&(s, i)| (std::cmp::Reverse(s), std::cmp::Reverse(run.live[i].started)));
         }
         let mut rows: Vec<Item> = scored.into_iter().map(|(_, i)| Item::Here(i)).collect();
         let cloud = self.view == View::Cloud;
-        if self.remote_looked {
-            rows.extend(self.remote.iter().enumerate().filter(|(_, r)| r.cloud == cloud && fuzzy(&q, &r.name.to_lowercase(), &r.name.to_lowercase()).is_some()).map(|(i, _)| Item::Other(i)));
+        if run.remote_looked {
+            rows.extend(run.remote.iter().enumerate().filter(|(_, r)| r.cloud == cloud && fuzzy(&q, &r.name.to_lowercase(), &r.name.to_lowercase()).is_some()).map(|(i, _)| Item::Other(i)));
         }
         // Until every account has answered, the Find row stays (saying it's looking).
-        if !self.remote_looked || self.remote_loading.is_some() {
+        if !run.remote_looked || run.remote_loading() {
             rows.push(Item::Find);
         }
         if cloud {
@@ -607,8 +499,11 @@ impl Launcher {
     /// What a row is, to keep it lit when the list changes.
     fn item_key(&self, it: Item) -> String {
         match it {
-            Item::Here(i) => format!("here {}", self.live[i].session),
-            Item::Other(i) => format!("other {} {}", self.remote[i].account, self.remote[i].reference),
+            Item::Here(i) => format!("here {}", self.live(i).session),
+            Item::Other(i) => {
+                let r = self.remote(i);
+                format!("other {} {}", r.account, r.reference)
+            }
             Item::Find => "find".into(),
             Item::Web => "web".into(),
         }
@@ -619,7 +514,7 @@ impl Launcher {
     fn open_live(&mut self) -> LaunchFx {
         match self.live_rows.get(self.live_sel).copied() {
             Some(Item::Here(i)) => {
-                let l = &self.live[i];
+                let l = &self.live(i);
                 if let Some(t) = self.tab_of(l) {
                     return LaunchFx { switch_to: Some(t), ..LaunchFx::default() };
                 }
@@ -627,7 +522,7 @@ impl Launcher {
                 LaunchFx { copy: Some((a.clone(), l.cwd.clone(), l.session.clone())), ..LaunchFx::default() }
             }
             Some(Item::Other(i)) => {
-                let r = &self.remote[i];
+                let r = &self.remote(i);
                 let Some(a) = self.cfg.accounts.get(r.account) else { return LaunchFx::default() };
                 LaunchFx { message: Some((a.clone(), r.name.clone(), r.reference.clone(), r.cloud)), ..LaunchFx::default() }
             }
@@ -646,7 +541,7 @@ impl Launcher {
 
     /// Nothing is still loading (the folders, the running sessions, a lookup).
     pub fn settled(&self) -> bool {
-        self.loading.is_none() && self.live_loading.is_none() && self.remote_loading.is_none() && !self.browser.as_ref().is_some_and(|b| b.loading())
+        self.loading.is_none() && !self.run.borrow().live_loading() && !self.run.borrow().remote_loading() && !self.browser.as_ref().is_some_and(|b| b.loading())
     }
 
     /// The folder a typed path names (`~/x`, `/x`), if the query is one.
@@ -731,18 +626,19 @@ impl Launcher {
         self.follow = true;
     }
 
-    /// Ctrl+N: a scratch chat, on the account picked with Tab, else the default one.
+    /// Ctrl+N: a scratch chat, on the account picked with Tab, else the last scratch chat's, else
+    /// the default one.
     fn scratch(&self) -> LaunchFx {
-        let i = self.manual.unwrap_or_else(|| self.cfg.accounts.iter().position(|a| a.name == self.cfg.default_account).unwrap_or(0));
+        let i = self.manual.or(self.scratch_last).unwrap_or_else(|| self.cfg.accounts.iter().position(|a| a.name == self.cfg.default_account).unwrap_or(0));
         LaunchFx { scratch: self.cfg.accounts.get(i).cloned(), ..LaunchFx::default() }
     }
 
     /// The account a row would open with: Tab's pick, else the folder mapping, else the account
-    /// last used there, else the default.
+    /// last used there (for the scratch row: the last scratch chat's), else the default.
     fn account_for_row(&self, r: &Row) -> usize {
         let pos = |name: &str| self.cfg.accounts.iter().position(|a| a.name == name).unwrap_or(0);
         if r.scratch {
-            return self.manual.unwrap_or_else(|| pos(&self.cfg.default_account));
+            return self.manual.or(self.scratch_last).unwrap_or_else(|| pos(&self.cfg.default_account));
         }
         // A kept scratch chat is on its own account, whatever's picked.
         if r.name.is_some()
@@ -794,6 +690,7 @@ impl Launcher {
         match (self.manual, self.rows.get(self.sel)) {
             (_, Some(r)) if r.name.is_some() => "the chat's own account",
             (Some(_), _) => "you picked it",
+            (None, Some(r)) if r.scratch && self.scratch_last.is_some() => "last used for a scratch chat",
             (None, Some(r)) if r.scratch => "the default account",
             (None, Some(r)) if self.cfg.folders.iter().any(|(f, _)| r.path.starts_with(f)) => "this folder is mapped to it",
             (None, Some(r)) if r.last.is_some() => "last used in this folder",
@@ -1017,11 +914,11 @@ impl Launcher {
         // (title, its rows, what an empty card says)
         let groups: Vec<(String, Vec<usize>, &str)> = if self.view == View::Cloud {
             vec![
-                ("Cloud sessions".to_string(), pick(&|it| matches!(it, Item::Other(_) | Item::Find)), if nothing { "Nothing matches." } else { "No cloud sessions on your accounts." }),
+                ("Cloud sessions".to_string(), pick(&|it| matches!(it, Item::Other(_) | Item::Find)), if nothing { "Nothing matches." } else { "No cloud sessions. Sessions with Remote Control on are under Devices." }),
                 ("On the web".to_string(), pick(&|it| it == Item::Web), ""),
             ]
         } else {
-            let here = if self.live_loading.is_some() {
+            let here = if self.run.borrow().live_loading() {
                 "Looking for running sessions…"
             } else if nothing {
                 "Nothing matches."
@@ -1045,7 +942,7 @@ impl Launcher {
             cards.push((at + title_h, h));
             at += title_h + h + gap;
         }
-        let errs: Vec<String> = self.remote_errors.iter().map(|(i, e)| format!("{}: {e}", self.cfg.accounts.get(*i).map_or("?", |a| a.name.as_str()))).collect();
+        let errs: Vec<String> = self.run.borrow().remote_errors.iter().map(|(i, e)| format!("{}: {e}", self.cfg.accounts.get(*i).map_or("?", |a| a.name.as_str()))).collect();
         let total = at - gap + if errs.is_empty() { 0.0 } else { d.u(12.0) + errs.len() as f32 * d.u(20.0) };
         let row_top = |k: usize| -> f32 {
             for ((_, rows, _), (top, _)) in groups.iter().zip(&cards) {
@@ -1076,7 +973,8 @@ impl Launcher {
             let card = Rect::new(x0, oy + top, w, h);
             d.card(card);
             if rows.is_empty() {
-                d.text(card.x + d.u(18.0), card.y + edge + row_h / 2.0, empty, BODY, false, l.dim);
+                let empty = d.fit(empty, BODY, false, card.w - d.u(36.0));
+                d.text(card.x + d.u(18.0), card.y + edge + row_h / 2.0, &empty, BODY, false, l.dim);
             }
             for (p, &k) in rows.iter().enumerate() {
                 let rr = Rect::new(card.x + edge, card.y + edge + p as f32 * row_h, card.w - 2.0 * edge, row_h);
@@ -1098,7 +996,7 @@ impl Launcher {
 
         let hy = area.b() - hint_h / 2.0 - d.u(4.0);
         let enter = match self.live_rows.get(self.live_sel).copied() {
-            Some(Item::Here(i)) if self.tab_of(&self.live[i]).is_some() => "go to its tab",
+            Some(Item::Here(i)) if self.tab_of(&self.live(i)).is_some() => "go to its tab",
             Some(Item::Here(_)) => "open a copy here",
             Some(Item::Other(_)) => "send it a message",
             Some(Item::Find) => "look",
@@ -1142,7 +1040,7 @@ impl Launcher {
         let status = |s: &str| if s == "busy" { "working".to_string() } else { s.to_string() };
         let (name, sub, badge, bc, when) = match self.live_rows[k] {
             Item::Here(i) => {
-                let lv = self.live[i].clone();
+                let lv = self.live(i);
                 let c = self.colour(lv.account, d);
                 let tab = self.tab_of(&lv);
                 dot(d, c, tab.is_none());
@@ -1162,7 +1060,7 @@ impl Launcher {
                 (name, sub, badge, bc, when)
             }
             Item::Other(i) => {
-                let r = self.remote[i].clone();
+                let r = self.remote(i);
                 let c = self.colour(r.account, d);
                 dot(d, c, true);
                 let bc = if matches!(r.status.as_str(), "offline" | "idle") { l.faint } else { l.fg };
@@ -1173,7 +1071,7 @@ impl Launcher {
                 let (arm, t) = (d.u(6.0), d.u(2.0));
                 d.fill(Rect::new(cx - arm, cy - t / 2.0, arm * 2.0, t), t / 2.0, l.accent);
                 d.fill(Rect::new(cx - t / 2.0, cy - arm, t, arm * 2.0), t / 2.0, l.accent);
-                let name = match (self.view == View::Cloud, self.remote_loading.is_some()) {
+                let name = match (self.view == View::Cloud, self.run.borrow().remote_loading()) {
                     (false, false) => "Find sessions on your other devices",
                     (false, true) => "Looking for sessions on your other devices…",
                     (true, false) => "Find your cloud sessions",
@@ -1207,7 +1105,7 @@ impl Launcher {
     /// Look again: this computer's sessions, and the other devices' if they were looked up.
     fn refresh(&mut self) {
         self.load_live();
-        if self.remote_looked {
+        if self.run.borrow().remote_looked {
             self.load_remote();
         }
     }
@@ -1468,19 +1366,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn running_sessions_parse_and_skip_what_isnt_one() {
-        let json = r#"[{"pid":1,"cwd":"/w/app","kind":"background","startedAt":5,"sessionId":"s1","name":"hunt","status":"busy"},
-                       {"pid":2,"cwd":"/w/x","kind":"interactive"},
-                       {"pid":3,"cwd":"/w/notes","sessionId":"s3"}]"#;
-        let v = parse_live(1, json);
-        assert_eq!(v.len(), 2);
-        assert_eq!(v[0], Live { account: 1, session: "s1".into(), name: "hunt".into(), cwd: "/w/app".into(), kind: "background".into(), status: "busy".into(), started: 5 });
-        assert_eq!((v[1].session.as_str(), v[1].name.as_str(), v[1].started), ("s3", "", 0));
-        assert!(parse_live(0, "Not logged in").is_empty());
-        assert!(parse_live(0, "").is_empty());
-    }
-
-    #[test]
     fn enter_on_a_running_session_goes_to_its_tab_or_copies_it() {
         let cfg = Config {
             claude_bin: None,
@@ -1496,12 +1381,13 @@ mod tests {
             notifications: true,
             window_size: None,
         };
-        let mut l = Launcher::new(&cfg, None, true, std::sync::Arc::new(|| {}), "/nonexistent/claude", vec![("s2".into(), 3)]);
-        l.live = vec![
+        let run = crate::running::Running::shared();
+        let mut l = Launcher::new(&cfg, None, true, std::sync::Arc::new(|| {}), "/nonexistent/claude", vec![("s2".into(), 3)], run.clone());
+        run.borrow_mut().live = vec![
             Live { account: 1, session: "s1".into(), name: "hunt".into(), cwd: "/w/app".into(), kind: String::new(), status: "idle".into(), started: 9 },
             Live { account: 0, session: "s2".into(), name: String::new(), cwd: "/p/site".into(), kind: String::new(), status: "idle".into(), started: 1 },
         ];
-        l.live_loaded = true;
+        run.borrow_mut().live_loaded = true;
         l.show(View::Devices);
         // This computer's sessions, then the row that looks up the other devices'.
         assert_eq!(l.live_rows, vec![Item::Here(0), Item::Here(1), Item::Find]);
@@ -1514,8 +1400,8 @@ mod tests {
         assert_eq!(l.live_rows, vec![Item::Here(1), Item::Find]);
         // Looked up: other devices' sessions in place of the Find row; Enter starts a message.
         let remote = |account, name: &str, reference: &str, cloud| crate::devices::Remote { account, name: name.into(), reference: reference.into(), status: "idle".into(), cloud };
-        l.remote = vec![remote(0, "CEF build", "5be30b", false), remote(1, "Fix the upload test", "c10ud1", true)];
-        l.remote_looked = true;
+        run.borrow_mut().remote = vec![remote(0, "CEF build", "5be30b", false), remote(1, "Fix the upload test", "c10ud1", true)];
+        run.borrow_mut().remote_looked = true;
         l.query.clear();
         l.refilter_live();
         assert_eq!(l.live_rows, vec![Item::Here(0), Item::Here(1), Item::Other(0)]);
@@ -1531,7 +1417,7 @@ mod tests {
         l.key(Key::Down, Mods::default());
         assert!(l.key(Key::Enter, Mods::default()).web);
         // Not looked up yet: the Find row, then the web.
-        l.remote_looked = false;
+        run.borrow_mut().remote_looked = false;
         l.refilter_live();
         assert_eq!(l.live_rows, vec![Item::Find, Item::Web]);
         // Ctrl+Shift+Tab back to the devices; Ctrl+Tab on round to the folders.
@@ -1540,6 +1426,35 @@ mod tests {
         l.key(Key::Tab, ctrl);
         l.key(Key::Tab, ctrl);
         assert_eq!((l.view, l.query.as_str()), (View::Folders, ""));
+    }
+
+    #[test]
+    fn a_scratch_chat_starts_on_the_account_the_last_one_did() {
+        let cfg = Config {
+            claude_bin: None,
+            accounts: vec![Account { name: "personal".into(), config_dir: None, work: false }, Account { name: "work".into(), config_dir: Some("/w".into()), work: true }],
+            default_account: "work".into(),
+            folders: Vec::new(),
+            handoff: Default::default(),
+            sandbox: Default::default(),
+            theme: None,
+            font_size: None,
+            opacity: None,
+            reverse_scroll: false,
+            notifications: true,
+            window_size: None,
+        };
+        let mut l = Launcher::new(&cfg, None, true, std::sync::Arc::new(|| {}), "/nonexistent/claude", Vec::new(), crate::running::Running::shared());
+        let scratch = Row { path: PathBuf::new(), last: None, at: None, scratch: true, name: None };
+        // Never used: the default account.
+        l.scratch_last = None;
+        assert_eq!((l.account_for_row(&scratch), l.scratch().scratch.map(|a| a.name)), (1, Some("work".to_string())));
+        // The last one started on personal: so does the next, by the row or Ctrl+N.
+        l.scratch_last = Some(0);
+        assert_eq!((l.account_for_row(&scratch), l.scratch().scratch.map(|a| a.name)), (0, Some("personal".to_string())));
+        // Picking one on the page still wins.
+        l.manual = Some(1);
+        assert_eq!(l.account_for_row(&scratch), 1);
     }
 
     #[test]
