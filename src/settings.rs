@@ -225,6 +225,13 @@ const CC_KEYS: &[CcKey] = &[
     },
     CcKey {
         group: "Context weight",
+        label: "Compact at",
+        path: &["autoCompactWindow"],
+        kind: Ck::Number { min: 100_000, placeholder: "the model's whole window" },
+        help: "autoCompactWindow: the context size (100000 or more) every tab on this account compacts within, a terminal claude too. Smaller: cheaper turns, earlier summaries. /context 150k sets one tab.",
+    },
+    CcKey {
+        group: "Context weight",
         label: "Workflows",
         path: &["enableWorkflows"],
         kind: Ck::Bool { default: true, invert: false },

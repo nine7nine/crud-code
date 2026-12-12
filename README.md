@@ -116,6 +116,10 @@ to the tab that sent it.
   that copies its code exactly as written, tabs included.
 - **Engine:** Ctrl+Shift+R restarts a tab's engine.
 - **Settings:** Ctrl+, opens them.
+- **Memory and context:** `/memory` lists the memory files Claude reads in this tab, with what
+  each costs; Enter opens one. `/context 150k` sets this tab's limit: from 100k the engine
+  compacts within it; under that, you're told when it's passed, to `/compact`. The header meter
+  turns red as the context nears where it compacts. Settings sets an account's default.
 - **Everything else:** `/help` lists the rest.
 
 ## Legacy: crud-cli

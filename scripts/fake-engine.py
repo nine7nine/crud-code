@@ -10,13 +10,16 @@ picks a scene by its first word:
   code   a reply with a long one-line command and a PowerShell script in code blocks
   remote messages from elsewhere, as with Remote Control on: one typed in the Claude app, one
          from another session, and a permission request answered in the app
+  fill N a reply that leaves N tokens in context (e.g. fill 105000), for the context meter
   (else) a short reply
 
 It also answers /rewind's, /tasks', /btw's and /remote-control's requests as the real one does
 (Remote Control is "available"; FAKE_RC_AUTO=1 says the account turns it on for every session).
 
-It answers every control request (initialize, usage, context, …) with an empty success. It
-reads and writes nothing but stdin and stdout.
+get_context_usage gets a made-up breakdown in the real one's shape: four memory files (paths
+under the config dir and the folder; they needn't exist) and a window of --autocompact's size
+(else 200k) that compacts 33k before its end. Every other control request gets an empty success.
+It reads and writes nothing but stdin and stdout.
 
 `fake-engine.py agents --json` lists running sessions as `claude agents --json` does: the JSON in
 FAKE_AGENTS, else made-up ones (one if CLAUDE_CONFIG_DIR's last part starts with "w", as for a
@@ -186,8 +189,38 @@ def leave_files():
             f.write("fake\n")
 
 
+def window():
+    """--autocompact's size if it was given one, else a 200k model's."""
+    a = sys.argv[1:]
+    if "--autocompact" in a:
+        v = a[a.index("--autocompact") + 1]
+        if v != "auto":
+            return int(v), "settings"
+    return 200000, "model-default"
+
+
+def context_usage(tokens):
+    cfg = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+    cwd = os.getcwd()
+    slug = "".join(c if c.isalnum() else "-" for c in cwd)
+    size, source = window()
+    mem = [{"path": f"{cfg}/CLAUDE.md", "type": "User", "tokens": 412},
+           {"path": f"{cwd}/CLAUDE.md", "type": "Project", "tokens": 1830},
+           {"path": f"{cwd}/docs/style.md", "type": "Project", "tokens": 640},
+           {"path": f"{cfg}/projects/{slug}/memory/MEMORY.md", "type": "AutoMem", "tokens": 210}]
+    used = max(tokens, 12622)
+    return {"categories": [{"id": "system_prompt", "name": "System prompt", "tokens": 1933, "kind": "used"},
+                           {"id": "system_tools", "name": "System tools", "tokens": 8572, "kind": "used"},
+                           {"id": "memory_files", "name": "Memory files", "tokens": 3092, "kind": "used"},
+                           {"id": "messages", "name": "Messages", "tokens": max(used - 13597, 0), "kind": "used"},
+                           {"id": "free_space", "name": "Free space", "tokens": max(size - 33000 - used, 0), "kind": "free"}],
+            "totalTokens": used, "maxTokens": size, "rawMaxTokens": size, "autocompactSource": source,
+            "autoCompactThreshold": size - 33000, "isAutoCompactEnabled": True, "memoryFiles": mem}
+
+
 def main():
     pending = {}
+    tokens = 0
     prompts = {}
     leave_files()
     out({"type": "system", "subtype": "init", "session_id": SESSION, "model": "claude-fake-1", "cwd": ".",
@@ -214,6 +247,8 @@ def main():
                         system("bridge_state", state="connected", bridge_epoch=1)
                 else:
                     ok(m["request_id"])
+            elif sub == "get_context_usage":
+                ok(m["request_id"], context_usage(tokens))
             elif sub == "get_task_output":
                 ok(m["request_id"], {"output": "running 12 tests\ntest result: ok. 12 passed\n", "total_bytes": 44, "truncated": False})
             elif sub == "rewind_files" and m["request"].get("dry_run"):
@@ -260,6 +295,13 @@ def main():
                 parts += ["", "That's the whole Cache story."]
                 assistant([{"type": "text", "text": "\n".join(parts)}])
                 result("done")
+            elif word == "fill":
+                tokens = int((text.split() + ["150000"])[1])
+                out({"type": "stream_event", "session_id": SESSION, "parent_tool_use_id": None,
+                     "event": {"type": "message_delta", "delta": {"stop_reason": "end_turn"},
+                               "usage": {"input_tokens": tokens - 300, "output_tokens": 300, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}}})
+                assistant([{"type": "text", "text": f"The context now holds about {tokens} tokens."}])
+                result("ok")
             elif word == "edit":
                 tid = "toolu_fake_" + uuid.uuid4().hex[:8]
                 assistant([{"type": "tool_use", "id": tid, "name": "Edit", "input": {"file_path": "src/cache.rs", "old_string": "let ttl = 60;", "new_string": "let ttl = 300;"}}])

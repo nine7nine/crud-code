@@ -34,6 +34,8 @@ pub struct SpawnOpts {
     pub effort: Option<String>,
     pub agent: Option<String>,
     pub add_dirs: Vec<String>,
+    /// `--autocompact`: the context size the engine compacts within (100k or more).
+    pub autocompact: Option<String>,
     /// `--mcp-config` JSON (Crud-Code's in-process tools).
     pub mcp_config: Option<String>,
     /// Extra environment for the engine.
@@ -63,7 +65,7 @@ impl SpawnOpts {
                 a.push("--fork-session".into());
             }
         }
-        for (flag, v) in [("--model", &self.model), ("--effort", &self.effort), ("--agent", &self.agent)] {
+        for (flag, v) in [("--model", &self.model), ("--effort", &self.effort), ("--agent", &self.agent), ("--autocompact", &self.autocompact)] {
             if let Some(v) = v.as_deref().filter(|s| !s.is_empty()) {
                 a.push(flag.into());
                 a.push(v.into());
@@ -223,6 +225,7 @@ mod tests {
             fork: true,
             model: Some("opus".into()),
             effort: Some("high".into()),
+            autocompact: Some("150000".into()),
             add_dirs: vec!["/a".into(), "/b".into()],
             ..Default::default()
         };
@@ -230,7 +233,7 @@ mod tests {
         assert!(a.starts_with("-p --verbose --input-format stream-json --output-format stream-json --include-partial-messages"));
         assert!(a.contains("--permission-mode plan --permission-prompt-tool stdio"));
         assert!(a.contains("--resume abc --fork-session"));
-        assert!(a.contains("--model opus --effort high"));
+        assert!(a.contains("--model opus --effort high --autocompact 150000"));
         assert!(a.ends_with("--add-dir /a --add-dir /b"));
     }
 

@@ -144,8 +144,10 @@ enum Req {
     Usage {
         show: bool,
     },
+    /// get_context_usage; `memory`: for /memory's list.
     Context {
         show: bool,
+        memory: bool,
     },
     Status,
     Model(String),
@@ -259,6 +261,15 @@ pub struct Session {
     // Usage, as the engine reports it (no tokens read, no usage endpoint).
     pub context_tokens: u64,
     pub context_window: Option<u64>,
+    /// Where the engine compacts the conversation by itself (None: it doesn't).
+    pub compact_at: Option<u64>,
+    /// This tab's own limit (/context <size>). From 100k the engine compacts there; below, it
+    /// can't, so Crud-Code only says when it's passed.
+    pub ctx_limit: Option<u64>,
+    /// Said once per climb that the context is near where it compacts (again once it's down).
+    nudged: bool,
+    /// The memory files came for /memory: the view opens their list.
+    pub memory_ready: bool,
     pub cost: f64,
     pub duration_ms: f64,
     pub five_hour: Option<Window>,
@@ -349,6 +360,10 @@ impl Session {
             perm_sel: 0,
             context_tokens: 0,
             context_window: None,
+            compact_at: None,
+            ctx_limit: None,
+            nudged: false,
+            memory_ready: false,
             cost: 0.0,
             duration_ms: 0.0,
             five_hour: None,
@@ -443,7 +458,54 @@ impl Session {
     }
     /// /context: the engine's breakdown, printed when it answers.
     pub fn show_context(&mut self) {
-        self.request(Req::Context { show: true });
+        self.request(Req::Context { show: true, memory: false });
+    }
+    /// /memory: the memory files the engine loaded, listed when it answers.
+    pub fn show_memory(&mut self) {
+        self.request(Req::Context { show: false, memory: true });
+    }
+    /// /context <size>: this tab's context limit (None: the account's). From 100k the engine
+    /// compacts within it, so it restarts on the same conversation with it.
+    pub fn set_context_limit(&mut self, limit: Option<u64>) {
+        self.ctx_limit = limit;
+        self.nudged = false;
+        let engine = limit.filter(|&n| n >= 100_000).map(|n| n.to_string());
+        if engine != self.opts.autocompact {
+            self.opts.autocompact = engine;
+            self.compact_at = None;
+            self.restart();
+        }
+    }
+    /// Where to warn: this tab's own limit when it's under what the engine can do, else a little
+    /// before the engine compacts. (tokens, whether it's the tab's limit)
+    pub fn nudge_point(&self) -> Option<(u64, bool)> {
+        match self.ctx_limit {
+            Some(l) if l < 100_000 => Some((l, true)),
+            _ => self.compact_at.map(|t| (t, false)),
+        }
+    }
+    /// After a turn: say once when the context nears where it compacts (or passes the tab's own
+    /// limit), with how to compact it now.
+    fn nudge(&mut self) {
+        let Some((point, own)) = self.nudge_point() else { return };
+        let t = self.context_tokens;
+        if t < point * 6 / 10 {
+            self.nudged = false;
+            return;
+        }
+        let near = if own { t >= point } else { t >= point * 85 / 100 };
+        if !near || self.nudged {
+            return;
+        }
+        self.nudged = true;
+        let how = "/compact now keeps what you choose, e.g. /compact keep the API decisions";
+        let text = if own {
+            let auto = self.compact_at.map(|c| format!(" (by itself it compacts only at {})", k(c as f64))).unwrap_or_default();
+            format!("Context is at {}, past this tab's {} limit. {how}{auto}.", k(t as f64), k(point as f64))
+        } else {
+            format!("Context is at {}; this tab compacts by itself at {}. {how}.", k(t as f64), k(point as f64))
+        };
+        self.note(Kind::Sys, text);
     }
     /// Ask the engine for its settings again (after the settings page changed a file).
     pub fn refresh_settings(&mut self) {
@@ -548,7 +610,7 @@ impl Session {
                     self.note(Kind::Sys, usage_text(&body, self.five_hour, self.seven_day));
                 }
             }
-            Req::Context { show } => {
+            Req::Context { show, memory } => {
                 if let Some(t) = body.get("totalTokens").and_then(Value::as_u64)
                     && (show || self.context_tokens == 0)
                 {
@@ -557,9 +619,12 @@ impl Session {
                 if let Some(m) = body.get("maxTokens").and_then(Value::as_u64) {
                     self.context_window = Some(m);
                 }
+                let auto = body.get("isAutoCompactEnabled").and_then(Value::as_bool).unwrap_or(true);
+                self.compact_at = body.get("autoCompactThreshold").and_then(Value::as_u64).filter(|_| auto);
                 if show {
-                    self.note(Kind::Sys, context_text(&body));
+                    self.note(Kind::Sys, context_text(&body, self.ctx_limit, &self.cwd));
                 }
+                self.memory_ready |= memory;
                 self.context_detail = Some(body);
             }
             Req::Status => {
@@ -589,6 +654,8 @@ impl Session {
                     self.model = m.to_string();
                 }
                 let _ = value;
+                // Another model may have another window.
+                self.request(Req::Context { show: false, memory: false });
             }
         }
     }
@@ -653,7 +720,7 @@ impl Session {
                 self.send(&protocol::initialize_with(&id, servers));
                 // Usage and context before the first message, not after it.
                 self.request(Req::Usage { show: false });
-                self.request(Req::Context { show: false });
+                self.request(Req::Context { show: false, memory: false });
                 self.request(Req::Settings);
             }
             Err(e) => {
@@ -863,7 +930,8 @@ impl Session {
             Msg::ControlError { request_id, error } => {
                 // Our background queries failing (an older engine) isn't worth a red line.
                 match self.pending.remove(&request_id) {
-                    Some(Req::Usage { show: false } | Req::Context { show: false } | Req::Settings) => {}
+                    Some(Req::Usage { show: false } | Req::Context { show: false, memory: false } | Req::Settings) => {}
+                    Some(Req::Context { memory: true, .. }) => self.note(Kind::Error, format!("The memory files couldn't be listed: {error}")),
                     Some(Req::RewindFiles { uuid, dry: true }) => {
                         self.rewind_info = Some(RewindInfo { uuid, files: Some(Vec::new()), problem: Some(error), ..Default::default() });
                     }
@@ -1011,7 +1079,8 @@ impl Session {
             Msg::Result { cost, duration_ms, is_error, subtype, text, context_window, session_id } => {
                 self.cost += cost;
                 self.duration_ms += duration_ms;
-                if context_window.is_some() {
+                // The model's whole window, unless the engine said which one it compacts within.
+                if context_window.is_some() && self.compact_at.is_none() {
                     self.context_window = context_window;
                 }
                 if !session_id.is_empty() {
@@ -1032,6 +1101,7 @@ impl Session {
                 self.cur_text = None;
                 self.cur_think = None;
                 self.status = "idle".into();
+                self.nudge();
                 if self.cur_tag != 0 {
                     // A handoff's turn: its answer is the turn's final text.
                     let answer = if text.trim().is_empty() {
@@ -1422,12 +1492,33 @@ fn usage_text(body: &Value, five: Option<Window>, week: Option<Window>) -> Strin
     m
 }
 
-/// /context, from get_context_usage: a bar per category.
-fn context_text(body: &Value) -> String {
+/// A file as a tab shows it: ./… in its folder, else ~/….
+pub fn shown_path(path: &std::path::Path, cwd: &std::path::Path) -> String {
+    path.strip_prefix(cwd).map(|r| format!("./{}", r.display())).unwrap_or_else(|_| crate::config::tilde(path))
+}
+
+/// /context, from get_context_usage: a bar per category, and where it compacts.
+fn context_text(body: &Value, limit: Option<u64>, cwd: &std::path::Path) -> String {
     let total = body.get("totalTokens").and_then(Value::as_f64).unwrap_or(0.0);
     let max = body.get("maxTokens").and_then(Value::as_f64).unwrap_or(200_000.0).max(1.0);
     let mut m = format!("Context usage · {} / {} ({:.0}%)", k(total), k(max), total / max * 100.0);
     m.push_str(&format!("\n  {}", bar20(total / max)));
+    let auto = body.get("isAutoCompactEnabled").and_then(Value::as_bool).unwrap_or(true);
+    match body.get("autoCompactThreshold").and_then(Value::as_f64).filter(|_| auto) {
+        Some(at) => {
+            let from = match body.get("autocompactSource").and_then(Value::as_str) {
+                Some("model-default") => "the model's default",
+                Some("settings") => "a setting or this tab's limit",
+                Some(other) => other,
+                None => "the engine",
+            };
+            m.push_str(&format!("\n  compacts by itself at {} (a {} window, from {from})", k(at), k(max)));
+        }
+        None => m.push_str("\n  auto-compact is off: /compact when it fills"),
+    }
+    if let Some(l) = limit.filter(|&l| l < 100_000) {
+        m.push_str(&format!("\n  this tab's limit: {} (Crud-Code says when it's passed)", k(l as f64)));
+    }
     for c in body.get("categories").and_then(Value::as_array).cloned().unwrap_or_default() {
         let name = c.get("name").and_then(Value::as_str).unwrap_or("?");
         let t = c.get("tokens").and_then(Value::as_f64).unwrap_or(0.0);
@@ -1441,7 +1532,7 @@ fn context_text(body: &Value) -> String {
         for f in mem {
             let path = f.get("path").and_then(Value::as_str).unwrap_or("?");
             let t = f.get("tokens").and_then(Value::as_f64).unwrap_or(0.0);
-            m.push_str(&format!("\n    {:>7}  {}", k(t), crate::config::tilde(std::path::Path::new(path))));
+            m.push_str(&format!("\n    {:>7}  {}", k(t), shown_path(std::path::Path::new(path), cwd)));
         }
     }
     m
@@ -1459,6 +1550,39 @@ mod tests {
 
     fn feed(s: &mut Session, v: Value) {
         s.apply(protocol::parse(v));
+    }
+
+    #[test]
+    fn the_context_nudge_comes_once_per_climb() {
+        let mut s = session();
+        let done = json!({"type": "result", "subtype": "success", "is_error": false, "result": "", "session_id": "s"});
+        let nudges = |s: &Session| s.blocks.iter().filter(|b| b.text.starts_with("Context is at")).count();
+        s.compact_at = Some(117_000);
+        s.context_tokens = 90_000;
+        feed(&mut s, done.clone());
+        assert_eq!(nudges(&s), 0, "under 85% of where it compacts");
+        s.context_tokens = 100_000;
+        feed(&mut s, done.clone());
+        assert_eq!(nudges(&s), 1);
+        assert!(s.blocks.last().unwrap().text.contains("compacts by itself at 117.0k"));
+        feed(&mut s, done.clone());
+        assert_eq!(nudges(&s), 1, "once per climb");
+        // Compacted: down again, so the next climb is told again.
+        s.context_tokens = 30_000;
+        feed(&mut s, done.clone());
+        s.context_tokens = 105_000;
+        feed(&mut s, done.clone());
+        assert_eq!(nudges(&s), 2);
+        // The tab's own limit, under what the engine can do: told once it's passed.
+        s.ctx_limit = Some(60_000);
+        s.nudged = false;
+        s.context_tokens = 55_000;
+        feed(&mut s, done.clone());
+        assert_eq!(nudges(&s), 2);
+        s.context_tokens = 61_000;
+        feed(&mut s, done);
+        assert_eq!(nudges(&s), 3);
+        assert!(s.blocks.last().unwrap().text.contains("past this tab's 60.0k limit"));
     }
 
     #[test]

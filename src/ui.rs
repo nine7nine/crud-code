@@ -2,7 +2,7 @@
 //! ported over the session (session.rs), the editor (editor.rs) and the block renderer
 //! (markup.rs). Same zones, colours and keys as the C version; the window around it is main.rs's.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant, SystemTime};
@@ -103,6 +103,8 @@ enum ChoiceKind {
     RewindHow,
     /// /tasks: Enter shows a task's output, Del stops it.
     Tasks,
+    /// /memory: the memory files Claude reads; Enter opens one.
+    Memory,
 }
 
 enum Overlay {
@@ -729,6 +731,11 @@ impl Pane {
         });
         for j in finished {
             self.job_done(j);
+            changed = true;
+        }
+        // /memory's answer: the files the engine loaded, as a list.
+        if std::mem::take(&mut self.s.memory_ready) {
+            self.open_memory_list();
             changed = true;
         }
         // A rewound conversation: its blocks went, and the prompt is back to edit.
@@ -1632,8 +1639,23 @@ impl Pane {
         models.iter().filter(|m| m.value != "default").find(|m| m.resolved == s.model).map(|m| m.display.clone()).unwrap_or_else(|| if s.model.is_empty() { "?".into() } else { s.model.clone() })
     }
 
+    /// The context the meter measures against: the engine's window, or this tab's limit under it.
     fn context_max(&self) -> f64 {
-        self.s.context_window.map(|w| w as f64).unwrap_or(if self.s.model.contains("1m") { 1_000_000.0 } else { 200_000.0 })
+        let window = self.s.context_window.map(|w| w as f64).unwrap_or(if self.s.model.contains("1m") { 1_000_000.0 } else { 200_000.0 });
+        match self.s.ctx_limit {
+            Some(l) if (l as f64) < window => l as f64,
+            _ => window,
+        }
+    }
+
+    /// How full the context is, for its colour: red from where you're told to /compact.
+    fn context_pct(&self) -> f64 {
+        let t = self.s.context_tokens as f64;
+        match self.s.nudge_point() {
+            Some((p, true)) => t / p.max(1) as f64 * 85.0,
+            Some((p, false)) => t / p.max(1) as f64 * 100.0,
+            None => t / self.context_max() * 100.0,
+        }
     }
 
     fn draw_header(&self, g: &mut Grid, hdr: i32, sep_row: i32, w: i32) {
@@ -1700,16 +1722,17 @@ impl Pane {
             if panel > 0 {
                 // label (4) · bar · value column (12, right-aligned).
                 let bar = panel - 4 - 13;
-                let row = |g: &mut Grid, y: i32, label: &str, frac: f64, val: &str, reset: &str| {
+                // `pct` picks the colour (for ctx: how near it is to compacting, not the bar's fill).
+                let row = |g: &mut Grid, y: i32, label: &str, frac: f64, pct: f64, val: &str, reset: &str| {
                     g.set_bg_default();
                     g.set_fg(0xb2b8c2);
                     g.put_str_yx(y, px, label);
                     if bar >= 4 {
-                        meter(g, y, px + 4, bar, frac, ucol(frac * 100.0));
+                        meter(g, y, px + 4, bar, frac, ucol(pct));
                     }
                     let rl = if reset.is_empty() { 0 } else { str_width(reset) + 3 };
                     let vx = px + panel - str_width(val) - rl;
-                    g.set_fg(if bar >= 4 { 0xdadada } else { ucol(frac * 100.0) });
+                    g.set_fg(if bar >= 4 { 0xdadada } else { ucol(pct) });
                     g.put_str_yx(y, vx, val);
                     if rl > 0 {
                         g.set_fg(0x7a828c);
@@ -1719,12 +1742,12 @@ impl Pane {
                     }
                 };
                 if let Some(x) = s.five_hour {
-                    row(g, hy, "5h", x.used, &format!("{:.0}%", x.used * 100.0), &fmt_reset(x.resets_at));
+                    row(g, hy, "5h", x.used, x.used * 100.0, &format!("{:.0}%", x.used * 100.0), &fmt_reset(x.resets_at));
                 }
                 if let Some(x) = s.seven_day {
-                    row(g, hy + 1, "wk", x.used, &format!("{:.0}%", x.used * 100.0), &fmt_reset(x.resets_at));
+                    row(g, hy + 1, "wk", x.used, x.used * 100.0, &format!("{:.0}%", x.used * 100.0), &fmt_reset(x.resets_at));
                 }
-                row(g, hy + 2, "ctx", ctx / ctx_max, &ctx_s, "");
+                row(g, hy + 2, "ctx", ctx / ctx_max, self.context_pct(), &ctx_s, "");
             }
         } else if hdr >= 2 {
             g.set_bg_default();
@@ -3208,7 +3231,19 @@ impl Pane {
                 self.note(Kind::Sys, if self.ed.vim { "✦ vim mode ON — esc → normal, i/a/o → insert" } else { "✦ vim mode OFF" });
             }
             "/usage" | "/stats" => self.s.show_usage(),
-            "/context" => self.s.show_context(),
+            "/context" if arg.is_empty() => self.s.show_context(),
+            "/context" => match parse_tokens(arg) {
+                Ok(limit) => {
+                    self.s.set_context_limit(limit);
+                    let text = match limit {
+                        None => "✦ context limit → the account's own (the engine compacts where it always does)".to_string(),
+                        Some(n) if n >= 100_000 => format!("✦ context limit → {}: the engine compacts the conversation before it gets there", fmt_k(n as f64)),
+                        Some(n) => format!("✦ context limit → {}: the engine can't compact under 100k by itself, so you'll be told when it's passed, to /compact", fmt_k(n as f64)),
+                    };
+                    self.note(Kind::Sys, text);
+                }
+                Err(e) => self.note(Kind::Sys, e),
+            },
             "/add-dir" => {
                 if arg.is_empty() {
                     if self.s.opts.add_dirs.is_empty() {
@@ -3336,25 +3371,7 @@ impl Pane {
                 self.s.set_mode("plan");
                 self.note(Kind::Sys, "✦ plan mode on — Claude proposes a plan before editing (shift+tab cycles modes)");
             }
-            "/memory" => {
-                let mut m = String::from("Memory files for this tab");
-                let candidates = [self.s.account.dir().join("CLAUDE.md"), self.s.cwd.join("CLAUDE.md"), self.s.cwd.join("CLAUDE.local.md"), self.s.cwd.join(".claude/CLAUDE.md")];
-                for p in candidates {
-                    let size = std::fs::metadata(&p).map(|md| md.len()).ok();
-                    if let Some(sz) = size {
-                        m.push_str(&format!("\n  • {}  (~{} tokens)", tilde(&p), fmt_k(sz as f64 / 4.0)));
-                    }
-                }
-                let auto = self.s.account.projects_dir(&self.s.cwd).join("memory");
-                if let Ok(rd) = std::fs::read_dir(&auto) {
-                    let n = rd.filter_map(|e| e.ok()).count();
-                    if n > 0 {
-                        m.push_str(&format!("\n  • {}  ({n} files)", tilde(&auto)));
-                    }
-                }
-                m.push_str("\n  type `#your note` to append a bullet to ./CLAUDE.md, or edit the files directly");
-                self.note(Kind::Sys, m);
-            }
+            "/memory" => self.s.show_memory(),
             "/help" => self.note(Kind::Sys, HELP),
             "/send" => {
                 // `/send @who message`: @who narrows where (an account, work/personal, a tab number).
@@ -3384,6 +3401,36 @@ impl Pane {
             _ => return false,
         }
         true
+    }
+
+    /// /memory's list, from the engine's own count: what loads, from where, and its cost.
+    fn open_memory_list(&mut self) {
+        let files = self.s.context_detail.as_ref().and_then(|b| b.get("memoryFiles")).and_then(Value::as_array).cloned().unwrap_or_default();
+        if files.is_empty() {
+            self.note(Kind::Sys, "No memory files load in this tab. ./CLAUDE.md gives Claude this project's instructions (/init writes one); #note adds a line to it.");
+            return;
+        }
+        let mut total = 0.0;
+        let items: Vec<(String, String)> = files
+            .iter()
+            .filter_map(|f| {
+                let path = f.get("path").and_then(Value::as_str)?;
+                let tokens = f.get("tokens").and_then(Value::as_f64).unwrap_or(0.0);
+                total += tokens;
+                let kind = match f.get("type").and_then(Value::as_str).unwrap_or("") {
+                    "User" => "every project".to_string(),
+                    "Project" => "project".to_string(),
+                    "Local" => "yours, here".to_string(),
+                    "AutoMem" => "auto memory".to_string(),
+                    "Managed" => "your admin's".to_string(),
+                    other => other.to_lowercase(),
+                };
+                let shown = crate::session::shown_path(Path::new(path), &self.s.cwd);
+                Some((format!("{kind:<14}{:>7}  {shown}", fmt_k(tokens)), path.to_string()))
+            })
+            .collect();
+        let title = format!("memory Claude reads with every message · {} tokens", fmt_k(total));
+        self.overlay = Some(Overlay::Choice { kind: ChoiceKind::Memory, title, items, sel: 0 });
     }
 
     fn engine_has(&self, cmd: &str) -> bool {
@@ -3420,6 +3467,7 @@ impl Pane {
                 }
             }
             ChoiceKind::Tasks => self.s.task_output(&value),
+            ChoiceKind::Memory => crate::platform::open(std::ffi::OsStr::new(&value)),
             ChoiceKind::RewindHow => {
                 if let Some((uuid, _)) = self.rewind_to.take() {
                     match value.as_str() {
@@ -3489,6 +3537,26 @@ impl Pane {
     }
 }
 
+/// A context size as typed for /context: "150k", "1m", "200000", or "200" (the engine's shorthand
+/// for 200k); "auto" for the account's own. Err: what was wrong, to show.
+fn parse_tokens(arg: &str) -> Result<Option<u64>, String> {
+    let a = arg.trim().to_ascii_lowercase().replace(['_', ','], "");
+    if matches!(a.as_str(), "auto" | "off" | "default" | "none") {
+        return Ok(None);
+    }
+    let (num, mul) = match a.strip_suffix('k').map(|n| (n, 1_000.0)).or_else(|| a.strip_suffix('m').map(|n| (n, 1_000_000.0))) {
+        Some(x) => x,
+        None => (a.as_str(), 1.0),
+    };
+    let bad = || format!("/context {arg}: give a size like 150k or 1m, or auto");
+    let n: f64 = num.trim().parse().map_err(|_| bad())?;
+    let n = if mul == 1.0 && n < 1000.0 { n * 1000.0 } else { n * mul };
+    if !n.is_finite() || n < 20_000.0 {
+        return Err(format!("/context {arg}: that's under 20k; the system prompt and tools alone take about 12k"));
+    }
+    Ok(Some(n.round() as u64))
+}
+
 const HELP: &str = "Crud-Code — keys & modes
   enter        send    ·   shift+enter / \\+enter   newline
   esc          stop the turn / clear the draft   ·   esc esc   rewind
@@ -3511,12 +3579,28 @@ const HELP: &str = "Crud-Code — keys & modes
                   comes back here; you're asked before it goes and before Claude gets the reply
   /remote-control [off]  use this tab from the Claude app or claude.ai; Claude here reaches your other devices
   /btw question   ask on the side: the answer doesn't join the conversation   ·   /tasks
-  /model · /effort · /plan · /vim · /context · /usage · /cost · /status · /export · /diff
+  /memory         the memory files Claude reads, and what each costs   ·   /context  what fills the context
+  /context 150k   this tab's limit: the engine compacts before it (100k or more); under 100k you're
+                  told when it's passed, to /compact   ·   /context auto  back to the account's
+  /model · /effort · /plan · /vim · /usage · /cost · /status · /export · /diff
   start: crud-code [dir] [--account work] [-c | -r <name|id>]";
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn context_sizes_parse_as_the_engine_takes_them() {
+        assert_eq!(parse_tokens("150k"), Ok(Some(150_000)));
+        assert_eq!(parse_tokens("1m"), Ok(Some(1_000_000)));
+        assert_eq!(parse_tokens("1.5M"), Ok(Some(1_500_000)));
+        assert_eq!(parse_tokens("200"), Ok(Some(200_000)), "the engine's shorthand");
+        assert_eq!(parse_tokens("200000"), Ok(Some(200_000)));
+        assert_eq!(parse_tokens("60_000"), Ok(Some(60_000)));
+        assert_eq!(parse_tokens("auto"), Ok(None));
+        assert!(parse_tokens("5k").is_err(), "under what the system prompt alone takes");
+        assert!(parse_tokens("lots").is_err());
+    }
 
     #[test]
     fn base64_matches_the_standard_alphabet() {
