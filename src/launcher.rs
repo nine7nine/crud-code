@@ -5,6 +5,10 @@
 //! `project`) and the folder mappings in config.json; typing filters them, a path (`/…`, `~/…`)
 //! lists that directory, Ctrl+O opens the desktop's folder picker. The account follows the folder
 //! mapping (then the account last used there) until Tab picks one.
+//!
+//! Its "This computer" tab lists the Claude sessions already running here, on each account
+//! (`claude agents --json`): Enter goes to the one that's a Crud-Code tab, or opens a copy of
+//! another (a fork: the original keeps running where it is).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -173,6 +177,115 @@ pub struct LaunchFx {
     /// A scratch chat, on this account.
     pub scratch: Option<Account>,
     pub close: bool,
+    /// Go to this tab (a running session that's open in Crud-Code).
+    pub switch_to: Option<usize>,
+    /// Open a copy of a running session: (its account, its folder, its session id).
+    pub copy: Option<(Account, PathBuf, String)>,
+}
+
+/// The Sessions page's tabs: folders to open a session in, or sessions running on this computer.
+/// (Other devices and the cloud would be tabs here too.)
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum View {
+    Folders,
+    Running,
+}
+
+/// A Claude session running on this computer, as `claude agents --json` lists it.
+#[derive(Clone, Debug, PartialEq)]
+struct Live {
+    /// Which of Crud-Code's accounts listed it.
+    account: usize,
+    session: String,
+    name: String,
+    cwd: PathBuf,
+    /// "interactive", "background", …
+    kind: String,
+    /// "idle", "busy", …
+    status: String,
+    started: i64,
+}
+
+/// One account's `claude agents --json`.
+fn parse_live(account: usize, json: &str) -> Vec<Live> {
+    let Ok(Value::Array(a)) = serde_json::from_str::<Value>(json) else { return Vec::new() };
+    let s = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    a.iter()
+        .filter(|v| !s(v, "sessionId").is_empty())
+        .map(|v| Live {
+            account,
+            session: s(v, "sessionId"),
+            name: s(v, "name"),
+            cwd: PathBuf::from(s(v, "cwd")),
+            kind: s(v, "kind"),
+            status: s(v, "status"),
+            started: v.get("startedAt").and_then(Value::as_i64).unwrap_or(0),
+        })
+        .collect()
+}
+
+/// Every account's running sessions, newest first, and what went wrong asking (per account).
+/// Runs Claude Code's own `claude agents --json` with each account's config folder.
+fn list_running(bin: &str, accounts: &[Account]) -> (Vec<Live>, Vec<String>) {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let (mut all, mut errors) = (Vec::new(), Vec::new());
+    for (i, a) in accounts.iter().enumerate() {
+        let mut c = Command::new(bin);
+        // From the account's own folder: not home, whose .claude a work account would otherwise
+        // read as project settings.
+        let dir = a.dir();
+        c.args(["agents", "--json"]).current_dir(if dir.is_dir() { dir } else { PathBuf::from("/") }).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+        for k in crate::engine::SCRUBBED_ENV {
+            c.env_remove(k);
+        }
+        match &a.config_dir {
+            Some(d) => c.env("CLAUDE_CONFIG_DIR", d),
+            None => c.env_remove("CLAUDE_CONFIG_DIR"),
+        };
+        let mut child = match c.spawn() {
+            Ok(ch) => ch,
+            Err(e) => {
+                errors.push(format!("{}: couldn't run {bin} ({e})", a.name));
+                continue;
+            }
+        };
+        let mut out = String::new();
+        let mut so = child.stdout.take();
+        let reader = std::thread::spawn(move || {
+            let mut s = String::new();
+            if let Some(o) = so.as_mut() {
+                let _ = o.read_to_string(&mut s);
+            }
+            s
+        });
+        let t0 = Instant::now();
+        let ok = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st.success(),
+                Ok(None) if t0.elapsed() < std::time::Duration::from_secs(20) => std::thread::sleep(std::time::Duration::from_millis(30)),
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break false;
+                }
+            }
+        };
+        if let Ok(s) = reader.join() {
+            out = s;
+        }
+        if !ok {
+            errors.push(format!("{}: Claude Code didn't list its sessions", a.name));
+        }
+        for l in parse_live(i, &out) {
+            // (Two accounts sharing a config folder list the same sessions.)
+            if !all.iter().any(|x: &Live| x.session == l.session) {
+                all.push(l);
+            }
+        }
+    }
+    all.sort_by_key(|l| std::cmp::Reverse(l.started));
+    (all, errors)
 }
 
 /// A row in the list: a known folder or a directory under a typed path, or the scratch chat.
@@ -188,6 +301,17 @@ struct Row {
 }
 
 pub struct Launcher {
+    view: View,
+    /// The claude binary (for `claude agents --json`), and the tabs' sessions: (session id, tab).
+    bin: String,
+    tabs: Vec<(String, usize)>,
+    live: Vec<Live>,
+    live_errors: Vec<String>,
+    live_loading: Option<Receiver<(Vec<Live>, Vec<String>)>>,
+    live_loaded: bool,
+    /// The running sessions the filter keeps (indices into `live`), and the lit one.
+    live_rows: Vec<usize>,
+    live_sel: usize,
     cfg: Config,
     here: Option<(Account, PathBuf)>,
     closable: bool,
@@ -214,6 +338,8 @@ pub struct Launcher {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Hit {
+    View(View),
+    Live(usize),
     Row(usize),
     Account(usize),
     Browse,
@@ -222,8 +348,8 @@ enum Hit {
 
 impl Launcher {
     /// `here`: the current tab's account and folder (Enter right away reopens it). `closable`:
-    /// there are tabs to go back to.
-    pub fn new(cfg: &Config, here: Option<(Account, PathBuf)>, closable: bool, wake: Waker) -> Launcher {
+    /// there are tabs to go back to. `bin`: the claude binary; `tabs`: the open tabs' sessions.
+    pub fn new(cfg: &Config, here: Option<(Account, PathBuf)>, closable: bool, wake: Waker, bin: &str, tabs: Vec<(String, usize)>) -> Launcher {
         let (tx, rx) = channel();
         let c = cfg.clone();
         let w = wake.clone();
@@ -232,6 +358,15 @@ impl Launcher {
             w();
         });
         let mut l = Launcher {
+            view: View::Folders,
+            bin: bin.to_string(),
+            tabs,
+            live: Vec::new(),
+            live_errors: Vec::new(),
+            live_loading: None,
+            live_loaded: false,
+            live_rows: Vec::new(),
+            live_sel: 0,
             cfg: cfg.clone(),
             here,
             closable,
@@ -274,10 +409,89 @@ impl Launcher {
             }
             changed = true;
         }
+        if let Some(rx) = &self.live_loading
+            && let Ok((v, errors)) = rx.try_recv()
+        {
+            self.live = v;
+            self.live_errors = errors;
+            self.live_loading = None;
+            self.live_loaded = true;
+            self.refilter_live();
+            changed = true;
+        }
         if let Some(b) = &mut self.browser {
             changed |= b.pump();
         }
         changed
+    }
+
+    /// Ask each account which sessions are running (again).
+    fn load_live(&mut self) {
+        if self.live_loading.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        let (bin, accounts, w) = (self.bin.clone(), self.cfg.accounts.clone(), self.wake.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(list_running(&bin, &accounts));
+            w();
+        });
+        self.live_loading = Some(rx);
+    }
+
+    /// Show the folders or the running sessions (the filter starts empty on each).
+    fn show(&mut self, v: View) {
+        if self.view == v {
+            return;
+        }
+        self.view = v;
+        self.query.clear();
+        self.scroll = 0.0;
+        self.follow = true;
+        if v == View::Running {
+            if !self.live_loaded {
+                self.load_live();
+            }
+            self.refilter_live();
+        } else {
+            self.refilter();
+        }
+    }
+
+    /// The tab a running session is open in, if it's one of Crud-Code's.
+    fn tab_of(&self, l: &Live) -> Option<usize> {
+        self.tabs.iter().find(|(s, _)| *s == l.session).map(|t| t.1)
+    }
+
+    fn refilter_live(&mut self) {
+        let q = self.query.trim().to_lowercase();
+        let keep = self.live_rows.get(self.live_sel).map(|&i| self.live[i].session.clone());
+        let mut scored: Vec<(i64, usize)> = self
+            .live
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| {
+                let base = if l.name.is_empty() { l.cwd.file_name().map(|b| b.to_string_lossy().to_lowercase()).unwrap_or_default() } else { l.name.to_lowercase() };
+                fuzzy(&q, &format!("{} {}", base, tilde(&l.cwd).to_lowercase()), &base).map(|s| (s, i))
+            })
+            .collect();
+        if !q.is_empty() {
+            scored.sort_by_key(|&(s, i)| (std::cmp::Reverse(s), std::cmp::Reverse(self.live[i].started)));
+        }
+        self.live_rows = scored.into_iter().map(|(_, i)| i).collect();
+        self.live_sel = keep.and_then(|k| self.live_rows.iter().position(|&i| self.live[i].session == k)).unwrap_or(0);
+        self.scroll = 0.0;
+        self.follow = true;
+    }
+
+    /// Enter on a running session: its tab, or a copy of it here.
+    fn open_live(&self) -> LaunchFx {
+        let Some(l) = self.live_rows.get(self.live_sel).map(|&i| &self.live[i]) else { return LaunchFx::default() };
+        if let Some(t) = self.tab_of(l) {
+            return LaunchFx { switch_to: Some(t), ..LaunchFx::default() };
+        }
+        let Some(a) = self.cfg.accounts.get(l.account) else { return LaunchFx::default() };
+        LaunchFx { copy: Some((a.clone(), l.cwd.clone(), l.session.clone())), ..LaunchFx::default() }
     }
 
     pub fn animating(&self) -> bool {
@@ -469,11 +683,15 @@ impl Launcher {
         let th = d.line_h(TITLE);
         d.text(x0, y + th / 2.0, "Session", TITLE, true, l.fg);
         let sub_y = y + th + d.u(12.0);
-        d.text(x0, sub_y, "Pick a folder to work in, or a scratch chat. The account follows the folder.", BODY, false, l.dim);
+        let sub = match self.view {
+            View::Folders => "Pick a folder to work in, or a scratch chat. The account follows the folder.",
+            View::Running => "Claude sessions running on this computer, on each account.",
+        };
+        d.text(x0, sub_y, sub, BODY, false, l.dim);
         let bh = d.u(36.0);
         let mut bx = x1;
         for (label, hit, kind) in [("Browse…", Hit::Browse, Btn::Normal), ("Back", Hit::Back, Btn::Flat)] {
-            if hit == Hit::Back && !self.closable {
+            if hit == Hit::Back && !self.closable || hit == Hit::Browse && self.view == View::Running {
                 continue;
             }
             let bw = d.button_w(label);
@@ -483,6 +701,31 @@ impl Launcher {
             bx = r.x - d.u(8.0);
         }
         y = sub_y + d.u(30.0);
+
+        // The page's tabs: what's listed.
+        let mut tx = x0;
+        let ty = y + d.u(10.0);
+        let running = match (self.live_loaded, self.live.len()) {
+            (true, n) => format!("This computer · {n}"),
+            (false, _) => "This computer".to_string(),
+        };
+        for (label, v) in [("Folders".to_string(), View::Folders), (running, View::Running)] {
+            let on = self.view == v;
+            let tw = d.width(&label, BODY, on);
+            let hot = self.hover == Some(Hit::View(v));
+            d.text(tx, ty, &label, BODY, on, if on || hot { l.fg } else { l.dim });
+            if on {
+                d.fill(Rect::new(tx, ty + d.u(14.0), tw, d.u(3.0)), d.u(1.5), l.accent);
+            }
+            self.hits.push((Rect::new(tx - d.u(6.0), ty - d.u(14.0), tw + d.u(12.0), d.u(34.0)), Hit::View(v)));
+            tx += tw + d.u(28.0);
+        }
+        d.row_line(x0, x1, ty + d.u(19.0));
+        y = ty + d.u(19.0) + d.u(18.0);
+        if self.view == View::Running {
+            self.draw_running(d, area, x0, x1, y);
+            return;
+        }
 
         // The account: one chip each, the one Enter would use lit.
         let cur = self.rows.get(self.sel).map(|r| self.account_for_row(r)).unwrap_or(0);
@@ -601,12 +844,153 @@ impl Launcher {
 
         // Keys, and where in the list.
         let hy = area.b() - hint_h / 2.0 - d.u(4.0);
-        let mut hints = vec![("Enter", "open"), ("Tab", "account"), ("↑ ↓", "move"), ("Ctrl+O", "browse"), ("Ctrl+N", "scratch")];
+        let mut hints = vec![("Enter", "open"), ("Tab", "account"), ("↑ ↓", "move"), ("Ctrl+O", "browse"), ("Ctrl+N", "scratch"), ("Ctrl+Tab", "running")];
         hints.push(if self.closable { ("Esc", "back") } else { ("Ctrl+Q", "quit") });
         d.key_hints(x0, hy, &hints, x1 - d.u(90.0));
         if !self.rows.is_empty() {
             d.text_right(x1, hy, &format!("{} of {}", self.sel + 1, self.rows.len()), SMALL, false, l.faint);
         }
+    }
+
+    /// The "This computer" tab: the running sessions, from `y` down.
+    fn draw_running(&mut self, d: &mut Desk, area: Rect, x0: f32, x1: f32, mut y: f32) {
+        let l = d.look;
+        let w = x1 - x0;
+        let fr = Rect::new(x0, y, w, d.u(42.0));
+        d.field(fr, &self.query, "Type to filter by name or folder", true, Some(self.query.chars().count()));
+        y = fr.b() + d.u(18.0);
+        let hint_h = d.u(40.0);
+        let errs = self.live_errors.len() as f32 * d.u(20.0);
+        let card = Rect::new(x0, y, w, (area.b() - hint_h - d.u(10.0) - errs - y).max(d.u(60.0)));
+        d.card(card);
+        let view = card.inset(d.u(1.0), d.u(1.0));
+        self.list_view = view;
+        let row_h = d.u(54.0);
+        self.row_h = row_h;
+        let n = self.live_rows.len();
+        let total = n as f32 * row_h;
+        if self.follow {
+            let top = self.live_sel as f32 * row_h;
+            if top < self.scroll {
+                self.scroll = top;
+            } else if top + row_h > self.scroll + view.h {
+                self.scroll = top + row_h - view.h;
+            }
+            self.follow = false;
+        }
+        self.scroll = self.scroll.clamp(0.0, (total - view.h).max(0.0));
+        if n == 0 {
+            let msg = if self.live_loading.is_some() {
+                "Looking for running sessions…"
+            } else if !self.query.is_empty() {
+                "Nothing matches."
+            } else {
+                "No Claude sessions are running on this computer."
+            };
+            d.text(view.x + d.u(18.0), view.y + row_h / 2.0, msg, BODY, false, l.dim);
+        }
+        d.clip(Some(view));
+        let first = (self.scroll / row_h).floor() as usize;
+        let count = (view.h / row_h).ceil() as usize + 1;
+        let rad = d.u(11.0);
+        for k in first..(first + count).min(n) {
+            let lv = self.live[self.live_rows[k]].clone();
+            let ry = view.y + k as f32 * row_h - self.scroll;
+            let rr = Rect::new(view.x, ry, view.w, row_h);
+            let sel = k == self.live_sel;
+            if sel {
+                d.fill(rr, if k == 0 || k + 1 == n { rad } else { 0.0 }, l.sel);
+            } else if k + 1 < n && k + 1 != self.live_sel {
+                d.row_line(rr.x + d.u(46.0), rr.r(), rr.b() - d.u(1.0));
+            }
+            let pad = d.u(18.0);
+            let c = self.colour(lv.account, d);
+            let tab = self.tab_of(&lv);
+            // A Crud-Code tab: a filled dot, as on the tab bar; elsewhere: a ring.
+            let (cx, cy, rdot) = (rr.x + pad + d.u(5.0), rr.cy(), d.u(5.0));
+            d.fill(Rect::new(cx - rdot, cy - rdot, rdot * 2.0, rdot * 2.0), rdot, c);
+            if tab.is_none() {
+                let i = rdot - d.u(2.0);
+                d.fill(Rect::new(cx - i, cy - i, i * 2.0, i * 2.0), i, if sel { l.sel } else { l.card });
+            }
+            let tx = rr.x + pad + d.u(28.0);
+            let right = rr.r() - pad;
+            let when = if lv.started > 0 { format!("started {}", ago(lv.started)) } else { String::new() };
+            let (badge, bc) = match tab {
+                Some(t) => (format!("tab {}", t + 1), l.accent),
+                None => (if lv.status == "busy" { "working".to_string() } else { lv.status.clone() }, if lv.status == "idle" { l.faint } else { l.fg }),
+            };
+            let bx = d.text_right(right, rr.cy() - d.u(9.0), &badge, SMALL, true, bc);
+            let wx = d.text_right(right, rr.cy() + d.u(10.0), &when, SMALL, false, l.faint);
+            let ax = if self.cfg.colour_shared(&self.cfg.accounts[lv.account]) { d.text_right(bx.min(wx) - d.u(14.0), rr.cy(), &self.cfg.accounts[lv.account].name, SMALL, true, c) } else { bx.min(wx) };
+            let room = ax - tx - d.u(16.0);
+            let name = if lv.name.is_empty() { lv.cwd.file_name().map(|b| b.to_string_lossy().into_owned()).unwrap_or_else(|| "/".into()) } else { lv.name.clone() };
+            let name = d.fit(&name, BODY, true, room);
+            d.text(tx, rr.cy() - d.u(9.0), &name, BODY, true, l.fg);
+            let mut sub = tilde(&lv.cwd);
+            if !lv.kind.is_empty() && lv.kind != "interactive" {
+                sub = format!("{} · {sub}", lv.kind);
+            }
+            let sub = d.fit_start(&sub, SMALL, false, room);
+            d.text(tx, rr.cy() + d.u(10.0), &sub, SMALL, false, if sel { l.fg } else { l.dim });
+            self.hits.push((rr.and(&view), Hit::Live(k)));
+        }
+        d.clip(None);
+        d.scrollbar(view, total, view.h, self.scroll);
+        let mut ey = card.b() + d.u(14.0);
+        for e in &self.live_errors.clone() {
+            d.text(x0, ey, e, SMALL, false, l.faint);
+            ey += d.u(20.0);
+        }
+        let hy = area.b() - hint_h / 2.0 - d.u(4.0);
+        let lit = self.live_rows.get(self.live_sel).map(|&i| self.live[i].clone());
+        let enter = match &lit {
+            Some(lv) if self.tab_of(lv).is_some() => "go to its tab",
+            Some(_) => "open a copy here",
+            None => "open",
+        };
+        let mut hints = vec![("Enter", enter), ("↑ ↓", "move"), ("Ctrl+R", "refresh"), ("Ctrl+Tab", "folders")];
+        hints.push(if self.closable { ("Esc", "back") } else { ("Ctrl+Q", "quit") });
+        d.key_hints(x0, hy, &hints, x1 - d.u(90.0));
+        if n > 0 {
+            d.text_right(x1, hy, &format!("{} of {}", self.live_sel + 1, n), SMALL, false, l.faint);
+        }
+    }
+
+    /// Keys on the "This computer" tab.
+    fn key_running(&mut self, k: Key, m: Mods) -> LaunchFx {
+        let n = self.live_rows.len();
+        match k {
+            Key::Enter => return self.open_live(),
+            Key::Esc => {
+                if !self.query.is_empty() {
+                    self.query.clear();
+                    self.refilter_live();
+                } else if self.closable {
+                    return LaunchFx { close: true, ..LaunchFx::default() };
+                }
+            }
+            Key::Tab if m.ctrl => self.show(View::Folders),
+            Key::Up => self.live_sel = self.live_sel.saturating_sub(1),
+            Key::Down => self.live_sel = (self.live_sel + 1).min(n.saturating_sub(1)),
+            Key::PgUp => self.live_sel = self.live_sel.saturating_sub(self.page()),
+            Key::PgDown => self.live_sel = (self.live_sel + self.page()).min(n.saturating_sub(1)),
+            Key::Home if m.ctrl => self.live_sel = 0,
+            Key::End if m.ctrl => self.live_sel = n.saturating_sub(1),
+            Key::Char('r') if m.ctrl => self.load_live(),
+            Key::F(5) => self.load_live(),
+            Key::Backspace => {
+                self.query.pop();
+                self.refilter_live();
+            }
+            Key::Char('u') if m.ctrl => {
+                self.query.clear();
+                self.refilter_live();
+            }
+            _ => {}
+        }
+        self.follow = true;
+        LaunchFx::default()
     }
 
     fn hit(&self, x: f32, y: f32) -> Option<Hit> {
@@ -625,7 +1009,11 @@ impl Launcher {
             let fx = self.browser.as_mut().map_or(crate::browser::BrowseFx::None, |b| b.key(k, m));
             return self.browse_fx(fx);
         }
+        if self.view == View::Running {
+            return self.key_running(k, m);
+        }
         match k {
+            Key::Tab if m.ctrl => self.show(View::Running),
             Key::Enter => return self.open_selected(),
             Key::Esc => {
                 if !self.query.is_empty() {
@@ -755,7 +1143,11 @@ impl Launcher {
         }
         // "~" alone starts a path; so does "/".
         self.query.push_str(&t);
-        self.refilter();
+        if self.view == View::Running {
+            self.refilter_live();
+        } else {
+            self.refilter();
+        }
     }
 
     pub fn paste(&mut self, t: &str) {
@@ -775,12 +1167,19 @@ impl Launcher {
             }
             Mouse::Hover | Mouse::Drag => {
                 let h = self.hit(x, y);
-                if let Some(Hit::Row(i)) = h {
-                    self.sel = i;
+                match h {
+                    Some(Hit::Row(i)) => self.sel = i,
+                    Some(Hit::Live(i)) => self.live_sel = i,
+                    _ => {}
                 }
                 self.hover = h;
             }
             Mouse::Press { .. } => match self.hit(x, y) {
+                Some(Hit::View(v)) => self.show(v),
+                Some(Hit::Live(i)) => {
+                    self.live_sel = i;
+                    return self.open_live();
+                }
                 Some(Hit::Account(i)) => self.manual = Some(i),
                 Some(Hit::Browse) => self.start_browse(),
                 Some(Hit::Back) => return LaunchFx { close: true, ..LaunchFx::default() },
@@ -812,6 +1211,54 @@ fn margin(d: &Desk, area: Rect) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn running_sessions_parse_and_skip_what_isnt_one() {
+        let json = r#"[{"pid":1,"cwd":"/w/app","kind":"background","startedAt":5,"sessionId":"s1","name":"hunt","status":"busy"},
+                       {"pid":2,"cwd":"/w/x","kind":"interactive"},
+                       {"pid":3,"cwd":"/w/notes","sessionId":"s3"}]"#;
+        let v = parse_live(1, json);
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[0], Live { account: 1, session: "s1".into(), name: "hunt".into(), cwd: "/w/app".into(), kind: "background".into(), status: "busy".into(), started: 5 });
+        assert_eq!((v[1].session.as_str(), v[1].name.as_str(), v[1].started), ("s3", "", 0));
+        assert!(parse_live(0, "Not logged in").is_empty());
+        assert!(parse_live(0, "").is_empty());
+    }
+
+    #[test]
+    fn enter_on_a_running_session_goes_to_its_tab_or_copies_it() {
+        let cfg = Config {
+            claude_bin: None,
+            accounts: vec![Account { name: "personal".into(), config_dir: None, work: false }, Account { name: "work".into(), config_dir: Some("/w".into()), work: true }],
+            default_account: "personal".into(),
+            folders: Vec::new(),
+            handoff: Default::default(),
+            sandbox: Default::default(),
+            theme: None,
+            font_size: None,
+            opacity: None,
+            reverse_scroll: false,
+            notifications: true,
+            window_size: None,
+        };
+        let mut l = Launcher::new(&cfg, None, true, std::sync::Arc::new(|| {}), "/nonexistent/claude", vec![("s2".into(), 3)]);
+        l.live = vec![
+            Live { account: 1, session: "s1".into(), name: "hunt".into(), cwd: "/w/app".into(), kind: String::new(), status: "idle".into(), started: 9 },
+            Live { account: 0, session: "s2".into(), name: String::new(), cwd: "/p/site".into(), kind: String::new(), status: "idle".into(), started: 1 },
+        ];
+        l.live_loaded = true;
+        l.show(View::Running);
+        assert_eq!(l.live_rows, vec![0, 1]);
+        let fx = l.key(Key::Enter, Mods::default());
+        assert_eq!(fx.copy, Some((cfg.accounts[1].clone(), PathBuf::from("/w/app"), "s1".to_string())));
+        l.key(Key::Down, Mods::default());
+        assert_eq!(l.key(Key::Enter, Mods::default()).switch_to, Some(3));
+        // Typing filters by name or folder; Ctrl+Tab goes back to the folders, with the filter empty.
+        l.text("site");
+        assert_eq!(l.live_rows, vec![1]);
+        l.key(Key::Tab, Mods { ctrl: true, ..Mods::default() });
+        assert_eq!((l.view, l.query.as_str()), (View::Folders, ""));
+    }
 
     #[test]
     fn fuzzy_prefers_the_folder_name() {

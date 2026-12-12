@@ -391,8 +391,8 @@ fn main() {
                 };
                 typed_at = Some(Instant::now());
                 // As if typed: a newline is Enter; another control character is Ctrl+ its letter
-                // (\x07: Ctrl+G, \x14: Ctrl+T); \x1b then a character is Alt+ it (\x1b1: Alt+1);
-                // all of it through the window, as real keys go.
+                // (\x07: Ctrl+G, \x14: Ctrl+T), but \t is Tab and \x1d Ctrl+Tab; \x1b then a
+                // character is Alt+ it (\x1b1: Alt+1); all of it through the window, as real keys go.
                 let mut run = String::new();
                 let mut alt = false;
                 for c in t.chars().chain(std::iter::once('\0')) {
@@ -403,6 +403,8 @@ fn main() {
                         }
                         c if std::mem::take(&mut alt) => Some((Key::Char(c), keys::Mods { alt: true, ..keys::Mods::default() })),
                         '\n' => Some((Key::Enter, keys::Mods::default())),
+                        '\t' => Some((Key::Tab, keys::Mods::default())),
+                        '\x1d' => Some((Key::Tab, keys::Mods { ctrl: true, ..keys::Mods::default() })),
                         '\x01'..='\x1a' => Some((Key::Char((b'a' + c as u8 - 1) as char), keys::Mods { ctrl: true, ..keys::Mods::default() })),
                         '\0' => None,
                         _ => {
@@ -897,6 +899,12 @@ impl App {
                     self.new_tab(account, cwd);
                 } else if let Some(account) = fx.scratch {
                     self.new_scratch(account);
+                } else if let Some(t) = fx.switch_to {
+                    self.page = None;
+                    self.switch(t);
+                } else if let Some((account, cwd, id)) = fx.copy {
+                    self.page = None;
+                    self.open_copy(account, cwd, &id);
                 } else if fx.close {
                     self.page = None;
                 }
@@ -907,7 +915,8 @@ impl App {
 
     fn open_launcher(&mut self) {
         let here = self.panes.get(self.current).map(|p| (p.s.account.clone(), p.s.cwd.clone()));
-        let l = launcher::Launcher::new(&self.cfg, here, !self.panes.is_empty(), self.waker.clone());
+        let tabs = self.panes.iter().enumerate().filter(|(_, p)| !p.s.session_id.is_empty()).map(|(i, p)| (p.s.session_id.clone(), i)).collect();
+        let l = launcher::Launcher::new(&self.cfg, here, !self.panes.is_empty(), self.waker.clone(), &self.bin, tabs);
         self.page = Some(Page::Launcher(Box::new(l)));
     }
 
@@ -1215,6 +1224,25 @@ impl App {
     }
 
     /// A kept scratch chat, back where it left off (on its own account).
+    /// A new tab carrying on a copy of a session running elsewhere on this computer (a fork: the
+    /// original keeps going where it is).
+    fn open_copy(&mut self, account: config::Account, cwd: PathBuf, id: &str) {
+        if !cwd.is_dir() {
+            if let Some(p) = self.panes.get_mut(self.current) {
+                p.s.note(session::Kind::Error, format!("That session's folder, {}, isn't there any more, so it can't be copied.", config::tilde(&cwd)));
+            }
+            return;
+        }
+        let mut s = Session::new(account, cwd, self.bin.clone(), self.waker.clone());
+        prepare(&mut s, &self.cfg);
+        s.start(None, false);
+        let mut p = Pane::new(s, self.waker.clone());
+        p.copy_at_start(id);
+        self.panes.push(p);
+        self.switch(self.panes.len() - 1);
+        self.dirty = true;
+    }
+
     fn open_kept(&mut self, c: scratch::Chat) {
         let Some(account) = self.cfg.account(&c.account).cloned() else { return };
         let mut s = Session::new(account, c.folder.clone(), self.bin.clone(), self.waker.clone());

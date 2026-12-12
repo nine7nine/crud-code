@@ -16,12 +16,36 @@ It also answers /rewind's, /tasks', /btw's and /remote-control's requests as the
 
 It answers every control request (initialize, usage, context, …) with an empty success. It
 reads and writes nothing but stdin and stdout.
+
+`fake-engine.py agents --json` lists running sessions as `claude agents --json` does: the JSON in
+FAKE_AGENTS, else made-up ones (one if CLAUDE_CONFIG_DIR's last part starts with "w", as for a
+work account; else two). FAKE_SESSION fixes this engine's session id (so a listed session can be
+one of the tabs).
 """
 import json
+import os
 import sys
+import time
 import uuid
 
-SESSION = str(uuid.uuid4())
+SESSION = os.environ.get("FAKE_SESSION") or str(uuid.uuid4())
+
+
+def agents():
+    if os.environ.get("FAKE_AGENTS"):
+        sys.stdout.write(os.environ["FAKE_AGENTS"] + "\n")
+        return
+    now = int(time.time() * 1000)
+    home = os.path.expanduser("~")
+    work = os.path.basename(os.environ.get("CLAUDE_CONFIG_DIR", "").rstrip("/")).startswith("w")
+    print(json.dumps([a for a in [
+        {"pid": 4101, "cwd": home + "/src/docs-site", "kind": "interactive", "startedAt": now - 7 * 60_000,
+         "sessionId": "0b5e6c1a-0000-4000-8000-000000000001", "name": "Rewrite the install guide", "status": "busy"},
+        {"pid": 4102, "cwd": home + "/src/api", "kind": "background", "startedAt": now - 3 * 3_600_000,
+         "sessionId": "0b5e6c1a-0000-4000-8000-000000000002", "name": "nightly flaky-test hunt", "status": "idle"},
+        {"pid": 4103, "cwd": home + "/notes", "kind": "interactive", "startedAt": now - 2 * 86_400_000,
+         "sessionId": "0b5e6c1a-0000-4000-8000-000000000003", "name": "", "status": "idle"},
+    ] if (a["kind"] == "background") == work]))
 
 
 def out(o):
@@ -228,4 +252,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:2] == ["agents"]:
+        agents()
+    else:
+        main()

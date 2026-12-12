@@ -226,7 +226,8 @@ pub enum Mouse {
 /// Work done off the UI thread.
 enum Job {
     /// The stored sessions, for the picker (`pick`: resume this one right away).
-    Listed { list: Vec<StoredSession>, pick: Option<String>, cont: bool },
+    /// `fork`: continue a copy of the picked session (its own engine keeps the original).
+    Listed { list: Vec<StoredSession>, pick: Option<String>, cont: bool, fork: bool },
     /// Earlier prompts typed here, for ↑ and Ctrl+R.
     Prompts(Vec<String>),
     /// A stored transcript, read for the view while the engine resumes it.
@@ -364,6 +365,8 @@ pub struct Pane {
     hover_link: Option<(usize, i32, i32)>,
     /// The handoff prompt's option under the mouse.
     prompt_hover: Option<usize>,
+    /// Opening a copy of a session that's running elsewhere (from the Sessions page).
+    copying: bool,
     last_esc: Option<Instant>,
     /// What a pending permission would do (the diff, the file, the command), keyed by request
     /// and width.
@@ -636,6 +639,7 @@ impl Pane {
             find: None,
             hover_link: None,
             prompt_hover: None,
+            copying: false,
             last_esc: None,
             perm_preview: None,
             geo: Geo::default(),
@@ -732,8 +736,22 @@ impl Pane {
                 all.extend(self.ed.history().iter().cloned());
                 self.ed.load_history(all);
             }
-            Job::Listed { list, pick, cont } => {
+            Job::Listed { list, pick, cont, fork } => {
                 self.status_line = None;
+                // A copy of a session running elsewhere: that session, exactly.
+                if fork && let Some(id) = &pick {
+                    match list.iter().position(|s| s.id == *id) {
+                        Some(i) => {
+                            self.overlay = Some(Overlay::Resume { list, sel: i });
+                            self.resume_pick(i, true);
+                        }
+                        None => {
+                            self.copying = false;
+                            self.note(Kind::Sys, "That session hasn't saved a conversation yet, so there's nothing to copy: this tab starts fresh in its folder.");
+                        }
+                    }
+                    return;
+                }
                 if list.is_empty() {
                     self.note(Kind::Sys, "no saved sessions for this project on this account");
                     return;
@@ -753,7 +771,7 @@ impl Pane {
                     (Some(arg), None) if !cont => self.note(Kind::Sys, format!("no session named or starting with '{arg}'")),
                     (_, Some(i)) => {
                         self.overlay = Some(Overlay::Resume { list, sel: i });
-                        self.resume_pick(i, false);
+                        self.resume_pick(i, fork);
                     }
                     _ => self.overlay = Some(Overlay::Resume { list, sel: 0 }),
                 }
@@ -779,7 +797,14 @@ impl Pane {
                 self.s.blocks = b;
                 self.s.reindex();
                 self.cache.clear();
-                self.note(Kind::Sys, if fork { format!("✦ forked “{what}” into a new session") } else { format!("✦ resumed “{what}”") });
+                let msg = if std::mem::take(&mut self.copying) {
+                    format!("✦ a copy of “{what}”, to carry on here. The original keeps running where it is.")
+                } else if fork {
+                    format!("✦ forked “{what}” into a new session")
+                } else {
+                    format!("✦ resumed “{what}”")
+                };
+                self.note(Kind::Sys, msg);
             }
         }
     }
@@ -2970,7 +2995,7 @@ impl Pane {
                 let pick = (!arg.is_empty()).then(|| arg.to_string());
                 let cont = cmd == "/continue";
                 self.status_line = Some("Reading sessions".into());
-                self.spawn_job(move || Job::Listed { list: history::list(&account, &cwd, 200), pick, cont });
+                self.spawn_job(move || Job::Listed { list: history::list(&account, &cwd, 200), pick, cont, fork: false });
             }
             "/rename" if self.engine_has("/rename") && !self.s.session_id.is_empty() => return false,
             "/rename" => {
@@ -3349,6 +3374,15 @@ impl Pane {
     }
 
     /// Resume a stored session at startup (`-r <name|id>`, `-c`).
+    /// Start on a copy of session `id` in this folder: the conversation so far, carried on here
+    /// as a new session (the original, still running elsewhere, is left alone).
+    pub fn copy_at_start(&mut self, id: &str) {
+        let (account, cwd, pick) = (self.s.account.clone(), self.s.cwd.clone(), Some(id.to_string()));
+        self.copying = true;
+        self.status_line = Some("Reading sessions".into());
+        self.spawn_job(move || Job::Listed { list: history::list(&account, &cwd, 200), pick, cont: false, fork: true });
+    }
+
     pub fn resume_at_start(&mut self, arg: Option<&str>) {
         let mut fx = Fx::default();
         match arg {
