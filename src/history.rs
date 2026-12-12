@@ -12,18 +12,20 @@
 //! only parses what it needs, and remembers what it has read (appends are read incrementally).
 //! A long transcript is read in pieces on several threads at once, and loading skips what is never
 //! shown (image data, thinking signatures, the tool results' structured copies) without copying it.
+//! A picture's data stays in the transcript: a block knows where (`picture` reads it when shown).
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Value, json};
 
 use crate::config::Account;
+use crate::pics::Pic;
 use crate::session::{Block, Kind};
 
 /// Crud-Code's own session names, one `<id> <name>` line each, in the account's project folder.
@@ -104,15 +106,16 @@ fn stored(path: PathBuf, modified: SystemTime, id: String, names: &HashMap<Strin
 const PIECE_MIN: u64 = 8 << 20;
 
 /// Read the whole lines of `path` from byte `from` to its end as it is now: in pieces, on as many
-/// threads as are worth it, `each` building one piece's `T` from its lines in order. The pieces
+/// threads as are worth it, `each` building one piece's `T` from its lines in order (each with
+/// where it starts in the file). The pieces
 /// come back in file order, with where the last whole line ended (a line still being written is
 /// left for next time).
-fn in_pieces<T: Send + Default>(path: &Path, from: u64, each: impl Fn(&mut T, &[u8]) + Sync) -> (Vec<T>, u64) {
+fn in_pieces<T: Send + Default>(path: &Path, from: u64, each: impl Fn(&mut T, u64, &[u8]) + Sync) -> (Vec<T>, u64) {
     in_pieces_of(path, from, PIECE_MIN, 8, each)
 }
 
 /// in_pieces, with pieces of at least `min` bytes, at most `most` of them.
-fn in_pieces_of<T: Send + Default>(path: &Path, from: u64, min: u64, most: u64, each: impl Fn(&mut T, &[u8]) + Sync) -> (Vec<T>, u64) {
+fn in_pieces_of<T: Send + Default>(path: &Path, from: u64, min: u64, most: u64, each: impl Fn(&mut T, u64, &[u8]) + Sync) -> (Vec<T>, u64) {
     let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     if len <= from {
         return (Vec::new(), from);
@@ -123,7 +126,7 @@ fn in_pieces_of<T: Send + Default>(path: &Path, from: u64, min: u64, most: u64, 
     let bounds: Vec<(u64, u64)> = (0..n).map(|i| (from + i * step, if i + 1 == n { len } else { from + (i + 1) * step })).collect();
     let piece = |(s, e): (u64, u64)| {
         let mut t = T::default();
-        let end = read_piece(path, s, e, from, &mut |line| each(&mut t, line));
+        let end = read_piece(path, s, e, from, &mut |at, line| each(&mut t, at, line));
         (t, end)
     };
     let out: Vec<(T, u64)> = if n == 1 {
@@ -139,9 +142,9 @@ fn in_pieces_of<T: Send + Default>(path: &Path, from: u64, min: u64, most: u64, 
     (out.into_iter().map(|p| p.0).collect(), end)
 }
 
-/// The whole lines that start in [s, e) (`first`: where the reading as a whole began); where the
-/// last of them ends.
-fn read_piece(path: &Path, s: u64, e: u64, first: u64, each: &mut dyn FnMut(&[u8])) -> u64 {
+/// The whole lines that start in [s, e) (`first`: where the reading as a whole began), each with
+/// where it starts; where the last of them ends.
+fn read_piece(path: &Path, s: u64, e: u64, first: u64, each: &mut dyn FnMut(u64, &[u8])) -> u64 {
     let Ok(f) = File::open(path) else { return s };
     let mut r = BufReader::with_capacity(1 << 20, f);
     let mut line = Vec::new();
@@ -167,8 +170,8 @@ fn read_piece(path: &Path, s: u64, e: u64, first: u64, each: &mut dyn FnMut(&[u8
                 if line.last() != Some(&b'\n') {
                     break;
                 }
+                each(pos, &line);
                 pos += n as u64;
-                each(&line);
             }
         }
     }
@@ -209,7 +212,7 @@ fn scan(path: &Path) -> Scan {
     };
     s.modified = modified;
     // Each piece counts its own; the first prompt is the earliest piece's, the name the latest's.
-    let (pieces, end) = in_pieces(path, s.read, scan_line);
+    let (pieces, end) = in_pieces(path, s.read, |s, _, line| scan_line(s, line));
     for p in pieces {
         s.entries += p.entries;
         if s.first_prompt.is_none() {
@@ -432,7 +435,7 @@ fn tail_of(path: &Path, tail: u64, least: u64) -> Option<Vec<Block>> {
 fn load_from(path: &Path, from: u64) -> Vec<Block> {
     // Read and parsed in pieces at once; then, in file order, the chain of messages and the blocks.
     let (pieces, _) = in_pieces(path, from, read_entry);
-    let mut kept: Vec<Value> = Vec::new();
+    let mut kept: Vec<(u64, Value)> = Vec::new();
     let mut parents: HashMap<String, Option<String>> = HashMap::new();
     let mut leaf: Option<String> = None;
     let mut rewound = false;
@@ -442,7 +445,7 @@ fn load_from(path: &Path, from: u64) -> Vec<Block> {
                 leaf = Some(to);
                 rewound = true;
             }
-            Item::Entry { link, v } => {
+            Item::Entry { link, at, v } => {
                 if let Some((id, parent, side)) = link {
                     parents.insert(id.clone(), parent);
                     // A subagent's messages are their own chain, never the conversation's end.
@@ -450,20 +453,21 @@ fn load_from(path: &Path, from: u64) -> Vec<Block> {
                         leaf = Some(id);
                     }
                 }
-                kept.extend(v);
+                kept.extend(v.map(|v| (at, v)));
             }
         }
     }
     // From part way in, the chain leaves what was read: what it reached is the branch there.
     let branch = if rewound { leaf.as_deref().and_then(|lf| live_branch(&parents, lf, from > 0)) } else { None };
-    let mut l = Loader::default();
-    for v in kept {
+    let mut l = Loader { path: Some(Arc::from(path)), ..Loader::default() };
+    for (at, v) in kept {
         if let Some(on) = &branch
             && let Some(id) = v.get("uuid").and_then(Value::as_str)
             && !on.contains(id)
         {
             continue;
         }
+        l.at = at;
         l.entry(&v);
     }
     l.blocks
@@ -473,12 +477,13 @@ fn load_from(path: &Path, from: u64) -> Vec<Block> {
 enum Item {
     /// A rewind's marker: where the conversation now ends.
     Rewound(String),
-    /// A conversation entry: its id, parent and whether it's a subagent's; what it says (None for
-    /// what never becomes blocks: attachments other than prompts typed mid-turn).
-    Entry { link: Option<(String, Option<String>, bool)>, v: Option<Value> },
+    /// A conversation entry: its id, parent and whether it's a subagent's; where its line starts;
+    /// what it says (None for what never becomes blocks: attachments other than prompts typed
+    /// mid-turn).
+    Entry { link: Option<(String, Option<String>, bool)>, at: u64, v: Option<Value> },
 }
 
-fn read_entry(items: &mut Vec<Item>, line: &[u8]) {
+fn read_entry(items: &mut Vec<Item>, at: u64, line: &[u8]) {
     // Metadata (most of the bytes) never becomes blocks. A rewind's marker names where the
     // conversation now ends.
     if line.starts_with(b"{\"type\":\"") && !line.starts_with(b"{\"type\":\"user\"") && !line.starts_with(b"{\"type\":\"assistant\"") {
@@ -499,33 +504,37 @@ fn read_entry(items: &mut Vec<Item>, line: &[u8]) {
     // never become blocks.
     let head = &line[..line.len().min(512)];
     let shown = find(head, b"\"attachment\":{\"type\":\"").is_none() || find(head, b"\"attachment\":{\"type\":\"queued_command\"").is_some();
-    items.push(Item::Entry { link, v: if shown { lean(line) } else { None } });
+    items.push(Item::Entry { link, at, v: if shown { lean(line) } else { None } });
 }
 
 /// A transcript line as JSON, without what the view never shows: images' data, thinking's
 /// signatures and the tool results' structured copies (`toolUseResult`). In a long transcript
-/// they're most of the bytes; skipped, they're never copied.
+/// they're most of the bytes; skipped, they're never copied. An image's source becomes
+/// `{"n": its number among the line's images}`, for `picture` to find it by.
 fn lean(line: &[u8]) -> Option<Value> {
     let mut de = serde_json::Deserializer::from_slice(line);
-    let v = Lean { top: true }.deserialize(&mut de).ok()?;
+    let pics = std::cell::Cell::new(0);
+    let v = Lean { top: true, pics: &pics }.deserialize(&mut de).ok()?;
     de.end().ok()?;
     Some(v)
 }
 
 #[derive(Clone, Copy)]
-struct Lean {
+struct Lean<'a> {
     /// The line's own object (where `toolUseResult` is).
     top: bool,
+    /// Images skipped so far on the line.
+    pics: &'a std::cell::Cell<u32>,
 }
 
-impl<'de> DeserializeSeed<'de> for Lean {
+impl<'de> DeserializeSeed<'de> for Lean<'_> {
     type Value = Value;
     fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
         d.deserialize_any(self)
     }
 }
 
-impl<'de> Visitor<'de> for Lean {
+impl<'de> Visitor<'de> for Lean<'_> {
     type Value = Value;
     fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         f.write_str("JSON")
@@ -559,7 +568,7 @@ impl<'de> Visitor<'de> for Lean {
     }
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
         let mut v = Vec::new();
-        while let Some(x) = seq.next_element_seed(Lean { top: false })? {
+        while let Some(x) = seq.next_element_seed(Lean { top: false, ..self })? {
             v.push(x);
         }
         Ok(Value::Array(v))
@@ -577,15 +586,68 @@ impl<'de> Visitor<'de> for Lean {
             };
             if heavy {
                 map.next_value::<IgnoredAny>()?;
+                if k == "source" && kind.as_deref() == Some("image") {
+                    let n = self.pics.get();
+                    self.pics.set(n + 1);
+                    m.insert(k, json!({ "n": n }));
+                }
                 continue;
             }
-            let v = map.next_value_seed(Lean { top: false })?;
+            let v = map.next_value_seed(Lean { top: false, ..self })?;
             if k == "type" {
                 kind = v.as_str().map(str::to_owned);
             }
             m.insert(k, v);
         }
         Ok(Value::Object(m))
+    }
+}
+
+/// The `n`th image on the transcript line at byte `at` of `path` (as `lean` numbered them): its
+/// file's bytes.
+pub fn picture(path: &Path, at: u64, n: u32) -> Result<Vec<u8>, String> {
+    let gone = || "no longer in the transcript".to_string();
+    let mut r = BufReader::new(File::open(path).map_err(|e| e.to_string())?);
+    r.seek(SeekFrom::Start(at)).map_err(|e| e.to_string())?;
+    let mut line = Vec::new();
+    r.read_until(b'\n', &mut line).map_err(|e| e.to_string())?;
+    let v: Value = serde_json::from_slice(&line).map_err(|_| gone())?;
+    let mut left = n;
+    let src = nth_image(&v, true, &mut left).ok_or_else(gone)?;
+    match (src.get("type").and_then(Value::as_str), src.get("data").and_then(Value::as_str)) {
+        (Some("base64"), Some(data)) => crate::pics::from_base64(data.as_bytes()).ok_or_else(|| "its data is damaged".to_string()),
+        _ => Err("not kept in the transcript".into()),
+    }
+}
+
+/// The source of the `left`th image in `v`, counted as `lean` counts them (in the line's order,
+/// an image's "type" before its "source", nothing in the top's `toolUseResult`).
+fn nth_image<'a>(v: &'a Value, top: bool, left: &mut u32) -> Option<&'a Value> {
+    match v {
+        Value::Array(a) => a.iter().find_map(|x| nth_image(x, false, left)),
+        Value::Object(m) => {
+            let mut kind = None;
+            for (k, x) in m {
+                match k.as_str() {
+                    "toolUseResult" if top => continue,
+                    "source" if kind == Some("image") => {
+                        if *left == 0 {
+                            return Some(x);
+                        }
+                        *left -= 1;
+                        continue;
+                    }
+                    "source" if kind == Some("document") => continue,
+                    "type" => kind = x.as_str(),
+                    _ => {}
+                }
+                if let Some(f) = nth_image(x, false, left) {
+                    return Some(f);
+                }
+            }
+            None
+        }
+        _ => None,
     }
 }
 
@@ -600,6 +662,10 @@ struct Loader {
     queued: HashSet<String>,
     /// The message id of the user entry being read (a prompt's block keeps it, for /rewind).
     uuid: Option<String>,
+    /// The transcript, and where the entry being read starts in it (its pictures are read from
+    /// there when they're shown).
+    path: Option<Arc<Path>>,
+    at: u64,
 }
 
 impl Loader {
@@ -609,6 +675,15 @@ impl Loader {
 
     fn note(&mut self, kind: Kind, text: impl Into<String>) {
         self.push(Block::new(kind, text));
+    }
+
+    /// An image part's picture: where it is in the transcript, or its data if that was kept.
+    fn pic(&self, p: &Value) -> Option<Pic> {
+        let s = p.get("source")?;
+        if let Some(n) = s.get("n").and_then(Value::as_u64) {
+            return Some(Pic::in_file(self.path.clone()?, self.at, n as u32));
+        }
+        s.get("data").and_then(Value::as_str).and_then(Pic::base64)
     }
 
     fn entry(&mut self, v: &Value) {
@@ -653,6 +728,7 @@ impl Loader {
         for p in parts.iter().filter(|p| part_type(p) == "tool_result") {
             let id = p.get("tool_use_id").and_then(Value::as_str).unwrap_or("").to_string();
             let mut b = Block::new(Kind::Result, tool_result_text(p.get("content")));
+            b.pics = p.get("content").and_then(Value::as_array).into_iter().flatten().filter(|x| part_type(x) == "image").filter_map(|x| self.pic(x)).collect();
             b.is_error = flag(p, "is_error");
             b.tool = self.tools.get(&id).cloned();
             b.tool_use_id = Some(id);
@@ -670,6 +746,7 @@ impl Loader {
         let Some(parts) = c.as_array() else { return };
         let mut texts = Vec::new();
         let mut images = 0;
+        let mut pics = Vec::new();
         for p in parts {
             match part_type(p) {
                 "text" => {
@@ -680,12 +757,15 @@ impl Loader {
                         texts.push(t.to_string());
                     }
                 }
-                "image" => images += 1,
+                "image" => {
+                    images += 1;
+                    pics.extend(self.pic(p));
+                }
                 _ => {}
             }
         }
         if !texts.is_empty() || images > 0 {
-            self.user_block(&texts.join("\n"), images);
+            self.user_block(&texts.join("\n"), images, pics);
         }
     }
 
@@ -729,18 +809,19 @@ impl Loader {
         } else if is_injected(t) {
             // Reminders, caveats, notices: the engine's, not the user's.
         } else {
-            self.user_block(s, 0);
+            self.user_block(s, 0, Vec::new());
         }
     }
 
     /// A user message block, as Session::submit makes it.
-    fn user_block(&mut self, text: &str, images: usize) {
+    fn user_block(&mut self, text: &str, images: usize, pics: Vec<Pic>) {
         let mut t = text.to_string();
         if images > 0 {
             t.push_str(&format!("{}[{} image{}]", if text.is_empty() { "" } else { "  " }, images, if images > 1 { "s" } else { "" }));
         }
         let mut b = Block::new(Kind::User, t);
         b.uuid = self.uuid.take();
+        b.pics = pics;
         self.push(b);
     }
 
@@ -1406,21 +1487,23 @@ mod tests {
         std::fs::write(&path, &text).unwrap();
         let whole = (text.len() - "partial".len()) as u64;
         let seen = |from: u64, min: u64| {
-            let (pieces, end) = in_pieces_of(&path, from, min, 16, |v: &mut Vec<String>, l| v.push(String::from_utf8(l.to_vec()).unwrap()));
+            let (pieces, end) = in_pieces_of(&path, from, min, 16, |v: &mut Vec<(u64, String)>, at, l| v.push((at, String::from_utf8(l.to_vec()).unwrap())));
             (pieces.len(), pieces.concat(), end)
         };
         for min in [1, 50, 333, 1 << 20] {
             let (n, got, end) = seen(0, min);
             assert!(min > 1000 || n > 1, "{min}: one piece");
             assert_eq!(got.len(), lines.len(), "{min}");
-            assert!(got.iter().zip(&lines).all(|(g, l)| g.trim_end() == l), "{min}");
+            assert!(got.iter().zip(&lines).all(|(g, l)| g.1.trim_end() == l), "{min}");
+            // Each where it starts in the file.
+            assert!(got.iter().all(|(at, l)| text.as_bytes()[*at as usize..].starts_with(l.as_bytes())), "{min}");
             assert_eq!(end, whole, "{min}: the line being written is left");
         }
         // From where an earlier read stopped: only what follows.
         let at = lines[..250].iter().map(|l| l.len() as u64 + 1).sum::<u64>();
         let (_, got, _) = seen(at, 64);
         assert_eq!(got.len(), 150);
-        assert_eq!(got[0].trim_end(), lines[250]);
+        assert_eq!((got[0].0, got[0].1.trim_end()), (at, lines[250].as_str()));
     }
 
     #[test]
@@ -1459,13 +1542,43 @@ mod tests {
     }
 
     #[test]
+    fn a_transcripts_pictures_stay_in_it_and_are_found_where_they_are() {
+        let t = Tmp::new("pics");
+        let path = t.0.join("s.jsonl");
+        let b64 = |s: &str| crate::ui::base64_of(s.as_bytes());
+        let img = |s: &str| json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64(s)}});
+        let lines = [
+            json!({"parentUuid": null, "type": "user", "uuid": "u1", "message": {"role": "user", "content": [{"type": "text", "text": "look"}, img("one")]}}),
+            json!({"parentUuid": "u1", "type": "assistant", "uuid": "a1", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "shot", "input": {}}]}}),
+            // The structured copy comes first and has a picture of its own: it isn't counted.
+            json!({"parentUuid": "a1", "type": "user", "uuid": "u2", "toolUseResult": {"type": "image", "source": {"type": "base64", "data": b64("copy")}}, "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": [{"type": "text", "text": "two shots"}, img("two"), img("three")]}]}}),
+        ];
+        std::fs::write(&path, lines.iter().map(|l| serde_json::to_string(l).unwrap() + "\n").collect::<String>()).unwrap();
+        let blocks = load(&path);
+        let read = |p: &crate::pics::Pic| match &p.src {
+            crate::pics::Src::InFile { path, at, n } => String::from_utf8(picture(path, *at, *n).unwrap()).unwrap(),
+            _ => panic!("not left in the transcript"),
+        };
+        let user = blocks.iter().find(|b| b.kind == Kind::User).unwrap();
+        assert_eq!(user.pics.iter().map(read).collect::<Vec<_>>(), ["one"]);
+        let res = blocks.iter().find(|b| b.kind == Kind::Result).unwrap();
+        assert_eq!(res.text, "two shots\n[image]\n[image]");
+        assert_eq!(res.pics.iter().map(read).collect::<Vec<_>>(), ["two", "three"]);
+        // The same picture read twice is known the same; others aren't.
+        assert_eq!(load(&path).iter().find(|b| b.kind == Kind::Result).unwrap().pics[1].key, res.pics[1].key);
+        assert_ne!(res.pics[0].key, res.pics[1].key);
+        // Gone from where it was: said, not a crash.
+        assert!(picture(&path, 1, 0).is_err() && picture(&path, 0, 5).is_err() && picture(&t.0.join("nope"), 0, 0).is_err());
+    }
+
+    #[test]
     fn loading_skips_image_data_signatures_and_tool_result_copies() {
         let line = br#"{"type":"user","toolUseResult":{"file":{"content":"big"}},"message":{"content":[{"type":"tool_result","content":[{"type":"image","source":{"type":"base64","data":"QUJD"}},{"type":"text","text":"ok"}]},{"type":"thinking","thinking":"hm","signature":"sig"},{"type":"tool_use","input":{"source":"kept","signature":"kept"}}]}}"#;
         let v = lean(line).unwrap();
         let full: Value = serde_json::from_slice(line).unwrap();
         assert!(v.get("toolUseResult").is_none() && full.get("toolUseResult").is_some());
         let parts = &v["message"]["content"];
-        assert_eq!(parts[0]["content"][0], json!({"type": "image"}), "the image is still there, without its data");
+        assert_eq!(parts[0]["content"][0], json!({"type": "image", "source": {"n": 0}}), "the image is still there, without its data");
         assert_eq!(parts[0]["content"][1], full["message"]["content"][0]["content"][1]);
         assert_eq!(parts[1], json!({"type": "thinking", "thinking": "hm"}));
         assert_eq!(parts[2], full["message"]["content"][2], "a tool's own input keeps every field");

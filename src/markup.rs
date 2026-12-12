@@ -33,6 +33,15 @@ pub struct Line {
     /// A code block's rows: the block's code as written (tabs and all), for its copy button
     /// (shared by all of them, so the button can sit on whichever is in view).
     pub code: Option<std::sync::Arc<str>>,
+    /// One of the rows the block's pictures are drawn over.
+    pub pic: Option<PicRow>,
+}
+
+/// A row of a block's pictures (pics.rs): which of their `pics::ROWS`, and the column they start at.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PicRow {
+    pub row: u8,
+    pub col: i32,
 }
 
 /// The part of a row that's text, for copying: the block's lead, hanging indents, code padding,
@@ -269,7 +278,7 @@ fn to_line(cells: &[Cell], row_bg: Option<u32>) -> Line {
             }
         }
     }
-    Line { spans, row_bg, copy: None, code: None }
+    Line { spans, row_bg, copy: None, code: None, pic: None }
 }
 
 /// The text a selection covers: rows `first..=last` (None: a gap between blocks), from column
@@ -394,6 +403,20 @@ impl Out {
     fn text(&mut self, s: &str, st: Sty) {
         self.put(&[], &[], &cells_of(s, st), None, None);
     }
+    /// The rows a block's pictures are drawn over (the lead on the first, if nothing took it). A
+    /// copy takes one empty line for them.
+    fn pics(&mut self, row_bg: Option<u32>) {
+        for row in 0..crate::pics::ROWS {
+            let cells = match self.lead.take() {
+                Some(l) => l,
+                None => vec![(' ', Sty::new(FG_ARG)); self.indent as usize],
+            };
+            let mut line = to_line(&cells, row_bg);
+            line.copy = Some(CopySpan { skip: cells.len(), len: 0, join: row > 0, gap: 0 });
+            line.pic = Some(PicRow { row, col: self.indent });
+            self.lines.push(line);
+        }
+    }
     /// "… +N lines  (ctrl-o to expand)"
     fn more(&mut self, n: usize) {
         self.text(&format!("… +{n} line{}  (ctrl-o to expand)", if n == 1 { "" } else { "s" }), Sty::new(COL_DIM).ital());
@@ -416,8 +439,15 @@ pub fn block_lines(b: &Block, width: i32, expand: bool) -> Vec<Line> {
                 }
             } else {
                 o.lead("> ", Sty::new(COL_BRAND).bold());
-                for l in text.split('\n') {
-                    o.put(&[], &[], &cells_of(l, Sty::new(COL_USER)), None, Some(COL_USER_BG));
+                // Its pictures shown: not "[2 images]" too.
+                let text = if b.pics.is_empty() { text.as_str() } else { crate::session::strip_image_note(&text) };
+                if !text.is_empty() || b.pics.is_empty() {
+                    for l in text.split('\n') {
+                        o.put(&[], &[], &cells_of(l, Sty::new(COL_USER)), None, Some(COL_USER_BG));
+                    }
+                }
+                if !b.pics.is_empty() {
+                    o.pics(Some(COL_USER_BG));
                 }
             }
         }
@@ -455,7 +485,7 @@ pub fn block_lines(b: &Block, width: i32, expand: bool) -> Vec<Line> {
 
 /// Results that aren't shown: a subagent's (its own business), TodoWrite's (the checklist says
 /// it), and successful file edits (the diff says it).
-fn result_hidden(b: &Block) -> bool {
+pub fn result_hidden(b: &Block) -> bool {
     if b.parent.is_some() {
         return true;
     }
@@ -479,6 +509,24 @@ fn result(o: &mut Out, b: &Block, expand: bool) {
         text.push_str("\n… (truncated)");
     }
     o.lead("  ⎿  ", Sty::new(COL_DIM));
+    // Pictures (a Read of an image, a screenshot): any text with them, then them, not "[image]".
+    if !b.pics.is_empty() {
+        let rest: Vec<&str> = text.split('\n').filter(|l| l.trim() != "[image]").collect();
+        let rest = rest.join("\n");
+        if !rest.trim().is_empty() {
+            let lines = split_lines(&rest, usize::MAX);
+            let limit = if expand { usize::MAX } else { RESULT_LIMIT };
+            for (k, l) in lines.iter().enumerate() {
+                if k >= limit {
+                    o.more(lines.len() - k);
+                    break;
+                }
+                o.text(l, Sty::new(if b.is_error { DEL_GUT } else { FG_OUTPUT }));
+            }
+        }
+        o.pics(None);
+        return;
+    }
     // Claude's questions: each answer, under the question's chip.
     if !b.is_error
         && b.tool.as_deref() == Some("AskUserQuestion")

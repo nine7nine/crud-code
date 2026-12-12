@@ -219,7 +219,7 @@ pub fn sweep() {
 }
 
 /// Is that process still running (and not us: a fresh start owns nothing yet)?
-fn alive(pid: u32) -> bool {
+pub(crate) fn alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
         // Signal 0 only asks whether it exists ("not permitted" means it does, as someone else).

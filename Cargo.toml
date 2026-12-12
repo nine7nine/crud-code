@@ -24,6 +24,10 @@ sdl3-sys = { version = "=0.7.3", optional = true }
 glow = "0.16"
 ab_glyph = "0.2.32"
 png = "0.17"
+# Pictures in the conversation (pics.rs): the other formats Claude takes, pure Rust, ~0.5 MB.
+zune-jpeg = "0.5"
+gif = "0.13"
+image-webp = "0.2"
 unicode-width = "0.2"
 libc = "0.2"
 # Safe system calls (getuid, kill 0, uname, pipes, memfd, peer credentials, getrandom); already in the

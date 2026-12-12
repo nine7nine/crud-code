@@ -32,6 +32,7 @@ mod keys;
 mod launcher;
 mod links;
 mod markup;
+mod pics;
 mod platform;
 mod protocol;
 mod render;
@@ -417,6 +418,7 @@ fn main() {
     });
 
     let no_tab = first_tab.is_none();
+    let pic_waker = waker.clone();
     let mut app = App {
         quit: false,
         dirty: true,
@@ -449,6 +451,9 @@ fn main() {
         mru: Vec::new(),
         tab_drag: None,
         keys: None,
+        pics: pics::Pics::new(pic_waker),
+        pic_hits: Vec::new(),
+        viewer: None,
         clicked: Arc::new(Mutex::new(Vec::new())),
         awake: platform::Awake::default(),
         instance_rx,
@@ -522,10 +527,13 @@ fn main() {
         while let Some(ev) = pump.poll_event() {
             app.handle(ev, &mut window, keyboard.mod_state(), &pending);
         }
+        if app.pics.pump() {
+            app.dirty = true;
+        }
         if a.snapshot.is_some() {
             // Snapshots wait for the engine's handshake, so the header shows real data, and with
             // --send for the turn to end or stop on a question.
-            let ready = app.panes.iter().all(|p| (p.s.settled() && !p.status_line_pending() && p.first_prompt.is_none() && !p.s.busy) || !p.s.alive)
+            let ready = app.panes.iter().all(|p| (p.s.settled() && !p.status_line_pending() && p.first_prompt.is_none() && !p.s.busy && !p.jobs_running()) || !p.s.alive)
                 && !matches!(&app.page, Some(Page::Launcher(l)) if !l.settled())
                 && !matches!(&app.page, Some(Page::Settings(st)) if st.animating());
             if ready
@@ -592,6 +600,13 @@ fn main() {
                 app.dirty = false;
                 continue;
             }
+            // CRUD_PICTURE=<n>: the tab's nth picture from its end shown whole (1: the last).
+            if let Some(k) = std::env::var("CRUD_PICTURE").ok().and_then(|v| v.parse::<usize>().ok()).filter(|k| *k > 0)
+                && app.viewer.is_none()
+                && let Some((b, n)) = app.panes.get(app.current).and_then(|p| p.pictures().iter().rev().nth(k - 1).map(|q| (q.2, q.3)))
+            {
+                app.show_picture(app.current, b, n);
+            }
             // CRUD_SELECT=<n>: the last n rows of the conversation selected, as a drag would.
             if let Some(n) = std::env::var("CRUD_SELECT").ok().and_then(|v| v.parse().ok())
                 && let Some(p) = app.panes.get_mut(app.current)
@@ -657,6 +672,15 @@ fn main() {
                     }
                     ops = d.ops;
                 }
+                _ if app.viewer.is_some() => {
+                    grid.erase();
+                    let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), app.scale);
+                    if let Some(v) = app.viewer.as_mut() {
+                        let size = v.current().and_then(|p| app.pics.size(p.key));
+                        v.draw(&mut d, area, size);
+                    }
+                    ops = d.ops;
+                }
                 Some(Page::Settings(st)) => {
                     grid.erase();
                     let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), app.scale);
@@ -676,6 +700,21 @@ fn main() {
             }
             r.grid(&grid, &mut app.fonts, gx, gy, &grid_theme);
             desk::play(&ops, &mut r, &mut app.fonts);
+            // Pictures: the one shown whole, or the tab's over the rows kept for them.
+            app.pic_hits.clear();
+            if app.keys.is_none() {
+                let cell = (app.fonts.m.cw as f32, app.fonts.m.ch as f32);
+                let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), app.scale);
+                if let Some(v) = &app.viewer {
+                    v.draw_pic(&mut r, &mut d, &mut app.pics);
+                } else if app.page.is_none()
+                    && let Some(p) = app.panes.get(app.current)
+                {
+                    app.pic_hits = pics::draw_bands(&mut r, &mut d, &mut app.pics, p.bands(), &p.s.blocks, (gx, gy), cell);
+                }
+                let ops = d.ops;
+                desk::play(&ops, &mut r, &mut app.fonts);
+            }
             if !app.fonts.overflowed {
                 break;
             }
@@ -690,16 +729,22 @@ fn main() {
             }
             *g = HitGeom { w: pw as f32, h: ph as f32, bar_h: (chrome::BAR_H * app.scale).round(), controls, density: app.density, scale: app.scale, maximized: app.maximized };
         }
+        // A snapshot waits for the pictures it shows.
+        if a.snapshot.is_some() && !app.pics.idle() && Instant::now() < snap_deadline {
+            continue;
+        }
         if let Some(path) = &a.snapshot {
             let (w, h, px) = r.read_pixels();
             write_png(path, w, h, &px);
             eprintln!("crud-code: wrote {path} ({w}x{h}, cell {}x{})", app.fonts.m.cw, app.fonts.m.ch);
             app.quit_scratch();
+            pics::forget_spilled();
             return;
         }
         window.gl_swap_window();
     }
     app.quit_scratch();
+    pics::forget_spilled();
 }
 
 /// What the config says about a tab's engine: the handoff tool, and its sandbox.
@@ -773,6 +818,10 @@ struct App {
     tab_drag: Option<TabDrag>,
     /// The sheet of every key (F1), over whatever is open.
     keys: Option<keymap::Keys>,
+    /// Pictures being read and decoded; where the tab's were drawn (to click); one shown whole.
+    pics: pics::Pics,
+    pic_hits: Vec<pics::Hit>,
+    viewer: Option<pics::Viewer>,
 }
 
 struct TabDrag {
@@ -854,8 +903,8 @@ impl App {
             };
             return;
         }
-        // Settings, or a click on the title bar, put it away first.
-        if self.keys.is_some()
+        // Settings, or a click on the title bar, put it (or a picture shown whole) away first.
+        if (self.keys.is_some() || self.viewer.is_some())
             && match &inp {
                 Input::Key(Key::Char(','), m) => m.ctrl,
                 Input::Press { x, y, .. } => self.chrome.hit(*x, *y).is_some(),
@@ -863,6 +912,7 @@ impl App {
             }
         {
             self.keys = None;
+            self.viewer = None;
         }
         match &inp {
             Input::Key(Key::Char('q'), m) if m.ctrl => {
@@ -964,6 +1014,10 @@ impl App {
             self.keys_input(inp);
             return;
         }
+        if self.viewer.is_some() {
+            self.viewer_input(inp);
+            return;
+        }
         if self.page.is_some() {
             self.page_input(inp);
             return;
@@ -1039,9 +1093,15 @@ impl App {
             Input::Text(t) => self.panes[cur].text(&t),
             Input::Motion { x, y, held } => {
                 let (row, col) = self.cell_at(x, y);
-                let shape = self.panes[cur].pointer(row, col);
+                let shape = if self.pic_at(x, y).is_some() { ui::Pointer::Hand } else { self.panes[cur].pointer(row, col) };
                 self.set_pointer(shape);
                 if !held { self.panes[cur].mouse(Mouse::Hover, row, col) } else { self.panes[cur].mouse(Mouse::Drag, row, col) }
+            }
+            Input::Press { x, y, button: 1, .. } if self.pic_at(x, y).is_some() => {
+                if let Some(h) = self.pic_at(x, y) {
+                    self.show_picture(cur, h.block, h.n);
+                }
+                return;
             }
             Input::Press { x, y, button: 1, clicks, .. } => {
                 let (row, col) = self.cell_at(x, y);
@@ -1072,12 +1132,58 @@ impl App {
 
     /// Where the window is, for the keys sheet (its part comes first).
     fn place(&self) -> keymap::Place {
+        if self.viewer.is_some() {
+            return keymap::Place::Picture;
+        }
         match &self.page {
             Some(Page::Settings(st)) if st.editing_file() => keymap::Place::File,
             Some(Page::Settings(_)) => keymap::Place::Settings,
             Some(Page::Launcher(l)) if l.browsing() => keymap::Place::Browse,
             Some(Page::Launcher(_)) => keymap::Place::Sessions,
             None => keymap::Place::Tab,
+        }
+    }
+
+    /// The picture drawn at (x, y) in the tab, if one is.
+    fn pic_at(&self, x: f32, y: f32) -> Option<pics::Hit> {
+        self.pic_hits.iter().find(|h| h.r.contains(x, y)).copied()
+    }
+
+    /// Tab `tab`'s `n`th picture of block `block` shown whole (← → its others).
+    fn show_picture(&mut self, tab: usize, block: usize, n: usize) {
+        let Some(p) = self.panes.get(tab) else { return };
+        let all = p.pictures();
+        let at = all.iter().position(|q| q.2 == block && q.3 == n).or_else(|| all.iter().position(|q| q.2 == block)).unwrap_or(0);
+        if all.is_empty() {
+            return;
+        }
+        self.viewer = Some(pics::Viewer::new(all.into_iter().map(|q| (q.0, q.1)).collect(), at));
+        self.set_pointer(ui::Pointer::Arrow);
+    }
+
+    /// Input for a picture shown whole.
+    fn viewer_input(&mut self, inp: Input) {
+        let wheel = match inp {
+            Input::Wheel { lines, .. } => self.wheel_lines(lines),
+            _ => 0,
+        };
+        let Some(v) = self.viewer.as_mut() else { return };
+        let mut pointer = None;
+        let out = match inp {
+            Input::Key(k, m) => v.key(k, m),
+            Input::Motion { x, y, held } => {
+                pointer = Some(v.pointer(x, y));
+                v.mouse(if held { Mouse::Drag } else { Mouse::Hover }, x, y)
+            }
+            Input::Press { x, y, button: 1, clicks, .. } => v.mouse(Mouse::Press { clicks }, x, y),
+            Input::Wheel { x, y, .. } if wheel != 0 => v.mouse(Mouse::Wheel(wheel), x, y),
+            _ => pics::Out::Stay,
+        };
+        if matches!(out, pics::Out::Close) {
+            self.viewer = None;
+        }
+        if let Some(p) = pointer {
+            self.set_pointer(p);
         }
     }
 

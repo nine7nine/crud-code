@@ -339,6 +339,11 @@ pub fn state_dir() -> PathBuf {
     state_base().join(APP)
 }
 
+/// Where the app keeps what it can make again (pictures waiting on disk while it runs).
+pub fn cache_dir() -> PathBuf {
+    std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home().join(".cache")).join(APP)
+}
+
 /// The first start as Crud-Code copies crud-cli's config and state folders over (their files,
 /// permissions kept). The old folders stay where they are.
 pub fn migrate() {

@@ -222,6 +222,8 @@ pub struct ToolResult {
     pub tool_use_id: String,
     pub text: String,
     pub is_error: bool,
+    /// Its pictures (a Read of an image, a screenshot).
+    pub pics: Vec<crate::pics::Pic>,
 }
 
 #[derive(Clone, Debug)]
@@ -362,6 +364,14 @@ fn window(v: Option<&Value>) -> Option<Window> {
     Some(Window { used: n(v, "utilization"), resets_at: v.get("resetsAt").and_then(Value::as_i64).unwrap_or(0) })
 }
 
+/// An image part's picture (base64, as the engine sends them).
+fn image_pic(p: &Value) -> Option<crate::pics::Pic> {
+    if p.get("type").and_then(Value::as_str) != Some("image") {
+        return None;
+    }
+    p["source"].get("data").and_then(Value::as_str).and_then(crate::pics::Pic::base64)
+}
+
 fn tool_result_text(c: Option<&Value>) -> String {
     match c {
         Some(Value::String(t)) => t.clone(),
@@ -414,6 +424,7 @@ pub fn parse(v: Value) -> Msg {
                             tool_use_id: s(b, "tool_use_id").unwrap_or_default(),
                             text: tool_result_text(b.get("content")),
                             is_error: b.get("is_error").and_then(Value::as_bool).unwrap_or(false),
+                            pics: b.get("content").and_then(Value::as_array).into_iter().flatten().filter_map(image_pic).collect(),
                         })
                         .collect::<Vec<_>>()
                 })
@@ -613,6 +624,11 @@ mod tests {
         .unwrap();
         let Msg::ToolResults { results, parent } = parse(v) else { panic!() };
         assert!(results[0].is_error && results[0].text == "Denied by user" && parent.is_none());
+        // A screenshot: its text, and its picture ("TWFu" is "Man").
+        let v: Value = serde_json::from_str(r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t2","content":[{"type":"text","text":"shot"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"TWFu"}}]}]}}"#).unwrap();
+        let Msg::ToolResults { results, .. } = parse(v) else { panic!() };
+        assert_eq!((results[0].text.as_str(), results[0].pics.len()), ("shot\n[image]", 1));
+        assert!(matches!(&results[0].pics[0].src, crate::pics::Src::Bytes(b) if &**b == b"Man"));
         let m = user_message("hi", &[Image { media_type: "image/png".into(), data: "AAAA".into() }], "");
         assert_eq!(m["message"]["content"][1]["source"]["data"], "AAAA");
         assert_eq!(user_message("hi", &[], "")["message"]["content"], "hi");

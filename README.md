@@ -154,6 +154,12 @@ and each account's settings.json, CLAUDE.md and settings.local.json. Edit opens 
   part for where you are first: the conversation, the Sessions page, Settings or the file editor.
   Typing goes into the search box in the title bar and narrows the list (`tab`, `ctrl+shift`,
   `paste`…). Esc, F1 again or Close goes back to where you were. `/keybindings` opens it too.
+- **Pictures:** what a Read of an image or a screenshot tool returned, and pictures attached to
+  a message, show as thumbnails in the conversation (PNG, JPEG, GIF's first frame, WebP: what
+  Claude takes). Click one to see it whole; ← → go through the conversation's others, Esc goes
+  back. A resumed transcript's pictures stay in the transcript, and those that arrive while it
+  runs wait on disk: each is read when it comes into view, and let go once it hasn't been drawn
+  for a minute.
 - **Tabs:** Ctrl+Tab and Alt+1…9 switch tabs, and Ctrl+Shift+W closes one. Drag tabs, or use
   Ctrl+Shift+PgUp/PgDn, to reorder them.
 - **Copying:** selecting copies the text's own lines, so wrapped rows join back up. The

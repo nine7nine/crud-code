@@ -3,7 +3,8 @@
 //! Everything is a quad: glyphs (alpha from the atlas), solid fills (the atlas' white block) and
 //! rounded boxes (a signed distance in the fragment shader: the window's glass, tab pills, the
 //! traffic lights). Output is premultiplied, so the window is translucent where its glass is and
-//! clear outside its rounded corners.
+//! clear outside its rounded corners. Pictures (pics.rs) are textures of their own: each is drawn
+//! in a run of its own, with its texture bound beside the atlas.
 
 use glow::HasContext;
 
@@ -12,7 +13,7 @@ use crate::grid::Grid;
 
 /// Floats per vertex: position (2), atlas uv (2), premultiplied colour (4), the box's local
 /// position (2), half size (2), corner radius (1), kind (1: 0 atlas alpha, 1 rounded box, 2 its top
-/// corners only rounded, 3 its bottom ones only).
+/// corners only rounded, 3 its bottom ones only, 4 + w an outline w wide, -1 a picture).
 const VF: usize = 14;
 
 const VS: &str = r#"#version 330 core
@@ -34,9 +35,17 @@ void main() {
 const FS: &str = r#"#version 330 core
 in vec2 v_uv; in vec4 v_col; in vec2 v_local; flat in vec2 v_half; flat in float v_radius; flat in float v_kind;
 uniform sampler2D atlas;
+uniform sampler2D pics;
 out vec4 frag;
 void main() {
     float a;
+    if (v_kind < -0.5) {
+        // A picture (premultiplied), its corners rounded.
+        vec2 q = abs(v_local) - v_half + vec2(v_radius);
+        float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - v_radius;
+        frag = texture(pics, v_uv) * (v_col.a * clamp(0.5 - d, 0.0, 1.0));
+        return;
+    }
     if (v_kind < 0.5) {
         a = texture(atlas, v_uv).r;
     } else {
@@ -75,9 +84,28 @@ pub struct Renderer {
     v: Vec<f32>,
     idx_quads: usize,
     size: (u32, u32),
-    /// Where clipping changes: (first quad drawn with it, the clip rect x0,y0,x1,y1 or none).
-    clips: Vec<(usize, Option<[f32; 4]>)>,
+    /// Where clipping or the picture bound changes: (first quad drawn with it, the clip rect
+    /// x0,y0,x1,y1 or none, the picture's texture).
+    cuts: Vec<(usize, Option<[f32; 4]>, Option<glow::Texture>)>,
+    clip_now: Option<[f32; 4]>,
+    /// Pictures uploaded, by pics::tex_key.
+    pics: std::collections::HashMap<u64, Picture>,
+    frame: u64,
 }
+
+struct Picture {
+    tex: glow::Texture,
+    w: u32,
+    h: u32,
+    /// The frame it was last drawn in, and when.
+    used: u64,
+    seen: std::time::Instant,
+}
+
+/// Pictures kept on the GPU past this are let go, least recently drawn first (down to 3/4 of it).
+const PICS_BUDGET: u64 = 128 << 20;
+/// A picture not drawn for this long is let go anyway (made again if it's scrolled back to).
+const PICS_KEEP: std::time::Duration = std::time::Duration::from_secs(60);
 
 impl Renderer {
     pub fn new(gl: glow::Context) -> Renderer {
@@ -106,26 +134,108 @@ impl Renderer {
             gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
             let u_screen = gl.get_uniform_location(prog, "screen");
-            Renderer { gl, prog, vao, vbo, ebo, tex, u_screen, v: Vec::new(), idx_quads: 0, size: (1, 1), clips: Vec::new() }
+            gl.use_program(Some(prog));
+            gl.uniform_1_i32(gl.get_uniform_location(prog, "atlas").as_ref(), 0);
+            gl.uniform_1_i32(gl.get_uniform_location(prog, "pics").as_ref(), 1);
+            Renderer { gl, prog, vao, vbo, ebo, tex, u_screen, v: Vec::new(), idx_quads: 0, size: (1, 1), cuts: Vec::new(), clip_now: None, pics: std::collections::HashMap::new(), frame: 0 }
         }
     }
 
     pub fn begin(&mut self, w: u32, h: u32) {
         self.v.clear();
-        self.clips.clear();
+        self.cuts.clear();
+        self.clip_now = None;
         self.size = (w.max(1), h.max(1));
+        self.frame += 1;
+        self.trim_pics();
     }
 
     /// Clip what's drawn from now on to (x0, y0, x1, y1); None: no clipping.
     pub fn clip(&mut self, r: Option<[f32; 4]>) {
+        self.clip_now = r;
+        self.cut(None);
+    }
+
+    /// From the next quad on: the clip as it is now, and `pic` bound.
+    fn cut(&mut self, pic: Option<glow::Texture>) {
         let at = self.v.len() / (VF * 4);
-        if let Some(last) = self.clips.last_mut()
+        if let Some(last) = self.cuts.last_mut()
             && last.0 == at
         {
-            last.1 = r;
+            *last = (at, self.clip_now, pic);
             return;
         }
-        self.clips.push((at, r));
+        self.cuts.push((at, self.clip_now, pic));
+    }
+
+    /// The size of the picture uploaded as `key`, if it is (and it's kept a while longer).
+    pub fn pic_size(&mut self, key: u64) -> Option<(u32, u32)> {
+        let p = self.pics.get_mut(&key)?;
+        (p.used, p.seen) = (self.frame, std::time::Instant::now());
+        Some((p.w, p.h))
+    }
+
+    /// Upload a picture (premultiplied RGBA, `w`×`h`) as `key`.
+    pub fn add_pic(&mut self, key: u64, w: u32, h: u32, px: &[u8]) {
+        if px.len() != (w as usize) * (h as usize) * 4 || w == 0 || h == 0 {
+            return;
+        }
+        let gl = &self.gl;
+        // SAFETY: GL calls on the context that is current on this thread (the main thread); the texture is this renderer's own, and `px` holds w×h RGBA pixels (checked above).
+        let tex = unsafe {
+            let Ok(tex) = gl.create_texture() else { return };
+            gl.active_texture(glow::TEXTURE1);
+            gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+            gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, w as i32, h as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(px)));
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+            gl.active_texture(glow::TEXTURE0);
+            tex
+        };
+        if let Some(old) = self.pics.insert(key, Picture { tex, w, h, used: self.frame, seen: std::time::Instant::now() }) {
+            // SAFETY: as above; the texture replaced is this renderer's and no longer drawn.
+            unsafe { self.gl.delete_texture(old.tex) };
+        }
+    }
+
+    /// Draw the picture uploaded as `key` into (x0, y0)–(x1, y1), its corners rounded by `radius`.
+    pub fn pic(&mut self, key: u64, x0: f32, y0: f32, x1: f32, y1: f32, radius: f32) {
+        let Some(p) = self.pics.get_mut(&key) else { return };
+        (p.used, p.seen) = (self.frame, std::time::Instant::now());
+        let tex = p.tex;
+        self.cut(Some(tex));
+        let (hw, hh) = ((x1 - x0) / 2.0, (y1 - y0) / 2.0);
+        let radius = radius.min(hw).min(hh).max(0.0);
+        let (cx, cy) = (x0 + hw, y0 + hh);
+        for (x, y, u, v) in [(x0, y0, 0.0, 0.0), (x1, y0, 1.0, 0.0), (x1, y1, 1.0, 1.0), (x0, y1, 0.0, 1.0)] {
+            self.v.extend_from_slice(&[x, y, u, v, 1.0, 1.0, 1.0, 1.0, x - cx, y - cy, hw, hh, radius, -1.0]);
+        }
+        self.cut(None);
+    }
+
+    /// Let go of pictures not drawn for a while, and over budget of those drawn least recently
+    /// (never this frame's or the last's).
+    fn trim_pics(&mut self) {
+        let size = |p: &Picture| p.w as u64 * p.h as u64 * 4;
+        let mut total: u64 = self.pics.values().map(size).sum();
+        let stale = |p: &Picture| p.seen.elapsed() > PICS_KEEP;
+        if total <= PICS_BUDGET && !self.pics.values().any(stale) {
+            return;
+        }
+        let mut old: Vec<(u64, u64)> = self.pics.iter().filter(|(_, p)| p.used + 1 < self.frame).map(|(k, p)| (p.used, *k)).collect();
+        old.sort_unstable();
+        for (_, k) in old {
+            if total <= PICS_BUDGET / 4 * 3 && !self.pics.get(&k).is_some_and(stale) {
+                continue;
+            }
+            if let Some(p) = self.pics.remove(&k) {
+                total -= size(&p);
+                // SAFETY: GL call on the context current on this thread; the texture is ours and no longer drawn.
+                unsafe { self.gl.delete_texture(p.tex) };
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)] // the GPU's vertex, spelled out; a struct would only wrap it
@@ -318,11 +428,11 @@ impl Renderer {
                 gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, bytemuck::cast_slice(&idx), glow::STATIC_DRAW);
                 self.idx_quads = n;
             }
-            // In runs, each with its clip (a scissor box; GL's y runs up).
-            let mut cuts: Vec<(usize, Option<[f32; 4]>)> = vec![(0, None)];
-            cuts.extend(self.clips.iter().copied());
+            // In runs, each with its clip (a scissor box; GL's y runs up) and picture.
+            let mut cuts: Vec<(usize, Option<[f32; 4]>, Option<glow::Texture>)> = vec![(0, None, None)];
+            cuts.extend(self.cuts.iter().copied());
             for k in 0..cuts.len() {
-                let (from, clip) = cuts[k];
+                let (from, clip, pic) = cuts[k];
                 let to = cuts.get(k + 1).map_or(quads, |c| c.0).min(quads);
                 if to <= from {
                     continue;
@@ -335,6 +445,11 @@ impl Renderer {
                         gl.scissor(x0, h as i32 - y1, (x1 - x0).max(0), (y1 - y0).max(0));
                     }
                     None => gl.disable(glow::SCISSOR_TEST),
+                }
+                if pic.is_some() {
+                    gl.active_texture(glow::TEXTURE1);
+                    gl.bind_texture(glow::TEXTURE_2D, pic);
+                    gl.active_texture(glow::TEXTURE0);
                 }
                 gl.draw_elements(glow::TRIANGLES, ((to - from) * 6) as i32, glow::UNSIGNED_INT, (from * 6 * 4) as i32);
             }

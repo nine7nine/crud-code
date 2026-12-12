@@ -46,11 +46,13 @@ pub struct Block {
     /// A prompt's message id (ours when typed here; the transcript's when resumed): what a rewind
     /// names.
     pub uuid: Option<String>,
+    /// Pictures: a tool's (a Read of an image, a screenshot) or those attached to a prompt.
+    pub pics: Vec<crate::pics::Pic>,
 }
 
 impl Block {
     pub fn new(kind: Kind, text: impl Into<String>) -> Block {
-        Block { kind, text: text.into(), tool_use_id: None, tool: None, input: None, parent: None, is_error: false, queued: false, line: None, uuid: None }
+        Block { kind, text: text.into(), tool_use_id: None, tool: None, input: None, parent: None, is_error: false, queued: false, line: None, uuid: None, pics: Vec::new() }
     }
 }
 
@@ -1258,6 +1260,7 @@ impl Session {
                 for r in results {
                     let tool = self.tool_names.get(&r.tool_use_id).cloned();
                     let mut b = Block::new(Kind::Result, r.text);
+                    b.pics = r.pics;
                     b.is_error = r.is_error;
                     // A Read's or Bash's result keeps the call's input: its path (or command) picks
                     // the highlighting. Answers to Claude's questions find their chips in it.
@@ -1496,6 +1499,7 @@ impl Session {
         b.uuid = Some(protocol::new_uuid());
         if !images.is_empty() {
             b.text.push_str(&image_note(text, images.len()));
+            b.pics = images.iter().filter_map(|im| crate::pics::Pic::base64(&im.data)).collect();
             self.last_images = b.uuid.clone().map(|u| (u, images.clone()));
         }
         // Typed during a turn: sent now, for Claude's next step. (Handoff tasks wait for the

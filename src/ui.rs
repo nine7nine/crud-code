@@ -209,6 +209,8 @@ struct Geo {
     sb: Option<(i32, i32)>,
     /// Code blocks' copy buttons: (row, first column, end column, the code).
     copy_btns: Vec<(i32, i32, i32, std::sync::Arc<str>)>,
+    /// Blocks' pictures on screen, for the window to draw over their rows.
+    bands: Vec<crate::pics::Band>,
 }
 
 /// What a pane asks of the window.
@@ -562,6 +564,11 @@ fn input_cells(text: &str, lm: i32, cw: i32) -> Vec<(usize, i32, i32)> {
     out
 }
 
+#[cfg(test)]
+pub fn base64_of(data: &[u8]) -> String {
+    base64(data)
+}
+
 fn base64(data: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut s = String::with_capacity(data.len().div_ceil(3) * 4);
@@ -906,6 +913,11 @@ impl Pane {
 
     /// The status line is about to run, or running (snapshots wait for it). A tab whose
     /// settings haven't come yet may still get one.
+    /// Work on its threads not finished (a transcript being listed or read).
+    pub fn jobs_running(&self) -> bool {
+        !self.jobs.is_empty()
+    }
+
     pub fn status_line_pending(&self) -> bool {
         self.sl.animating() || (self.s.init.is_some() && self.s.settings_detail.is_none())
     }
@@ -1254,6 +1266,38 @@ impl Pane {
         }
     }
 
+    /// Blocks' pictures as last drawn (grid rows and columns).
+    pub fn bands(&self) -> &[crate::pics::Band] {
+        &self.geo.bands
+    }
+
+    /// Every picture the conversation shows, in order: what it is, its block and place there.
+    pub fn pictures(&self) -> Vec<(crate::pics::Pic, String, usize, usize)> {
+        let mut out = Vec::new();
+        for (bi, b) in self.s.blocks.iter().enumerate() {
+            let what = match b.kind {
+                Kind::User if !b.queued => "Attached to your message".to_string(),
+                Kind::Result if !crate::markup::result_hidden(b) => match (b.tool.as_deref(), b.input.as_ref().and_then(|i| i.get("file_path")).and_then(Value::as_str)) {
+                    (Some("Read"), Some(path)) => {
+                        let p = Path::new(path);
+                        format!("Read {}", p.strip_prefix(&self.s.cwd).unwrap_or(p).display())
+                    }
+                    // An MCP server's tool: "mcp__server__tool".
+                    (Some(t), _) => match t.strip_prefix("mcp__").and_then(|r| r.split_once("__")) {
+                        Some((server, tool)) => format!("From {server}: {tool}"),
+                        None => format!("From {t}"),
+                    },
+                    _ => "A tool's picture".to_string(),
+                },
+                _ => continue,
+            };
+            for (n, p) in b.pics.iter().enumerate() {
+                out.push((p.clone(), what.clone(), bi, n));
+            }
+        }
+        out
+    }
+
     fn view_line(&self, v: ViewRef) -> Option<&Line> {
         match v {
             ViewRef::Line(b, k) => self.cache.get(b)?.as_ref()?.lines.get(k),
@@ -1391,6 +1435,7 @@ impl Pane {
         }
         let selr = self.sel.on.then(|| self.sel.ordered());
         let mut btns: Vec<(i32, i32, i32, std::sync::Arc<str>)> = Vec::new();
+        let mut bands: Vec<crate::pics::Band> = Vec::new();
         for r in 0..body {
             let li = first + r as usize;
             if li >= total {
@@ -1398,6 +1443,12 @@ impl Pane {
             }
             let y = hdr + r;
             let Some(line) = self.view_line(self.view[li]) else { continue };
+            if let (Some(pr), ViewRef::Line(bi, _)) = (line.pic, self.view[li])
+                && bands.last().is_none_or(|b| b.block != bi)
+            {
+                // Short of the scrollbar.
+                bands.push(crate::pics::Band { block: bi, row: y - pr.row as i32, col: pr.col, cols: (w - 2 - pr.col).max(0), open: Vec::new() });
+            }
             if let Some(bg) = line.row_bg {
                 fill(g, y, 0, w, bg);
             }
@@ -1758,6 +1809,23 @@ impl Pane {
             self.draw_overlay(g, box_top, hdr, w);
             cursor = None;
         }
+        // Pictures go on their rows where nothing has been drawn over them since (a menu, a
+        // question, a note), in what the transcript shows.
+        for b in &mut bands {
+            let (x0, x1) = (b.col, b.col + b.cols);
+            let bare = |y: i32| (x0..x1).all(|x| g.cell(y, x).ch == ' ') && !g.panels().iter().any(|p| p.y0 < (y + 1) as f32 && p.y1 > y as f32 && p.x0 < x1 as f32 && p.x1 > x0 as f32);
+            let mut run: Option<(i32, i32)> = None;
+            for y in b.row.max(hdr)..(b.row + crate::pics::ROWS as i32).min(hdr + body) {
+                match (bare(y), &mut run) {
+                    (true, Some(r)) => r.1 = y + 1,
+                    (true, None) => run = Some((y, y + 1)),
+                    (false, r) => b.open.extend(r.take()),
+                }
+            }
+            b.open.extend(run);
+        }
+        bands.retain(|b| !b.open.is_empty() && b.cols > 0);
+        self.geo.bands = bands;
         if let Some((y, x, ch)) = cursor
             && y >= 0
             && y < h
@@ -4369,6 +4437,39 @@ mod tests {
             }
         }
         assert!(missing.is_empty(), "not in CLIENT_COMMANDS: {missing:?}");
+    }
+
+    #[test]
+    fn pictures_go_on_their_rows_but_never_over_a_menu() {
+        let account = crate::config::Account { name: "personal".into(), config_dir: Some("/nonexistent".into()), work: false };
+        let mut s = Session::new(account, "/tmp".into(), "true".into(), std::sync::Arc::new(|| {}));
+        // Enough before it that the picture is at the bottom, where the / menu opens.
+        for i in 0..60 {
+            s.blocks.push(Block::new(Kind::Assistant, format!("line {i}")));
+        }
+        let mut b = Block::new(Kind::Result, "[image]");
+        b.tool = Some("Read".into());
+        b.input = Some(serde_json::json!({"file_path": "/tmp/shot.png"}));
+        b.pics = vec![crate::pics::Pic::bytes(vec![1, 2, 3])];
+        s.blocks.push(b);
+        let mut p = Pane::bare(s, std::sync::Arc::new(|| {}));
+        let mut g = Grid::new(40, 100);
+        p.draw(&mut g, Instant::now());
+        let bands = p.bands().to_vec();
+        assert_eq!(bands.len(), 1);
+        let b = &bands[0];
+        assert_eq!((b.block, b.col, b.open.len()), (60, 5, 1));
+        assert_eq!(b.open[0].1 - b.open[0].0, crate::pics::ROWS as i32, "all its rows are bare");
+        assert!((b.row..b.row + crate::pics::ROWS as i32).all(|y| (b.col..b.col + b.cols).all(|x| g.cell(y, x).ch == ' ')));
+        assert_eq!(p.pictures().iter().map(|q| q.1.as_str()).collect::<Vec<_>>(), ["Read shot.png"], "in the tab's folder: from there");
+        // The / menu opens over the conversation's bottom rows: none of the picture goes on them.
+        p.text("/");
+        p.draw(&mut g, Instant::now());
+        let menu_top = (0..40).find(|&y| g.panels().iter().any(|q| q.y0 <= y as f32 && q.y1 > y as f32 && q.x0 < 50.0)).unwrap_or(40);
+        assert!(menu_top < b.row + crate::pics::ROWS as i32, "the menu is over where the picture was");
+        let open: i32 = p.bands().iter().flat_map(|b| &b.open).map(|&(y0, y1)| y1 - y0).sum();
+        assert!(open < crate::pics::ROWS as i32, "fewer of its rows show");
+        assert!(p.bands().iter().flat_map(|b| &b.open).all(|&(_, y1)| y1 <= menu_top), "{:?} under a menu from {menu_top}", p.bands());
     }
 
     #[test]
