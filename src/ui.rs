@@ -374,6 +374,8 @@ struct BashDone {
 pub struct Pane {
     /// Stable for the tab's life (handoffs refer to tabs by it).
     pub id: u64,
+    /// The keyboard is elsewhere (the sidebar): the prompt's caret shows it.
+    pub keys_elsewhere: bool,
     pub s: Session,
     /// A handoff waiting on the user here.
     pub handoff: Option<HandoffAsk>,
@@ -698,6 +700,7 @@ impl Pane {
 
     pub(crate) fn bare(s: Session, wake: Waker) -> Pane {
         Pane {
+            keys_elsewhere: false,
             id: NEXT_TAB.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             handoff: None,
             ask: None,
@@ -1859,8 +1862,14 @@ impl Pane {
             && x < w
         {
             g.set_styles(0);
-            g.set_fg(0x10131a);
-            g.set_bg(0xc7d0e0);
+            // Dim while the keyboard is elsewhere.
+            if self.keys_elsewhere {
+                g.set_fg(0xc7d0e0);
+                g.set_bg(0x3a4050);
+            } else {
+                g.set_fg(0x10131a);
+                g.set_bg(0xc7d0e0);
+            }
             g.put_char_yx(y, x, ch);
             g.set_bg_default();
         }

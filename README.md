@@ -172,8 +172,9 @@ and each account's settings.json, CLAUDE.md and settings.local.json. Edit opens 
   running on this computer outside Crud-Code (a click opens a copy in a new tab). The tabs go
   into ☰ and the window grows by the sidebar's width, so the conversation keeps its size; hidden,
   the window shrinks back. A maximized window can't grow, so there the conversation makes room.
-  Drag its edge to make it wider or narrower. It's the window's glass, tinted, as see-through as
-  the rest.
+  Drag its edge to make it wider or narrower; the width is kept for next time. Ctrl+Shift+B also
+  puts the keyboard in it: ↑ ↓ choose, Enter opens, Delete closes a tab, Esc goes back to the
+  conversation. It's the window's glass, tinted, as see-through as the rest.
 - **Copying:** selecting copies the text's own lines, so wrapped rows join back up. The
   markers and indents around text aren't copied ("⏺ ", "> ", "$ ", line numbers). A long
   command pastes into a terminal as the one line it is. Every code block has a **copy** button

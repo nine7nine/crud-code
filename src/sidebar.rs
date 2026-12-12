@@ -2,15 +2,22 @@
 //! list. ☰ beside the tabs (or Ctrl+Shift+B) opens it: the tabs go into ☰, then it slides in and
 //! the window grows by its width, so the conversation keeps its size (a maximized window can't
 //! grow: the conversation makes room). A click goes to a tab, or opens a copy of a running session
-//! in a new tab; its edge drags it wider or narrower.
+//! in a new tab; its edge drags it wider or narrower, and the width it's left at is kept for next
+//! time (`sidebar.json` in the state folder: remembered, not a setting).
+//!
+//! From the keyboard (Ctrl+Shift+B shows it and goes to it): ↑ ↓ Home End PgUp PgDn choose a row,
+//! Enter opens it, Delete closes a tab, Esc goes back to the conversation (it stays shown).
 //!
 //! Its background is the window's own glass in a tint of its own, as see-through as the window
 //! (Settings → Opacity): the title bar draws it (chrome.rs), with `panel` for the tint.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
 
 use crate::config::{Config, tilde};
 use crate::desk::{BODY, Desk, Rect, SMALL, mix};
+use crate::keys::{Key, Mods};
 use crate::running::Running;
 
 /// Its width's limits and default, in points.
@@ -29,6 +36,48 @@ pub struct TabInfo {
     /// "needs you", "working", or "".
     pub state: &'static str,
     pub session: String,
+}
+
+/// Where the width it was last left at is kept.
+fn width_file() -> PathBuf {
+    crate::config::state_dir().join("sidebar.json")
+}
+
+/// The width it was last left at (points), else the default.
+pub fn saved_width() -> f32 {
+    read_width(&width_file())
+}
+
+/// Keep `w` (points) for next time.
+pub fn save_width(w: f32) {
+    write_width(&width_file(), w);
+}
+
+fn read_width(path: &Path) -> f32 {
+    std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|v| v.get("width").and_then(Value::as_f64)).map_or(DEFAULT, |w| (w as f32).clamp(MIN, MAX))
+}
+
+fn write_width(path: &Path, w: f32) {
+    if let Some(d) = path.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, json!({ "width": w.round() }).to_string()).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+/// What a key did in the sidebar.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum KeyOut {
+    /// Not the sidebar's (a shortcut): it goes on.
+    Pass,
+    /// Taken (a move, or nothing).
+    Stay,
+    /// Open (or close) this.
+    Do(Act),
+    /// Back to the conversation.
+    Leave,
 }
 
 /// What a click does.
@@ -60,6 +109,12 @@ pub struct Sidebar {
     /// Its width, in points (dragging its edge changes it).
     pub width_pt: f32,
     pub hover: Option<Act>,
+    /// The keyboard is in it, on `sel` (a row's click), brought into view at the next draw.
+    pub focused: bool,
+    sel: Option<Act>,
+    reveal: bool,
+    /// Its rows as last drawn, in order: what each does and its top and height in the list.
+    rows: Vec<(Act, f32, f32)>,
     scroll: f32,
     /// One wheel line, in pixels (a row's height, as last drawn).
     step: f32,
@@ -68,7 +123,49 @@ pub struct Sidebar {
 
 impl Sidebar {
     pub fn new(width_pt: f32) -> Sidebar {
-        Sidebar { width_pt: width_pt.clamp(MIN, MAX), hover: None, scroll: 0.0, step: 0.0, hits: Vec::new() }
+        Sidebar { width_pt: width_pt.clamp(MIN, MAX), hover: None, focused: false, sel: None, reveal: false, rows: Vec::new(), scroll: 0.0, step: 0.0, hits: Vec::new() }
+    }
+
+    /// The keyboard goes to it, on tab `current`.
+    pub fn focus(&mut self, current: usize) {
+        self.focused = true;
+        self.sel = Some(Act::Tab(current));
+        self.reveal = true;
+    }
+
+    /// A key while it has the keyboard.
+    pub fn key(&mut self, k: Key, m: Mods) -> KeyOut {
+        if m.ctrl || m.alt || m.sup {
+            return KeyOut::Pass;
+        }
+        let acts: Vec<Act> = self.rows.iter().map(|r| r.0).collect();
+        if acts.is_empty() {
+            return if k == Key::Esc { KeyOut::Leave } else { KeyOut::Stay };
+        }
+        let at = self.sel.and_then(|s| acts.iter().position(|a| *a == s));
+        let last = acts.len() - 1;
+        let page = 6;
+        let to = |i: usize| Some(i.min(last));
+        let next = match k {
+            Key::Up => to(at.map_or(last, |i| i.saturating_sub(1))),
+            Key::Down => to(at.map_or(0, |i| i + 1)),
+            Key::Home => Some(0),
+            Key::End => Some(last),
+            Key::PgUp => to(at.map_or(0, |i| i.saturating_sub(page))),
+            Key::PgDown => to(at.map_or(0, |i| i + page)),
+            Key::Enter | Key::Char(' ') => return at.map_or(KeyOut::Stay, |i| KeyOut::Do(acts[i])),
+            Key::Del => {
+                return match at.map(|i| acts[i]) {
+                    Some(Act::Tab(t)) => KeyOut::Do(Act::Close(t)),
+                    _ => KeyOut::Stay,
+                };
+            }
+            Key::Esc | Key::Tab => return KeyOut::Leave,
+            _ => return KeyOut::Stay,
+        };
+        self.sel = next.map(|i| acts[i]);
+        self.reveal = true;
+        KeyOut::Stay
     }
 
     /// Its width in pixels.
@@ -109,6 +206,34 @@ impl Sidebar {
             Entry::Note(_) => note_h,
         };
         let total: f32 = entries.iter().map(height).sum::<f32>() + 2.0 * pad;
+        self.rows.clear();
+        let mut at = pad;
+        for e in &entries {
+            if let Entry::Row { act, .. } = e {
+                self.rows.push((*act, at, row_h));
+            }
+            at += height(e);
+        }
+        // The keyboard's row: one that's gone (a tab closed) falls to the one in its place.
+        if self.focused
+            && let Some(s) = self.sel
+            && !self.rows.iter().any(|r| r.0 == s)
+        {
+            let i = match s {
+                Act::Tab(i) | Act::Close(i) => i.min(tabs.len().saturating_sub(1)),
+                _ => 0,
+            };
+            self.sel = Some(if tabs.is_empty() { Act::New } else { Act::Tab(i) });
+        }
+        if std::mem::take(&mut self.reveal)
+            && let Some(&(_, top, h)) = self.rows.iter().find(|r| Some(r.0) == self.sel)
+        {
+            if top - pad < self.scroll {
+                self.scroll = top - pad;
+            } else if top + h + pad > self.scroll + view.h {
+                self.scroll = top + h + pad - view.h;
+            }
+        }
         self.scroll = self.scroll.clamp(0.0, (total - view.h).max(0.0));
         d.clip(Some(view));
         let (x0, x1) = (view.x + pad, view.r() - pad);
@@ -132,6 +257,11 @@ impl Sidebar {
                             d.fill(rr, d.u(8.0), l.sel);
                         } else if over {
                             d.fill(rr, d.u(8.0), l.hover);
+                        }
+                        // The keyboard's row: washed in the accent, with a bar at its start.
+                        if self.focused && self.sel == Some(*act) {
+                            d.fill_a(rr, d.u(8.0), l.accent, 0.16);
+                            d.fill(Rect::new(rr.x + d.u(3.0), rr.y + d.u(10.0), d.u(3.0), rr.h - d.u(20.0)), d.u(1.5), l.accent);
                         }
                         let (cx, cy) = (rr.x + d.u(15.0), rr.cy());
                         draw_mark(d, mark, cx, cy);
@@ -260,6 +390,42 @@ fn cross(d: &mut Desk, cx: f32, cy: f32, c: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_width_it_was_left_at_is_kept() {
+        let dir = std::env::temp_dir().join(format!("crud-sidewidth-{}", std::process::id()));
+        let f = dir.join("sidebar.json");
+        assert_eq!(read_width(&f), DEFAULT);
+        write_width(&f, 333.4);
+        assert_eq!(read_width(&f), 333.0);
+        // Out of bounds (edited by hand): held at them; damaged: the default.
+        std::fs::write(&f, r#"{"width": 9000}"#).unwrap();
+        assert_eq!(read_width(&f), MAX);
+        std::fs::write(&f, "nope").unwrap();
+        assert_eq!(read_width(&f), DEFAULT);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_keyboard_goes_through_its_rows() {
+        let mut sb = Sidebar::new(DEFAULT);
+        sb.rows = vec![(Act::Tab(0), 8.0, 46.0), (Act::Tab(1), 54.0, 46.0), (Act::New, 100.0, 46.0), (Act::Here(0), 176.0, 46.0)];
+        sb.focus(1);
+        let no = Mods::default();
+        assert_eq!(sb.key(Key::Down, no), KeyOut::Stay);
+        assert_eq!(sb.key(Key::Enter, no), KeyOut::Do(Act::New));
+        assert_eq!(sb.key(Key::Down, no), KeyOut::Stay);
+        assert_eq!(sb.key(Key::Down, no), KeyOut::Stay);
+        assert_eq!(sb.key(Key::Enter, no), KeyOut::Do(Act::Here(0)), "held at the last");
+        assert_eq!(sb.key(Key::Home, no), KeyOut::Stay);
+        // Delete closes a tab; on anything else it does nothing.
+        assert_eq!(sb.key(Key::Del, no), KeyOut::Do(Act::Close(0)));
+        assert_eq!(sb.key(Key::End, no), KeyOut::Stay);
+        assert_eq!(sb.key(Key::Del, no), KeyOut::Stay);
+        // Shortcuts go on; Esc goes back to the conversation.
+        assert_eq!(sb.key(Key::Tab, Mods { ctrl: true, ..no }), KeyOut::Pass);
+        assert_eq!(sb.key(Key::Esc, no), KeyOut::Leave);
+    }
 
     #[test]
     fn its_width_is_dragged_within_limits() {

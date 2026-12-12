@@ -456,7 +456,7 @@ fn main() {
         opacity_preview: None,
         mru: Vec::new(),
         tab_drag: None,
-        sidebar: sidebar::Sidebar::new(sidebar::DEFAULT),
+        sidebar: sidebar::Sidebar::new(sidebar::saved_width()),
         side: Side::Closed,
         side_w: 0.0,
         side_drag: false,
@@ -497,6 +497,10 @@ fn main() {
         // Shown from the start: the tabs are already away.
         app.toggle_sidebar(&mut window);
         app.chrome.put_away_now();
+        // Snapshots: CRUD_SIDEBAR_KEYS, with the keyboard in it.
+        if !app.record && std::env::var_os("CRUD_SIDEBAR_KEYS").is_some() {
+            app.sidebar.focus(app.current);
+        }
     }
     if app.record
         && let Some(p) = app.panes.first()
@@ -582,7 +586,7 @@ fn main() {
             let ready = app.panes.iter().all(|p| (p.s.settled() && !p.status_line_pending() && p.first_prompt.is_none() && !p.s.busy && !p.jobs_running()) || !p.s.alive)
                 && !matches!(&app.page, Some(Page::Launcher(l)) if !l.settled())
                 && !matches!(&app.page, Some(Page::Settings(st)) if st.animating())
-                && !(app.side_w > 0.0 && app.running.borrow().live_loading());
+                && !(!matches!(app.side, Side::Closed) && app.running.borrow().live_loading());
             if ready
                 && !sent
                 && let Some(t) = &a.send
@@ -745,7 +749,10 @@ fn main() {
                     ops = d.ops;
                 }
                 None => match app.panes.get_mut(app.current) {
-                    Some(p) => p.draw(&mut grid, now),
+                    Some(p) => {
+                        p.keys_elsewhere = app.sidebar.focused && side_w > 0.0;
+                        p.draw(&mut grid, now)
+                    }
                     None => grid.erase(),
                 },
             }
@@ -1026,7 +1033,7 @@ impl App {
                 return;
             }
             Input::Key(Key::Char('b'), m) if m.ctrl && m.shift => {
-                self.toggle_sidebar(window);
+                self.sidebar_key(window);
                 return;
             }
             Input::Wheel { lines, across, x, y } if self.chrome.wheel(*x, *y, *lines, *across, self.scale) => return,
@@ -1127,6 +1134,25 @@ impl App {
         }
         if self.side_w > 0.0 && self.sidebar_input(&inp, window) {
             return;
+        }
+        // The keyboard in the sidebar: its keys; shortcuts go on.
+        if self.sidebar.focused && !matches!(self.side, Side::Closed) {
+            match &inp {
+                Input::Key(k, m) => match self.sidebar.key(*k, *m) {
+                    sidebar::KeyOut::Pass => {}
+                    sidebar::KeyOut::Stay => return,
+                    sidebar::KeyOut::Leave => {
+                        self.sidebar.focused = false;
+                        return;
+                    }
+                    sidebar::KeyOut::Do(act) => {
+                        self.sidebar_act(act);
+                        return;
+                    }
+                },
+                Input::Text(_) => return,
+                _ => {}
+            }
         }
         if self.keys.is_some() {
             self.keys_input(inp);
@@ -1252,6 +1278,9 @@ impl App {
     fn place(&self) -> keymap::Place {
         if self.viewer.is_some() {
             return keymap::Place::Picture;
+        }
+        if self.sidebar.focused && self.side_w > 0.0 {
+            return keymap::Place::Sidebar;
         }
         match &self.page {
             Some(Page::Settings(st)) if st.editing_file() => keymap::Place::File,
@@ -1900,6 +1929,7 @@ impl App {
     /// tabs come out). Showing it asks again what's running on this computer.
     fn toggle_sidebar(&mut self, window: &mut sdl3::video::Window) {
         self.sidebar.hover = None;
+        self.sidebar.focused = false;
         match self.side {
             Side::Closed => {
                 self.side = Side::Opening;
@@ -1922,6 +1952,47 @@ impl App {
             }
             // Waiting on the window: a moment.
             Side::Growing { .. } | Side::Shrinking { .. } => {}
+        }
+        self.dirty = true;
+    }
+
+    /// Ctrl+Shift+B: show the sidebar and go to it; shown, go to it; in it, hide it.
+    fn sidebar_key(&mut self, window: &mut sdl3::video::Window) {
+        match self.side {
+            Side::Closed => {
+                self.toggle_sidebar(window);
+                self.sidebar.focus(self.current);
+            }
+            Side::Open { .. } if !self.sidebar.focused => self.sidebar.focus(self.current),
+            _ => self.toggle_sidebar(window),
+        }
+        self.dirty = true;
+    }
+
+    /// A sidebar row chosen (a click, or Enter): a tab, closing one, a new tab, a copy of a
+    /// session running here. Anything but closing goes on to what was chosen.
+    fn sidebar_act(&mut self, act: sidebar::Act) {
+        if !matches!(act, sidebar::Act::Close(_)) {
+            self.sidebar.focused = false;
+        }
+        match act {
+            sidebar::Act::Close(i) => self.close_tab(i),
+            sidebar::Act::Tab(i) => {
+                self.page = None;
+                self.keys = None;
+                self.viewer = None;
+                self.switch(i);
+            }
+            sidebar::Act::New => self.open_launcher(),
+            sidebar::Act::Here(i) => {
+                let live = self.running.borrow().live.get(i).map(|s| (s.account, s.cwd.clone(), s.session.clone()));
+                if let Some((a, cwd, id)) = live
+                    && let Some(account) = self.cfg.accounts.get(a).cloned()
+                {
+                    self.page = None;
+                    self.open_copy(account, cwd, &id);
+                }
+            }
         }
         self.dirty = true;
     }
@@ -2004,6 +2075,10 @@ impl App {
             }
             Input::Release { .. } | Input::Motion { held: false, .. } if self.side_drag => {
                 self.side_drag = false;
+                // Kept for next time (not a snapshot's).
+                if self.record {
+                    sidebar::save_width(self.sidebar.width_pt);
+                }
                 // The window follows, so the conversation keeps its size.
                 if let Side::Open { content: Some(c), .. } = self.side
                     && !self.maximized
@@ -2026,24 +2101,10 @@ impl App {
                 true
             }
             Input::Press { x, y, button, .. } if over(x, y) => {
+                self.sidebar.focused = false;
                 match (self.sidebar.at(x, y), button) {
-                    (Some(sidebar::Act::Tab(i) | sidebar::Act::Close(i)), 2) | (Some(sidebar::Act::Close(i)), 1) => self.close_tab(i),
-                    (Some(sidebar::Act::Tab(i)), 1) => {
-                        self.page = None;
-                        self.keys = None;
-                        self.viewer = None;
-                        self.switch(i);
-                    }
-                    (Some(sidebar::Act::New), 1) => self.open_launcher(),
-                    (Some(sidebar::Act::Here(i)), 1) => {
-                        let live = self.running.borrow().live.get(i).map(|s| (s.account, s.cwd.clone(), s.session.clone()));
-                        if let Some((a, cwd, id)) = live
-                            && let Some(account) = self.cfg.accounts.get(a).cloned()
-                        {
-                            self.page = None;
-                            self.open_copy(account, cwd, &id);
-                        }
-                    }
+                    (Some(sidebar::Act::Tab(i) | sidebar::Act::Close(i)), 2) => self.sidebar_act(sidebar::Act::Close(i)),
+                    (Some(act), 1) => self.sidebar_act(act),
                     _ => {}
                 }
                 true
@@ -2055,6 +2116,11 @@ impl App {
             }
             Input::Motion { .. } => {
                 self.sidebar.hover = None;
+                false
+            }
+            // A click elsewhere takes the keyboard back.
+            Input::Press { .. } => {
+                self.sidebar.focused = false;
                 false
             }
             _ => false,

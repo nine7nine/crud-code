@@ -16,6 +16,8 @@ pub enum Place {
     File,
     /// A picture shown whole.
     Picture,
+    /// The sidebar, with the keyboard in it.
+    Sidebar,
 }
 
 /// A row: the keys that do it (any of them), and what it does.
@@ -106,7 +108,7 @@ static TABS: Section = Section {
         (&["Alt+1…9"], "that tab"),
         (&["Ctrl+Shift+PgUp", "Ctrl+Shift+PgDn"], "move this tab left or right"),
         (&["Ctrl+Shift+W"], "close this tab"),
-        (&["Ctrl+Shift+B", "☰"], "the sidebar: every tab, and what else is running here"),
+        (&["Ctrl+Shift+B", "☰"], "the sidebar: every tab, and what else is running here (the key goes to it; again: hides it)"),
         (&["Ctrl+Shift+R"], "restart this tab's engine"),
         (&["Ctrl+,"], "settings (again: back)"),
         (&["Ctrl+Q"], "quit"),
@@ -133,6 +135,17 @@ static MOUSE: Section = Section {
 static PICTURE: Section = Section {
     title: "A picture, whole",
     rows: &[(&["← →", "Wheel"], "the conversation's other pictures"), (&["Home", "End"], "its first or last"), (&["Esc", "Enter", "Q"], "back to the conversation")],
+};
+
+static SIDEBAR: Section = Section {
+    title: "The sidebar",
+    rows: &[
+        (&["↑ ↓", "Home End", "PgUp PgDn"], "choose a tab, or what's running here"),
+        (&["Enter"], "go to it (a running session: open a copy in a new tab)"),
+        (&["Del"], "close the tab chosen"),
+        (&["Esc"], "back to the conversation (the sidebar stays)"),
+        (&["Ctrl+Shift+B"], "hide it"),
+    ],
 };
 
 static SESSIONS: Section = Section {
@@ -201,7 +214,7 @@ static FILE: Section = Section {
 };
 
 /// The default order: a tab's sections first, the pages after.
-static ALL: [&Section; 11] = [&WRITING, &WORKING, &READING, &LISTS, &TABS, &MOUSE, &PICTURE, &SESSIONS, &BROWSE, &SETTINGS, &FILE];
+static ALL: [&Section; 12] = [&WRITING, &WORKING, &READING, &LISTS, &TABS, &SIDEBAR, &MOUSE, &PICTURE, &SESSIONS, &BROWSE, &SETTINGS, &FILE];
 
 /// The sections, those for `place` first.
 pub fn sections(place: Place) -> Vec<&'static Section> {
@@ -212,6 +225,7 @@ pub fn sections(place: Place) -> Vec<&'static Section> {
         Place::Settings => &[&SETTINGS, &FILE, &TABS],
         Place::File => &[&FILE, &SETTINGS, &TABS],
         Place::Picture => &[&PICTURE, &MOUSE],
+        Place::Sidebar => &[&SIDEBAR, &TABS],
     };
     let mut v: Vec<&'static Section> = front.to_vec();
     v.extend(ALL.iter().copied().filter(|s| !front.iter().any(|f| std::ptr::eq(*f, *s))));
