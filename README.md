@@ -195,8 +195,8 @@ it too.
   each with a preview or an icon in its kind's colour, its name, what it is and its size, in a
   strip that scrolls sideways (‹ ›, a trackpad, Shift+wheel). A click on a folder goes in; on a
   picture, shows it whole in Crud-Code (← → go through the others); on a text file, opens it to
-  read here (below); on any other file, opens it in its usual app. It keeps one height from
-  folder to folder, so what's under it stays put. It's only for looking: nothing in it changes a
+  read here (below); on any other file, opens it in its usual app. It's always eight files
+  tall, from the start and from folder to folder, so what's under it stays put. It's only for looking: nothing in it changes a
   file. Browsing happens in
   Crud-Code and nothing of it, nor the files' contents, goes to Claude, so it costs next to
   nothing (Claude always has the tool at hand: it isn't left for it to search for). `/files`

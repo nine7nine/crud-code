@@ -4916,9 +4916,10 @@ mod tests {
         let bands = p.bands().to_vec();
         assert_eq!(bands.len(), 1);
         assert!(bands[0].browse);
-        let short = bands[0].rows;
+        let first = bands[0].rows;
+        assert_eq!(first, crate::browse::ROWS as i32, "two files: as tall as a folder's");
         assert!(!g.cell(bands[0].row, 0).ch.is_alphanumeric(), "the reply's text isn't shown");
-        // Gone to a folder: laid out again, taller; and as tall in a folder with less in it.
+        // Gone to a folder, and to one with less in it: the same height all along.
         let dir = std::env::temp_dir().join(format!("crud-browse-rows-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("few")).unwrap();
         for k in 0..40 {
@@ -4926,11 +4927,10 @@ mod tests {
         }
         crate::browse::go(&mut p.s.blocks[0], &dir);
         p.draw(&mut g, Instant::now());
-        let tall = p.bands()[0].rows;
-        assert!(tall > short, "{short} rows, then {tall}");
+        assert_eq!(p.bands()[0].rows, first);
         crate::browse::go(&mut p.s.blocks[0], &dir.join("few"));
         p.draw(&mut g, Instant::now());
-        assert_eq!(p.bands()[0].rows, tall);
+        assert_eq!(p.bands()[0].rows, first);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

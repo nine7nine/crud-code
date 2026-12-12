@@ -446,10 +446,10 @@ impl Out {
         }
     }
 
-    /// Rows kept for files shown to browse (`n` of them): browse.rs draws its path bar and its
-    /// strip of files over them. Nothing in them is copied.
-    fn browser(&mut self, n: usize, whole: bool) {
-        let rows = crate::browse::rows(n, self.w - self.indent - 2, whole);
+    /// Rows kept for files shown to browse: browse.rs draws its path bar and its strip of files
+    /// over them. Nothing in them is copied.
+    fn browser(&mut self) {
+        let rows = crate::browse::ROWS;
         for row in 0..rows {
             let cells = match self.lead.take() {
                 Some(l) => l,
@@ -555,10 +555,8 @@ fn result(o: &mut Out, b: &Block, expand: bool) {
     }
     o.lead("  ⎿  ", Sty::new(COL_DIM));
     // Files shown (show_files): to browse, not the reply's text.
-    if b.tool.as_deref() == Some(crate::thumbs::SHOW_TOOL)
-        && let Some(br) = &b.browse
-    {
-        o.browser(br.len(b.pics.len()), br.whole);
+    if b.tool.as_deref() == Some(crate::thumbs::SHOW_TOOL) && b.browse.is_some() {
+        o.browser();
         return;
     }
     // Pictures (a Read of an image, a screenshot): any text with them, then them, not "[image]".
@@ -977,6 +975,8 @@ fn heredoc(line: &str) -> Option<(String, Lang)> {
         Lang::Js
     } else if matches!(prog, "bash" | "sh" | "zsh" | "dash") {
         Lang::Shell
+    } else if matches!(prog, "pwsh" | "powershell") {
+        Lang::PowerShell
     } else if matches!(prog, "cat" | "tee") {
         // `cat > file.rs <<EOF`: the file's language.
         words.iter().rev().map(|w| w.trim_start_matches('>').trim_matches(['\'', '"'])).map(Lang::from_path).find(|l| *l != Lang::Plain).unwrap_or(Lang::Plain)
@@ -1702,6 +1702,7 @@ pub enum Lang {
     Js,
     Python,
     Shell,
+    PowerShell,
     Json,
     Toml,
     Yaml,
@@ -1734,7 +1735,8 @@ impl Lang {
             "golang" => Lang::Go,
             "javascript" | "typescript" | "node" => Lang::Js,
             "python" | "python3" | "py3" => Lang::Python,
-            "shell" | "console" | "shellsession" | "sh-session" | "terminal" | "posh" | "powershell" | "ps1" => Lang::Shell,
+            "shell" | "console" | "shellsession" | "sh-session" | "terminal" => Lang::Shell,
+            "powershell" | "pwsh" | "posh" => Lang::PowerShell,
             "markdown" => Lang::Markdown,
             "text" | "txt" | "plain" | "plaintext" | "log" | "output" => Lang::Plain,
             t => Lang::from_ext(t).unwrap_or(Lang::Generic),
@@ -1750,6 +1752,7 @@ impl Lang {
             "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx" | "mts" | "cts" => Lang::Js,
             "py" | "pyi" | "pyw" => Lang::Python,
             "sh" | "bash" | "zsh" | "fish" | "ksh" => Lang::Shell,
+            "ps1" | "psm1" | "psd1" => Lang::PowerShell,
             "json" | "jsonc" | "json5" | "jsonl" | "geojson" => Lang::Json,
             "toml" => Lang::Toml,
             "yaml" | "yml" => Lang::Yaml,
@@ -2295,6 +2298,7 @@ fn highlight(line: &str, lang: Lang, st: &mut HlState, base: Sty) -> Vec<Cell> {
         Lang::Js => hl_code(&c, &JS, st, base, &mut out),
         Lang::Python => hl_code(&c, &PY, st, base, &mut out),
         Lang::Shell => hl_shell(&c, st, base, &mut out),
+        Lang::PowerShell => hl_ps(&c, st, base, &mut out),
         Lang::Json => hl_json(&c, base, &mut out),
         Lang::Toml => hl_toml(&c, st, base, &mut out),
         Lang::Yaml => hl_yaml(&c, base, &mut out),
@@ -2749,6 +2753,431 @@ fn shell_var_end(c: &[char], i: usize) -> usize {
         j += 1;
     }
     j
+}
+
+/// PowerShell's keywords (matched whatever their case).
+const PS_KW: &[&str] = &[
+    "begin",
+    "break",
+    "catch",
+    "class",
+    "clean",
+    "continue",
+    "data",
+    "default",
+    "do",
+    "dynamicparam",
+    "else",
+    "elseif",
+    "end",
+    "enum",
+    "exit",
+    "filter",
+    "finally",
+    "for",
+    "foreach",
+    "function",
+    "hidden",
+    "if",
+    "in",
+    "param",
+    "process",
+    "return",
+    "static",
+    "switch",
+    "throw",
+    "trap",
+    "try",
+    "until",
+    "using",
+    "while",
+    "workflow",
+];
+/// Keywords that come mid-statement: `foreach ($f in $files)`, `} else {`.
+const PS_KW_MID: &[&str] = &["in", "else", "elseif", "catch", "finally", "until", "while"];
+/// Operators after their `-` that also come with a c or an i in front (-ceq, -ilike).
+const PS_OPS_CASED: &[&str] = &["eq", "ne", "gt", "ge", "lt", "le", "like", "notlike", "match", "notmatch", "contains", "notcontains", "in", "notin", "replace", "split"];
+const PS_OPS: &[&str] = &["join", "is", "isnot", "as", "and", "or", "xor", "not", "band", "bor", "bxor", "bnot", "shl", "shr", "f"];
+
+fn ps_op(w: &str) -> bool {
+    let w = w.to_ascii_lowercase();
+    PS_OPS.contains(&w.as_str()) || PS_OPS_CASED.contains(&w.as_str()) || (w.len() > 1 && (w.starts_with('c') || w.starts_with('i')) && PS_OPS_CASED.contains(&&w[1..]))
+}
+
+/// A cmdlet's name: Verb-Noun (Get-ChildItem, Microsoft.PowerShell.Utility\Write-Host).
+fn verb_noun(w: &str) -> bool {
+    let w = w.rsplit('\\').next().unwrap_or(w);
+    w.split_once('-').is_some_and(|(v, noun)| v.len() >= 2 && v.chars().all(|x| x.is_ascii_alphabetic()) && noun.starts_with(char::is_alphabetic) && noun.chars().all(ident_char))
+}
+
+/// End of a `$name`, `$script:name`, `$env:HOME`, `${…}`, `$_`, `$?` (or `@name`) starting at `i`.
+fn ps_var_end(c: &[char], i: usize) -> usize {
+    let n = c.len();
+    match c.get(i + 1) {
+        Some('{') => (i + 2..n).find(|&k| c[k] == '}').map_or(n, |k| k + 1),
+        Some('$' | '?' | '^') => i + 2,
+        Some(&ch) if ident_char(ch) => {
+            let mut j = i + 1;
+            while j < n && ident_char(c[j]) {
+                j += 1;
+            }
+            // A scope or a drive: $script:Name, $env:HOME.
+            if j + 1 < n && c[j] == ':' && ident_start(c[j + 1]) {
+                j += 1;
+                while j < n && ident_char(c[j]) {
+                    j += 1;
+                }
+            }
+            j
+        }
+        _ => i + 1,
+    }
+}
+
+fn ps_var(c: &[char], i: usize, e: usize, base: Sty) -> Sty {
+    let name: String = c[i + 1..e].iter().collect::<String>().to_ascii_lowercase();
+    base.fg(if c[i] == '$' && matches!(name.as_str(), "true" | "false" | "null") { HL_CONST } else { HL_VAR })
+}
+
+/// After the `)` that closes the `(` at `open` (the line's end if none does).
+fn paren_end(c: &[char], open: usize) -> usize {
+    let mut depth = 0;
+    for (k, &ch) in c.iter().enumerate().skip(open) {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return k + 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    c.len()
+}
+
+/// After the `'` that ends a '…' string whose text starts at `i` ('' is a quote in it); None: it
+/// goes on past the line.
+fn ps_sq_end(c: &[char], mut i: usize) -> Option<usize> {
+    while i < c.len() {
+        if c[i] == '\'' {
+            if c.get(i + 1) == Some(&'\'') {
+                i += 2;
+                continue;
+            }
+            return Some(i + 1);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The text of a "…" string from `i` (or a line of a @"…"@ here-string, `here`): ` escapes, ""
+/// for a quote, and $variables and $(…) in the variables' colour. Some(after its closing quote);
+/// None: it goes on past the line.
+fn ps_dq(c: &[char], mut i: usize, here: bool, base: Sty, out: &mut Vec<Cell>) -> Option<usize> {
+    let n = c.len();
+    let strs = base.fg(HL_STR);
+    while i < n {
+        match c[i] {
+            '`' => {
+                let e = (i + 2).min(n);
+                put_range(out, c, i, e, strs);
+                i = e;
+            }
+            '"' if !here => {
+                if c.get(i + 1) == Some(&'"') {
+                    put_range(out, c, i, i + 2, strs);
+                    i += 2;
+                } else {
+                    out.push(('"', strs));
+                    return Some(i + 1);
+                }
+            }
+            '$' if c.get(i + 1) == Some(&'(') => {
+                let e = paren_end(c, i + 1);
+                put_range(out, c, i, e, base.fg(HL_VAR));
+                i = e;
+            }
+            '$' => {
+                let e = ps_var_end(c, i);
+                let sty = if e > i + 1 { ps_var(c, i, e, base) } else { strs };
+                put_range(out, c, i, e, sty);
+                i = e;
+            }
+            ch => {
+                out.push((ch, strs));
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
+fn hl_ps(c: &[char], st: &mut HlState, base: Sty, out: &mut Vec<Cell>) {
+    let n = c.len();
+    let strs = base.fg(HL_STR);
+    let com = base.fg(HL_COMMENT).ital();
+    let mut i = 0;
+    // Carried on from the line before: a <# comment #>, a string, or a here-string.
+    if st.block_comment {
+        match find(c, 0, "#>") {
+            Some(j) => {
+                put_range(out, c, 0, j + 2, com);
+                i = j + 2;
+                st.block_comment = false;
+            }
+            None => {
+                put_range(out, c, 0, n, com);
+                return;
+            }
+        }
+    } else if let Some(m) = st.ml.clone() {
+        match m.as_str() {
+            "'" => match ps_sq_end(c, 0) {
+                Some(e) => {
+                    put_range(out, c, 0, e, strs);
+                    i = e;
+                    st.ml = None;
+                }
+                None => {
+                    put_range(out, c, 0, n, strs);
+                    return;
+                }
+            },
+            "\"" => match ps_dq(c, 0, false, base, out) {
+                Some(e) => {
+                    i = e;
+                    st.ml = None;
+                }
+                None => return,
+            },
+            // A here-string ends with "@ (or '@) at the start of a line.
+            end if starts(c, 0, end) => {
+                put_range(out, c, 0, 2, strs);
+                i = 2;
+                st.ml = None;
+            }
+            end => {
+                if end == "\"@" {
+                    ps_dq(c, 0, true, base, out);
+                } else {
+                    put_range(out, c, 0, n, strs);
+                }
+                return;
+            }
+        }
+    }
+    // Where a command name would go (Get-Item, git): the line's start, after | ; { ( = and keywords.
+    let mut cmd = i == 0;
+    let mut after = After::Nothing;
+    let mut member = false;
+    while i < n {
+        let ch = c[i];
+        if ch.is_whitespace() {
+            out.push((ch, base));
+            i += 1;
+            continue;
+        }
+        let next = c.get(i + 1).copied();
+        let after_was = std::mem::replace(&mut after, After::Nothing);
+        let member_was = std::mem::take(&mut member);
+        if starts(c, i, "<#") {
+            match find(c, i + 2, "#>") {
+                Some(j) => {
+                    put_range(out, c, i, j + 2, com);
+                    i = j + 2;
+                    continue;
+                }
+                None => {
+                    put_range(out, c, i, n, com);
+                    st.block_comment = true;
+                    return;
+                }
+            }
+        }
+        if ch == '#' {
+            put_range(out, c, i, n, com);
+            return;
+        }
+        if ch == '@' && matches!(next, Some('"' | '\'')) && c[i + 2..].iter().all(|x| x.is_whitespace()) {
+            put_range(out, c, i, n, strs);
+            st.ml = Some(format!("{}@", c[i + 1]));
+            return;
+        }
+        if ch == '\'' {
+            match ps_sq_end(c, i + 1) {
+                Some(e) => {
+                    put_range(out, c, i, e, strs);
+                    i = e;
+                }
+                None => {
+                    put_range(out, c, i, n, strs);
+                    st.ml = Some("'".into());
+                    return;
+                }
+            }
+            cmd = false;
+            continue;
+        }
+        if ch == '"' {
+            out.push(('"', strs));
+            match ps_dq(c, i + 1, false, base, out) {
+                Some(e) => i = e,
+                None => {
+                    st.ml = Some("\"".into());
+                    return;
+                }
+            }
+            cmd = false;
+            continue;
+        }
+        if ch == '$' && next == Some('(') {
+            put_range(out, c, i, i + 2, base.fg(HL_VAR));
+            i += 2;
+            cmd = true;
+            continue;
+        }
+        if ch == '$' || (ch == '@' && next.is_some_and(ident_start)) {
+            let e = ps_var_end(c, i);
+            put_range(out, c, i, e, ps_var(c, i, e, base));
+            i = e;
+            cmd = false;
+            continue;
+        }
+        // [string], [System.IO.Path], [int[]], [List[string]], and an attribute's name: [Parameter(…)].
+        if ch == '[' && next.is_some_and(ident_start) && !(i > 0 && (ident_char(c[i - 1]) || c[i - 1] == ')')) {
+            let mut j = i + 1;
+            while j < n && (ident_char(c[j]) || c[j] == '.') {
+                j += 1;
+            }
+            let close = match c.get(j) {
+                Some(']') => Some(j),
+                Some('[') => {
+                    let mut depth = 1;
+                    let mut found = None;
+                    for (k, &x) in c.iter().enumerate().skip(j) {
+                        match x {
+                            '[' => depth += 1,
+                            ']' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    found = Some(k);
+                                    break;
+                                }
+                            }
+                            x if ident_char(x) || matches!(x, '.' | ',' | ' ') => {}
+                            _ => break,
+                        }
+                    }
+                    found
+                }
+                _ => None,
+            };
+            out.push(('[', base));
+            match close {
+                Some(e) => {
+                    put_range(out, c, i + 1, e, base.fg(HL_TYPE));
+                    out.push((']', base));
+                    i = e + 1;
+                }
+                None if c.get(j) == Some(&'(') => {
+                    put_range(out, c, i + 1, j, base.fg(HL_TYPE));
+                    i = j;
+                }
+                None => i += 1,
+            }
+            cmd = false;
+            continue;
+        }
+        if ch.is_ascii_digit() {
+            let e = number_end(c, i);
+            put_range(out, c, i, e, base.fg(HL_NUM));
+            i = e;
+            cmd = false;
+            continue;
+        }
+        // -eq, -like, -not: operators; -Path, -ErrorAction: a command's parameters.
+        if ch == '-' && next.is_some_and(char::is_alphabetic) {
+            let mut j = i + 1;
+            while j < n && ident_char(c[j]) {
+                j += 1;
+            }
+            let w: String = c[i + 1..j].iter().collect();
+            put_range(out, c, i, j, base.fg(if ps_op(&w) { HL_KW } else { HL_FLAG }));
+            i = j;
+            cmd = false;
+            continue;
+        }
+        // A member: $x.Name, .ToString(), [Math]::Round(.
+        let after_value = i > 0 && !c[i - 1].is_whitespace();
+        if ch == '.' && after_value && next.is_some_and(ident_start) {
+            out.push(('.', base));
+            i += 1;
+            member = true;
+            continue;
+        }
+        if starts(c, i, "::") {
+            put_range(out, c, i, i + 2, base);
+            i += 2;
+            member = true;
+            continue;
+        }
+        if ch == '`' {
+            let e = (i + 2).min(n);
+            put_range(out, c, i, e, base.fg(HL_KW));
+            i = e;
+            continue;
+        }
+        if matches!(ch, '|' | '&' | '>' | '!') {
+            out.push((ch, base.fg(HL_KW)));
+            i += 1;
+            cmd = matches!(ch, '|' | '&');
+            continue;
+        }
+        if matches!(ch, ';' | '{' | '}' | '(' | '=' | ')' | ']' | ',' | '[' | '+' | '*' | '/' | '%' | '<' | '-' | '@') {
+            out.push((ch, base));
+            i += 1;
+            cmd = matches!(ch, ';' | '{' | '}' | '(' | '=');
+            continue;
+        }
+        // A word: a command, keyword, name or argument.
+        let mut j = i;
+        while j < n && !c[j].is_whitespace() && !matches!(c[j], '|' | ';' | '&' | '(' | ')' | '{' | '}' | '[' | ']' | ',' | '=' | '"' | '\'' | '$' | '`' | '>') {
+            if member_was && !ident_char(c[j]) {
+                break;
+            }
+            j += 1;
+        }
+        let j = j.max(i + 1);
+        let word: String = c[i..j].iter().collect();
+        let lw = word.to_ascii_lowercase();
+        let eq_next = (j..n).find(|&k| !c[k].is_whitespace()).is_some_and(|k| c[k] == '=' && c.get(k + 1) != Some(&'='));
+        let fg = if member_was {
+            if c.get(j) == Some(&'(') { HL_FN } else { base.fg }
+        } else if (cmd || PS_KW_MID.contains(&lw.as_str())) && PS_KW.contains(&lw.as_str()) {
+            after = match lw.as_str() {
+                "function" | "filter" | "workflow" => After::Fn,
+                "class" | "enum" => After::Type,
+                _ => After::Nothing,
+            };
+            HL_KW
+        } else if after_was == After::Fn {
+            HL_FN
+        } else if after_was == After::Type {
+            HL_TYPE
+        } else if eq_next {
+            HL_KEY
+        } else if cmd || verb_noun(&word) || c.get(j) == Some(&'(') {
+            HL_FN
+        } else {
+            base.fg
+        };
+        put_range(out, c, i, j, base.fg(fg));
+        cmd = fg == HL_KW && after == After::Nothing;
+        i = j;
+    }
 }
 
 fn hl_json(c: &[char], base: Sty, out: &mut Vec<Cell>) {
@@ -3427,6 +3856,58 @@ mod tests {
         assert_eq!(Lang::from_tag("bash"), Lang::Shell);
         assert_eq!(Lang::from_tag(""), Lang::Generic);
         assert_eq!(Lang::from_tag("yml"), Lang::Yaml);
+        assert_eq!(Lang::from_path("/w/psrm.ps1"), Lang::PowerShell);
+        assert_eq!(Lang::from_path("Tools.PSM1"), Lang::PowerShell);
+        assert_eq!(Lang::from_tag("powershell"), Lang::PowerShell);
+        assert_eq!(Lang::from_tag("pwsh"), Lang::PowerShell);
+    }
+
+    #[test]
+    fn powershell_is_coloured_as_powershell() {
+        let ps = Lang::PowerShell;
+        let attr = "[Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingWriteHost', '', Justification='TUI output')]";
+        assert_eq!(fg_of(attr, ps, "Diagnostics.CodeAnalysis.SuppressMessageAttribute"), HL_TYPE);
+        assert_eq!(fg_of(attr, ps, "'PSAvoidUsingWriteHost'"), HL_STR);
+        assert_eq!(fg_of(attr, ps, "Justification"), HL_KEY);
+        assert_eq!(fg_of("#Requires -Version 7.0", ps, "#Requires"), HL_COMMENT);
+        assert_eq!(fg_of("$script:NoSteve = $NoSteve.IsPresent", ps, "$script:NoSteve"), HL_VAR);
+        assert_eq!(fg_of("    [switch]$NoSteve", ps, "switch"), HL_TYPE);
+        let f = "function Get-PSRMPlatformKey {";
+        assert_eq!(fg_of(f, ps, "function"), HL_KW);
+        assert_eq!(fg_of(f, ps, "Get-PSRMPlatformKey"), HL_FN);
+        let q = "    if ($null -eq $commandInfo) { return $null }";
+        assert_eq!(fg_of(q, ps, "if"), HL_KW);
+        assert_eq!(fg_of("ForEach ($x in $y) {}", ps, "ForEach"), HL_KW, "keywords in any case");
+        assert_eq!(fg_of(q, ps, "$null"), HL_CONST);
+        assert_eq!(fg_of(q, ps, "-eq"), HL_KW);
+        assert_eq!(fg_of(q, ps, "$commandInfo"), HL_VAR);
+        assert_eq!(fg_of(q, ps, "return"), HL_KW);
+        let cmd = "$info = Get-Command $Name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1";
+        assert_eq!(fg_of(cmd, ps, "Get-Command"), HL_FN);
+        assert_eq!(fg_of(cmd, ps, "-CommandType"), HL_FLAG);
+        assert_eq!(fg_of(cmd, ps, "Select-Object"), HL_FN);
+        assert_eq!(fg_of(cmd, ps, "1"), HL_NUM);
+        let arch = "$arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()";
+        assert_eq!(fg_of(arch, ps, "System.Runtime.InteropServices.RuntimeInformation"), HL_TYPE);
+        assert_eq!(fg_of(arch, ps, "ToString"), HL_FN);
+        assert_eq!(fg_of("git status --short", ps, "git"), HL_FN);
+        assert_eq!(fg_of("foreach ($f in $files) { $f.Length -gt 1MB }", ps, "in"), HL_KW);
+        assert_eq!(fg_of("foreach ($f in $files) { $f.Length -gt 1MB }", ps, "1MB"), HL_NUM);
+        // Across lines: a <# comment #>, a here-string, '' and ` inside strings, $(…) in one.
+        let text = "<# .SYNOPSIS\n  Get-Thing does it\n#>\n$s = @\"\n  Hello $name `n\n\"@\nWrite-Host 'it''s' \"a `\"b`\" $($x.Y)\" -NoNewline\n";
+        let cols = code_colours(text, ps);
+        let at = |needle: &str| {
+            let b = text.find(needle).unwrap();
+            cols.iter().find(|r| r.0 <= b && b < r.1).map(|r| r.2)
+        };
+        assert_eq!(at("Get-Thing"), Some(HL_COMMENT));
+        assert_eq!(at("Hello"), Some(HL_STR));
+        assert_eq!(at("$name"), Some(HL_VAR));
+        assert_eq!(at("Write-Host"), Some(HL_FN));
+        assert_eq!(at("s' "), Some(HL_STR), "'' is a quote in a '…' string");
+        assert_eq!(at("b`"), Some(HL_STR), "` escapes a quote");
+        assert_eq!(at("$($x"), Some(HL_VAR));
+        assert_eq!(at("-NoNewline"), Some(HL_FLAG));
     }
 
     #[test]

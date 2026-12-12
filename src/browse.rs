@@ -20,7 +20,6 @@ const BAR_ROWS: u8 = 2;
 const ENTRY_ROWS: u8 = 3;
 const MOST_DOWN: usize = 8;
 /// A column of files is as wide as its widest name, between these (in cells, past the preview's).
-const COL_CELLS: i32 = 40;
 const LEAST_CELLS: f32 = 10.0;
 const MOST_CELLS: f32 = 44.0;
 const ICON_CELLS: i32 = 6;
@@ -253,14 +252,9 @@ fn natural(a: &str, b: &str) -> Ordering {
     }
 }
 
-/// How many rows `n` files take, `avail` cells across: the path bar's, then enough files down
-/// that they fit without scrolling, up to MOST_DOWN (then they scroll sideways). A folder listed
-/// whole is always MOST_DOWN, so going from folder to folder doesn't move what's under it.
-pub fn rows(n: usize, avail: i32, whole: bool) -> u8 {
-    let across = (avail / COL_CELLS).max(1) as usize;
-    let down = if whole { MOST_DOWN } else { n.div_ceil(across).clamp(1, MOST_DOWN) };
-    BAR_ROWS + ENTRY_ROWS * down as u8
-}
+/// The rows a browser takes: the path bar's, then MOST_DOWN files down (more scroll sideways),
+/// however many it has: the same size from the start, and from folder to folder.
+pub const ROWS: u8 = BAR_ROWS + ENTRY_ROWS * MOST_DOWN as u8;
 
 /// The path bar's folders, from the top: "Home" for the home folder, "Root" otherwise.
 pub fn crumbs(dir: &Path) -> Vec<(String, PathBuf)> {
@@ -590,17 +584,5 @@ mod tests {
         assert_eq!(find("the invoices from march", &dir), None);
         assert_eq!(find(dir.join("Documents").to_str().unwrap(), Path::new("/")), Some(dir.join("Documents")));
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn the_strip_is_as_tall_as_its_files_need_up_to_eight() {
-        // 120 cells: 3 columns in view.
-        assert_eq!(rows(0, 120, false), BAR_ROWS + ENTRY_ROWS);
-        assert_eq!(rows(3, 120, false), BAR_ROWS + ENTRY_ROWS);
-        assert_eq!(rows(7, 120, false), BAR_ROWS + 3 * ENTRY_ROWS);
-        assert_eq!(rows(500, 120, false), BAR_ROWS + 8 * ENTRY_ROWS);
-        assert_eq!(rows(2, 20, false), BAR_ROWS + 2 * ENTRY_ROWS, "narrow: one column");
-        // A folder: the same height whatever's in it.
-        assert_eq!(rows(2, 120, true), rows(500, 120, true));
     }
 }
