@@ -142,6 +142,12 @@ and each account's settings.json, CLAUDE.md and settings.local.json. Edit opens 
 - **Keys:** Ctrl+S saves, Ctrl+Z/Ctrl+Y undo and redo, F8 goes to the next problem,
   Ctrl+Shift+F formats JSON, Esc closes. Claude Code's own `.claude.json` is shown, never written.
 
+**Nothing of Claude's on your commits.** Claude Code can add "Co-Authored-By: Claude" and a link
+to the claude.ai session to the commits and pull requests Claude makes. Crud-Code keeps both off in
+its tabs unless an account turns them on: Settings → Claude Code → Behaviour has a switch for each.
+The switch writes your choice into that account's settings.json, so `claude` in a terminal follows
+it too.
+
 **Remote Control.** `/remote-control` in a tab turns on Claude Code's Remote Control for it:
 - The tab shows up in the Claude app and on claude.ai/code, so you can carry on from your phone.
   What you type there, and the answers you give to its prompts, show in the tab too.
