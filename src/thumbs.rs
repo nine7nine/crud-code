@@ -100,10 +100,11 @@ pub fn pics_for(tool: &str, input: Option<&Value>) -> Vec<Pic> {
     }
 }
 
-/// What a `show_files` call names: absolute paths (files and folders), in order.
-pub fn shown(input: &Value) -> Vec<&Path> {
+/// What a `show_files` call names (files and folders), in order, as they are on disk: absolute
+/// paths or ~/…, their names in any case (browse::on_disk).
+pub fn shown(input: &Value) -> Vec<std::path::PathBuf> {
     let paths = input.get("paths").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
-    paths.iter().filter_map(Value::as_str).map(Path::new).filter(|p| p.is_absolute()).take(MOST_SHOWN).collect()
+    paths.iter().filter_map(Value::as_str).filter_map(crate::browse::on_disk).take(MOST_SHOWN).collect()
 }
 
 /// A `show_files` call, said short: where the files are, and how many.

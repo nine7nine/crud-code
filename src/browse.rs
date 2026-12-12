@@ -58,12 +58,12 @@ pub fn open(input: &Value) -> (Browse, Vec<Pic>) {
         && one.is_dir()
     {
         let (folders, files) = list(one);
-        return (Browse { dir: Some(Arc::from(*one)), whole: true, folders, ..Browse::default() }, files);
+        return (Browse { dir: Some(Arc::from(one.as_path())), whole: true, folders, ..Browse::default() }, files);
     }
     let parent = paths.first().and_then(|p| p.parent()).filter(|d| paths.iter().all(|p| p.parent() == Some(*d)));
-    let (folders, files): (Vec<&Path>, Vec<&Path>) = paths.iter().partition(|p| p.is_dir());
-    let b = Browse { dir: parent.map(Arc::from), whole: false, folders: folders.into_iter().map(Arc::from).collect(), ..Browse::default() };
-    (b, files.into_iter().map(crate::thumbs::pic).collect())
+    let (folders, files): (Vec<&PathBuf>, Vec<&PathBuf>) = paths.iter().partition(|p| p.is_dir());
+    let b = Browse { dir: parent.map(Arc::from), whole: false, folders: folders.into_iter().map(|p| Arc::from(p.as_path())).collect(), ..Browse::default() };
+    (b, files.into_iter().map(|p| crate::thumbs::pic(p)).collect())
 }
 
 /// Block `b`'s files go to all of folder `dir`, from its start.
@@ -71,6 +71,40 @@ pub fn go(b: &mut Block, dir: &Path) {
     let (folders, files) = list(dir);
     b.pics = files;
     b.browse = Some(Box::new(Browse { dir: Some(Arc::from(dir)), whole: true, folders, ..Browse::default() }));
+}
+
+/// A path as it is on disk: `~` for home, and when the path as written isn't there, each name
+/// matched whatever its case (/home/u/github/codename: ~/Github/CodeName). Not found: as
+/// written. None: not absolute.
+pub fn on_disk(p: &str) -> Option<PathBuf> {
+    let p = p.trim();
+    let home = crate::config::home();
+    let path = match p.strip_prefix("~/") {
+        Some(rest) => home.join(rest),
+        None if p == "~" => home,
+        None => PathBuf::from(p),
+    };
+    if !path.is_absolute() {
+        return None;
+    }
+    if path.exists() {
+        return Some(path);
+    }
+    let mut at = PathBuf::from("/");
+    for c in path.components().skip(1) {
+        let exact = at.join(c);
+        if exact.exists() {
+            at = exact;
+            continue;
+        }
+        let want = c.as_os_str().to_string_lossy().to_lowercase();
+        let found = std::fs::read_dir(&at).ok().and_then(|rd| rd.flatten().map(|e| e.path()).find(|q| q.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase() == want)));
+        match found {
+            Some(q) => at = q,
+            None => return Some(path),
+        }
+    }
+    Some(at)
 }
 
 /// What `/files <arg>` names, found without asking Claude: a path (from this tab's folder `cwd`,
@@ -507,6 +541,25 @@ fn chevron(d: &mut Desk, cx: f32, cy: f32, way: i8, c: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paths_claude_gives_are_found_on_disk_whatever_their_case() {
+        let d = std::env::temp_dir().join(format!("crud-ondisk-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("Github/CodeName/src")).unwrap();
+        let s = |p: &Path| p.to_string_lossy().into_owned();
+        assert_eq!(on_disk(&s(&d.join("github/codename"))), Some(d.join("Github/CodeName")));
+        assert_eq!(on_disk(&s(&d.join("GITHUB/codeName/SRC"))), Some(d.join("Github/CodeName/src")));
+        assert_eq!(on_disk(&s(&d.join("Github/CodeName"))), Some(d.join("Github/CodeName")), "as written when it's there");
+        assert_eq!(on_disk(&s(&d.join("github/nothing"))), Some(d.join("github/nothing")), "not there: as written");
+        assert_eq!(on_disk("~"), Some(crate::config::home()));
+        assert_eq!(on_disk("~/x"), Some(crate::config::home().join("x")));
+        assert_eq!(on_disk("Github/CodeName"), None, "relative: not used");
+        // show_files given it shows the folder as it is.
+        let (b, _) = open(&serde_json::json!({ "paths": [s(&d.join("github/codename"))] }));
+        assert_eq!(b.dir.as_deref(), Some(d.join("Github/CodeName").as_path()));
+        assert!(b.whole);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     #[test]
     fn a_file_is_found_below_by_its_name_the_nearest_first() {

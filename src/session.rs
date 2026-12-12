@@ -130,11 +130,11 @@ pub struct McpCall {
 fn show_files_tool() -> Value {
     serde_json::json!({
         "name": "show_files",
-        "description": "Show files or folders to the user. Crud-Code, the app this conversation runs in, shows them in the conversation as a small file browser: a thumbnail for pictures, PDFs, office documents, videos, fonts and SVGs, an icon with the name and size for anything else, and a path bar and the folders so the user can browse from there. Use it whenever the user wants to see files, a folder, or thumbnails of them, instead of making thumbnails or images yourself. Their contents are not sent to you, so it costs almost nothing. To show what's in a folder, give the folder's path: there's no need to list it first.",
+        "description": "Show files or folders to the user. Crud-Code, the app this conversation runs in, shows them in the conversation as a small file browser: a thumbnail for pictures, PDFs, office documents, videos, fonts and SVGs, an icon with the name and size for anything else, and a path bar and the folders so the user can browse from there. Use it whenever the user wants to see files, a folder, or thumbnails of them, instead of making thumbnails or images yourself. Their contents are not sent to you, so it costs almost nothing. To show what's in a folder, give the folder's path. Call it straight away: paths can be absolute or ~/…, and names in any case (~/github/codename finds ~/Github/CodeName), so there's no need to check or look for a path with ls or find first. The user sees what it shows, so don't list, describe or explain it afterwards unless they ask.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "paths": {"type": "array", "items": {"type": "string"}, "description": "Absolute paths of the files or folders to show, in the order to show them (up to 200). One folder: what's in it."}
+                "paths": {"type": "array", "items": {"type": "string"}, "description": "Paths of the files or folders to show (absolute or ~/…, any case), in the order to show them (up to 200). One folder: what's in it."}
             },
             "required": ["paths"]
         }
@@ -144,11 +144,11 @@ fn show_files_tool() -> Value {
 fn show_git_tool() -> Value {
     serde_json::json!({
         "name": "show_git",
-        "description": "Show the user a git repository's history in Crud-Code, the app this conversation runs in: a page like GitHub's, with the commits newest first by day, and each commit's message, files and changes (old and new line numbers, syntax highlighting). With `changes`, it opens on what isn't committed yet. Use it whenever the user wants to see a repository's history, commits, log or diff, instead of running git log or git diff yourself. Nothing of it is sent to you, so it costs almost nothing.",
+        "description": "Show the user a git repository's history in Crud-Code, the app this conversation runs in: a page like GitHub's, with the commits newest first by day, and each commit's message, files and changes (old and new line numbers, syntax highlighting). With `changes`, it opens on what isn't committed yet. Use it whenever the user wants to see a repository's history, commits, log or diff, instead of running git log or git diff yourself. Call it straight away, without checking the path first. Nothing of it is sent to you, so it costs almost nothing; don't describe it afterwards unless asked.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "Absolute path of the repository, or of any folder in it."},
+                "path": {"type": "string", "description": "Path of the repository, or of any folder in it: absolute or ~/…, names in any case."},
                 "changes": {"type": "boolean", "description": "Open on the changes not committed yet (like git diff), rather than the history."}
             },
             "required": ["path"]
@@ -1094,11 +1094,14 @@ impl Session {
                     _ if folders > 0 => format!("Shown to the user: {} and {}.", n(files, "file"), n(folders, "folder")),
                     _ => format!("Shown to the user: {}.", n(files, "file")),
                 };
+                if paths.len() > missing.len() {
+                    text.push_str(" They see it in the conversation: there's no need to list, describe or explain it.");
+                }
                 if !missing.is_empty() {
                     text.push_str(&format!(" Not found: {}.", missing.join(", ")));
                 }
                 if given > paths.len() {
-                    text.push_str(&format!(" {} skipped (relative paths, or past {}).", given - paths.len(), crate::thumbs::MOST_SHOWN));
+                    text.push_str(&format!(" {} skipped (relative paths: give them absolute or ~/…; or past {}).", given - paths.len(), crate::thumbs::MOST_SHOWN));
                 }
                 reply(serde_json::json!({"content": [{"type": "text", "text": text}], "isError": paths.len() == missing.len()}))
             }
@@ -1106,7 +1109,7 @@ impl Session {
             ("tools/call", Some(_)) if m["params"]["name"] == "show_git" => {
                 let args = &m["params"]["arguments"];
                 let changes = args.get("changes").and_then(Value::as_bool).unwrap_or(false);
-                let path = args.get("path").and_then(Value::as_str).map(|p| crate::config::expand(p.trim())).filter(|p| p.is_absolute());
+                let path = args.get("path").and_then(Value::as_str).and_then(crate::browse::on_disk);
                 // A sandboxed engine isn't told what exists outside its sandbox.
                 let (text, bad) = match path {
                     None => ("`path` must be an absolute path.".to_string(), true),
@@ -2074,6 +2077,15 @@ mod tests {
             s.sink.as_mut().unwrap().pop().unwrap().to_string()
         };
         assert!(call(&mut s, "tools/list", Value::Null).contains("\"show_git\""), "every tab has it");
+        // show_files: a folder named in the wrong case is shown as it is, and Claude is told
+        // there's nothing to describe.
+        let repo_lower = env!("CARGO_MANIFEST_DIR").to_lowercase();
+        if repo_lower != env!("CARGO_MANIFEST_DIR") {
+            let said = call(&mut s, "tools/call", serde_json::json!({"name": "show_files", "arguments": {"paths": [repo_lower]}}));
+            assert!(said.contains(&format!("the folder {}", env!("CARGO_MANIFEST_DIR"))), "{said}");
+        }
+        let said = call(&mut s, "tools/call", serde_json::json!({"name": "show_files", "arguments": {"paths": [env!("CARGO_MANIFEST_DIR")]}}));
+        assert!(said.contains("no need to list, describe or explain"), "{said}");
         let show = |path: &str, changes: bool| serde_json::json!({"name": "show_git", "arguments": {"path": path, "changes": changes}});
         // A file in a repository: its folder, on its changes.
         let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
