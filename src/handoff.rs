@@ -3,7 +3,7 @@
 //! - **`/send <message>`**, typed in any tab: it goes to another tab, on any account (`@name`
 //!   or `@2` narrows it to an account or a tab). It always asks first, showing where it would go,
 //!   and the reply is shown back in the tab that sent it, with a choice to give it to Claude
-//!   there with the next message. `/work` is `/send @work`.
+//!   there with the next message.
 //! - **The `ask_work` tool** Claude has in personal tabs: the user approves the task (and picks
 //!   the work tab) before it goes, and work's answer before it becomes the tool's result.
 //!
@@ -48,7 +48,7 @@ struct Handoff {
     from: u64,
     from_account: Account,
     task: String,
-    /// The `ask_work` call it answers; None: the user's own `/work`.
+    /// The `ask_work` call it answers; None: the user's own `/send`.
     call: Option<McpCall>,
     /// Where it could go (the outbound prompt's options), the default first-lit one.
     targets: Vec<Target>,
@@ -146,7 +146,8 @@ fn label(t: &Target, panes: &[Pane]) -> String {
         Target::Tab(id, a, f) => match panes.iter().position(|p| p.id == *id) {
             Some(i) => {
                 let p = &panes[i];
-                let about = p.s.blocks.iter().find(|b| b.kind == Kind::User).map(|b| {
+                // What the tab is about: its first prompt of its own (not a message sent or relayed).
+                let about = p.s.blocks.iter().find(|b| b.kind == Kind::User && !b.text.starts_with(['⇄', '['])).map(|b| {
                     let line = b.text.lines().next().unwrap_or("").trim();
                     let short: String = line.chars().take(40).collect();
                     format!(" — “{short}{}”", if line.chars().count() > 40 { "…" } else { "" })
@@ -432,8 +433,10 @@ impl Handoffs {
                         body: h.task.clone(),
                         options,
                         sel: h.pick,
-                        // Coloured as work when it can only go to work.
-                        work: h.targets.iter().all(|t| matches!(t, Target::Tab(_, a, _) | Target::Folder(a, _) if a.is_work())),
+                        // Each target in its account's colour; "don't send it" in neither.
+                        tints: h.targets.iter().map(|t| match t {
+                            Target::Tab(_, a, _) | Target::Folder(a, _) => Some(a.is_work()),
+                        }).chain([None]).collect(),
                     }
                 }
                 State::AskBack if Self::must_ask(cfg, h) || h.answer.as_ref().is_some_and(|a| a.1) => {
@@ -456,7 +459,7 @@ impl Handoffs {
                             vec!["Return the full answer".into(), "Return only its first paragraph".into(), "Don't return it".into()]
                         },
                         sel: if mine && err { 2 } else if cfg.handoff.return_full { 0 } else { 1 },
-                        work: h.account.is_work(),
+                        tints: vec![Some(h.account.is_work()), Some(h.account.is_work()), None],
                     }
                 }
                 _ => continue,

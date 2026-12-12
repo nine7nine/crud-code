@@ -69,7 +69,6 @@ const CLIENT_COMMANDS: &[(&str, &str)] = &[
     ("memory", "Show memory files and how to add to them"),
     ("diff", "Show uncommitted changes (git)"),
     ("send", "Send a message to another tab, any account; its reply comes back here (@work, @personal, @2…)"),
-    ("work", "Send a message to a work tab (/send @work)"),
     ("config", "Open settings (accounts, models, permissions, handoffs…)"),
     ("help", "Show keys and commands"),
     ("quit", "End this session"),
@@ -252,8 +251,17 @@ pub struct HandoffAsk {
     pub body: String,
     pub options: Vec<String>,
     pub sel: usize,
-    /// It's about a work account (sending to one, or its answer): coloured as work, else personal.
-    pub work: bool,
+    /// Each option's account kind, for its colour: work, personal, or neither ("don't send it").
+    pub tints: Vec<Option<bool>>,
+}
+
+/// A handoff prompt's colours for an account kind (work, personal, neither), as PromptView's.
+fn tint_colours(t: Option<bool>) -> (u32, u32, u32, u32, u32, u32) {
+    match t {
+        Some(true) => (0x231c15, COL_WORK_DIM, COL_WORK, 0xb7834a, 0x17120b, 0xeedcc4),
+        Some(false) => (0x171d2b, 0x4a5d8c, COL_BRAND, 0x6d86c4, 0x0d1220, 0xd4dcef),
+        None => (0x1c1e23, 0x555a64, 0xc9cdd5, 0x737985, 0x111317, 0xd6d9df),
+    }
 }
 
 /// "Send" mode (`/send` with no message): the next message goes to another tab.
@@ -285,6 +293,10 @@ struct PromptView {
     tab: usize,
     /// The option being typed into (a caret after it).
     typing: Option<usize>,
+    /// The option under the mouse (lit in its own colour; Enter still answers `sel`).
+    hover: Option<usize>,
+    /// Each option's colours, when they differ (a handoff's targets on different accounts).
+    tints: Vec<Option<bool>>,
 }
 
 static NEXT_TAB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -347,6 +359,8 @@ pub struct Pane {
     find: Option<Find>,
     /// The link under the mouse: (view row, first column, end column), underlined.
     hover_link: Option<(usize, i32, i32)>,
+    /// The handoff prompt's option under the mouse.
+    prompt_hover: Option<usize>,
     last_esc: Option<Instant>,
     /// What a pending permission would do (the diff, the file, the command), keyed by request
     /// and width.
@@ -618,6 +632,7 @@ impl Pane {
             editing: None,
             find: None,
             hover_link: None,
+            prompt_hover: None,
             last_esc: None,
             perm_preview: None,
             geo: Geo::default(),
@@ -1182,9 +1197,14 @@ impl Pane {
                 }
                 self.geo.click[row as usize] = Some(o);
                 g.set_bg_default();
+                // Options on different accounts are each in their own colour.
+                let own = pv.tints.get(o).map(|t| tint_colours(*t));
+                let (selbg, selfg) = own.map_or((selbg, selfg), |c| (c.3, c.4));
                 if o == pv.sel {
                     g.panel(pill(row, 1, row + 1, w - 1, selbg));
                     g.set_fg(selfg);
+                } else if pv.hover == Some(o) {
+                    g.set_fg(own.map_or(qfg, |c| c.2));
                 } else {
                     g.set_fg(ofg);
                 }
@@ -1392,14 +1412,19 @@ impl Pane {
     /// The prompt to show over the input: a handoff first, else the engine's permission request.
     fn prompt_view(&self) -> Option<PromptView> {
         if let Some(h) = &self.handoff {
+            // The colour of the account it'd go to (or come from): the option under the mouse, else
+            // the one that's lit.
+            let hover = self.prompt_hover.filter(|i| *i < h.options.len());
+            let lit = hover.unwrap_or(h.sel);
             return Some(PromptView {
                 key: format!("handoff-{}-{:?}", h.id, h.kind),
                 question: h.question.clone(),
                 options: h.options.clone(),
                 sel: h.sel,
-                // The other account's colour: these send to it or bring something back.
-                colours: if h.work { (0x231c15, COL_WORK_DIM, COL_WORK, 0xb7834a, 0x17120b, 0xeedcc4) } else { (0x171d2b, 0x4a5d8c, COL_BRAND, 0x6d86c4, 0x0d1220, 0xd4dcef) },
+                colours: tint_colours(h.tints.get(lit).copied().flatten()),
                 tall: true,
+                hover,
+                tints: h.tints.clone(),
                 ..Default::default()
             });
         }
@@ -2554,6 +2579,11 @@ impl Pane {
             }
             Mouse::Hover => {
                 self.hover_link = self.link_at(row, col).map(|(li, a, b, _)| (li, a, b));
+                // Over a handoff's options: the box takes that option's account colour.
+                self.prompt_hover = match (&self.handoff, &self.overlay, &self.menu) {
+                    (Some(_), None, None) => self.geo.click.get(row.max(0) as usize).copied().flatten(),
+                    _ => None,
+                };
                 // Lists follow the mouse (not the permission prompt: Enter answers what's lit).
                 if let Some(Some(idx)) = self.geo.click.get(row.max(0) as usize).copied() {
                     match &mut self.overlay {
@@ -3164,14 +3194,14 @@ impl Pane {
                 self.note(Kind::Sys, m);
             }
             "/help" => self.note(Kind::Sys, HELP),
-            "/send" | "/work" => {
+            "/send" => {
                 // `/send @who message`: @who narrows where (an account, work/personal, a tab number).
                 let (only, msg) = match arg.strip_prefix('@') {
-                    Some(rest) if cmd == "/send" => {
+                    Some(rest) => {
                         let (who, msg) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
                         (Some(who.to_string()).filter(|w| !w.is_empty()), msg.trim())
                     }
-                    _ => ((cmd == "/work").then(|| "work".to_string()), arg),
+                    None => (None, arg),
                 };
                 if msg.is_empty() {
                     // Send mode; main checks there's somewhere to send and says where.
@@ -3357,6 +3387,25 @@ mod tests {
     }
 
     #[test]
+    fn a_handoff_prompt_takes_the_colour_of_the_option_hovered_or_lit() {
+        let account = crate::config::Account { name: "personal".into(), config_dir: Some("/nonexistent".into()), work: false };
+        let s = Session::new(account, "/tmp".into(), "true".into(), std::sync::Arc::new(|| {}));
+        let mut p = Pane::bare(s, std::sync::Arc::new(|| {}));
+        let options = vec!["Send to personal · notes (tab 1)".to_string(), "Send to work · acme (tab 3)".into(), "Don't send it".into()];
+        p.handoff = Some(HandoffAsk { id: 1, kind: AskKind::Out, question: "▌ Send it to which tab?".into(), body: "hi".into(), options, sel: 0, tints: vec![Some(false), Some(true), None] });
+        let colours = |p: &Pane| p.prompt_view().unwrap().colours;
+        assert_eq!(colours(&p), tint_colours(Some(false)));
+        // The mouse over the work option: work's colour, though Enter still answers the lit one.
+        p.prompt_hover = Some(1);
+        assert_eq!(colours(&p), tint_colours(Some(true)));
+        assert_eq!(p.prompt_view().unwrap().sel, 0);
+        // The mouse gone, "don't send it" lit: neither account's colour.
+        p.prompt_hover = None;
+        p.handoff.as_mut().unwrap().sel = 2;
+        assert_eq!(colours(&p), tint_colours(None));
+    }
+
+    #[test]
     fn slash_send_alone_sends_the_next_message_and_esc_cancels() {
         let account = crate::config::Account { name: "work".into(), config_dir: Some("/nonexistent".into()), work: true };
         let s = Session::new(account, "/tmp".into(), "true".into(), std::sync::Arc::new(|| {}));
@@ -3386,8 +3435,7 @@ mod tests {
         assert!(p.s.blocks.last().unwrap().text.contains("to tab 2: run the tests"));
         let fx = typed(&mut p, "/send run the tests");
         assert_eq!(fx.send, Some((None, "run the tests".to_string())));
-        // /work is /send @work, from any tab.
-        let fx = typed(&mut p, "/work run the tests");
+        let fx = typed(&mut p, "/send @work run the tests");
         assert_eq!(fx.send, Some((Some("work".to_string()), "run the tests".to_string())));
         // /send @ offers the accounts and tabs main listed, not files.
         p.peers = vec![("@personal".into(), "personal account".into()), ("@work".into(), "work account".into()), ("@1".into(), "tab 1".into())];

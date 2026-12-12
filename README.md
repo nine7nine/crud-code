@@ -64,8 +64,7 @@ its tab's dot is hollow:
 personal → work, work → personal, or between two tabs on the same account. The reply comes back
 to the tab that sent it.
 - `/send @work …`, `/send @personal …` or `/send @2 …` narrow where it goes: an account, or a tab
-  by number. Typing `@` lists them. `/send` on its own sends your next message. `/work` is short
-  for `/send @work`.
+  by number. Typing `@` lists them. `/send` on its own sends your next message.
 - You always see where it's going before it's sent. The reply is shown when it arrives, and
   Claude only gets it with your next message if you say so.
 - In personal tabs, Claude can also hand a task to work with its `ask_work` tool. It has no way
