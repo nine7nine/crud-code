@@ -23,6 +23,7 @@ mod engine;
 mod filecheck;
 mod fileedit;
 mod fonts;
+mod gitview;
 mod grid;
 mod handoff;
 mod history;
@@ -567,6 +568,7 @@ fn main() {
                 Some(Page::Settings(st)) => st.animating(),
                 Some(Page::Launcher(l)) => l.animating(),
                 Some(Page::File(f, _)) => f.animating(),
+                Some(Page::Git(g)) => g.animating(),
                 None => false,
             };
         if !app.dirty {
@@ -592,6 +594,7 @@ fn main() {
             let ready = app.panes.iter().all(|p| (p.s.settled() && !p.status_line_pending() && p.first_prompt.is_none() && !p.s.busy && !p.jobs_running()) || !p.s.alive)
                 && !matches!(&app.page, Some(Page::Launcher(l)) if !l.settled())
                 && !matches!(&app.page, Some(Page::Settings(st)) if st.animating())
+                && !matches!(&app.page, Some(Page::Git(g)) if g.loading())
                 && !(!matches!(app.side, Side::Closed) && app.running.borrow().live_loading());
             if ready
                 && !sent
@@ -689,6 +692,26 @@ fn main() {
                     f.key(keys::Key::Char('e'), keys::Mods { ctrl: true, ..Default::default() });
                 }
             }
+            // CRUD_GIT=<folder>: its git page (CRUD_GIT_CHANGES=1: the changes not committed first);
+            // CRUD_GIT_DOWN=<n>: the nth commit down chosen; CRUD_GIT_SCROLL=<px>: its changes along.
+            if let Some(dir) = std::env::var_os("CRUD_GIT").map(PathBuf::from).filter(|_| app.page.is_none()) {
+                app.open_git(app.current, Some(dir), std::env::var_os("CRUD_GIT_CHANGES").is_some());
+                continue;
+            }
+            if let Some(Page::Git(g)) = app.page.as_mut() {
+                if let Some(n) = std::env::var("CRUD_GIT_DOWN").ok().and_then(|v| v.parse::<i32>().ok())
+                    && g.sel == gitview::Sel::Commit(0)
+                    && !g.loading()
+                {
+                    for _ in 0..n {
+                        g.key(keys::Key::Down, keys::Mods::default());
+                    }
+                    continue;
+                }
+                if let Some(px) = std::env::var("CRUD_GIT_SCROLL").ok().and_then(|v| v.parse::<f32>().ok()) {
+                    g.scroll_to(px);
+                }
+            }
             // CRUD_PICTURE=<n>: the tab's nth picture from its end shown whole (1: the last).
             if let Some(k) = std::env::var("CRUD_PICTURE").ok().and_then(|v| v.parse::<usize>().ok()).filter(|k| *k > 0)
                 && app.viewer.is_none()
@@ -784,6 +807,12 @@ fn main() {
                     grid.erase();
                     let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), app.scale);
                     l.draw(&mut d, area, now);
+                    ops = d.ops;
+                }
+                Some(Page::Git(g)) => {
+                    grid.erase();
+                    let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), app.scale);
+                    g.draw(&mut d, area);
                     ops = d.ops;
                 }
                 Some(Page::File(f, _)) => {
@@ -996,6 +1025,8 @@ enum Page {
     Launcher(Box<launcher::Launcher>),
     /// A file to look at (and edit), opened from the tab with this id (where a quote goes).
     File(Box<fileedit::FileEditor>, u64),
+    /// A repository's history.
+    Git(Box<gitview::GitPage>),
 }
 
 impl App {
@@ -1361,6 +1392,7 @@ impl App {
             Some(Page::Launcher(l)) if l.browsing() => keymap::Place::Browse,
             Some(Page::Launcher(_)) => keymap::Place::Sessions,
             Some(Page::File(..)) => keymap::Place::File,
+            Some(Page::Git(_)) => keymap::Place::Git,
             None => keymap::Place::Tab,
         }
     }
@@ -1423,6 +1455,20 @@ impl App {
         }
         let from = self.panes.get(tab).map_or(0, |p| p.id);
         self.page = Some(Page::File(Box::new(fileedit::FileEditor::view(path, line, &self.bin, self.waker.clone())), from));
+        self.keys = None;
+        self.set_pointer(ui::Pointer::Arrow);
+        self.dirty = true;
+    }
+
+    /// The git page for tab `tab`'s folder (or `dir`), git run in the tab's sandbox; the changes
+    /// not committed first if `changes`.
+    fn open_git(&mut self, tab: usize, dir: Option<PathBuf>, changes: bool) {
+        if self.page_kept() {
+            return;
+        }
+        let Some(p) = self.panes.get(tab) else { return };
+        let git = gitview::Git { dir: dir.unwrap_or_else(|| p.s.cwd.clone()), sandbox: p.s.opts.sandbox.clone() };
+        self.page = Some(Page::Git(Box::new(gitview::GitPage::open(git, changes, self.waker.clone()))));
         self.keys = None;
         self.set_pointer(ui::Pointer::Arrow);
         self.dirty = true;
@@ -1587,6 +1633,33 @@ impl App {
             _ => None,
         };
         match self.page.as_mut() {
+            Some(Page::Git(g)) => {
+                let out = if let Some((ev, x, y)) = px {
+                    if matches!(ev, Mouse::Hover | Mouse::Drag) {
+                        let shape = g.pointer(x, y);
+                        self.set_pointer(shape);
+                    }
+                    let Some(Page::Git(g)) = self.page.as_mut() else { return };
+                    g.mouse(ev, x, y)
+                } else {
+                    match inp {
+                        Input::Key(k, m) => g.key(k, m),
+                        Input::Text(t) => {
+                            g.text(&t);
+                            gitview::Out::default()
+                        }
+                        _ => return,
+                    }
+                };
+                if let Some(t) = &out.copy {
+                    let _ = self.clipboard.set_clipboard_text(t);
+                    let _ = self.clipboard.set_primary_selection_text(t);
+                }
+                if out.close {
+                    self.page = None;
+                }
+                self.dirty = true;
+            }
             Some(Page::File(f, _)) => {
                 let out = if let Some(t) = paste.or(primary) {
                     f.paste(&t);
@@ -1865,6 +1938,9 @@ impl App {
         if let Some((path, line)) = fx.view {
             self.view_file(tab, &path, line, false);
         }
+        if let Some(changes) = fx.git {
+            self.open_git(tab, None, changes);
+        }
         if let Some(arg) = fx.add_dir {
             self.add_dir(tab, &arg);
         }
@@ -1915,6 +1991,7 @@ impl App {
             Some(Page::Settings(st)) => st.pump(),
             Some(Page::Launcher(l)) => l.pump(),
             Some(Page::File(f, _)) => f.pump(),
+            Some(Page::Git(g)) => g.pump(),
             None => false,
         };
         if let Some(Page::File(f, _)) = self.page.as_mut()

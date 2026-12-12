@@ -164,6 +164,16 @@ and each account's settings.json, CLAUDE.md and settings.local.json. Edit opens 
   back. A resumed transcript's pictures stay in the transcript, and those that arrive while it
   runs wait on disk: each is read when it comes into view, and let go once it hasn't been drawn
   for a minute.
+- **A repository's history:** `/git` opens a page with the tab's repository as GitHub shows
+  it: the commits newest first, by day (the subject, who and when, the short hash, the branches
+  and tags there), and the one chosen beside them: its message, who and when, the files it
+  changed with + − counts, then each file's changes with the old and new line numbers, coloured
+  as code is in the conversation (a click on a file goes to its changes; ↑ ↓ the commits, n p
+  the files). `/diff` opens it on the changes not committed yet, including files not added. It
+  all happens in Crud-Code, with no Claude. Git runs in the tab's sandbox (a work tab's) without
+  the network, and none of the repository's own programs run (fsmonitor, hooks, an external
+  diff, textconv, signature checks), so a repository Claude can write to can't make the page
+  run anything outside it.
 - **Files to read, here:** a text file (code, notes, configs) opens in Crud-Code to read, in the
   conversation's colours with line numbers: a file path clicked in the conversation (at its line,
   for `src/main.rs:42`), a text file clicked in the file browser, or `/open <file>` (its name is

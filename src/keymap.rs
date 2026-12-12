@@ -14,6 +14,8 @@ pub enum Place {
     Browse,
     Settings,
     File,
+    /// The git page.
+    Git,
     /// A picture shown whole.
     Picture,
     /// The sidebar, with the keyboard in it.
@@ -216,8 +218,22 @@ static FILE: Section = Section {
     ],
 };
 
+static GIT: Section = Section {
+    title: "A repository's history (/git, /diff)",
+    rows: &[
+        (&["↑ ↓", "j k"], "the commit before or after"),
+        (&["n", "p"], "the next or previous file's changes"),
+        (&["Space", "PgUp", "PgDn"], "a page of changes"),
+        (&["Home", "End"], "the start or end of the changes"),
+        (&["Click a file"], "its changes"),
+        (&["Ctrl+C"], "copy the commit's hash"),
+        (&["r", "F5"], "read it all again"),
+        (&["Esc"], "close (back to the list, in a narrow window)"),
+    ],
+};
+
 /// The default order: a tab's sections first, the pages after.
-static ALL: [&Section; 12] = [&WRITING, &WORKING, &READING, &LISTS, &TABS, &SIDEBAR, &MOUSE, &PICTURE, &SESSIONS, &BROWSE, &SETTINGS, &FILE];
+static ALL: [&Section; 13] = [&WRITING, &WORKING, &READING, &LISTS, &TABS, &SIDEBAR, &MOUSE, &PICTURE, &SESSIONS, &BROWSE, &SETTINGS, &FILE, &GIT];
 
 /// The sections, those for `place` first.
 pub fn sections(place: Place) -> Vec<&'static Section> {
@@ -227,6 +243,7 @@ pub fn sections(place: Place) -> Vec<&'static Section> {
         Place::Browse => &[&BROWSE, &SESSIONS, &TABS],
         Place::Settings => &[&SETTINGS, &FILE, &TABS],
         Place::File => &[&FILE, &SETTINGS, &TABS],
+        Place::Git => &[&GIT, &TABS],
         Place::Picture => &[&PICTURE, &MOUSE],
         Place::Sidebar => &[&SIDEBAR, &TABS],
     };
@@ -536,7 +553,7 @@ mod tests {
 
     #[test]
     fn where_you_are_comes_first_and_nothing_is_lost() {
-        for place in [Place::Tab, Place::Sessions, Place::Browse, Place::Settings, Place::File] {
+        for place in [Place::Tab, Place::Sessions, Place::Browse, Place::Settings, Place::File, Place::Git] {
             let v = sections(place);
             assert_eq!(v.len(), ALL.len(), "{place:?}");
             for s in ALL {

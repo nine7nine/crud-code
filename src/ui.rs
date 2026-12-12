@@ -82,7 +82,8 @@ const CLIENT_COMMANDS: &[(&str, &str)] = &[
     ("theme", "Change the look (Settings › Appearance)"),
     ("keybindings", "Show Crud-Code's keys"),
     ("release-notes", "What's new in the Claude Code version this tab runs"),
-    ("diff", "Show uncommitted changes (git)"),
+    ("diff", "See the changes not committed yet, file by file (no Claude)"),
+    ("git", "Look through this repository's history: each commit and what it changed (no Claude)"),
     ("send", "Send a message to another tab, any account; its reply comes back here (@work, @personal, @2…)"),
     ("config", "Open settings (accounts, models, permissions, handoffs…)"),
     ("help", "Show keys and commands"),
@@ -237,6 +238,8 @@ pub struct Fx {
     pub send: Option<(Option<String>, String)>,
     /// A link clicked in the conversation: open it with the desktop's handler.
     pub open_link: Option<String>,
+    /// The git page for this tab's folder (/git); its changes not committed first (/diff).
+    pub git: Option<bool>,
     /// A file to look at (a path clicked in the conversation, /open), at this line: text in
     /// Crud-Code's viewer, a picture whole, anything else in its usual app.
     pub view: Option<(std::path::PathBuf, Option<u32>)>,
@@ -3993,25 +3996,9 @@ impl Pane {
                     ),
                 );
             }
-            "/diff" => {
-                let out = std::process::Command::new("git").args(["--no-pager", "diff", "--color=never"]).current_dir(&self.s.cwd).output();
-                match out {
-                    Ok(o) if o.status.success() && o.stdout.is_empty() => self.note(Kind::Sys, "✦ no uncommitted changes"),
-                    Ok(o) if o.status.success() => {
-                        let mut d = String::from_utf8_lossy(&o.stdout).into_owned();
-                        if d.len() > 16_000 {
-                            let mut cut = 15_960;
-                            while !d.is_char_boundary(cut) {
-                                cut -= 1;
-                            }
-                            d.truncate(cut);
-                            d.push_str("\n… (truncated)");
-                        }
-                        self.note(Kind::Sys, format!("Working tree changes\n```diff\n{}\n```", d.trim_end()));
-                    }
-                    _ => self.note(Kind::Sys, "not a git repository"),
-                }
-            }
+            // The git page: the history, or first the changes not committed.
+            "/diff" => fx.git = Some(true),
+            "/git" => fx.git = Some(false),
             "/export" => {
                 let name = history::export_file_name();
                 let md = history::export_markdown_with(&self.s.blocks, &self.s.model, &self.s.session_id);
@@ -4824,6 +4811,10 @@ mod tests {
         assert!(typed(&mut p, "/open src").view.is_none());
         assert!(p.s.blocks.last().unwrap().text.contains("is a folder"));
         assert!(p.s.blocks.iter().all(|b| b.kind != Kind::User), "nothing went to Claude");
+        // The git page: the history, or the changes not committed first.
+        assert_eq!(typed(&mut p, "/git").git, Some(false));
+        assert_eq!(typed(&mut p, "/diff").git, Some(true));
+        assert!(p.s.blocks.iter().all(|b| b.kind != Kind::User));
         std::fs::remove_dir_all(&d).unwrap();
     }
 
