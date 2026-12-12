@@ -179,6 +179,8 @@ struct Anchor {
 #[derive(Clone, Copy, PartialEq)]
 enum ViewRef {
     Line(usize, usize),
+    /// A message waiting to be read (`Session::waiting`), its line.
+    Waiting(usize, usize),
     Sep,
 }
 
@@ -372,6 +374,8 @@ pub struct Pane {
     laid_w: i32,
     cache: Vec<Option<Cached>>,
     view: Vec<ViewRef>,
+    /// The waiting messages, laid out (drawn after the conversation, dim).
+    waiting_lines: Vec<Vec<Line>>,
     menu: Option<Menu>,
     overlay: Option<Overlay>,
     sel: Selection,
@@ -670,6 +674,7 @@ impl Pane {
             laid_w: 0,
             cache: Vec::new(),
             view: Vec::new(),
+            waiting_lines: Vec::new(),
             menu: None,
             overlay: None,
             sel: Selection::default(),
@@ -731,6 +736,19 @@ impl Pane {
     /// Take in what the engine and any `!` commands produced. True if anything changed.
     pub fn pump(&mut self) -> bool {
         let mut changed = self.s.pump();
+        // Withdrawn messages (Esc, ↑, a restart) come back to the input box.
+        let back = std::mem::take(&mut self.s.put_back);
+        if !back.is_empty() {
+            for (text, images) in back {
+                if !self.ed.is_empty() {
+                    self.ed.paste("\n");
+                }
+                self.ed.paste(&text);
+                self.images.extend(images);
+            }
+            self.toast("Not sent: it's back in the input box".to_string());
+            changed = true;
+        }
         let mut done = Vec::new();
         self.bash_jobs.retain(|rx| match rx.try_recv() {
             Ok(d) => {
@@ -1047,6 +1065,27 @@ impl Pane {
             prev_visible = true;
             prev_tool = if b.kind == Kind::Tool { b.tool_use_id.as_deref() } else { None };
         }
+        // What was typed during the turn and isn't read yet: last, until Claude takes it in.
+        self.waiting_lines = self
+            .s
+            .waiting
+            .iter()
+            .map(|m| {
+                let mut b = Block::new(Kind::User, m.text.clone());
+                if !m.images.is_empty() {
+                    b.text.push_str(&format!("  [{} image{}]", m.images.len(), if m.images.len() > 1 { "s" } else { "" }));
+                }
+                b.queued = true;
+                markup::block_lines(&b, w, false)
+            })
+            .collect();
+        for (m, lines) in self.waiting_lines.iter().enumerate() {
+            if prev_visible {
+                self.view.push(ViewRef::Sep);
+            }
+            self.view.extend((0..lines.len()).map(|k| ViewRef::Waiting(m, k)));
+            prev_visible = true;
+        }
     }
 
     /// Find's matches in the laid-out view, and the scroll that shows the current one.
@@ -1111,6 +1150,7 @@ impl Pane {
     fn view_line(&self, v: ViewRef) -> Option<&Line> {
         match v {
             ViewRef::Line(b, k) => self.cache.get(b)?.as_ref()?.lines.get(k),
+            ViewRef::Waiting(m, k) => self.waiting_lines.get(m)?.get(k),
             ViewRef::Sep => None,
         }
     }
@@ -1538,7 +1578,7 @@ impl Pane {
             g.set_bg_default();
             if text.is_empty() && self.images.is_empty() {
                 g.set_fg(COL_HINT);
-                let hint = if self.s.busy && !perm { "type to queue a message" } else { "" };
+                let hint = if self.s.busy && !perm { "type to tell Claude now: it reads it at its next step" } else { "" };
                 g.put_cols_yx(i_top, lm + 3, content_w - lm - 3, hint);
             }
             if perm {
@@ -1566,7 +1606,8 @@ impl Pane {
             g.set_bg_default();
             g.set_fg(0xe08aa6);
             g.put_str_yx(spin_top, 0, &head);
-            let tail = if toks > 0.0 { format!("({tm} · ↓ {} tokens · esc to interrupt)", fmt_k(toks)) } else { format!("({tm} · esc to interrupt)") };
+            let edit = if self.s.waiting.is_empty() { "" } else { " · ↑ to edit what you sent" };
+            let tail = if toks > 0.0 { format!("({tm} · ↓ {} tokens · esc to interrupt{edit})", fmt_k(toks)) } else { format!("({tm} · esc to interrupt{edit})") };
             g.set_fg(0x9a9aa2);
             g.put_cols_yx(spin_top, str_width(&head), w - str_width(&head), &tail);
         }
@@ -2801,6 +2842,10 @@ impl Pane {
             }
             _ => {}
         }
+        // ↑ on an empty input while something typed during the turn is unread: take it back.
+        if k == Key::Up && m == Mods::default() && self.ed.is_empty() && self.images.is_empty() && self.s.withdraw_last() {
+            return fx;
+        }
         match self.ed.key(k, m) {
             Edit::Submit => self.submit(&mut fx),
             Edit::Changed | Edit::Moved => {
@@ -3858,7 +3903,8 @@ fn parse_tokens(arg: &str) -> Result<Option<u64>, String> {
 }
 
 const HELP: &str = "Crud-Code — keys & modes
-  enter        send    ·   shift+enter / \\+enter   newline
+  enter        send (while Claude works too: it reads it at its next step; ↑ takes it back)
+  shift+enter / \\+enter   newline
   esc          stop the turn / clear the draft   ·   esc esc   rewind
   shift+tab    cycle permission mode (default · accept-edits · plan)
   ctrl+o       expand / collapse tool output

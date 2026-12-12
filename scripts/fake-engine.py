@@ -32,6 +32,7 @@ Remote Control. FAKE_RC_STUCK=w: its Remote Control never connects; FAKE_RC_FAIL
 import json
 import os
 import sys
+import threading
 import time
 import uuid
 
@@ -65,9 +66,44 @@ def agents():
     ] if (a["kind"] == "background") == work]))
 
 
+LOCK = threading.Lock()
+
+# The "slow" turn: its command runs FAKE_SLOW seconds; messages that arrive meanwhile wait (as
+# Claude Code holds them for the model's next step) and are echoed when it takes them in.
+SLOW = {"on": False, "stop": False, "waiting": []}
+
+
 def out(o):
-    sys.stdout.write(json.dumps(o) + "\n")
-    sys.stdout.flush()
+    with LOCK:
+        sys.stdout.write(json.dumps(o) + "\n")
+        sys.stdout.flush()
+
+
+def slow_turn():
+    tid = "toolu_fake_" + uuid.uuid4().hex[:8]
+    SLOW.update(on=True, stop=False)
+    out({"type": "stream_event", "session_id": SESSION, "event": {"type": "message_start", "message": {}}, "parent_tool_use_id": None})
+    assistant([{"type": "tool_use", "id": tid, "name": "Bash", "input": {"command": "cargo test", "description": "Run the tests"}}])
+
+    def finish():
+        end = time.time() + float(os.environ.get("FAKE_SLOW", "2"))
+        while time.time() < end and not SLOW["stop"]:
+            time.sleep(0.05)
+        if SLOW["stop"]:
+            SLOW["on"] = False
+            out({"type": "result", "subtype": "error_during_execution", "is_error": True, "terminal_reason": "aborted_tools", "session_id": SESSION})
+            return
+        out({"type": "user", "session_id": SESSION, "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tid, "content": "test result: ok. 12 passed"}]}})
+        read = SLOW["waiting"]
+        SLOW["waiting"] = []
+        for m in read:
+            out({"type": "user", "session_id": SESSION, "isReplay": True, "uuid": m["uuid"], "message": m["message"]})
+        said = " ".join(m["message"]["content"] for m in read if isinstance(m["message"]["content"], str))
+        assistant([{"type": "text", "text": "All 12 tests pass." + (f" (You said: {said})" if said else "")}])
+        SLOW["on"] = False
+        result("done")
+
+    threading.Thread(target=finish, daemon=True).start()
 
 
 def ok(rid, body=None):
@@ -224,7 +260,8 @@ def main():
     prompts = {}
     leave_files()
     out({"type": "system", "subtype": "init", "session_id": SESSION, "model": "claude-fake-1", "cwd": ".",
-         "permissionMode": sys.argv[sys.argv.index("--permission-mode") + 1] if "--permission-mode" in sys.argv else "default", "mcp_servers": [], "tools": [], "slash_commands": []})
+         "permissionMode": sys.argv[sys.argv.index("--permission-mode") + 1] if "--permission-mode" in sys.argv else "default", "mcp_servers": [], "tools": [], "slash_commands": [],
+         "capabilities": ["interrupt_cancel_queued_v1"]})
     for line in sys.stdin:
         try:
             m = json.loads(line)
@@ -269,6 +306,17 @@ def main():
                 ok(m["request_id"], {"rewound": True, "targetMessageUuid": u, "prefillText": prompts.get(u, ""), "removedUserMessageUuids": [u]})
             elif sub == "side_question":
                 ok(m["request_id"], {"response": "It reads the TTL from `CACHE_TTL`, falling back to 300 seconds.", "synthetic": False})
+            elif sub == "interrupt":
+                gone = [w["uuid"] for w in SLOW["waiting"]] if m["request"].get("cancel_queued") else []
+                if m["request"].get("cancel_queued"):
+                    SLOW["waiting"] = []
+                ok(m["request_id"], {"still_queued": [], "cancelled": gone})
+                SLOW["stop"] = True
+            elif sub == "cancel_async_message":
+                u = m["request"].get("message_uuid")
+                hit = [w for w in SLOW["waiting"] if w["uuid"] == u]
+                SLOW["waiting"] = [w for w in SLOW["waiting"] if w["uuid"] != u]
+                ok(m["request_id"], {"cancelled": bool(hit)})
             elif sub == "stop_task":
                 ok(m["request_id"])
                 system("task_notification", task_id=m["request"].get("task_id"), status="stopped", summary="stopped", output_file="")
@@ -280,6 +328,8 @@ def main():
             tid = pending.pop(r.get("request_id"), None)
             if tid:
                 answered(tid, r.get("response", {}))
+        elif t == "user" and SLOW["on"]:
+            SLOW["waiting"].append(m)
         elif t == "user":
             c = m.get("message", {}).get("content")
             text = c if isinstance(c, str) else " ".join(p.get("text", "") for p in c if isinstance(p, dict))
@@ -292,6 +342,8 @@ def main():
                 ask(QUESTIONS[:1], pending)
             elif word == "tasks":
                 tasks()
+            elif word == "slow":
+                slow_turn()
             elif word == "remote":
                 remote()
             elif word == "code":

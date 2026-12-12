@@ -155,6 +155,11 @@ and each account's settings.json, CLAUDE.md and settings.local.json. Edit opens 
   markers and indents around text aren't copied ("⏺ ", "> ", "$ ", line numbers). A long
   command pastes into a terminal as the one line it is. Every code block has a **copy** button
   that copies its code exactly as written, tabs included.
+- **While Claude works:** what you send goes to Claude at once, and it reads it at its next step
+  (after the command running now, say), the way Claude Code takes it. It shows dim at the end
+  until then. ↑ takes back the last one to edit it, and Esc puts back whatever Claude hasn't
+  read. If the turn ends first, Claude answers it in a turn of its own. Commands and handoff tasks
+  still wait for the turn's end.
 - **Dropping files:** drag a file or folder from your file manager onto a tab. Images (PNG, JPEG,
   GIF, WebP) are attached as a pasted image is; anything else goes in as an `@` mention. A tab
   kept to its own folders says when it can't see what you dropped (`/add-dir` lets it in).

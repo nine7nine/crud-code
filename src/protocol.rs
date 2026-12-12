@@ -32,6 +32,17 @@ pub fn interrupt(id: &str) -> Value {
     control(id, json!({"subtype": "interrupt"}))
 }
 
+/// Interrupt, and withdraw the messages waiting to be taken in (the reply lists them under
+/// `cancelled`). Needs the engine's `interrupt_cancel_queued_v1`.
+pub fn interrupt_cancel_queued(id: &str) -> Value {
+    control(id, json!({"subtype": "interrupt", "cancel_queued": true}))
+}
+
+/// Withdraw a message sent but not yet taken in; the reply says `cancelled` true or false.
+pub fn cancel_async_message(id: &str, uuid: &str) -> Value {
+    control(id, json!({"subtype": "cancel_async_message", "message_uuid": uuid}))
+}
+
 pub fn set_permission_mode(id: &str, mode: &str) -> Value {
     control(id, json!({"subtype": "set_permission_mode", "mode": mode}))
 }
@@ -248,7 +259,11 @@ pub enum Msg {
         model: String,
         permission_mode: Option<String>,
         mcp_servers: Value,
+        /// What this engine says it can do (`interrupt_cancel_queued_v1`, …).
+        capabilities: Vec<String>,
     },
+    /// One of our own messages, echoed back when the engine took it in (--replay-user-messages).
+    Echo(String),
     Status(String),
     MessageStart {
         parent: Option<String>,
@@ -418,9 +433,13 @@ pub fn parse(v: Value) -> Msg {
                     _ => Msg::Other,
                 };
             }
-            // Compaction summaries and replays are the engine's business; command output is ours.
-            if v.get("isSynthetic").and_then(Value::as_bool) == Some(true) || v.get("isReplay").and_then(Value::as_bool) == Some(true) {
+            // Compaction summaries are the engine's business; our own messages echoed back say
+            // they've been taken in; command output is ours.
+            if v.get("isSynthetic").and_then(Value::as_bool) == Some(true) {
                 return Msg::Other;
+            }
+            if v.get("isReplay").and_then(Value::as_bool) == Some(true) {
+                return s(&v, "uuid").map_or(Msg::Other, Msg::Echo);
             }
             let text = match &v["message"]["content"] {
                 Value::String(t) => t.clone(),
@@ -518,6 +537,7 @@ pub fn parse(v: Value) -> Msg {
                     model: s(&v, "model").unwrap_or_default(),
                     permission_mode: s(&v, "permissionMode"),
                     mcp_servers: v.get("mcp_servers").cloned().unwrap_or(Value::Null),
+                    capabilities: v.get("capabilities").and_then(Value::as_array).map(|c| c.iter().filter_map(Value::as_str).map(String::from).collect()).unwrap_or_default(),
                 },
                 "status" => Msg::Status(s(&v, "status").unwrap_or_default()),
                 "thinking_tokens" => Msg::ThinkingTokens(n(&v, "estimated_tokens")),

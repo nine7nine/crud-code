@@ -178,6 +178,21 @@ enum Req {
     Remote {
         on: bool,
     },
+    /// Interrupt that also withdraws the waiting messages.
+    Interrupt,
+    /// Withdraw one waiting message (↑ to edit it).
+    Withdraw {
+        uuid: String,
+    },
+}
+
+/// A message typed during a turn and sent at once ("next": the engine takes it in at Claude's
+/// next step, or runs a turn for it if this one ends first), not yet taken in.
+#[derive(Clone, Debug)]
+pub struct Waiting {
+    pub uuid: String,
+    pub text: String,
+    pub images: Vec<Image>,
 }
 
 /// Remote Control for a tab: it shows in the Claude app and on claude.ai/code, and Claude in it
@@ -241,9 +256,19 @@ pub struct Session {
     streamed: bool,
     seen_tools: HashSet<String>,
     tool_names: HashMap<String, String>,
-    /// Messages waiting for the running turn: (text, images, their block, tag).
-    /// Messages typed during a turn: (text, images, their block, handoff tag).
+    /// Handoff tasks and commands given during a turn, held for its end: (text, images, their
+    /// block, handoff tag).
     queue: VecDeque<(String, Vec<Image>, usize, u64)>,
+    /// Messages typed during a turn, sent at once and not yet taken in (shown at the end, dim,
+    /// until the engine echoes them).
+    pub waiting: Vec<Waiting>,
+    /// Withdrawn messages, for the input box: (text, images).
+    pub put_back: Vec<(String, Vec<Image>)>,
+    /// What the engine says it can do (from init).
+    pub caps: Vec<String>,
+    /// Tests: what would have gone to the engine (when set, sending records it here).
+    #[cfg(test)]
+    sink: Option<Vec<Value>>,
 
     // Turn state.
     /// A turn is running as far as the user is concerned (spinner on, new messages queue).
@@ -350,6 +375,11 @@ impl Session {
             seen_tools: HashSet::new(),
             tool_names: HashMap::new(),
             queue: VecDeque::new(),
+            waiting: Vec::new(),
+            put_back: Vec::new(),
+            caps: Vec::new(),
+            #[cfg(test)]
+            sink: None,
             busy: false,
             in_flight: 0,
             status: "starting".into(),
@@ -403,6 +433,11 @@ impl Session {
     }
 
     fn send(&mut self, v: &serde_json::Value) -> bool {
+        #[cfg(test)]
+        if let Some(sink) = self.sink.as_mut() {
+            sink.push(v.clone());
+            return true;
+        }
         match self.engine.as_mut() {
             Some(e) => e.send(v),
             None => false,
@@ -423,6 +458,8 @@ impl Session {
             Req::Background => ("background", None),
             Req::Side { .. } => ("side", None),
             Req::Remote { .. } => ("remote", None),
+            Req::Interrupt => ("int", None),
+            Req::Withdraw { .. } => ("withdraw", None),
         };
         let id = self.id(what);
         let v = match (&r, msg) {
@@ -440,6 +477,8 @@ impl Session {
                 serde_json::json!({"subtype": "side_question", "question": question, "history": self.side_history.iter().map(|(q, a)| serde_json::json!({"question": q, "response": a})).collect::<Vec<_>>()}),
             ),
             (Req::Remote { on }, _) => protocol::control(&id, serde_json::json!({"subtype": "remote_control", "enabled": on})),
+            (Req::Interrupt, _) => protocol::interrupt_cancel_queued(&id),
+            (Req::Withdraw { uuid }, _) => protocol::cancel_async_message(&id, uuid),
             _ => protocol::query(&id, "get_status"),
         };
         if self.send(&v) {
@@ -529,6 +568,22 @@ impl Session {
                 self.note(Kind::Sys, if out.is_empty() { format!("“{name}” hasn't printed anything yet.") } else { format!("Output of “{name}” so far{cut}:\n\n```\n{shown}\n```") });
             }
             Req::StopTask { .. } => {}
+            Req::Interrupt => {
+                let gone: Vec<&str> = body.get("cancelled").and_then(Value::as_array).map(|c| c.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+                let (back, keep): (Vec<Waiting>, Vec<Waiting>) = std::mem::take(&mut self.waiting).into_iter().partition(|w| gone.contains(&w.uuid.as_str()));
+                self.waiting = keep;
+                self.put_back.extend(back.into_iter().map(|w| (w.text, w.images)));
+                self.version += 1;
+            }
+            Req::Withdraw { uuid } => {
+                if body.get("cancelled").and_then(Value::as_bool) == Some(true)
+                    && let Some(at) = self.waiting.iter().position(|w| w.uuid == uuid)
+                {
+                    let w = self.waiting.remove(at);
+                    self.put_back.push((w.text, w.images));
+                    self.version += 1;
+                }
+            }
             Req::Background => {
                 if body.get("backgrounded").and_then(Value::as_bool) == Some(true) {
                     self.note(Kind::Sys, "⎿ Moved to the background: Claude carries on, and /tasks shows it.");
@@ -707,6 +762,10 @@ impl Session {
         self.cur_text = None;
         self.cur_think = None;
         self.queue.clear();
+        // A new engine never got them: back to the input box.
+        for w in std::mem::take(&mut self.waiting) {
+            self.put_back.push((w.text, w.images));
+        }
         for b in &mut self.blocks {
             b.queued = false;
         }
@@ -951,6 +1010,25 @@ impl Session {
                 }
             }
             Msg::ControlReply { request_id, body } => self.reply(&request_id, body),
+            Msg::Echo(uuid) => {
+                // A waiting message taken in: it joins the conversation here, where Claude read it.
+                if let Some(at) = self.waiting.iter().position(|w| w.uuid == uuid) {
+                    let w = self.waiting.remove(at);
+                    let mut b = Block::new(Kind::User, w.text.clone());
+                    if !w.images.is_empty() {
+                        b.text.push_str(&image_note(&w.text, w.images.len()));
+                    }
+                    b.uuid = Some(uuid);
+                    self.push(b);
+                    // A turn of its own (the last one ended before Claude read it).
+                    if !self.busy {
+                        self.busy = true;
+                        self.in_flight = self.in_flight.max(1);
+                        self.turn_started = Some(Instant::now());
+                        self.status = "requesting".into();
+                    }
+                }
+            }
             Msg::Elsewhere { peer, text } => {
                 let (head, title) = match &peer {
                     Some(name) => (format!("⇄ from {name}"), format!("Message from {name}")),
@@ -982,8 +1060,9 @@ impl Session {
                     self.note(Kind::Sys, t);
                 }
             }
-            Msg::Init { session_id, model, permission_mode, mcp_servers, .. } => {
+            Msg::Init { session_id, model, permission_mode, mcp_servers, capabilities } => {
                 self.session_id = session_id;
+                self.caps = capabilities;
                 if !model.is_empty() {
                     self.model = model;
                 }
@@ -1094,6 +1173,14 @@ impl Session {
                 self.in_flight = self.in_flight.saturating_sub(1);
                 if self.in_flight > 0 {
                     // An interrupted turn's result; the message sent after it is still running.
+                    return;
+                }
+                if !self.waiting.is_empty() {
+                    // It ended before Claude read what was typed: the engine runs a turn for that.
+                    self.cur_text = None;
+                    self.cur_think = None;
+                    self.perm = None;
+                    self.status = "requesting".into();
                     return;
                 }
                 self.busy = false;
@@ -1258,7 +1345,19 @@ impl Session {
         let mut b = Block::new(Kind::User, text);
         b.uuid = Some(protocol::new_uuid());
         if !images.is_empty() {
-            b.text.push_str(&format!("{}[{} image{}]", if text.is_empty() { "" } else { "  " }, images.len(), if images.len() > 1 { "s" } else { "" }));
+            b.text.push_str(&image_note(text, images.len()));
+        }
+        // Typed during a turn: sent now, for Claude's next step. (Handoff tasks wait for the
+        // turn's end, their answer being a turn's reply; so do commands.)
+        if self.busy && tag == 0 && self.alive && !text.trim_start().starts_with('/') {
+            let uuid = b.uuid.clone().unwrap_or_default();
+            let mut msg = protocol::user_message(text, &images, &uuid);
+            msg["priority"] = serde_json::json!("next");
+            if self.send(&msg) {
+                self.waiting.push(Waiting { uuid, text: text.to_string(), images });
+                self.version += 1;
+                return;
+            }
         }
         if self.busy {
             b.queued = true;
@@ -1292,10 +1391,15 @@ impl Session {
         self.status = "requesting".into();
     }
 
-    /// Stop the running turn; the engine keeps what was done so far.
+    /// Stop the running turn; the engine keeps what was done so far. Messages typed during it
+    /// and not yet read come back to the input box.
     pub fn interrupt(&mut self) {
-        let id = self.id("int");
-        self.send(&protocol::interrupt(&id));
+        if !self.waiting.is_empty() && self.caps.iter().any(|c| c == "interrupt_cancel_queued_v1") {
+            self.request(Req::Interrupt);
+        } else {
+            let id = self.id("int");
+            self.send(&protocol::interrupt(&id));
+        }
         if self.busy {
             self.note(Kind::Sys, "⎿ interrupted");
         }
@@ -1362,6 +1466,15 @@ impl Session {
     /// /tasks: a background task's output so far (it arrives as a note).
     pub fn task_output(&mut self, id: &str) {
         self.request(Req::TaskOutput { id: id.to_string() });
+    }
+
+    /// Take back the last message waiting to be read (↑, to edit it): it comes back to the input
+    /// box if the engine hadn't taken it in yet.
+    pub fn withdraw_last(&mut self) -> bool {
+        let Some(w) = self.waiting.last() else { return false };
+        let uuid = w.uuid.clone();
+        self.request(Req::Withdraw { uuid });
+        true
     }
 
     pub fn stop_task(&mut self, id: &str) {
@@ -1538,6 +1651,11 @@ fn context_text(body: &Value, limit: Option<u64>, cwd: &std::path::Path) -> Stri
     m
 }
 
+/// "[2 images]" after a message's text.
+fn image_note(text: &str, n: usize) -> String {
+    format!("{}[{n} image{}]", if text.is_empty() { "" } else { "  " }, if n > 1 { "s" } else { "" })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1550,6 +1668,86 @@ mod tests {
 
     fn feed(s: &mut Session, v: Value) {
         s.apply(protocol::parse(v));
+    }
+
+    /// A session whose sends are kept in `sink`, with an engine that can withdraw messages.
+    fn sinking() -> Session {
+        let mut s = session();
+        s.sink = Some(Vec::new());
+        s.alive = true;
+        s.caps = vec!["interrupt_cancel_queued_v1".into()];
+        s
+    }
+
+    #[test]
+    fn a_message_typed_during_a_turn_goes_at_once_and_joins_where_it_is_read() {
+        let done = json!({"type": "result", "subtype": "success", "is_error": false, "result": "", "session_id": "s"});
+        let mut s = sinking();
+        s.submit("run the tests", vec![]);
+        assert!(s.busy);
+        let n = s.blocks.len();
+        // Typed while Claude works: sent now for its next step, shown as waiting, not a block yet.
+        s.submit("and the lints", vec![]);
+        let sent = s.sink.as_ref().unwrap().last().unwrap().clone();
+        assert_eq!(sent["priority"], "next");
+        assert_eq!(sent["message"]["content"], "and the lints");
+        assert_eq!(s.waiting.len(), 1);
+        assert_eq!(s.blocks.len(), n);
+        // Claude reads it at its next step: it joins the conversation there.
+        let uuid = s.waiting[0].uuid.clone();
+        feed(&mut s, json!({"type": "user", "isReplay": true, "uuid": uuid, "message": {"role": "user", "content": "and the lints"}}));
+        assert!(s.waiting.is_empty());
+        assert_eq!(s.blocks.last().unwrap().text, "and the lints");
+        feed(&mut s, done.clone());
+        assert!(!s.busy);
+
+        // The turn ends before Claude read it: still busy, for the turn the engine runs for it.
+        s.submit("first", vec![]);
+        s.submit("second", vec![]);
+        feed(&mut s, done.clone());
+        assert!(s.busy, "a turn is coming for what's waiting");
+        let uuid = s.waiting[0].uuid.clone();
+        feed(&mut s, json!({"type": "user", "isReplay": true, "uuid": uuid, "message": {"role": "user", "content": "second"}}));
+        assert!(s.busy);
+        feed(&mut s, done.clone());
+        assert!(!s.busy);
+
+        // A command waits for the turn's end, as before.
+        s.submit("third", vec![]);
+        s.submit("/compact", vec![]);
+        assert!(s.waiting.is_empty());
+        assert!(s.blocks.last().unwrap().queued);
+    }
+
+    #[test]
+    fn stopping_or_up_takes_back_what_claude_has_not_read() {
+        let mut s = sinking();
+        s.submit("long job", vec![]);
+        s.submit("oops, not that", vec![]);
+        let uuid = s.waiting[0].uuid.clone();
+        // Esc: interrupt that withdraws it; the engine lists it as cancelled.
+        s.interrupt();
+        let sent = s.sink.as_ref().unwrap().last().unwrap().clone();
+        assert_eq!(sent["request"]["subtype"], "interrupt");
+        assert_eq!(sent["request"]["cancel_queued"], true);
+        let rid = sent["request_id"].as_str().unwrap().to_string();
+        feed(&mut s, json!({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {"still_queued": [], "cancelled": [uuid]}}}));
+        assert!(s.waiting.is_empty());
+        assert_eq!(s.put_back.len(), 1);
+        assert_eq!(s.put_back[0].0, "oops, not that");
+
+        // ↑: the last one, if the engine hadn't taken it in.
+        s.put_back.clear();
+        s.submit("again", vec![]);
+        s.submit("edit me", vec![]);
+        assert!(s.withdraw_last());
+        let sent = s.sink.as_ref().unwrap().last().unwrap().clone();
+        assert_eq!(sent["request"]["subtype"], "cancel_async_message");
+        let rid = sent["request_id"].as_str().unwrap().to_string();
+        feed(&mut s, json!({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {"cancelled": true}}}));
+        assert_eq!(s.put_back[0].0, "edit me");
+        assert!(s.waiting.is_empty());
+        assert!(!s.withdraw_last(), "nothing left waiting");
     }
 
     #[test]
@@ -1735,8 +1933,9 @@ mod tests {
         assert!(!s.blocks.iter().any(|b| b.kind == Kind::Error));
     }
 
+    /// When the message can't go to the engine at once, it waits for the turn's end.
     #[test]
-    fn messages_typed_during_a_turn_wait_for_it() {
+    fn messages_that_cannot_go_at_once_wait_for_the_turn() {
         let mut s = session();
         s.alive = true;
         s.submit("first", Vec::new());
