@@ -370,6 +370,10 @@ enum Act {
     },
     OpenConfig,
     Theme(usize),
+    /// The text colours for this kind of theme (dark or light): 0 the theme's own, else
+    /// theme::TEXT_COLOURS' n-th of that kind.
+    TextColours(usize),
+    Contrast,
     FontSize,
     Opacity,
     ReverseScroll,
@@ -965,6 +969,17 @@ impl Settings {
     // ------------------------------------------------------------------- reading ---
 
     /// The chosen theme's own opacity (what the window has with no `opacity` set).
+    /// The chosen theme, and whether it's a light one (its text colours are chosen apart).
+    fn theme_now(&self) -> (&'static str, crate::theme::Appearance, bool) {
+        let (name, ap) = self.cfg.theme.as_deref().and_then(|t| PRESETS.iter().find(|(n, _)| n.eq_ignore_ascii_case(t))).copied().unwrap_or(PRESETS[0]);
+        (name, ap, crate::theme::is_light(ap.background))
+    }
+
+    /// The text colours offered for this kind of theme.
+    fn text_choices(light: bool) -> Vec<&'static crate::theme::TextColours> {
+        crate::theme::TEXT_COLOURS.iter().filter(|t| t.light == light).collect()
+    }
+
     fn theme_opacity(&self) -> u8 {
         self.cfg.theme.as_deref().and_then(crate::theme::Appearance::named).unwrap_or_default().opacity
     }
@@ -1702,6 +1717,41 @@ impl Settings {
                 .note(note, COL_HINT),
             );
         }
+        v.push(Row::gap());
+        // Text colours are kept apart for dark themes and light ones, so going to a light theme
+        // doesn't leave a dark palette on it.
+        let (name, ap, light) = self.theme_now();
+        v.push(Row::heading("Text"));
+        let chosen = if light { self.cfg.text_colours_light.as_deref() } else { self.cfg.text_colours_dark.as_deref() };
+        let choices = Self::text_choices(light);
+        let cur = chosen.and_then(|c| choices.iter().position(|t| t.name.eq_ignore_ascii_case(c))).map_or(0, |i| i + 1);
+        let kind = if light { "light" } else { "dark" };
+        let own = crate::theme::ColourMap::new(crate::theme::Content::of(name, &ap));
+        let help = format!("text_colours_{kind}: the colours of the conversation's text and code, a file opened to read, and the git page, for {kind} themes.");
+        v.push(Row::control(
+            "",
+            &help,
+            vec![Widget::Radio {
+                label: format!("{name}'s own"),
+                on: cur == 0,
+                swatch: [crate::markup::HL_KW, crate::markup::HL_STR, crate::markup::HL_FN].map(|c| own.fg(c)),
+                act: Act::TextColours(0),
+            }],
+        ));
+        for (i, t) in choices.iter().enumerate() {
+            v.push(Row::control("", &help, vec![Widget::Radio { label: t.name.to_string(), on: cur == i + 1, swatch: t.swatch(), act: Act::TextColours(i + 1) }]));
+        }
+        let contrast = crate::theme::Contrast::named(self.cfg.contrast.as_deref());
+        let sel = crate::theme::Contrast::ALL.iter().position(|(c, _, _)| *c == contrast);
+        v.push(
+            Row::control(
+                "Contrast",
+                "contrast: how far text is held from the background. High: at least 4.5 : 1; Highest: at least 7 : 1. Colours that have it already stay as they are; lines and fills too.",
+                vec![Widget::Pills { opts: crate::theme::Contrast::ALL.iter().map(|(_, _, l)| l.to_string()).collect(), sel, act: Act::Contrast }],
+            )
+            .note(if contrast == crate::theme::Contrast::Normal { "The colours as they are" } else { "" }, COL_HINT),
+        );
+        v.push(Row::hint(format!("These are for {kind} themes like this one; {} themes keep their own choice.", if light { "dark" } else { "light" })));
         v.push(Row::gap());
         v.push(Row::heading("Window"));
         let own = self.theme_opacity();
@@ -2492,6 +2542,35 @@ impl Settings {
                     Ok(())
                 })
             }
+            Act::TextColours(i) => {
+                let (_, _, light) = self.theme_now();
+                let key = if light { "text_colours_light" } else { "text_colours_dark" };
+                match i.checked_sub(1).and_then(|k| Self::text_choices(light).get(k).copied()) {
+                    Some(t) => self.edit_config(&format!("text colours {}", t.name), |m, _| {
+                        m.insert(key.into(), json!(t.name));
+                        Ok(())
+                    }),
+                    None => self.edit_config("text colours: the theme's own", |m, _| {
+                        m.shift_remove(key);
+                        Ok(())
+                    }),
+                }
+            }
+            Act::Contrast => {
+                let (c, name, label) = match how {
+                    How::Pick(i) => crate::theme::Contrast::ALL.get(i).copied().unwrap_or(crate::theme::Contrast::ALL[0]),
+                    How::Reset => crate::theme::Contrast::ALL[0],
+                    _ => return SetFx::default(),
+                };
+                self.edit_config(&format!("contrast {}", label.to_lowercase()), |m, _| {
+                    if c == crate::theme::Contrast::Normal {
+                        m.shift_remove("contrast");
+                    } else {
+                        m.insert("contrast".into(), json!(name));
+                    }
+                    Ok(())
+                })
+            }
             Act::FontSize => {
                 let cur = self.cfg.font_size.unwrap_or(12.0);
                 let new = match how {
@@ -3042,7 +3121,8 @@ impl Settings {
     /// Draw in `area` (the window below the title bar), desktop-style (desk.rs): the sections in a
     /// sidebar, the page's rows grouped into cards (in columns when the window is wide), the
     /// focused row's help and the keys along the bottom.
-    pub fn draw(&mut self, d: &mut Desk, area: Rect, now: Instant) {
+    /// `map`: the conversation's colours (for code in a file opened here).
+    pub fn draw(&mut self, d: &mut Desk, area: Rect, now: Instant, map: &crate::theme::ColourMap) {
         self.hits.clear();
         self.field_at = None;
         self.menu_anchor = None;
@@ -3116,7 +3196,7 @@ impl Settings {
         if let Some(f) = self.fe.as_mut() {
             let foot_h = d.u(46.0);
             d.fill(Rect::new(area.x + if side { d.u(232.0) } else { 0.0 }, area.b() - foot_h, area.w, d.u(1.0).max(1.0)), 0.0, l.sep);
-            f.draw(d, Rect::new(cx0, top, cx1 - cx0, area.b() - top), now);
+            f.draw(d, Rect::new(cx0, top, cx1 - cx0, area.b() - top), now, map);
             return;
         }
 
@@ -4322,6 +4402,9 @@ mod tests {
             keep_awake: true,
             auto_continue: false,
             window_size: None,
+            text_colours_dark: None,
+            text_colours_light: None,
+            contrast: None,
         };
         let paths = Paths { config: t.0.join("xdg/crud-code/config.json"), home: t.0.join("home"), audit: t.0.join("state/handoffs.jsonl"), bin: "/nonexistent/claude".into(), checks: false };
         let s = Settings::with_paths(&cfg, Vec::new(), Arc::new(|| {}), paths);
@@ -4377,6 +4460,33 @@ mod tests {
         let mut names: Vec<String> = fs::read_dir(t.0.join("acct-work")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         names.sort();
         assert_eq!(names, ["settings.json", "settings.json.bak"]);
+    }
+
+    #[test]
+    fn text_colours_are_kept_apart_for_dark_and_light_themes_and_contrast_is_written_when_raised() {
+        let (_t, mut s) = setup("textcolours");
+        let read = |s: &Settings| -> Value { serde_json::from_str(&fs::read_to_string(&s.paths.config).unwrap()).unwrap() };
+        let dark = Settings::text_choices(false);
+        let light = Settings::text_choices(true);
+        assert!(!dark.is_empty() && !light.is_empty() && dark.iter().all(|t| !t.light) && light.iter().all(|t| t.light));
+        // Crud-Code's theme is dark: its pick goes under the dark key.
+        s.run(Act::TextColours(1), How::Press);
+        assert_eq!(read(&s)["text_colours_dark"], json!(dark[0].name));
+        // A light theme offers the light ones, and keeps its own pick.
+        let day = PRESETS.iter().position(|(n, _)| *n == "Daylight").unwrap();
+        s.run(Act::Theme(day), How::Press);
+        s.run(Act::TextColours(2), How::Press);
+        let v = read(&s);
+        assert_eq!((v["text_colours_dark"].clone(), v["text_colours_light"].clone()), (json!(dark[0].name), json!(light[1].name)));
+        // The theme's own: the key goes; Normal contrast isn't written.
+        s.run(Act::TextColours(0), How::Press);
+        s.run(Act::Contrast, How::Pick(2));
+        let v = read(&s);
+        assert!(v.get("text_colours_light").is_none());
+        assert_eq!(v["contrast"], json!("highest"));
+        s.run(Act::Contrast, How::Pick(0));
+        assert!(read(&s).get("contrast").is_none());
+        assert_eq!(s.cfg.text_colours_dark.as_deref(), Some(dark[0].name));
     }
 
     #[test]
@@ -4652,7 +4762,7 @@ mod tests {
                     s.cc_pick = pick;
                     s.nav = false;
                     let mut d = desk(&mut f);
-                    s.draw(&mut d, area, Instant::now());
+                    s.draw(&mut d, area, Instant::now(), &crate::theme::ColourMap::new(crate::theme::Content::Own));
                     let inside = |r: &Rect| r.x >= area.x - 0.5 && r.y >= area.y - 0.5 && r.r() <= area.r() + 0.5 && r.b() <= area.b() + 0.5 && r.w > 0.0 && r.h > 0.0;
                     for (i, (a, ta)) in s.hits.iter().enumerate() {
                         assert!(inside(a), "{w}x{h} {name:?} off the page: {a:?} {ta:?}");
@@ -4677,7 +4787,7 @@ mod tests {
             let mut f = crate::desk::test_fonts();
             for _ in 0..60 {
                 let mut d = desk(&mut f);
-                s.draw(&mut d, Rect::new(0.0, 40.0, 1000.0, 600.0), Instant::now());
+                s.draw(&mut d, Rect::new(0.0, 40.0, 1000.0, 600.0), Instant::now(), &crate::theme::ColourMap::new(crate::theme::Content::Own));
                 s.key(Key::Tab, no);
             }
             s.nav = true;
@@ -4706,7 +4816,7 @@ mod tests {
         s.go_sec(2);
         let mut f = crate::desk::test_fonts();
         let area = Rect::new(0.0, 40.0, 1180.0, 1400.0);
-        s.draw(&mut desk(&mut f), area, Instant::now());
+        s.draw(&mut desk(&mut f), area, Instant::now(), &crate::theme::ColourMap::new(crate::theme::Content::Own));
         let k = key_index(&["enableWorkflows"]);
         let rows = s.rows();
         let ri = rows.iter().position(|r| r.widgets.iter().any(|w| *w.act() == Act::Cc(k))).unwrap();
@@ -4719,13 +4829,13 @@ mod tests {
         assert_eq!(s.pointer(fld.x + 2.0, fld.cy()), Pointer::Text);
 
         // A dropdown: a click opens its list, a click on an item picks it.
-        s.draw(&mut desk(&mut f), area, Instant::now());
+        s.draw(&mut desk(&mut f), area, Instant::now(), &crate::theme::ColourMap::new(crate::theme::Content::Own));
         let (dd, t) = s.hits.iter().find(|h| matches!(h.1, Target::W { part: Part::Menu, .. })).unwrap().clone();
         let Target::W { row, .. } = t else { unreachable!() };
         assert!(s.rows()[row].widgets.iter().any(|w| matches!(w.act(), Act::Cc(_))));
         s.mouse(Mouse::Press { clicks: 1 }, dd.x + 4.0, dd.cy());
         assert!(s.menu.is_some());
-        s.draw(&mut desk(&mut f), area, Instant::now());
+        s.draw(&mut desk(&mut f), area, Instant::now(), &crate::theme::ColourMap::new(crate::theme::Content::Own));
         let (item, _) = s.hits.iter().find(|h| matches!(h.1, Target::MenuItem(1))).unwrap().clone();
         s.mouse(Mouse::Press { clicks: 1 }, item.x + 4.0, item.cy());
         assert!(s.menu.is_none());
@@ -4739,7 +4849,7 @@ mod tests {
         s.nav = false;
         let mut f = crate::desk::test_fonts();
         let area = Rect::new(0.0, 40.0, 1180.0, 1200.0);
-        s.draw(&mut desk(&mut f), area, Instant::now());
+        s.draw(&mut desk(&mut f), area, Instant::now(), &crate::theme::ColourMap::new(crate::theme::Content::Own));
         let rows = s.rows();
         let (r, _) = s.hits.iter().find(|h| matches!(h.1, Target::W { row, w, .. } if matches!(rows[row].widgets.get(w), Some(Widget::Slider { .. })))).unwrap().clone();
         // Pressed at the left end: the least; dragged to the right end: fully solid. Nothing saved yet.
@@ -4792,6 +4902,9 @@ mod tests {
             keep_awake: true,
             auto_continue: false,
             window_size: None,
+            text_colours_dark: None,
+            text_colours_light: None,
+            contrast: None,
         };
         let a = cfg.accounts[0].clone();
         let gh = acct.join("gh");

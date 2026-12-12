@@ -795,7 +795,8 @@ impl FileEditor {
     // --------------------------------------------------------------------- draw ---
 
     /// Draw into `area` (the page's content side; its footer is the last 46 points).
-    pub fn draw(&mut self, d: &mut Desk, area: Rect, now: Instant) {
+    /// `map`: the conversation's colours (code here is coloured as it is there).
+    pub fn draw(&mut self, d: &mut Desk, area: Rect, now: Instant, map: &crate::theme::ColourMap) {
         self.hits.clear();
         if self.status.as_ref().is_some_and(|s| now.saturating_duration_since(s.2) > Duration::from_secs(12)) {
             self.status = None;
@@ -877,7 +878,7 @@ impl FileEditor {
         let prob_h = if has_head { d.u(34.0) + shown as f32 * line_h + if diags.len() > shown { line_h } else { 0.0 } } else { 0.0 };
         let bottom = area.b() - foot_h - d.u(10.0);
         let box_r = Rect::new(x0, y, x1 - x0, (bottom - prob_h - y).max(d.u(60.0)));
-        self.draw_text(d, box_r, &diags);
+        self.draw_text(d, box_r, &diags, map);
 
         if has_head {
             let mut py = box_r.b() + d.u(10.0);
@@ -1004,7 +1005,7 @@ impl FileEditor {
 
     /// The text in its box: line numbers, the current line, the selection, colours, problems
     /// underlined, the cursor.
-    fn draw_text(&mut self, d: &mut Desk, r: Rect, diags: &[Diag]) {
+    fn draw_text(&mut self, d: &mut Desk, r: Rect, diags: &[Diag], map: &crate::theme::ColourMap) {
         let l = d.look;
         d.frame(r, d.u(8.0), l.field, l.field_line);
         self.hits.push((r, Hit::Text));
@@ -1071,16 +1072,18 @@ impl FileEditor {
             let k0 = self.toks.partition_point(|t| t.1 <= vr.start);
             let mut at = vr.start;
             let mut spans: Vec<(usize, usize, u32)> = Vec::new();
+            // Uncoloured text: the text colours' own, if chosen.
+            let plain = map.plain(l.fg);
             for &(a, b, tk) in self.toks[k0..].iter().take_while(|t| t.0 < vr.end) {
                 let (a, b) = (a.max(vr.start), b.min(vr.end));
                 if a > at {
-                    spans.push((at, a, l.fg));
+                    spans.push((at, a, plain));
                 }
-                spans.push((a.max(at), b, tok_colour(tk, &l)));
+                spans.push((a.max(at), b, tok_colour(tk, &l, map)));
                 at = at.max(b);
             }
             if at < vr.end {
-                spans.push((at, vr.end, l.fg));
+                spans.push((at, vr.end, plain));
             }
             for (a, b, c) in spans {
                 if a >= b {
@@ -1112,7 +1115,7 @@ impl FileEditor {
     }
 }
 
-fn tok_colour(t: Tok, l: &crate::desk::Look) -> u32 {
+fn tok_colour(t: Tok, l: &crate::desk::Look, map: &crate::theme::ColourMap) -> u32 {
     match t {
         Tok::Key => l.accent,
         Tok::Str => l.ok,
@@ -1120,9 +1123,8 @@ fn tok_colour(t: Tok, l: &crate::desk::Look) -> u32 {
         Tok::Lit => mix(l.accent, l.err, 0.5),
         Tok::Punct => l.dim,
         Tok::Bad => l.err,
-        // The conversation's colours, as a light theme gives them.
-        Tok::Colour(c) if l.light => crate::theme::light(c, false),
-        Tok::Colour(c) => c,
+        // The conversation's colours, as the theme and the text colours give them.
+        Tok::Colour(c) => map.fg(c),
     }
 }
 

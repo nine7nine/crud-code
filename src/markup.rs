@@ -86,7 +86,7 @@ impl Line {
 // ---------------------------------------------------------------------------------- palette ---
 
 const COL_BRAND: u32 = 0x7d9bff;
-const COL_DIM: u32 = 0x8a93a6;
+pub(crate) const COL_DIM: u32 = 0x8a93a6;
 const COL_SEP: u32 = 0x39435a;
 const COL_OK: u32 = 0x87d787;
 const COL_WARN: u32 = 0xe6c25a;
@@ -96,11 +96,11 @@ const COL_USER_BG: u32 = 0x2a2f3a;
 const COL_USER: u32 = 0x9db4d6;
 const COL_QUEUED: u32 = 0x6b7a99;
 const COL_QUOTE_BAR: u32 = 0x59657e;
-const FG_ASSISTANT: u32 = 0xf4f4f4;
-const FG_THINKING: u32 = 0xa4a4a4;
-const FG_SYS: u32 = 0xa4a4a4;
-const FG_OUTPUT: u32 = 0xc8c8c8;
-const FG_ARG: u32 = 0xdedede;
+pub(crate) const FG_ASSISTANT: u32 = 0xf4f4f4;
+pub(crate) const FG_THINKING: u32 = 0xa4a4a4;
+pub(crate) const FG_SYS: u32 = 0xa4a4a4;
+pub(crate) const FG_OUTPUT: u32 = 0xc8c8c8;
+pub(crate) const FG_ARG: u32 = 0xdedede;
 
 // Diffs: dark green / red rows, a dim number column, a coloured gutter (the git page's too).
 pub(crate) const ADD_BG: u32 = 0x0f3314;
@@ -111,20 +111,21 @@ pub(crate) const NUM_FG: u32 = 0x8c8c8c;
 pub(crate) const CODE_FG: u32 = 0xe6e6e6;
 
 // Syntax colours (Crud-Code's palette; keywords pink, types teal, as the official CLI).
-const HL_KW: u32 = 0xe48fd0;
-const HL_TYPE: u32 = 0x6fd3b8;
-const HL_FN: u32 = 0x82aaff;
-const HL_STR: u32 = 0xf3d18e;
-const HL_NUM: u32 = 0xf78c6c;
-const HL_COMMENT: u32 = 0x7f8388;
-const HL_ATTR: u32 = 0x89ddff;
-const HL_KEY: u32 = 0x82aaff;
-const HL_VAR: u32 = 0x89ddff;
-const HL_FLAG: u32 = 0x9ab8ff;
-const HL_CONST: u32 = 0xf78c6c;
-const HL_HEAD: u32 = 0x87afff;
-const HL_ICODE: u32 = 0x95d195;
-const HL_LINK: u32 = 0x87afff;
+pub(crate) const HL_KW: u32 = 0xe48fd0;
+pub(crate) const HL_TYPE: u32 = 0x6fd3b8;
+pub(crate) const HL_FN: u32 = 0x82aaff;
+pub(crate) const HL_STR: u32 = 0xf3d18e;
+pub(crate) const HL_NUM: u32 = 0xf78c6c;
+pub(crate) const HL_COMMENT: u32 = 0x7f8388;
+pub(crate) const HL_ATTR: u32 = 0x89ddff;
+pub(crate) const HL_KEY: u32 = 0x82aaff;
+pub(crate) const HL_VAR: u32 = 0x89ddff;
+// One off the overlay titles' colour, so a text theme recolours only flags.
+pub(crate) const HL_FLAG: u32 = 0x9ab8fe;
+pub(crate) const HL_CONST: u32 = 0xf78c6c;
+pub(crate) const HL_HEAD: u32 = 0x87afff;
+pub(crate) const HL_ICODE: u32 = 0x95d195;
+pub(crate) const HL_LINK: u32 = 0x87afff;
 
 /// Rows shown before "… +N lines (ctrl-o to expand)" (the C limits).
 const TOOL_LIMIT: usize = 16;

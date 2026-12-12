@@ -183,6 +183,12 @@ it too.
   the network, and none of the repository's own programs run (fsmonitor, hooks, an external
   diff, textconv, signature checks), so a repository Claude can write to can't make the page
   run anything outside it.
+- **Themes and text colours:** Settings → Appearance picks the window's theme, and apart from
+  it, the colours of the text and code (the conversation, a file opened to read, the git page):
+  the theme's own, or Tokyo Night, Dracula, Gruvbox, Nord or Solarized Dark for dark themes, and
+  Solarized Light, GitHub Light, Catppuccin Latte or Gruvbox Light for light ones. Each kind keeps
+  its own choice, so going to a light theme never leaves light text on it. Contrast: Normal (the
+  colours as they are), High (text at least 4.5 : 1 against the background) or Highest (7 : 1).
 - **Files to read, here:** a text file (code, notes, configs) opens in Crud-Code to read, in the
   conversation's colours with line numbers: a file path clicked in the conversation (at its line,
   for `src/main.rs:42`), a text file clicked in the file browser, or `/open <file>` (its name is

@@ -250,9 +250,9 @@ fn layout(x: f32, w: f32, h: f32, scale: f32, m: &fonts::Metrics) -> (f32, f32, 
     (x + pad, top, rows, cols)
 }
 
-/// The window's palette and the conversation's colours for theme `name`.
-/// The palette and grid colours for theme `name`, `opacity` (percent) overriding its own.
-fn themed(name: &str, opacity: Option<u8>) -> (theme::Palette, Theme) {
+/// The palette and grid colours for theme `name`, `opacity` (percent) overriding its own, with
+/// the text colours and contrast chosen in `cfg`.
+fn themed(name: &str, opacity: Option<u8>, cfg: &Config) -> (theme::Palette, Theme) {
     let mut appearance = Appearance::named(name).unwrap_or_else(|| {
         eprintln!("crud-code: no theme \"{name}\"; using Crud-Code");
         Appearance::default()
@@ -263,7 +263,11 @@ fn themed(name: &str, opacity: Option<u8>) -> (theme::Palette, Theme) {
     let content = theme::Content::of(name, &appearance);
     markup::set_stock(content == theme::Content::ClaudeCode);
     let fg = if content == theme::Content::Light { 0x2a2630 } else { 0xd0d0d0 };
-    (theme::palette(&appearance), Theme { fg, map: theme::ColourMap::new(content) })
+    let light = theme::is_light(appearance.background);
+    let chosen = if light { cfg.text_colours_light.as_deref() } else { cfg.text_colours_dark.as_deref() };
+    let text = chosen.and_then(|n| theme::TextColours::named(n, light));
+    let map = theme::ColourMap::new(content).with_text(text, theme::Contrast::named(cfg.contrast.as_deref()), appearance.background);
+    (theme::palette(&appearance), Theme { fg: map.plain(fg), map })
 }
 
 fn main() {
@@ -279,7 +283,7 @@ fn main() {
     if a.font_pt <= 0.0 {
         a.font_pt = cfg.font_size.filter(|s| (6.0..=48.0).contains(s)).unwrap_or(12.0);
     }
-    let (mut palette, mut grid_theme) = themed(&a.theme, cfg.opacity);
+    let (mut palette, mut grid_theme) = themed(&a.theme, cfg.opacity, &cfg);
 
     // From the desktop (no folder, started in $HOME; or from the binary's own folder, as a file
     // manager does): the first window opens on a scratch chat on the default account, a window
@@ -739,7 +743,7 @@ fn main() {
         }
         app.dirty = false;
         if std::mem::take(&mut app.retheme) {
-            (palette, grid_theme) = themed(&app.theme, app.opacity_preview.or(app.cfg.opacity));
+            (palette, grid_theme) = themed(&app.theme, app.opacity_preview.or(app.cfg.opacity), &app.cfg);
             // Tool headers change shape with the stock look: lay everything out again.
             for p in &mut app.panes {
                 p.relayout();
@@ -807,7 +811,7 @@ fn main() {
                 Some(Page::Settings(st)) => {
                     grid.erase();
                     let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), app.scale);
-                    st.draw(&mut d, area, now);
+                    st.draw(&mut d, area, now, &grid_theme.map);
                     ops = d.ops;
                 }
                 Some(Page::Launcher(l)) => {
@@ -827,7 +831,7 @@ fn main() {
                     let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), app.scale);
                     let (mx, my, foot_h) = (d.u(28.0), d.u(18.0), d.u(46.0));
                     d.fill(desk::Rect::new(area.x, area.b() - foot_h, area.w, d.u(1.0).max(1.0)), 0.0, d.look.sep);
-                    f.draw(&mut d, desk::Rect::new(area.x + mx, area.y + my, area.w - 2.0 * mx, area.h - my), now);
+                    f.draw(&mut d, desk::Rect::new(area.x + mx, area.y + my, area.w - 2.0 * mx, area.h - my), now, &grid_theme.map);
                     ops = d.ops;
                 }
                 None => match app.panes.get_mut(app.current) {
@@ -1831,7 +1835,11 @@ impl App {
         if fx.config_changed {
             let keep_bin = self.bin.clone();
             let was = (self.cfg.opacity, self.opacity_preview.take());
+            let text_was = (self.cfg.text_colours_dark.take(), self.cfg.text_colours_light.take(), self.cfg.contrast.take());
             self.cfg = Config::load();
+            if text_was != (self.cfg.text_colours_dark.clone(), self.cfg.text_colours_light.clone(), self.cfg.contrast.clone()) {
+                self.retheme = true;
+            }
             self.bin = keep_bin;
             if !self.theme_fixed {
                 let want = self.cfg.theme.clone().unwrap_or_else(|| "Crud-Code".into());

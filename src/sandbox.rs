@@ -345,6 +345,9 @@ mod tests {
             keep_awake: true,
             auto_continue: false,
             window_size: None,
+            text_colours_dark: None,
+            text_colours_light: None,
+            contrast: None,
         }
     }
 

@@ -1463,7 +1463,7 @@ impl Pane {
             _ if self.sending.as_ref().is_some_and(|m| m.work) => (COL_WORK_DIM, COL_WORK),
             _ if self.sending.is_some() => (0x4a5d8c, COL_BRAND),
             "acceptEdits" => (0x4f8458, COL_OK),
-            "plan" => (0x5d77a8, 0x82aaff),
+            "plan" => (0x5d77a8, 0x82aafe),
             "bypassPermissions" => (0x8a4a5a, COL_ERR),
             "auto" => (0x6f5a9e, 0xc3a6ff),
             _ => (0x59657e, 0xb0bcd8),

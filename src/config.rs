@@ -90,6 +90,11 @@ pub struct Config {
     pub font_size: Option<f32>,
     /// How solid the window is, in percent (unset: the theme's own).
     pub opacity: Option<u8>,
+    /// The text and code colours (theme::TEXT_COLOURS) for dark themes and for light ones (unset:
+    /// the theme's own), and the contrast they're held to ("high", "highest"; unset: as they are).
+    pub text_colours_dark: Option<String>,
+    pub text_colours_light: Option<String>,
+    pub contrast: Option<String>,
     /// Scroll the other way from the system's setting.
     pub reverse_scroll: bool,
     /// Desktop notifications when a tab needs you (or finishes) while you're elsewhere.
@@ -251,6 +256,9 @@ struct Raw {
     theme: Option<String>,
     font_size: Option<f32>,
     opacity: Option<u8>,
+    text_colours_dark: Option<String>,
+    text_colours_light: Option<String>,
+    contrast: Option<String>,
     reverse_scroll: Option<bool>,
     notifications: Option<bool>,
     keep_awake: Option<bool>,
@@ -272,6 +280,9 @@ pub fn known_keys(path: &[&str]) -> Option<&'static [&'static str]> {
             "theme",
             "font_size",
             "opacity",
+            "text_colours_dark",
+            "text_colours_light",
+            "contrast",
             "reverse_scroll",
             "notifications",
             "keep_awake",
@@ -449,6 +460,9 @@ impl Config {
             theme: raw.theme,
             font_size: raw.font_size,
             opacity: raw.opacity.map(|o| o.clamp(crate::theme::MIN_OPACITY, 100)),
+            text_colours_dark: raw.text_colours_dark,
+            text_colours_light: raw.text_colours_light,
+            contrast: raw.contrast,
             reverse_scroll: raw.reverse_scroll.unwrap_or(false),
             notifications: raw.notifications.unwrap_or(true),
             keep_awake: raw.keep_awake.unwrap_or(true),
@@ -524,6 +538,9 @@ mod tests {
             keep_awake: true,
             auto_continue: false,
             window_size: None,
+            text_colours_dark: None,
+            text_colours_light: None,
+            contrast: None,
         }
     }
 

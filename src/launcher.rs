@@ -1602,6 +1602,9 @@ mod tests {
             keep_awake: true,
             auto_continue: false,
             window_size: None,
+            text_colours_dark: None,
+            text_colours_light: None,
+            contrast: None,
         };
         let run = crate::running::Running::shared();
         let mut l = Launcher::new(&cfg, None, true, std::sync::Arc::new(|| {}), "/nonexistent/claude", vec![("s2".into(), 3)], run.clone());
@@ -1646,6 +1649,9 @@ mod tests {
             keep_awake: true,
             auto_continue: false,
             window_size: None,
+            text_colours_dark: None,
+            text_colours_light: None,
+            contrast: None,
         };
         let run = crate::running::Running::shared();
         let mut l = Launcher::new(&cfg, None, true, std::sync::Arc::new(|| {}), "/nonexistent/claude", vec![("open".into(), 2)], run.clone());
@@ -1696,6 +1702,9 @@ mod tests {
             keep_awake: true,
             auto_continue: false,
             window_size: None,
+            text_colours_dark: None,
+            text_colours_light: None,
+            contrast: None,
         };
         let here = Some((cfg.accounts[0].clone(), PathBuf::from("/p/here")));
         let mut l = Launcher::new(&cfg, here, true, std::sync::Arc::new(|| {}), "/nonexistent/claude", Vec::new(), crate::running::Running::shared());

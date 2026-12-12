@@ -54,10 +54,245 @@ impl Content {
     }
 }
 
+/// Colours for the conversation's text and code (and a file opened to read, and the git page),
+/// chosen apart from the window's theme: one set for dark themes, one for light. Well-known
+/// editor palettes (each MIT-licensed), mapped onto Crud-Code's text colours by role.
+#[derive(Debug)]
+pub struct TextColours {
+    pub name: &'static str,
+    /// Made for a light background.
+    pub light: bool,
+    /// Claude's prose, code, a command's arguments.
+    pub text: u32,
+    /// Tool output.
+    pub output: u32,
+    /// Thinking, notes, hints, line numbers.
+    pub dim: u32,
+    pub comment: u32,
+    pub keyword: u32,
+    pub kind: u32,
+    /// Functions and commands, and keys.
+    pub func: u32,
+    pub string: u32,
+    /// Numbers and constants.
+    pub number: u32,
+    /// Variables and attributes.
+    pub var: u32,
+    /// A command's options.
+    pub flag: u32,
+    /// Headings and links.
+    pub head: u32,
+    /// `inline code` in prose.
+    pub icode: u32,
+    /// Added and removed lines: the rows' fills, and the + − gutters' text.
+    pub add_bg: u32,
+    pub del_bg: u32,
+    pub add_fg: u32,
+    pub del_fg: u32,
+}
+
+impl TextColours {
+    /// Crud-Code's colour → this palette's.
+    fn slot(&self, c: u32) -> Option<u32> {
+        use crate::markup::*;
+        Some(match c {
+            FG_ASSISTANT | CODE_FG | FG_ARG => self.text,
+            FG_OUTPUT => self.output,
+            FG_THINKING | COL_DIM | NUM_FG => self.dim,
+            HL_COMMENT => self.comment,
+            HL_KW => self.keyword,
+            HL_TYPE => self.kind,
+            HL_FN => self.func,
+            HL_STR => self.string,
+            HL_NUM => self.number,
+            HL_VAR => self.var,
+            HL_FLAG => self.flag,
+            HL_HEAD => self.head,
+            HL_ICODE => self.icode,
+            ADD_BG => self.add_bg,
+            DEL_BG => self.del_bg,
+            ADD_GUT => self.add_fg,
+            DEL_GUT => self.del_fg,
+            _ => return None,
+        })
+    }
+
+    /// Three colours that show it: keywords, strings, functions.
+    pub fn swatch(&self) -> [u32; 3] {
+        [self.keyword, self.string, self.func]
+    }
+}
+
+macro_rules! text_colours {
+    ($name:expr, $light:expr, [$text:expr, $output:expr, $dim:expr, $comment:expr], [$kw:expr, $kind:expr, $func:expr, $str:expr, $num:expr, $var:expr, $flag:expr, $head:expr, $icode:expr], [$add_bg:expr, $del_bg:expr, $add_fg:expr, $del_fg:expr]) => {
+        TextColours {
+            name: $name,
+            light: $light,
+            text: $text,
+            output: $output,
+            dim: $dim,
+            comment: $comment,
+            keyword: $kw,
+            kind: $kind,
+            func: $func,
+            string: $str,
+            number: $num,
+            var: $var,
+            flag: $flag,
+            head: $head,
+            icode: $icode,
+            add_bg: $add_bg,
+            del_bg: $del_bg,
+            add_fg: $add_fg,
+            del_fg: $del_fg,
+        }
+    };
+}
+
+/// The text colours to choose from (besides the theme's own): dark ones, then light ones.
+//                      text      output    dim       comment     keyword   type      function  string    number    variable  option    heading   `code`      added bg  removed   + text    − text
+pub const TEXT_COLOURS: &[TextColours] = &[
+    text_colours!(
+        "Tokyo Night",
+        false,
+        [0xc0caf5, 0xa9b1d6, 0x737aa2, 0x565f89],
+        [0xbb9af7, 0x2ac3de, 0x7aa2f7, 0x9ece6a, 0xff9e64, 0x7dcfff, 0x89ddff, 0x7aa2f7, 0x73daca],
+        [0x20303b, 0x37222c, 0x9ece6a, 0xf7768e]
+    ),
+    text_colours!(
+        "Dracula",
+        false,
+        [0xf8f8f2, 0xe2e2dc, 0x9ea8c7, 0x6272a4],
+        [0xff79c6, 0x8be9fd, 0x50fa7b, 0xf1fa8c, 0xbd93f9, 0xffb86c, 0xbd93f9, 0xbd93f9, 0x50fa7b],
+        [0x1f3a2a, 0x4a2030, 0x50fa7b, 0xff5555]
+    ),
+    text_colours!(
+        "Gruvbox",
+        false,
+        [0xebdbb2, 0xd5c4a1, 0xa89984, 0x928374],
+        [0xfb4934, 0xfabd2f, 0x8ec07c, 0xb8bb26, 0xd3869b, 0x83a598, 0xfe8019, 0xfe8019, 0x8ec07c],
+        [0x32361a, 0x3c1f1e, 0xb8bb26, 0xfb4934]
+    ),
+    text_colours!(
+        "Nord",
+        false,
+        [0xd8dee9, 0xc5ccd8, 0x7b88a1, 0x616e88],
+        [0x81a1c1, 0x8fbcbb, 0x88c0d0, 0xa3be8c, 0xb48ead, 0xd08770, 0xb48ead, 0x88c0d0, 0xa3be8c],
+        [0x2f3b33, 0x3f2a2f, 0xa3be8c, 0xbf616a]
+    ),
+    text_colours!(
+        "Solarized Dark",
+        false,
+        [0x93a1a1, 0x839496, 0x657b83, 0x586e75],
+        [0x859900, 0xb58900, 0x268bd2, 0x2aa198, 0xd33682, 0xcb4b16, 0x6c71c4, 0x268bd2, 0x2aa198],
+        [0x1e3a25, 0x42201f, 0x859900, 0xdc322f]
+    ),
+    text_colours!(
+        "Solarized Light",
+        true,
+        [0x586e75, 0x657b83, 0x839496, 0x93a1a1],
+        [0x859900, 0xb58900, 0x268bd2, 0x2aa198, 0xd33682, 0xcb4b16, 0x6c71c4, 0x268bd2, 0x2aa198],
+        [0xdfe8c4, 0xf6d9d3, 0x859900, 0xdc322f]
+    ),
+    text_colours!(
+        "GitHub Light",
+        true,
+        [0x1f2328, 0x3d444d, 0x59636e, 0x6e7781],
+        [0xcf222e, 0x116329, 0x6639ba, 0x0a3069, 0x0550ae, 0x953800, 0x0550ae, 0x0550ae, 0x116329],
+        [0xdafbe1, 0xffebe9, 0x116329, 0x82071e]
+    ),
+    text_colours!(
+        "Catppuccin Latte",
+        true,
+        [0x4c4f69, 0x5c5f77, 0x6c6f85, 0x7c7f93],
+        [0x8839ef, 0xdf8e1d, 0x1e66f5, 0x40a02b, 0xfe640b, 0xe64553, 0x179299, 0x7287fd, 0xea76cb],
+        [0xdcefd8, 0xf6d4dc, 0x40a02b, 0xd20f39]
+    ),
+    text_colours!(
+        "Gruvbox Light",
+        true,
+        [0x3c3836, 0x504945, 0x7c6f64, 0x928374],
+        [0x9d0006, 0xb57614, 0x427b58, 0x79740e, 0x8f3f71, 0x076678, 0xaf3a03, 0xaf3a03, 0x427b58],
+        [0xe9e8c4, 0xf5d7c9, 0x79740e, 0x9d0006]
+    ),
+];
+
+impl TextColours {
+    /// A palette by name, if it's made for this kind of background (`light`).
+    pub fn named(name: &str, light: bool) -> Option<&'static TextColours> {
+        TEXT_COLOURS.iter().find(|t| t.light == light && t.name.eq_ignore_ascii_case(name))
+    }
+}
+
+/// How far text is held from the background it's on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Contrast {
+    /// The colours as they are.
+    Normal,
+    /// At least 4.5 : 1 (WCAG AA for text).
+    High,
+    /// At least 7 : 1 (WCAG AAA).
+    Highest,
+}
+
+impl Contrast {
+    pub const ALL: [(Contrast, &'static str, &'static str); 3] = [(Contrast::Normal, "normal", "Normal"), (Contrast::High, "high", "High"), (Contrast::Highest, "highest", "Highest")];
+
+    pub fn named(name: Option<&str>) -> Contrast {
+        Contrast::ALL.iter().find(|(_, n, _)| name.is_some_and(|x| x.eq_ignore_ascii_case(n))).map_or(Contrast::Normal, |(c, _, _)| *c)
+    }
+
+    fn ratio(self) -> f64 {
+        match self {
+            Contrast::Normal => 0.0,
+            Contrast::High => 4.5,
+            Contrast::Highest => 7.0,
+        }
+    }
+}
+
+/// WCAG contrast ratio of two colours, 1 to 21.
+pub fn contrast_ratio(a: u32, b: u32) -> f64 {
+    let (x, y) = (luminance(a), luminance(b));
+    (x.max(y) + 0.05) / (x.min(y) + 0.05)
+}
+
+/// `c`, lightened (on a dark `ground`) or darkened (on a light one) only as far as it takes to
+/// reach `ratio` against it; its hue kept.
+fn held_to(c: u32, ground: u32, ratio: f64) -> u32 {
+    if contrast_ratio(c, ground) >= ratio {
+        return c;
+    }
+    let (h, s, l) = to_hsl(c);
+    let up = !is_light(ground);
+    let far = if up { 1.0 } else { 0.0 };
+    if contrast_ratio(from_hsl(h, s, far), ground) < ratio {
+        return from_hsl(h, s, far);
+    }
+    let (mut near, mut far) = (l, far);
+    for _ in 0..20 {
+        let mid = (near + far) / 2.0;
+        if contrast_ratio(from_hsl(h, s, mid), ground) >= ratio {
+            far = mid;
+        } else {
+            near = mid;
+        }
+    }
+    from_hsl(h, s, far)
+}
+
+/// Lines rather than text (separators, borders, quote bars): contrast leaves them be.
+const LINES: [u32; 5] = [0x39435a, 0x59657e, 0x6f86b8, 0x6f5a9e, 0x2f5fb0];
+
 /// The conversation's colours for a theme: Crud-Code's palette in, the theme's out — separately for
 /// text (`fg`) and fills (`bg`), since one colour can be both (a diff gutter's text and an error).
+/// Text colours chosen apart from the theme take their places, and text is held to the contrast
+/// asked for against the window's background (`ground`).
 pub struct ColourMap {
     content: Content,
+    text: Option<&'static TextColours>,
+    contrast: Contrast,
+    ground: u32,
     memo: std::cell::RefCell<std::collections::HashMap<(u32, bool), u32>>,
 }
 
@@ -87,7 +322,19 @@ const CLAUDE_CODE: &[(u32, u32)] = &[
 
 impl ColourMap {
     pub fn new(content: Content) -> ColourMap {
-        ColourMap { content, memo: Default::default() }
+        ColourMap { content, text: None, contrast: Contrast::Normal, ground: 0, memo: Default::default() }
+    }
+
+    /// Text with no colour of its own (`fg`, the theme's): the text colours' own text, held to
+    /// the contrast asked for.
+    pub fn plain(&self, fg: u32) -> u32 {
+        held_to(self.text.map_or(fg, |t| t.text), self.ground, self.contrast.ratio())
+    }
+
+    /// With text colours of its own (None: the theme's), held to `contrast` against `ground`.
+    pub fn with_text(mut self, text: Option<&'static TextColours>, contrast: Contrast, ground: u32) -> ColourMap {
+        (self.text, self.contrast, self.ground) = (text, contrast, ground);
+        self
     }
 
     pub fn fg(&self, c: u32) -> u32 {
@@ -99,17 +346,19 @@ impl ColourMap {
     }
 
     fn map(&self, c: u32, bg: bool) -> u32 {
-        if self.content == Content::Own {
+        if self.content == Content::Own && self.text.is_none() && self.contrast == Contrast::Normal {
             return c;
         }
         if let Some(v) = self.memo.borrow().get(&(c, bg)) {
             return *v;
         }
-        let v = match self.content {
-            Content::Own => c,
-            Content::ClaudeCode => claude_code(c),
-            Content::Light => light(c, bg),
+        let v = match (self.text.and_then(|t| t.slot(c)), self.content) {
+            (Some(v), _) => v,
+            (None, Content::Own) => c,
+            (None, Content::ClaudeCode) => claude_code(c),
+            (None, Content::Light) => light(c, bg),
         };
+        let v = if bg || LINES.contains(&c) { v } else { held_to(v, self.ground, self.contrast.ratio()) };
         self.memo.borrow_mut().insert((c, bg), v);
         v
     }
@@ -279,6 +528,53 @@ mod tests {
         assert!(!is_light(lt.fg(0x87d787)));
         assert_eq!(Content::of("Daylight", &Appearance::named("Daylight").unwrap()), Content::Light);
         assert_eq!(Content::of("Claude Code", &Appearance::named("Claude Code").unwrap()), Content::ClaudeCode);
+    }
+
+    #[test]
+    fn text_colours_take_the_texts_places_and_contrast_holds_text_off_the_background() {
+        use crate::markup::{ADD_BG, FG_ASSISTANT, HL_FLAG, HL_KW, HL_STR};
+        let ground = 0x111617;
+        let tokyo = TextColours::named("tokyo night", false).unwrap();
+        assert!(TextColours::named("Tokyo Night", true).is_none(), "a dark palette isn't offered for light themes");
+        let m = ColourMap::new(Content::Own).with_text(Some(tokyo), Contrast::Normal, ground);
+        assert_eq!((m.fg(HL_KW), m.fg(HL_STR), m.fg(FG_ASSISTANT), m.bg(ADD_BG)), (0xbb9af7, 0x9ece6a, 0xc0caf5, 0x20303b));
+        // What isn't text keeps the theme's colours: the brand, overlay titles (not the flags).
+        assert_eq!(m.fg(0x7d9bff), 0x7d9bff);
+        assert_eq!(m.fg(0x9ab8ff), 0x9ab8ff);
+        assert_eq!(m.fg(HL_FLAG), tokyo.flag);
+        // Contrast: Tokyo Night's comments (about 2.9 : 1 here) brought up to 4.5 and 7, its hue
+        // kept; text that has it already, untouched; lines and fills left alone.
+        let comment = tokyo.comment;
+        assert!(contrast_ratio(comment, ground) < 4.5);
+        for (c, want) in [(Contrast::High, 4.5), (Contrast::Highest, 7.0)] {
+            let m = ColourMap::new(Content::Own).with_text(Some(tokyo), c, ground);
+            let got = m.fg(crate::markup::HL_COMMENT);
+            assert!(contrast_ratio(got, ground) >= want - 0.05, "{got:06x}");
+            assert!(contrast_ratio(got, ground) < want + 0.5, "only as far as it takes: {got:06x}");
+            assert!((to_hsl(got).0 - to_hsl(comment).0).abs() < 0.02, "same hue");
+            assert_eq!(m.fg(FG_ASSISTANT), tokyo.text);
+            assert_eq!(m.fg(0x39435a), 0x39435a);
+            assert_eq!(m.bg(ADD_BG), tokyo.add_bg);
+        }
+        // On a light background, darkened instead.
+        let day = Appearance::named("Daylight").unwrap().background;
+        let m = ColourMap::new(Content::Light).with_text(None, Contrast::Highest, day);
+        assert!(contrast_ratio(m.fg(crate::markup::HL_COMMENT), day) >= 6.95);
+        assert_eq!(Contrast::named(Some("High")), Contrast::High);
+        assert_eq!(Contrast::named(None), Contrast::Normal);
+    }
+
+    #[test]
+    fn every_text_colour_reads_on_its_kind_of_background() {
+        // Some palettes are soft by design (Solarized); High contrast makes any of them readable.
+        for t in TEXT_COLOURS {
+            let ground = if t.light { 0xf2eef6 } else { 0x111617 };
+            assert!(contrast_ratio(t.text, ground) >= 4.5, "{}: text", t.name);
+            let high = ColourMap::new(if t.light { Content::Light } else { Content::Own }).with_text(Some(t), Contrast::High, ground);
+            for c in [crate::markup::HL_KW, crate::markup::HL_STR, crate::markup::HL_FN, crate::markup::HL_COMMENT, crate::markup::COL_DIM] {
+                assert!(contrast_ratio(high.fg(c), ground) >= 4.45, "{}: {c:06x}", t.name);
+            }
+        }
     }
 
     #[test]

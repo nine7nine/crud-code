@@ -174,6 +174,9 @@ mod tests {
             keep_awake: true,
             auto_continue: false,
             window_size: None,
+            text_colours_dark: None,
+            text_colours_light: None,
+            contrast: None,
         };
         let o = opts_for(&cfg, "claude", &a).unwrap();
         assert_eq!((o.cwd.as_path(), o.config_dir.as_deref()), (d.as_path(), Some(d.as_path())));
