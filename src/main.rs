@@ -440,6 +440,7 @@ fn main() {
         mru: Vec::new(),
         tab_drag: None,
         clicked: Arc::new(Mutex::new(Vec::new())),
+        awake: platform::Awake::default(),
         instance_rx,
         running: running::Running::shared(),
     };
@@ -718,6 +719,8 @@ struct App {
     record: bool,
     /// Notifications clicked (on their threads): the tab, and the token to come forward with.
     clicked: Clicked,
+    /// The sleep lock, held while a tab is working.
+    awake: platform::Awake,
     /// The sessions running on this computer outside the tabs, shared with the Sessions page.
     running: running::Shared,
     /// What later starts of Crud-Code handed over (see instance.rs).
@@ -1319,6 +1322,10 @@ impl App {
         for (i, fx) in first_msgs {
             self.effects(fx, i);
         }
+        // Working: busy and not waiting for an answer (a question left overnight shouldn't keep
+        // the computer up).
+        let working = self.panes.iter().any(|p| p.s.busy && p.s.perm.is_none());
+        self.awake.set(self.record && self.cfg.keep_awake && working);
         if self.cfg.notifications && self.record {
             for n in notes {
                 let (clicked, wake) = (self.clicked.clone(), self.waker.clone());

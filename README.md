@@ -157,6 +157,9 @@ and each account's settings.json, CLAUDE.md and settings.local.json. Edit opens 
   that copies its code exactly as written, tabs included.
 - **Engine:** Ctrl+Shift+R restarts a tab's engine.
 - **Settings:** Ctrl+, opens them.
+- **Sleep:** the computer doesn't go to sleep while a tab is working (a logind lock, as
+  `systemd-inhibit` takes; a tab waiting for you doesn't count). The screen still locks and
+  turns off. Settings → Appearance → Sleep turns it off.
 - **Memory and context:** `/memory` lists the memory files Claude reads in this tab, with what
   each costs; Enter opens one in the file editor. `/context 150k` sets this tab's limit: from 100k the engine
   compacts within it; under that, you're told when it's passed, to `/compact`. The header meter

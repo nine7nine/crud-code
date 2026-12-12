@@ -10,6 +10,63 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+/// Holds off sleep while Claude works: a logind "sleep" lock (what `systemd-inhibit` takes; KDE
+/// and GNOME list it as blocking sleep). The screen still locks and blanks as usual. The locked
+/// command is `tail --pid=<this process>`, so a crash can't leave the lock behind.
+#[derive(Default)]
+pub struct Awake {
+    #[cfg(target_os = "linux")]
+    child: Option<std::process::Child>,
+    /// `systemd-inhibit` couldn't start: don't try again every frame.
+    #[cfg(target_os = "linux")]
+    failed: bool,
+}
+
+impl Awake {
+    /// Take the lock (`on`) or let it go; a no-op when it's already so.
+    #[cfg(target_os = "linux")]
+    pub fn set(&mut self, on: bool) {
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+        if on && self.child.is_none() && !self.failed {
+            let pid = std::process::id().to_string();
+            let spawned = Command::new("systemd-inhibit")
+                .args(["--what=sleep", "--mode=block", "--who=Crud-Code", "--why=Claude is working", "tail", "--pid", &pid, "-f", "/dev/null"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(0)
+                .spawn();
+            match spawned {
+                Ok(c) => self.child = Some(c),
+                Err(_) => self.failed = true,
+            }
+        } else if !on && let Some(mut c) = self.child.take() {
+            // systemd-inhibit and its tail are one process group.
+            if let Some(p) = i32::try_from(c.id()).ok().and_then(rustix::process::Pid::from_raw) {
+                let _ = rustix::process::kill_process_group(p, rustix::process::Signal::TERM);
+            }
+            let _ = c.wait();
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    pub fn set(&mut self, _: bool) {}
+    /// The lock is held.
+    #[cfg(test)]
+    pub fn held(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        return self.child.is_some();
+        #[cfg(not(target_os = "linux"))]
+        false
+    }
+}
+
+impl Drop for Awake {
+    fn drop(&mut self) {
+        self.set(false);
+    }
+}
+
 /// A notification: `key` groups them (one tab's newest replaces its previous one).
 pub struct Note {
     pub key: u64,
@@ -567,5 +624,33 @@ mod tests {
         let stop = std::sync::atomic::AtomicBool::new(true);
         assert_eq!(run_in_terminal(&[term.to_string_lossy().into_owned()], "sleep 5", &[], &stop), Ok(false));
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod awake_tests {
+    use super::Awake;
+
+    fn listed() -> bool {
+        let out = std::process::Command::new("systemd-inhibit").args(["--list", "--no-pager"]).output().expect("systemd-inhibit");
+        String::from_utf8_lossy(&out.stdout).contains("Claude is working")
+    }
+
+    /// Takes a real logind sleep lock for a moment (run by hand: `cargo test -- --ignored awake`).
+    #[test]
+    #[ignore]
+    fn awake_takes_the_sleep_lock_and_lets_it_go() {
+        let mut a = Awake::default();
+        a.set(true);
+        assert!(a.held());
+        let t = std::time::Instant::now();
+        while !listed() && t.elapsed().as_secs() < 5 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(listed(), "logind doesn't list the lock");
+        a.set(false);
+        assert!(!a.held());
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!listed(), "the lock outlived set(false)");
     }
 }

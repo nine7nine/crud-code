@@ -362,6 +362,7 @@ enum Act {
     Opacity,
     ReverseScroll,
     Notifications,
+    KeepAwake,
     /// The window's size when it opens: typed (or Del for the default).
     WindowSize,
     /// … or this window's.
@@ -1731,6 +1732,14 @@ impl Settings {
             "notifications: a desktop notification when Claude asks something, wants permission, has a plan ready, or finishes a long turn, while you're in another tab or app. Click it to go there.",
             vec![Widget::Toggle { on, act: Act::Notifications }],
         ));
+        v.push(Row::gap());
+        v.push(Row::heading("Sleep"));
+        let on = self.raw_get(&["keep_awake"]).and_then(Value::as_bool).unwrap_or(true);
+        v.push(Row::control(
+            "Keep the computer awake while Claude works",
+            "keep_awake: no sleep while a tab is working (waiting for you doesn't count). The screen still locks.",
+            vec![Widget::Toggle { on, act: Act::KeepAwake }],
+        ));
         v
     }
 
@@ -2523,6 +2532,13 @@ impl Settings {
                     }),
                 }
             }
+            Act::KeepAwake => match toggle(&how) {
+                Some(on) => self.edit_config(&format!("keep awake {}", if on { "on" } else { "off" }), |m, _| {
+                    m.insert("keep_awake".into(), json!(on));
+                    Ok(())
+                }),
+                None => SetFx::default(),
+            },
             Act::Notifications => match toggle(&how) {
                 Some(on) => self.edit_config(&format!("notifications {}", if on { "on" } else { "off" }), |m, _| {
                     m.insert("notifications".into(), json!(on));
@@ -4017,6 +4033,7 @@ pub(crate) fn check_config(v: &Value) -> Result<(), String> {
     is("window_size", |v| v.as_array().is_some_and(|a| a.len() == 2 && a.iter().all(Value::is_u64)))?;
     is("reverse_scroll", Value::is_boolean)?;
     is("notifications", Value::is_boolean)?;
+    is("keep_awake", Value::is_boolean)?;
     is("folders", |f| f.as_object().is_some_and(|f| f.values().all(Value::is_string)))?;
     is("accounts", |a| {
         a.as_object().is_some_and(|a| {
@@ -4264,6 +4281,7 @@ mod tests {
             opacity: None,
             reverse_scroll: false,
             notifications: true,
+            keep_awake: true,
             window_size: None,
         };
         let paths = Paths { config: t.0.join("xdg/crud-code/config.json"), home: t.0.join("home"), audit: t.0.join("state/handoffs.jsonl"), bin: "/nonexistent/claude".into(), checks: false };
@@ -4713,6 +4731,7 @@ mod tests {
             opacity: None,
             reverse_scroll: false,
             notifications: true,
+            keep_awake: true,
             window_size: None,
         };
         let a = cfg.accounts[0].clone();

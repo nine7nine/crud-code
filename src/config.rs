@@ -12,6 +12,7 @@
 //!   "handoff": { "enabled": true, "approve_out": true, "approve_back": true, "returns": "full" },
 //!   "reverse_scroll": false,
 //!   "notifications": true,
+//!   "keep_awake": true,
 //!   "window_size": [1180, 820],
 //!   "sandbox": {
 //!     "accounts": {
@@ -92,6 +93,8 @@ pub struct Config {
     pub reverse_scroll: bool,
     /// Desktop notifications when a tab needs you (or finishes) while you're elsewhere.
     pub notifications: bool,
+    /// Hold off sleep while a tab is working (not while it waits for you).
+    pub keep_awake: bool,
     /// The window's size when it opens (--size wins), width × height.
     pub window_size: Option<(u32, u32)>,
 }
@@ -247,6 +250,7 @@ struct Raw {
     opacity: Option<u8>,
     reverse_scroll: Option<bool>,
     notifications: Option<bool>,
+    keep_awake: Option<bool>,
     window_size: Option<Vec<u32>>,
 }
 
@@ -254,7 +258,7 @@ struct Raw {
 /// `folders`, whose keys are names). Keep in step with the Raw structs above (a test checks).
 pub fn known_keys(path: &[&str]) -> Option<&'static [&'static str]> {
     Some(match path {
-        [] => &["claude_bin", "default_account", "accounts", "folders", "handoff", "sandbox", "theme", "font_size", "opacity", "reverse_scroll", "notifications", "window_size"],
+        [] => &["claude_bin", "default_account", "accounts", "folders", "handoff", "sandbox", "theme", "font_size", "opacity", "reverse_scroll", "notifications", "keep_awake", "window_size"],
         ["accounts", _] => &["config_dir", "role"],
         ["handoff"] => &["enabled", "approve_out", "approve_back", "returns"],
         ["sandbox"] => &["work", "allow", "allow_ro", "personal_hides_work", "sign_commits", "accounts"],
@@ -423,6 +427,7 @@ impl Config {
             opacity: raw.opacity.map(|o| o.clamp(crate::theme::MIN_OPACITY, 100)),
             reverse_scroll: raw.reverse_scroll.unwrap_or(false),
             notifications: raw.notifications.unwrap_or(true),
+            keep_awake: raw.keep_awake.unwrap_or(true),
             window_size: raw.window_size.filter(|v| v.len() == 2 && window_size_ok(v[0], v[1])).map(|v| (v[0], v[1])),
         }
     }
@@ -491,6 +496,7 @@ mod tests {
             opacity: None,
             reverse_scroll: false,
             notifications: true,
+            keep_awake: true,
             window_size: None,
         }
     }
