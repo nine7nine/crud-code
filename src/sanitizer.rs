@@ -95,17 +95,20 @@ pub struct Issue {
     pub stacks: Vec<Stack>,
     /// Where UBSan said it happened (line and column).
     pub loc: Option<Frame>,
+    /// With none of its frames in the program's own code (a Rust leak in Vec's generic code): the
+    /// program's function its frames name (`crud_code::chrome::Chrome::controls`), no place.
+    pub caller: Option<Frame>,
 }
 
 impl Issue {
     fn new(tool: Tool, kind: impl Into<String>) -> Issue {
-        Issue { tool, kind: kind.into(), detail: String::new(), count: 1, bytes: 0, stacks: Vec::new(), loc: None }
+        Issue { tool, kind: kind.into(), detail: String::new(), count: 1, bytes: 0, stacks: Vec::new(), loc: None, caller: None }
     }
     /// Where it is: UBSan's place, else the first stack's first frame in the program's own code,
     /// else its first with a file.
     pub fn at(&self) -> Option<&Frame> {
         let first = self.stacks.iter().find(|s| !s.frames.is_empty());
-        self.loc.as_ref().or_else(|| first.and_then(|s| s.frames.iter().find(|f| f.own))).or_else(|| first.and_then(|s| s.frames.iter().find(|f| f.file.is_some())))
+        self.loc.as_ref().or_else(|| first.and_then(|s| s.frames.iter().find(|f| f.own))).or(self.caller.as_ref()).or_else(|| first.and_then(|s| s.frames.iter().find(|f| f.file.is_some())))
     }
     pub fn leak(&self) -> bool {
         matches!(self.tool, Tool::Lsan) || self.kind.ends_with(" lost") || self.kind == "still reachable"
@@ -469,6 +472,57 @@ fn unaddressed(s: &str) -> String {
     out.trim_end_matches(':').to_string()
 }
 
+/// The program's own crates (or C++ namespaces), from its own frames' names: `crud_code` from
+/// `crud_code::main`.
+fn own_crates(all: &[Issue]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for f in all.iter().flat_map(|i| &i.stacks).flat_map(|s| &s.frames).filter(|f| f.own) {
+        let name = f.func.trim_start_matches(['<', '&', '*']);
+        let Some((first, _)) = name.split_once("::") else { continue };
+        let ident = !first.is_empty() && first.chars().all(|c| c.is_alphanumeric() || c == '_');
+        if ident && !["std", "core", "alloc", "__gnu_cxx", "__cxxabiv1"].contains(&first) && !out.iter().any(|c| c == first) {
+            out.push(first.to_string());
+        }
+    }
+    out
+}
+
+/// The program's function (with `want_fn`; else anything of its) a frame's name names, inside
+/// generic code's type arguments: in `<Vec<T> as SpecFromIterNested<T, Map<…, <crud_code::chrome::
+/// Chrome>::controls::{closure#0}>>>::from_iter`, `crud_code::chrome::Chrome::controls`.
+fn named_in(func: &str, crates: &[String], want_fn: bool) -> Option<String> {
+    let mut best: Option<String> = None;
+    for c in crates {
+        let pat = format!("{c}::");
+        for (k, _) in func.match_indices(&pat) {
+            let before = func[..k].chars().next_back();
+            if before.is_some_and(|b| b.is_alphanumeric() || b == '_' || b == ':') {
+                continue;
+            }
+            // The path from there: names and `::`; `<crate::Type>::method` reads on past the `>`.
+            let mut name = String::new();
+            let rest = &func[k..];
+            let mut opened = before == Some('<');
+            for (j, ch) in rest.char_indices() {
+                if ch.is_alphanumeric() || ch == '_' || ch == ':' {
+                    name.push(ch);
+                } else if ch == '>' && opened && rest[j + 1..].starts_with("::") {
+                    opened = false;
+                } else {
+                    break;
+                }
+            }
+            let name = name.trim_end_matches(':').to_string();
+            let last = name.rsplit("::").next().unwrap_or("");
+            let is_fn = last.chars().next().is_some_and(|ch| ch.is_lowercase() || ch == '_');
+            if name.contains("::") && (!want_fn || is_fn) {
+                best = Some(name);
+            }
+        }
+    }
+    best
+}
+
 /// The reports in a log's `text`, gathered.
 pub fn parse(text: &str) -> Log {
     let mut all: Vec<Issue> = Vec::new();
@@ -478,6 +532,8 @@ pub fn parse(text: &str) -> Log {
     let mut dump = false;
     let mut vg_tool = Tool::Memcheck;
     let mut note = None;
+    // (LeakSanitizer's one report lists every leak.)
+    let mut reports = 0;
     let finish = |cur: &mut Option<Issue>, all: &mut Vec<Issue>| {
         if let Some(mut i) = cur.take() {
             if i.detail.is_empty() {
@@ -514,6 +570,7 @@ pub fn parse(text: &str) -> Log {
                 push_frame(&mut cur, f);
             } else if let Some((kind, detail, bytes)) = valgrind_error(t) {
                 finish(&mut cur, &mut all);
+                reports += 1;
                 let mut i = Issue::new(vg_tool, kind);
                 (i.detail, i.bytes) = (detail, bytes);
                 cur = Some(i);
@@ -533,29 +590,34 @@ pub fn parse(text: &str) -> Log {
         // A report's start.
         if let Some(r) = body.strip_prefix("ERROR: AddressSanitizer: ") {
             finish(&mut cur, &mut all);
+            reports += 1;
             (dump, leaks) = (false, false);
             cur = Some(Issue::new(Tool::Asan, sanitizer_kind(r)));
             continue;
         }
         if body.starts_with("ERROR: LeakSanitizer:") {
             finish(&mut cur, &mut all);
+            reports += 1;
             (dump, leaks) = (false, true);
             continue;
         }
         if let Some(r) = body.strip_prefix("WARNING: MemorySanitizer: ") {
             finish(&mut cur, &mut all);
+            reports += 1;
             dump = false;
             cur = Some(Issue::new(Tool::Msan, sanitizer_kind(r)));
             continue;
         }
         if let Some(r) = body.strip_prefix("WARNING: ThreadSanitizer: ") {
             finish(&mut cur, &mut all);
+            reports += 1;
             dump = false;
             cur = Some(Issue::new(Tool::Tsan, sanitizer_kind(r)));
             continue;
         }
         if let Some((at, msg)) = t.split_once(": runtime error: ") {
             finish(&mut cur, &mut all);
+            reports += 1;
             dump = false;
             let (kind, detail) = match msg.split_once(": ") {
                 Some((k, d)) if k.len() < 60 => (k.to_string(), d.to_string()),
@@ -616,7 +678,18 @@ pub fn parse(text: &str) -> Log {
         }
     }
     finish(&mut cur, &mut all);
-    let reports = all.len();
+    // Where those with none of the program's own frames were called from in it, by name.
+    let crates = own_crates(&all);
+    for i in &mut all {
+        let Some(s) = i.stacks.iter().find(|s| !s.frames.is_empty()) else { continue };
+        if s.frames.iter().any(|f| f.own) {
+            continue;
+        }
+        let named = |want_fn: bool| s.frames.iter().find_map(|f| named_in(&f.func, &crates, want_fn));
+        if let Some(func) = named(true).or_else(|| named(false)) {
+            i.caller = Some(Frame { func, file: None, line: None, col: None, module: None, own: true });
+        }
+    }
     // The same ones together, counted (leaks' bytes added up).
     let mut issues: Vec<Issue> = Vec::new();
     let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
@@ -895,7 +968,7 @@ Exiting
     #[test]
     fn leaks_from_the_same_place_are_one_and_their_bytes_add_up() {
         let log = parse(LSAN);
-        assert_eq!(log.reports, 3);
+        assert_eq!(log.reports, 1, "LeakSanitizer's one report, of three leaks");
         assert_eq!(log.issues.len(), 2, "{:#?}", log.issues);
         let direct = &log.issues[0];
         assert_eq!((direct.kind.as_str(), direct.count, direct.bytes), ("Indirect leak", 1, 48), "biggest first");
@@ -954,7 +1027,7 @@ Exiting
         log.path = "~/run/asan.log".into();
         log.shorten(Path::new("/src"));
         let said = log.reply();
-        assert!(said.starts_with("Shown to the user: ~/run/asan.log: 5 reports, 3 distinct problems (ASan, LSan)."), "{said}");
+        assert!(said.starts_with("Shown to the user: ~/run/asan.log: 3 reports, 3 distinct problems (ASan, LSan)."), "{said}");
         assert!(said.contains("\n1. ASan heap-use-after-free ×2: READ of size 4 thread T0, at use_after_free (bugs.c:8); freed: use_after_free (bugs.c:8); allocated: make_node (bugs.c:7)"), "{said}");
         assert!(said.contains("\n3. LSan Direct leak ×2, 32 bytes, at make_node (bugs.c:7)"), "{said}");
         assert!(parse("all fine\n").reply().starts_with("No sanitizer"));
