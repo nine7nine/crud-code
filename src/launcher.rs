@@ -356,8 +356,11 @@ pub struct Launcher {
     live_sel: usize,
     /// Other devices' sessions, once looked up (and what went wrong, per account).
     remote: Vec<crate::devices::Remote>,
-    remote_errors: Vec<String>,
-    remote_loading: Option<Receiver<(Vec<crate::devices::Remote>, Vec<String>)>>,
+    /// Why an account's lookup failed: (the account, why).
+    remote_errors: Vec<(usize, String)>,
+    /// A lookup running: each account's answer as it comes, and how many are still to come.
+    remote_loading: Option<(Receiver<(usize, Result<Vec<crate::devices::Remote>, String>)>, usize)>,
+    /// Some account has answered a lookup.
     remote_looked: bool,
     /// This computer's name, for its group's title.
     host: Option<String>,
@@ -478,12 +481,21 @@ impl Launcher {
             }
             changed = true;
         }
-        if let Some(rx) = &self.remote_loading
-            && let Ok((v, errors)) = rx.try_recv()
+        // Each account's answer shows as it comes (a slow or failing one doesn't hold the rest up).
+        while let Some((rx, left)) = &mut self.remote_loading
+            && let Ok((i, got)) = rx.try_recv()
         {
-            self.remote = v;
-            self.remote_errors = errors;
-            self.remote_loading = None;
+            *left -= 1;
+            if *left == 0 {
+                self.remote_loading = None;
+            }
+            self.remote.retain(|r| r.account != i);
+            self.remote_errors.retain(|e| e.0 != i);
+            match got {
+                Ok(v) => self.remote.extend(v),
+                Err(e) => self.remote_errors.push((i, e)),
+            }
+            self.remote_errors.sort();
             self.remote_looked = true;
             self.refilter_live();
             changed = true;
@@ -508,34 +520,25 @@ impl Launcher {
         self.live_loading = Some(rx);
     }
 
-    /// Look up the sessions on your other devices, on every account at once (devices.rs).
+    /// Look up the sessions on your other devices and in the cloud, on every account at once
+    /// (devices.rs). Each account's answer arrives on its own.
     fn load_remote(&mut self) {
         if self.remote_loading.is_some() {
             return;
         }
         let (tx, rx) = channel();
-        let (bin, cfg, w) = (self.bin.clone(), self.cfg.clone(), self.wake.clone());
-        std::thread::spawn(move || {
-            let dir = state_dir().join("lookup");
-            let _ = std::fs::create_dir_all(&dir);
-            let jobs: Vec<_> = (0..cfg.accounts.len())
-                .map(|i| {
-                    let (bin, cfg, dir) = (bin.clone(), cfg.clone(), dir.clone());
-                    std::thread::spawn(move || crate::devices::lookup(&cfg, &bin, i, &dir))
-                })
-                .collect();
-            let (mut all, mut errors) = (Vec::new(), Vec::new());
-            for (i, j) in jobs.into_iter().enumerate() {
-                match j.join() {
-                    Ok(Ok(v)) => all.extend(v),
-                    Ok(Err(e)) => errors.push(format!("{}: {e}", cfg.accounts[i].name)),
-                    Err(_) => errors.push(format!("{}: the lookup failed", cfg.accounts[i].name)),
-                }
-            }
-            let _ = tx.send((all, errors));
-            w();
-        });
-        self.remote_loading = Some(rx);
+        let dir = state_dir().join("lookup");
+        let _ = std::fs::create_dir_all(&dir);
+        let n = self.cfg.accounts.len();
+        for i in 0..n {
+            let (bin, cfg, dir, tx, w) = (self.bin.clone(), self.cfg.clone(), dir.clone(), tx.clone(), self.wake.clone());
+            std::thread::spawn(move || {
+                let got = crate::devices::lookup(&cfg, &bin, i, &dir);
+                let _ = tx.send((i, got));
+                w();
+            });
+        }
+        self.remote_loading = (n > 0).then_some((rx, n));
         self.refilter_live();
     }
 
@@ -579,9 +582,11 @@ impl Launcher {
         }
         let mut rows: Vec<Item> = scored.into_iter().map(|(_, i)| Item::Here(i)).collect();
         let cloud = self.view == View::Cloud;
-        if self.remote_looked && self.remote_loading.is_none() {
+        if self.remote_looked {
             rows.extend(self.remote.iter().enumerate().filter(|(_, r)| r.cloud == cloud && fuzzy(&q, &r.name.to_lowercase(), &r.name.to_lowercase()).is_some()).map(|(i, _)| Item::Other(i)));
-        } else {
+        }
+        // Until every account has answered, the Find row stays (saying it's looking).
+        if !self.remote_looked || self.remote_loading.is_some() {
             rows.push(Item::Find);
         }
         if cloud {
@@ -1040,7 +1045,7 @@ impl Launcher {
             cards.push((at + title_h, h));
             at += title_h + h + gap;
         }
-        let errs = self.remote_errors.clone();
+        let errs: Vec<String> = self.remote_errors.iter().map(|(i, e)| format!("{}: {e}", self.cfg.accounts.get(*i).map_or("?", |a| a.name.as_str()))).collect();
         let total = at - gap + if errs.is_empty() { 0.0 } else { d.u(12.0) + errs.len() as f32 * d.u(20.0) };
         let row_top = |k: usize| -> f32 {
             for ((_, rows, _), (top, _)) in groups.iter().zip(&cards) {

@@ -34,6 +34,9 @@ pub struct Remote {
     pub cloud: bool,
 }
 
+/// How long Remote Control gets to connect.
+const CONNECT: Duration = Duration::from_secs(30);
+
 const PROMPT: &str = "You list Claude Code sessions. Call the ListAgents tool once, then reply with just: done";
 
 /// The sessions on other devices and in the cloud, in a ListAgents result (`tool_use_result`).
@@ -88,10 +91,15 @@ pub fn lookup(cfg: &Config, bin: &str, i: usize, dir: &Path) -> Result<Vec<Remot
     let mut rows: Option<Vec<Row>> = None;
     let mut asked = false;
     let started = Instant::now();
+    // When Remote Control was asked to come on: it must connect within CONNECT.
+    let mut rc_at: Option<Instant> = None;
     e.send(&crate::protocol::initialize("init"));
     loop {
         if started.elapsed() > Duration::from_secs(90) {
             return Err("Claude Code didn't answer in time".into());
+        }
+        if !asked && rc_at.is_some_and(|t| t.elapsed() > CONNECT) {
+            return Err("Remote Control didn't connect in time".into());
         }
         let evs = e.drain();
         if evs.is_empty() {
@@ -124,6 +132,7 @@ pub fn lookup(cfg: &Config, bin: &str, i: usize, dir: &Path) -> Result<Vec<Remot
                                 return Err("Remote Control isn't available on this account (on a Team or Enterprise plan, an Owner has to allow it)".into());
                             }
                             e.send(&crate::protocol::control("rc-on", json!({"subtype": "remote_control", "enabled": true})));
+                            rc_at = Some(Instant::now());
                         }
                         "rc-on" => {
                             if let Some(err) = err {
@@ -135,12 +144,21 @@ pub fn lookup(cfg: &Config, bin: &str, i: usize, dir: &Path) -> Result<Vec<Remot
                         _ => {}
                     }
                 }
-                "system" if v.get("subtype").and_then(Value::as_str) == Some("bridge_state") => {
-                    if v.get("state").and_then(Value::as_str) == Some("connected") && !asked {
+                "system" if v.get("subtype").and_then(Value::as_str) == Some("bridge_state") => match v.get("state").and_then(Value::as_str).unwrap_or("") {
+                    "connected" if !asked => {
                         asked = true;
                         e.send(&crate::protocol::user_message("List the sessions.", &[], &crate::protocol::new_uuid()));
                     }
-                }
+                    // It won't connect: say why, if Claude Code did.
+                    st @ ("failed" | "disabled" | "error") if !asked => {
+                        let why = ["error", "detail", "message", "reason"].iter().find_map(|k| v.get(*k).and_then(Value::as_str)).filter(|w| !w.is_empty());
+                        return Err(match why {
+                            Some(w) => format!("Remote Control couldn't connect: {w}"),
+                            None => format!("Remote Control couldn't connect ({st})"),
+                        });
+                    }
+                    _ => {}
+                },
                 // Only ListAgents may run.
                 "control_request" => {
                     let id = v.get("request_id").and_then(Value::as_str).unwrap_or("").to_string();

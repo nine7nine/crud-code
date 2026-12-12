@@ -26,7 +26,7 @@ one of the tabs).
 Started with `--tools ListAgents` (Crud-Code's lookup of your other devices' sessions), it answers
 any prompt with a ListAgents call: the rows in FAKE_REMOTE (JSON), else two made-up ones. With
 FAKE_NO_RC=w, an account whose CLAUDE_CONFIG_DIR's last part starts with "w" doesn't have Remote
-Control.
+Control. FAKE_RC_STUCK=w: its Remote Control never connects; FAKE_RC_FAIL=w: it fails to.
 """
 import json
 import os
@@ -38,9 +38,14 @@ SESSION = os.environ.get("FAKE_SESSION") or str(uuid.uuid4())
 LOOKUP = "ListAgents" in sys.argv[sys.argv.index("--tools") + 1:sys.argv.index("--tools") + 2] if "--tools" in sys.argv else False
 
 
+def this_account(var):
+    """The account's config dir's last part starts with $var."""
+    pre = os.environ.get(var)
+    return bool(pre and os.path.basename(os.environ.get("CLAUDE_CONFIG_DIR", "").rstrip("/")).startswith(pre))
+
+
 def rc_available():
-    pre = os.environ.get("FAKE_NO_RC")
-    return not (pre and os.path.basename(os.environ.get("CLAUDE_CONFIG_DIR", "").rstrip("/")).startswith(pre))
+    return not this_account("FAKE_NO_RC")
 
 
 def list_agents():
@@ -222,7 +227,10 @@ def main():
                 if m["request"].get("enabled"):
                     system("bridge_state", state="ready")
                     ok(m["request_id"], {"session_url": "https://claude.ai/code/session_fake01", "bridge_session_id": "cse_fake01"})
-                    system("bridge_state", state="connected", bridge_epoch=1)
+                    if this_account("FAKE_RC_FAIL"):
+                        system("bridge_state", state="failed", error="your organization has turned Remote Control off")
+                    elif not this_account("FAKE_RC_STUCK"):
+                        system("bridge_state", state="connected", bridge_epoch=1)
                 else:
                     ok(m["request_id"])
             elif sub == "get_task_output":
