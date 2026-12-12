@@ -51,11 +51,13 @@ pub struct Block {
     pub pics: Vec<crate::pics::Pic>,
     /// Files shown, as browsed: the folder, its folders, how far along.
     pub browse: Option<Box<crate::browse::Browse>>,
+    /// What a display tool's result shows besides text (a log's problems, …).
+    pub panel: Option<std::sync::Arc<crate::panel::Panel>>,
 }
 
 impl Block {
     pub fn new(kind: Kind, text: impl Into<String>) -> Block {
-        Block { kind, text: text.into(), tool_use_id: None, tool: None, input: None, parent: None, is_error: false, queued: false, line: None, uuid: None, pics: Vec::new(), browse: None }
+        Block { kind, text: text.into(), tool_use_id: None, tool: None, input: None, parent: None, is_error: false, queued: false, line: None, uuid: None, pics: Vec::new(), browse: None, panel: None }
     }
 }
 
@@ -118,6 +120,15 @@ pub fn mode_label(m: &str) -> &'static str {
 /// The in-process MCP server Crud-Code gives personal engines (its tools are `mcp__crud__*`).
 pub const HANDOFF_SERVER: &str = "crud";
 
+/// A display tool's call being worked on off the window's thread (a log read, …): answered when
+/// it's done.
+struct ToolJob {
+    request_id: String,
+    rpc_id: Value,
+    key: String,
+    rx: std::sync::mpsc::Receiver<crate::panel::Done>,
+}
+
 /// A call to the `ask_work` tool, waiting on the window: approval, then a work tab's answer.
 #[derive(Clone, Debug)]
 pub struct McpCall {
@@ -135,7 +146,7 @@ fn keeps_input(tool: Option<&str>) -> bool {
 
 /// Crud-Code's tools that only show the user something, asking nothing of them.
 pub fn only_shows(tool: &str) -> bool {
-    matches!(tool, crate::thumbs::SHOW_TOOL | crate::gitview::GIT_TOOL | crate::markup::report::TOOL)
+    matches!(tool, crate::thumbs::SHOW_TOOL | crate::gitview::GIT_TOOL | crate::markup::report::TOOL | crate::sanitizer::TOOL)
 }
 
 fn show_files_tool() -> Value {
@@ -432,6 +443,9 @@ pub struct Session {
     pub mcp_calls: Vec<McpCall>,
     /// The git page Claude asked to show the user (show_git): the folder, and its changes first.
     pub git_wanted: Option<(PathBuf, bool)>,
+    /// Display tools' calls being worked on, and what they'll show, waiting for their results.
+    jobs: Vec<ToolJob>,
+    panels: HashMap<String, std::sync::Arc<crate::panel::Panel>>,
     /// JSON-RPC ids of calls the engine gave up on (the turn was interrupted).
     pub mcp_cancelled: Vec<Value>,
     /// The tag of the turn now running (a handoff's id), 0 for the user's own.
@@ -525,6 +539,8 @@ impl Session {
             sandbox_said: false,
             mcp_calls: Vec::new(),
             git_wanted: None,
+            jobs: Vec::new(),
+            panels: HashMap::new(),
             mcp_cancelled: Vec::new(),
             cur_tag: 0,
             tagged_done: Vec::new(),
@@ -1032,10 +1048,11 @@ impl Session {
 
     /// Handle everything the engine has sent. True if anything changed.
     pub fn pump(&mut self) -> bool {
-        let Some(e) = self.engine.as_ref() else { return false };
+        let jobs = self.finish_jobs();
+        let Some(e) = self.engine.as_ref() else { return jobs };
         let evs = e.drain();
         if evs.is_empty() {
-            return false;
+            return jobs;
         }
         for ev in evs {
             match ev {
@@ -1046,6 +1063,43 @@ impl Session {
         }
         self.version += 1;
         true
+    }
+
+    /// Display tools' work that's done: Claude answered, what it shows kept for its result.
+    fn finish_jobs(&mut self) -> bool {
+        use std::sync::mpsc::TryRecvError;
+        let mut done = Vec::new();
+        self.jobs.retain(|j| match j.rx.try_recv() {
+            Ok(d) => {
+                done.push((j.request_id.clone(), j.rpc_id.clone(), j.key.clone(), d));
+                false
+            }
+            Err(TryRecvError::Empty) => true,
+            Err(TryRecvError::Disconnected) => {
+                done.push((j.request_id.clone(), j.rpc_id.clone(), j.key.clone(), crate::panel::Done { text: "It stopped before it finished.".into(), is_error: true, panel: None }));
+                false
+            }
+        });
+        let any = !done.is_empty();
+        for (request_id, rpc_id, key, d) in done {
+            if let Some(p) = d.panel {
+                self.panels.insert(key, std::sync::Arc::new(p));
+            }
+            let rpc = serde_json::json!({"jsonrpc": "2.0", "id": rpc_id, "result": {"content": [{"type": "text", "text": d.text}], "isError": d.is_error}});
+            self.send(&protocol::mcp_reply(&request_id, rpc));
+        }
+        any
+    }
+
+    /// Work for a display tool's call, off the window's thread; Claude's answer waits for it.
+    fn start_job(&mut self, request_id: String, rpc_id: Value, tool: &str, args: &Value, work: impl FnOnce() -> crate::panel::Done + Send + 'static) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wake = self.wake.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(work());
+            wake();
+        });
+        self.jobs.push(ToolJob { request_id, rpc_id, key: crate::panel::key(tool, args), rx });
     }
 
     /// A tagged turn (and any queued ones) won't finish: tell whoever is waiting.
@@ -1081,7 +1135,7 @@ impl Session {
                 "serverInfo": {"name": "crud-code", "version": env!("CARGO_PKG_VERSION")}
             })),
             ("tools/list", _) => {
-                let mut tools = vec![show_files_tool(), show_git_tool(), crate::markup::report::definition()];
+                let mut tools = vec![show_files_tool(), show_git_tool(), crate::markup::report::definition(), crate::sanitizer::definition()];
                 if self.handoff_tool {
                     tools.push(ask_work_tool());
                 }
@@ -1116,6 +1170,16 @@ impl Session {
             ("tools/call", Some(_)) if m["params"]["name"] == "show_report" => {
                 let (text, bad) = crate::markup::report::reply(&m["params"]["arguments"]);
                 reply(serde_json::json!({"content": [{"type": "text", "text": text}], "isError": bad}))
+            }
+            // The log read and gathered off the window's thread, inside the tab's sandbox if any.
+            ("tools/call", Some(rpc_id)) if m["params"]["name"] == "show_sanitizer" => {
+                let args = m["params"]["arguments"].clone();
+                let (cwd, sandbox, input) = (self.cwd.clone(), self.opts.sandbox.clone(), args.clone());
+                self.start_job(request_id, rpc_id.clone(), "show_sanitizer", &args, move || {
+                    let (text, is_error, log) = crate::sanitizer::run(&input, &cwd, sandbox.as_deref());
+                    crate::panel::Done { text, is_error, panel: log.map(crate::panel::Panel::Sanitizer) }
+                });
+                return;
             }
             // The window opens it (only for the user to see).
             ("tools/call", Some(_)) if m["params"]["name"] == "show_git" => {
@@ -1380,6 +1444,12 @@ impl Session {
                             (Some(t), input) => b.pics = crate::thumbs::pics_for(t, input),
                             _ => {}
                         }
+                    }
+                    // What a display tool's call worked out, for its result to show.
+                    if let (Some(t), Some(input)) =
+                        (tool.as_deref(), self.blocks.iter().rev().find(|t| t.kind == Kind::Tool && t.tool_use_id.as_deref() == Some(r.tool_use_id.as_str())).and_then(|t| t.input.as_ref()))
+                    {
+                        b.panel = self.panels.remove(&crate::panel::key(t, input));
                     }
                     // A Read's or Bash's result keeps the call's input: its path (or command) picks
                     // the highlighting. Answers to Claude's questions find their chips in it.
@@ -2114,6 +2184,35 @@ mod tests {
         let said = call(&mut s, "tools/call", show("/nonexistent/repo", false));
         assert!(!said.contains("Not found"), "{said}");
         assert_eq!(s.git_wanted.take(), Some(("/nonexistent/repo".into(), false)));
+    }
+
+    #[test]
+    fn a_sanitizer_log_is_read_off_the_window_thread_and_its_result_shows_the_problems() {
+        let dir = std::env::temp_dir().join(format!("crud-sanjob-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("asan.log");
+        std::fs::write(&log, "==1==ERROR: AddressSanitizer: heap-use-after-free on address 0x60 at pc 0x5\nREAD of size 4 at 0x60 thread T0\n    #0 0x5 in f /src/a.c:8\nSUMMARY: AddressSanitizer: heap-use-after-free /src/a.c:8 in f\n").unwrap();
+        let mut s = sinking();
+        let args = serde_json::json!({"path": log.to_string_lossy()});
+        s.mcp("r9".into(), HANDOFF_SERVER.into(), serde_json::json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "show_sanitizer", "arguments": args}}));
+        assert!(s.sink.as_ref().unwrap().is_empty(), "Claude's answer waits for the log to be read");
+        let t0 = std::time::Instant::now();
+        while s.sink.as_ref().unwrap().is_empty() && t0.elapsed() < std::time::Duration::from_secs(10) {
+            s.pump();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let sent = s.sink.as_mut().unwrap().pop().expect("answered").to_string();
+        assert!(sent.contains("r9") && sent.contains("1. ASan heap-use-after-free") && sent.contains("at f (/src/a.c:8)"), "{sent}");
+        // The call and its result arrive in the conversation: the result shows the problems.
+        let mut call = Block::new(Kind::Tool, crate::sanitizer::TOOL);
+        (call.tool, call.tool_use_id, call.input) = (Some(crate::sanitizer::TOOL.into()), Some("toolu_9".into()), Some(args));
+        s.blocks.push(call);
+        s.tool_names.insert("toolu_9".into(), crate::sanitizer::TOOL.into());
+        s.apply(Msg::ToolResults { results: vec![protocol::ToolResult { tool_use_id: "toolu_9".into(), text: "Shown to the user".into(), is_error: false, pics: Vec::new() }], parent: None });
+        let shown = s.blocks.last().unwrap();
+        assert!(matches!(shown.panel.as_deref(), Some(crate::panel::Panel::Sanitizer(l)) if l.issues.len() == 1 && l.issues[0].kind == "heap-use-after-free"), "{:?}", shown.panel);
+        assert!(s.panels.is_empty(), "taken by its result");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

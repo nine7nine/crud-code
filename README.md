@@ -204,6 +204,15 @@ it too.
   tables (figures set right; cells with a status, a bar or a sparkline) and progress bars. It's
   drawn as text in the conversation's own colours, so it follows the text colours and copies like
   the rest, and it costs about what the same thing in Markdown would.
+- **Sanitizer and Valgrind logs:** when a run under AddressSanitizer, LeakSanitizer,
+  ThreadSanitizer, MemorySanitizer, UndefinedBehaviorSanitizer or Valgrind's Memcheck leaves a log,
+  Claude hands its path to Crud-Code's `show_sanitizer` tool rather than reading it. The same problem
+  reported again and again is shown once with a count (leaks with their bytes added up), worst
+  first: what it is, what more the sanitizer said, and where it happened, was freed and was
+  allocated, in the program's own code, the places clickable (they open the file at that line).
+  Ctrl+O shows every stack, the runtime's and system's frames dimmed. Claude gets back a short list
+  of the distinct problems and where they are, not the log. A work tab's log is read inside its
+  sandbox.
 - **Files and folders to look through:** ask Claude to show you a folder or some files ("show
   me my Downloads") and it uses Crud-Code's own `show_files` tool: a small file browser in the
   conversation. A path bar (a click on a folder in it goes there), then the folders and files,

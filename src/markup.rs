@@ -8,6 +8,7 @@ use serde_json::Value;
 use crate::grid::{BOLD, ITALIC, char_width, str_width};
 use crate::session::{Block, Kind};
 
+mod issues;
 pub(crate) mod report;
 
 /// A run of text in one style.
@@ -562,6 +563,11 @@ fn result(o: &mut Out, b: &Block, expand: bool) {
         o.browser();
         return;
     }
+    // A log's problems (show_sanitizer).
+    if let Some(crate::panel::Panel::Sanitizer(log)) = b.panel.as_deref() {
+        issues::draw(o, log, expand);
+        return;
+    }
     // A report (show_report): the card, from what Claude sent.
     if !b.is_error
         && b.tool.as_deref() == Some(report::TOOL)
@@ -797,6 +803,7 @@ fn tool(o: &mut Out, b: &Block, expand: bool) {
         "Skill" => named(&mut head, "Skill", &s("skill")),
         crate::thumbs::SHOW_TOOL => named(&mut head, "Show files", &sanitize(&crate::thumbs::summary(&input))),
         report::TOOL => named(&mut head, "Report", &report::title(&input)),
+        crate::sanitizer::TOOL => named(&mut head, "Sanitizer log", &sanitize(&crate::config::tilde(std::path::Path::new(&s("path"))))),
         crate::gitview::GIT_TOOL => {
             let what = if input.get("changes").and_then(Value::as_bool) == Some(true) { "Show changes" } else { "Show git history" };
             named(&mut head, what, &sanitize(&crate::config::tilde(std::path::Path::new(&s("path")))))

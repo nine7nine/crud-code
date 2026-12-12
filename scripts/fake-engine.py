@@ -74,6 +74,10 @@ LOCK = threading.Lock()
 SLOW = {"on": False, "stop": False, "waiting": []}
 
 
+# Calls to Crud-Code's own tools waiting for its answer: request id → tool use id.
+MCP_CALLS = {}
+
+
 def out(o):
     with LOCK:
         sys.stdout.write(json.dumps(o) + "\n")
@@ -358,6 +362,15 @@ def main():
                 ok(m["request_id"])
         elif t == "control_response":
             r = m.get("response", {})
+            call = MCP_CALLS.pop(r.get("request_id"), None)
+            if call:
+                # Crud-Code's answer to one of its own tools, called below ("crud …"): the result.
+                rpc = r.get("response", {}).get("mcp_response", {}).get("result", {})
+                said = "".join(c.get("text", "") for c in rpc.get("content", []))
+                out({"type": "user", "session_id": SESSION, "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": call, "content": [{"type": "text", "text": said}], "is_error": bool(rpc.get("isError"))}]}})
+                assistant([{"type": "text", "text": "It's shown above."}])
+                result("done")
+                continue
             tid = pending.pop(r.get("request_id"), None)
             if tid:
                 answered(tid, r.get("response", {}))
@@ -390,6 +403,15 @@ def main():
                 out({"type": "user", "session_id": SESSION, "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tid, "content": [{"type": "text", "text": "Shown to the user."}]}]}})
                 assistant([{"type": "text", "text": "It's open above."}])
                 result("done")
+            elif word == "crud":
+                # "crud show_report {json}": Claude calling one of Crud-Code's own tools, as claude
+                # does: the tool use, then the call to Crud-Code's server; its answer is the result.
+                _, name, args = (text.split(None, 2) + ["", "{}"])[:3]
+                tid = "toolu_crud" + str(len(prompts))
+                assistant([{"type": "tool_use", "id": tid, "name": "mcp__crud__" + name, "input": json.loads(args)}])
+                rid = "mcp_" + tid
+                MCP_CALLS[rid] = tid
+                out({"type": "control_request", "request_id": rid, "request": {"subtype": "mcp_message", "server_name": "crud", "message": {"jsonrpc": "2.0", "id": len(prompts), "method": "tools/call", "params": {"name": name, "arguments": json.loads(args)}}}})
             elif word == "remote":
                 remote()
             elif word == "code":
