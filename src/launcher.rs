@@ -247,6 +247,12 @@ pub struct Launcher {
     query: String,
     rows: Vec<Row>,
     sel: usize,
+    /// The user moved the selection (keys, or the mouse moving over a row): until then the top
+    /// row ("New scratch chat") stays lit, however the list loads.
+    moved: bool,
+    /// Where the pointer was last: a window that opens under a resting pointer gets a motion
+    /// event without the mouse moving, and that mustn't pick a row.
+    ptr: Option<(f32, f32)>,
     /// The list scrolled by this many pixels; `follow`: bring the selection into view (keys).
     scroll: f32,
     follow: bool,
@@ -305,6 +311,8 @@ impl Launcher {
             query: String::new(),
             rows: Vec::new(),
             sel: 0,
+            moved: false,
+            ptr: None,
             scroll: 0.0,
             follow: true,
             manual: None,
@@ -451,8 +459,8 @@ impl Launcher {
     }
 
     fn refilter(&mut self) {
-        // (The scratch chat alone was lit only because the folders hadn't loaded yet.)
-        let keep = self.rows.get(self.sel).filter(|r| !(r.scratch && self.rows.len() == 1)).map(|r| r.path.clone());
+        // A row the user picked stays picked as the list reloads.
+        let keep = self.rows.get(self.sel).filter(|_| self.moved).map(|r| r.path.clone());
         self.rows.clear();
         if let Some((dir, base)) = self.typed_path() {
             // The folder itself first, then its subfolders matching what's typed after the slash.
@@ -510,9 +518,8 @@ impl Launcher {
                 Row { path: e.path.clone(), last: e.last.clone(), at: Some(e.at), scratch: false, name: e.name.clone() }
             }));
         }
-        // Nothing typed: the first folder (the current tab's) is lit, not the scratch chat above it.
-        let first = usize::from(self.query.is_empty() && self.rows.len() > 1 && self.rows[0].scratch);
-        self.sel = keep.and_then(|k| self.rows.iter().position(|r| r.path == k)).filter(|_| self.query.is_empty()).unwrap_or(first);
+        // Otherwise the top row: "New scratch chat" with nothing typed, the best match with.
+        self.sel = keep.and_then(|k| self.rows.iter().position(|r| r.path == k)).filter(|_| self.query.is_empty()).unwrap_or(0);
         self.scroll = 0.0;
         self.follow = true;
     }
@@ -1041,6 +1048,9 @@ impl Launcher {
             Key::Char('n') if m.ctrl => self.sel = (self.sel + 1).min(self.rows.len().saturating_sub(1)),
             _ => {}
         }
+        if matches!(k, Key::Up | Key::Down | Key::PgUp | Key::PgDown) || (m.ctrl && matches!(k, Key::Home | Key::End | Key::Char('p'))) {
+            self.moved = true;
+        }
         self.follow = true;
         LaunchFx::default()
     }
@@ -1151,8 +1161,14 @@ impl Launcher {
             }
             Mouse::Hover | Mouse::Drag => {
                 let h = self.hit(x, y);
+                // Only a pointer that really moved picks a row.
+                let moved = self.ptr.is_some_and(|p| p != (x, y));
+                self.ptr = Some((x, y));
                 match h {
-                    Some(Hit::Row(i)) => self.sel = i,
+                    Some(Hit::Row(i)) if moved => {
+                        self.sel = i;
+                        self.moved = true;
+                    }
                     Some(Hit::Live(i)) => self.live_sel = i,
                     _ => {}
                 }
@@ -1230,6 +1246,44 @@ mod tests {
         assert_eq!(l.live_rows, vec![1]);
         l.key(Key::Tab, Mods { ctrl: true, ..Mods::default() });
         assert_eq!((l.view, l.query.as_str()), (View::Folders, ""));
+    }
+
+    #[test]
+    fn new_scratch_chat_stays_lit_until_the_user_moves() {
+        let cfg = Config {
+            claude_bin: None,
+            accounts: vec![Account { name: "personal".into(), config_dir: None, work: false }],
+            default_account: "personal".into(),
+            folders: Vec::new(),
+            handoff: Default::default(),
+            sandbox: Default::default(),
+            theme: None,
+            font_size: None,
+            opacity: None,
+            reverse_scroll: false,
+            notifications: true,
+            window_size: None,
+        };
+        let here = Some((cfg.accounts[0].clone(), PathBuf::from("/p/here")));
+        let mut l = Launcher::new(&cfg, here, true, std::sync::Arc::new(|| {}), "/nonexistent/claude", Vec::new(), crate::running::Running::shared());
+        let entry = |p: &str, at| Entry { path: p.into(), last: None, at, name: None };
+        // The folders load after the window opens: the scratch chat stays lit.
+        l.entries = vec![entry("/p/here", 9), entry("/p/a", 5), entry("/p/b", 1)];
+        l.refilter();
+        assert!(l.rows[0].scratch && l.sel == 0);
+        // A pointer resting where the window opened doesn't pick a row; one that moves does.
+        l.hits = vec![(Rect::new(0.0, 0.0, 400.0, 50.0), Hit::Row(2))];
+        l.mouse(Mouse::Hover, 10.0, 10.0);
+        l.mouse(Mouse::Hover, 10.0, 10.0);
+        assert_eq!(l.sel, 0);
+        l.mouse(Mouse::Hover, 12.0, 10.0);
+        assert_eq!(l.sel, 2);
+        // A key moves it too, and a reload keeps what was picked.
+        l.key(Key::Up, Mods::default());
+        assert_eq!(l.rows[l.sel].path, PathBuf::from("/p/here"));
+        l.entries.push(entry("/p/c", 20));
+        l.refilter();
+        assert_eq!(l.rows[l.sel].path, PathBuf::from("/p/here"));
     }
 
     #[test]
