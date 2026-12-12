@@ -376,6 +376,8 @@ pub struct Pane {
     status_line: Option<String>,
     /// The account's own status line (settings.json `statusLine`), under the input box.
     sl: crate::statusline::StatusLine,
+    /// Snapshot test hook (CRUD_SELECT=<n>): select the conversation's last n rows when drawn.
+    pub select_tail: Option<usize>,
     /// The grid's size when last drawn: COLUMNS and LINES for the status line command (None
     /// until the first draw: nothing runs before it's known).
     sl_size: Option<(i32, i32)>,
@@ -667,6 +669,7 @@ impl Pane {
             status_line: None,
             sl: Default::default(),
             sl_size: None,
+            select_tail: None,
             sl_busy: false,
             editing: None,
             find: None,
@@ -1210,6 +1213,11 @@ impl Pane {
         self.geo.hdr = hdr;
         self.geo.body = body;
         self.geo.first = first;
+        if let Some(n) = self.select_tail.take()
+            && total > 0
+        {
+            self.sel = Selection { on: true, drag: false, a: (total.saturating_sub(n), 0), c: (total - 1, i32::MAX / 2) };
+        }
         let selr = self.sel.on.then(|| self.sel.ordered());
         let mut btns: Vec<(i32, i32, i32, std::sync::Arc<str>)> = Vec::new();
         for r in 0..body {
@@ -1260,10 +1268,13 @@ impl Pane {
                 && li >= sl
                 && li <= el
             {
-                let lw = line.width();
-                let s0 = if li == sl { sc } else { 0 };
-                let s1 = if li == el { ec } else { lw };
-                g.paint_bg(y, s0.max(0), s1.min(lw), SEL_BG);
+                // Only what a copy takes: not the lead, the indent or a blank row.
+                let (c0, c1) = markup::copy_cols(line);
+                let s0 = (if li == sl { sc } else { 0 }).max(c0);
+                let s1 = (if li == el { ec } else { c1 }).min(c1);
+                if s1 > s0 {
+                    g.paint_bg(y, s0, s1, SEL_BG);
+                }
             }
             if let Some((hl, a, b)) = self.hover_link
                 && hl == li

@@ -520,6 +520,12 @@ fn main() {
                 app.dirty = false;
                 continue;
             }
+            // CRUD_SELECT=<n>: the last n rows of the conversation selected, as a drag would.
+            if let Some(n) = std::env::var("CRUD_SELECT").ok().and_then(|v| v.parse().ok())
+                && let Some(p) = app.panes.get_mut(app.current)
+            {
+                p.select_tail = Some(n);
+            }
             app.dirty = true;
         }
         if !app.dirty || app.quit {

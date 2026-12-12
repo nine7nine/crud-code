@@ -276,6 +276,26 @@ fn to_line(cells: &[Cell], row_bg: Option<u32>) -> Line {
 /// The text a selection covers: rows `first..=last` (None: a gap between blocks), from column
 /// `c0` of the first to before column `c1` of the last. Each row gives what its `copy` says;
 /// wrapped rows join, other rows end with a newline (trailing spaces trimmed).
+/// The columns of `line` a copy takes, `[from, to)`, its trailing spaces left out: where a
+/// selection is drawn, so it lights only what it copies (not a lead, an indent, a quote bar or a
+/// blank row). Empty (from == to) when the row copies nothing visible.
+pub fn copy_cols(line: &Line) -> (i32, i32) {
+    let (skip, end) = line.copy.map_or((0, usize::MAX), |c| (c.skip, c.skip + c.len));
+    let (mut x, mut from, mut to) = (0, None, 0);
+    for (k, ch) in line.text().chars().enumerate() {
+        let w = char_width(ch).max(1);
+        if k >= skip && k < end && ch != ' ' {
+            from.get_or_insert(x);
+            to = x + w;
+        }
+        x += w;
+    }
+    match from {
+        Some(f) => (f, to),
+        None => (0, 0),
+    }
+}
+
 pub fn copy_text(rows: &[Option<&Line>], c0: i32, c1: i32) -> String {
     let mut out = String::new();
     for (i, row) in rows.iter().enumerate() {
@@ -2847,6 +2867,27 @@ mod tests {
     fn copy_all(lines: &[Line]) -> String {
         let rows: Vec<Option<&Line>> = lines.iter().map(Some).collect();
         copy_text(&rows, 0, i32::MAX)
+    }
+
+    #[test]
+    fn a_selection_lights_only_what_it_copies() {
+        let text = "First paragraph.\n\n- an item\n\n> quoted words\n\nLast.";
+        let lines = block_lines(&block(Kind::Assistant, text), 40, false);
+        let rows: Vec<(String, (i32, i32))> = lines.iter().map(|l| (l.text(), copy_cols(l))).collect();
+        let find = |s: &str| rows.iter().find(|(t, _)| t.contains(s)).map(|r| r.1).unwrap();
+        // Not the lead ("● ") before the text.
+        assert_eq!(find("First"), (2, 2 + "First paragraph.".len() as i32));
+        // A bullet is copied ("• "), so it's lit; the quote's bar isn't.
+        let item = rows.iter().find(|(t, _)| t.contains("an item")).unwrap();
+        assert_eq!(&item.0[item.0.char_indices().nth(item.1.0 as usize).unwrap().0..], "• an item");
+        let q = rows.iter().find(|(t, _)| t.contains("quoted")).unwrap();
+        assert_eq!(q.0.chars().skip(q.1.0 as usize).collect::<String>().trim_end(), "quoted words");
+        // Blank rows between paragraphs: nothing lit.
+        for (t, c) in &rows {
+            if t.trim().is_empty() {
+                assert_eq!(c.0, c.1, "blank row {t:?} lit");
+            }
+        }
     }
 
     #[test]
