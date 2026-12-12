@@ -41,6 +41,10 @@ impl Remote {
     }
 }
 
+/// Where another device's session (or a cloud one) can be opened and carried on: Crud-Code can't
+/// connect to one itself, and the listing gives no link to each.
+pub const WEB: &str = "https://claude.ai/code";
+
 /// How long Remote Control gets to connect.
 const CONNECT: Duration = Duration::from_secs(30);
 

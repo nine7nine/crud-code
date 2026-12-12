@@ -10,8 +10,8 @@
 //! - This computer's come from `claude agents --json` on each account. Enter goes to the one
 //!   that's a Crud-Code tab, or opens a copy of another (a fork: the original keeps running).
 //! - Other devices' (their Remote Control sessions) come from a lookup you start (devices.rs).
-//!   Enter starts a message to one, from a tab on that account with Remote Control on.
-//!   A cloud session the lookup finds (Claude Code on the web) shows under "Cloud", the same way.
+//!   Crud-Code can't connect to one, so Enter opens claude.ai/code in the browser, where it can be
+//!   seen and carried on. A cloud session the lookup finds shows under "Cloud", the same way.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -186,9 +186,8 @@ pub struct LaunchFx {
     pub switch_to: Option<usize>,
     /// Open a copy of a running session: (its account, its folder, its session id).
     pub copy: Option<(Account, PathBuf, String)>,
-    /// Start a message to a session on another device or in the cloud: (the account, its name,
-    /// its ref, in the cloud).
-    pub message: Option<(Account, String, String, bool)>,
+    /// Open claude.ai/code in the browser (where another device's session can be opened).
+    pub web: bool,
 }
 
 /// A row on the Devices tab.
@@ -496,15 +495,7 @@ impl Launcher {
                 let Some(a) = self.cfg.accounts.get(l.account) else { return LaunchFx::default() };
                 LaunchFx { copy: Some((a.clone(), l.cwd.clone(), l.session.clone())), ..LaunchFx::default() }
             }
-            Some(Item::Other(i)) => {
-                let r = &self.remote(i);
-                // Offline: a message couldn't reach it.
-                if r.offline() {
-                    return LaunchFx::default();
-                }
-                let Some(a) = self.cfg.accounts.get(r.account) else { return LaunchFx::default() };
-                LaunchFx { message: Some((a.clone(), r.name.clone(), r.reference.clone(), r.cloud)), ..LaunchFx::default() }
-            }
+            Some(Item::Other(_)) => LaunchFx { web: true, ..LaunchFx::default() },
             Some(Item::Find) => {
                 self.load_remote();
                 LaunchFx::default()
@@ -971,8 +962,7 @@ impl Launcher {
         let enter = match self.live_rows.get(self.live_sel).copied() {
             Some(Item::Here(i)) if self.tab_of(&self.live(i)).is_some() => "go to its tab",
             Some(Item::Here(_)) => "open a copy here",
-            Some(Item::Other(i)) if self.remote(i).offline() => "nothing: it's offline",
-            Some(Item::Other(_)) => "send it a message",
+            Some(Item::Other(_)) => "open claude.ai/code",
             Some(Item::Find) => "look",
             None => "open",
         };
@@ -1038,11 +1028,7 @@ impl Launcher {
                 dot(d, c, true);
                 let bc = if matches!(r.status.as_str(), "offline" | "idle") { l.faint } else { l.fg };
                 let account = &self.cfg.accounts[r.account].name;
-                let sub = if r.offline() {
-                    format!("Its device isn't connected, so a message can't reach it till it's back · {account} account")
-                } else {
-                    format!("{} · {account} account", if r.cloud { "Cloud" } else { "Remote Control" })
-                };
+                let sub = format!("{} · {account} account", if r.offline() { "Offline" } else if r.cloud { "Cloud" } else { "Remote Control" });
                 (if r.name.is_empty() { r.reference.clone() } else { r.name.clone() }, sub, status(&r.status), bc, String::new())
             }
             Item::Find => {
@@ -1362,7 +1348,7 @@ mod tests {
         // Typing filters by name or folder; Ctrl+Tab goes back to the folders, with the filter empty.
         l.text("site");
         assert_eq!(l.live_rows, vec![Item::Here(1), Item::Find]);
-        // Looked up: other devices' sessions in place of the Find row; Enter starts a message.
+        // Looked up: other devices' sessions in place of the Find row.
         let remote = |account, name: &str, reference: &str, cloud| crate::devices::Remote { account, name: name.into(), reference: reference.into(), status: "idle".into(), cloud };
         let mut gone = remote(0, "Old laptop chat", "0ff11e", false);
         gone.status = "offline".into();
@@ -1370,17 +1356,15 @@ mod tests {
         run.borrow_mut().remote_looked = true;
         l.query.clear();
         l.refilter_live();
-        // The offline one after the one that can be reached.
+        // The offline one after the one that's on; the one that's on is lit.
         assert_eq!(l.live_rows, vec![Item::Here(0), Item::Here(1), Item::Other(1), Item::Other(0), Item::Other(2)]);
-        l.live_sel = 2;
-        assert_eq!(l.key(Key::Enter, Mods::default()).message, Some((cfg.accounts[0].clone(), "CEF build".to_string(), "5be30b".to_string(), false)));
-        // Offline: Enter does nothing (no message, no scratch chat for it).
-        l.live_sel = 3;
-        let fx = l.key(Key::Enter, Mods::default());
-        assert!(fx.message.is_none() && fx.scratch.is_none() && !fx.close);
-        // A cloud session the lookup found: last, under its own heading; Enter starts a message.
-        l.live_sel = 4;
-        assert_eq!(l.key(Key::Enter, Mods::default()).message, Some((cfg.accounts[1].clone(), "Fix the upload test".to_string(), "c10ud1".to_string(), true)));
+        // Enter on any of them (offline or in the cloud too) opens claude.ai/code: nothing else,
+        // no tab or scratch chat.
+        for k in 2..5 {
+            l.live_sel = k;
+            let fx = l.key(Key::Enter, Mods::default());
+            assert!(fx.web && fx.scratch.is_none() && fx.switch_to.is_none() && fx.copy.is_none() && !fx.close);
+        }
         // Still looking: the Find row stays, between other devices' and the cloud's.
         run.borrow_mut().remote_loading_for_test();
         l.refilter_live();

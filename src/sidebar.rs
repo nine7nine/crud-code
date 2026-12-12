@@ -7,7 +7,8 @@
 //!   any cloud session the lookup finds).
 //!
 //! Other devices' sessions come from the lookup the Sessions page uses too (running.rs), started
-//! by a click on "Find sessions"; a click on one starts a message to it.
+//! by a click on "Find sessions". Crud-Code can't connect to one, so a click opens claude.ai/code
+//! in the browser, where it can be seen and carried on.
 //!
 //! Its background is the window's own glass in a tint of its own, as see-through as the window
 //! (Settings → Opacity): the title bar draws it (chrome.rs), with `panel` for the tint.
@@ -67,8 +68,7 @@ enum Mark {
 
 enum Entry {
     Title(String),
-    /// `off`: there, but nothing to do with it (another device's session while that device is
-    /// offline): dimmed, and a click does nothing.
+    /// `off`: another device's session while that device is offline: dimmed.
     Row { act: Act, mark: Mark, name: String, sub: String, badge: String, hot: bool, current: bool, path: bool, off: bool },
     Note(String),
 }
@@ -170,7 +170,8 @@ impl Sidebar {
                         d.text(x0 + d.u(8.0), y + title_h - d.u(10.0), &t, SMALL, true, l.accent);
                     }
                     Entry::Note(t) => {
-                        d.text(x0 + d.u(8.0), y + note_h / 2.0, t, SMALL, false, l.faint);
+                        let t = d.fit(t, SMALL, false, x1 - x0 - d.u(8.0));
+                        d.text(x0 + d.u(8.0), y + note_h / 2.0, &t, SMALL, false, l.faint);
                     }
                     Entry::Row { act, mark, name, sub, badge, hot, current, path, off } => {
                         let rr = Rect::new(x0, y + d.u(1.0), x1 - x0, row_h - d.u(2.0));
@@ -189,9 +190,7 @@ impl Sidebar {
                         // A folder keeps its end; anything else, its start.
                         let sub = if *path { d.fit_start(sub, SMALL, false, right - tx) } else { d.fit(sub, SMALL, false, right - tx) };
                         d.text(tx, cy + d.u(10.0), &sub, SMALL, false, if *current { l.fg } else { l.dim });
-                        if !*off {
-                            self.hits.push((rr.and(&view), *act));
-                        }
+                        self.hits.push((rr.and(&view), *act));
                     }
                 }
             }
@@ -213,7 +212,7 @@ impl Sidebar {
         let mut v = Vec::new();
         let looking = run.remote_loading();
         // What the lookup found, on other devices or in the cloud: the ones that can be reached
-        // first; the offline ones after, dimmed, with no click.
+        // first; the offline ones after, dimmed.
         let found = |v: &mut Vec<Entry>, cloud: bool| -> usize {
             let mut n = 0;
             if run.remote_looked {
@@ -224,7 +223,7 @@ impl Sidebar {
                     let off = r.offline();
                     let work = cfg.accounts.get(r.account).is_some_and(|a| a.is_work());
                     let account = cfg.accounts.get(r.account).map_or("?", |a| a.name.as_str());
-                    let sub = if off { format!("Can't be reached · {account} account") } else { format!("{} · {account} account", if cloud { "Cloud" } else { "Remote Control" }) };
+                    let sub = format!("{} · {account} account", if off { "Offline" } else if cloud { "Cloud" } else { "Remote Control" });
                     let mark = Mark::Ring(if off { l.faint } else { colour(work) });
                     v.push(Entry::Row { act: Act::Other(i), mark, name: if r.name.is_empty() { r.reference.clone() } else { r.name.clone() }, sub, badge: status(&r.status), hot: false, current: false, path: false, off });
                 }
@@ -234,6 +233,9 @@ impl Sidebar {
         // Other devices': what the lookup found, or its Find row; then why an account couldn't.
         let devices = |v: &mut Vec<Entry>, d: &mut Desk| {
             let n = found(v, false);
+            if n > 0 {
+                v.push(Entry::Note("A click opens claude.ai/code.".into()));
+            }
             if !run.remote_looked || looking {
                 let name = if looking { format!("Looking on {}…", crate::running::accounts(cfg, &run.remote_pending)) } else { "Find sessions".into() };
                 v.push(Entry::Row { act: Act::Find, mark: Mark::Plus, name, sub: "Turns Remote Control on for a moment".into(), badge: String::new(), hot: false, current: false, path: false, off: false });
