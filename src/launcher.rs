@@ -6,9 +6,9 @@
 //! lists that directory, Ctrl+O opens the desktop's folder picker. The account follows the folder
 //! mapping (then the account last used there) until Tab picks one.
 //!
-//! Its "This computer" tab lists the Claude sessions already running here, on each account
-//! (`claude agents --json`): Enter goes to the one that's a Crud-Code tab, or opens a copy of
-//! another (a fork: the original keeps running where it is).
+//! Its "Devices" tab lists the Claude sessions already running, by device. This computer's come
+//! from `claude agents --json` on each account: Enter goes to the one that's a Crud-Code tab, or
+//! opens a copy of another (a fork: the original keeps running where it is).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -183,12 +183,12 @@ pub struct LaunchFx {
     pub copy: Option<(Account, PathBuf, String)>,
 }
 
-/// The Sessions page's tabs: folders to open a session in, or sessions running on this computer.
-/// (Other devices and the cloud would be tabs here too.)
+/// The Sessions page's tabs: folders to open a session in, or the sessions running on your
+/// devices. (The cloud would be a tab here too.)
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum View {
     Folders,
-    Running,
+    Devices,
 }
 
 /// A Claude session running on this computer, as `claude agents --json` lists it.
@@ -312,6 +312,8 @@ pub struct Launcher {
     /// The running sessions the filter keeps (indices into `live`), and the lit one.
     live_rows: Vec<usize>,
     live_sel: usize,
+    /// This computer's name, for its group's title.
+    host: Option<String>,
     cfg: Config,
     here: Option<(Account, PathBuf)>,
     closable: bool,
@@ -367,6 +369,7 @@ impl Launcher {
             live_loaded: false,
             live_rows: Vec::new(),
             live_sel: 0,
+            host: crate::platform::hostname(),
             cfg: cfg.clone(),
             here,
             closable,
@@ -448,7 +451,7 @@ impl Launcher {
         self.query.clear();
         self.scroll = 0.0;
         self.follow = true;
-        if v == View::Running {
+        if v == View::Devices {
             if !self.live_loaded {
                 self.load_live();
             }
@@ -685,13 +688,13 @@ impl Launcher {
         let sub_y = y + th + d.u(12.0);
         let sub = match self.view {
             View::Folders => "Pick a folder to work in, or a scratch chat. The account follows the folder.",
-            View::Running => "Claude sessions running on this computer, on each account.",
+            View::Devices => "Claude sessions running on your devices, on each account.",
         };
         d.text(x0, sub_y, sub, BODY, false, l.dim);
         let bh = d.u(36.0);
         let mut bx = x1;
         for (label, hit, kind) in [("Browse…", Hit::Browse, Btn::Normal), ("Back", Hit::Back, Btn::Flat)] {
-            if hit == Hit::Back && !self.closable || hit == Hit::Browse && self.view == View::Running {
+            if hit == Hit::Back && !self.closable || hit == Hit::Browse && self.view == View::Devices {
                 continue;
             }
             let bw = d.button_w(label);
@@ -706,10 +709,10 @@ impl Launcher {
         let mut tx = x0;
         let ty = y + d.u(10.0);
         let running = match (self.live_loaded, self.live.len()) {
-            (true, n) => format!("This computer · {n}"),
-            (false, _) => "This computer".to_string(),
+            (true, n) => format!("Devices · {n}"),
+            (false, _) => "Devices".to_string(),
         };
-        for (label, v) in [("Folders".to_string(), View::Folders), (running, View::Running)] {
+        for (label, v) in [("Folders".to_string(), View::Folders), (running, View::Devices)] {
             let on = self.view == v;
             let tw = d.width(&label, BODY, on);
             let hot = self.hover == Some(Hit::View(v));
@@ -722,7 +725,7 @@ impl Launcher {
         }
         d.row_line(x0, x1, ty + d.u(19.0));
         y = ty + d.u(19.0) + d.u(18.0);
-        if self.view == View::Running {
+        if self.view == View::Devices {
             self.draw_running(d, area, x0, x1, y);
             return;
         }
@@ -844,7 +847,7 @@ impl Launcher {
 
         // Keys, and where in the list.
         let hy = area.b() - hint_h / 2.0 - d.u(4.0);
-        let mut hints = vec![("Enter", "open"), ("Tab", "account"), ("↑ ↓", "move"), ("Ctrl+O", "browse"), ("Ctrl+N", "scratch"), ("Ctrl+Tab", "running")];
+        let mut hints = vec![("Enter", "open"), ("Tab", "account"), ("↑ ↓", "move"), ("Ctrl+O", "browse"), ("Ctrl+N", "scratch"), ("Ctrl+Tab", "devices")];
         hints.push(if self.closable { ("Esc", "back") } else { ("Ctrl+Q", "quit") });
         d.key_hints(x0, hy, &hints, x1 - d.u(90.0));
         if !self.rows.is_empty() {
@@ -852,13 +855,20 @@ impl Launcher {
         }
     }
 
-    /// The "This computer" tab: the running sessions, from `y` down.
+    /// The "Devices" tab: the running sessions, by device, from `y` down.
     fn draw_running(&mut self, d: &mut Desk, area: Rect, x0: f32, x1: f32, mut y: f32) {
         let l = d.look;
         let w = x1 - x0;
         let fr = Rect::new(x0, y, w, d.u(42.0));
         d.field(fr, &self.query, "Type to filter by name or folder", true, Some(self.query.chars().count()));
         y = fr.b() + d.u(18.0);
+        // This computer's sessions (other devices' would follow, each under its own title).
+        let title = match &self.host {
+            Some(h) => format!("This computer · {h}"),
+            None => "This computer".to_string(),
+        };
+        d.text(x0 + d.u(2.0), y + d.u(12.0), &title, BODY, true, l.accent);
+        y += d.u(30.0);
         let hint_h = d.u(40.0);
         let errs = self.live_errors.len() as f32 * d.u(20.0);
         let card = Rect::new(x0, y, w, (area.b() - hint_h - d.u(10.0) - errs - y).max(d.u(60.0)));
@@ -957,7 +967,7 @@ impl Launcher {
         }
     }
 
-    /// Keys on the "This computer" tab.
+    /// Keys on the "Devices" tab.
     fn key_running(&mut self, k: Key, m: Mods) -> LaunchFx {
         let n = self.live_rows.len();
         match k {
@@ -1009,11 +1019,11 @@ impl Launcher {
             let fx = self.browser.as_mut().map_or(crate::browser::BrowseFx::None, |b| b.key(k, m));
             return self.browse_fx(fx);
         }
-        if self.view == View::Running {
+        if self.view == View::Devices {
             return self.key_running(k, m);
         }
         match k {
-            Key::Tab if m.ctrl => self.show(View::Running),
+            Key::Tab if m.ctrl => self.show(View::Devices),
             Key::Enter => return self.open_selected(),
             Key::Esc => {
                 if !self.query.is_empty() {
@@ -1143,7 +1153,7 @@ impl Launcher {
         }
         // "~" alone starts a path; so does "/".
         self.query.push_str(&t);
-        if self.view == View::Running {
+        if self.view == View::Devices {
             self.refilter_live();
         } else {
             self.refilter();
@@ -1247,7 +1257,7 @@ mod tests {
             Live { account: 0, session: "s2".into(), name: String::new(), cwd: "/p/site".into(), kind: String::new(), status: "idle".into(), started: 1 },
         ];
         l.live_loaded = true;
-        l.show(View::Running);
+        l.show(View::Devices);
         assert_eq!(l.live_rows, vec![0, 1]);
         let fx = l.key(Key::Enter, Mods::default());
         assert_eq!(fx.copy, Some((cfg.accounts[1].clone(), PathBuf::from("/w/app"), "s1".to_string())));

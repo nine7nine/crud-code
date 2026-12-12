@@ -159,6 +159,23 @@ const TERMINALS: &[&str] = &["kgx", "chiguiro", "ptyxis", "konsole", "kitty", "a
 /// that isn't installed, another that is will do.
 const FAMILIES: &[&[&str]] = &[&["kgx", "chiguiro", "gnome-console"]];
 
+/// This computer's name, as the system knows it.
+#[cfg(unix)]
+pub fn hostname() -> Option<String> {
+    let mut buf = [0u8; 256];
+    if unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) } != 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    let name = String::from_utf8_lossy(&buf[..end]).trim().to_string();
+    (!name.is_empty()).then_some(name)
+}
+
+#[cfg(not(unix))]
+pub fn hostname() -> Option<String> {
+    std::env::var("COMPUTERNAME").ok().filter(|n| !n.is_empty())
+}
+
 pub fn which(prog: &str) -> Option<PathBuf> {
     #[cfg(unix)]
     let exe = |p: &Path| {

@@ -43,8 +43,8 @@ Personal is `~/.claude`; work is `~/.claude-work` if it exists. Settings → Acc
 
 Ctrl+Shift+T opens the same folder on the other account.
 
-**Sessions already running.** The launcher's "This computer" tab (Ctrl+Tab there) lists the
-Claude Code sessions running on this computer, on every account, in a terminal or in the
+**Sessions already running.** The launcher's "Devices" tab (Ctrl+Tab there) lists, under "This
+computer", the Claude Code sessions running here on every account, in a terminal or in the
 background. Claude Code's own `claude agents --json` supplies the list. Enter on one:
 - If it's a Crud-Code tab, you go to that tab.
 - Otherwise, a new tab opens with a copy of its conversation, to carry on here. The original
