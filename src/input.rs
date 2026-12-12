@@ -44,9 +44,11 @@ pub enum Input {
         y: f32,
         held: bool,
     },
-    /// Wheel lines (positive: away from the user, i.e. scroll up) at window pixel (x, y).
+    /// Wheel lines (positive: away from the user, i.e. scroll up) at window pixel (x, y);
+    /// `across`, sideways (positive: to the right).
     Wheel {
         lines: f32,
+        across: f32,
         x: f32,
         y: f32,
     },
@@ -122,12 +124,12 @@ pub fn translate(ev: &Event, density: f32, held_mods: Mod) -> Option<Input> {
         }
         Event::MouseButtonUp { mouse_btn, x, y, .. } => Some(Input::Release { x: x * density, y: y * density, button: button_no(*mouse_btn) }),
         Event::MouseMotion { mousestate, x, y, .. } => Some(Input::Motion { x: x * density, y: y * density, held: mousestate.left() }),
-        Event::MouseWheel { y, mouse_x, mouse_y, direction, .. } => {
+        Event::MouseWheel { x: across, y, mouse_x, mouse_y, direction, .. } => {
             // As the system delivers it: with natural scrolling on, SDL says "flipped" and the values
             // are already inverted, which is what the user chose. (config.json reverse_scroll flips it.)
             let _ = direction;
             let lines = *y;
-            Some(Input::Wheel { lines, x: mouse_x * density, y: mouse_y * density })
+            Some(Input::Wheel { lines, across: *across, x: mouse_x * density, y: mouse_y * density })
         }
         _ => None,
     }

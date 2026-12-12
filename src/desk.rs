@@ -73,6 +73,14 @@ pub enum Op {
         a: f32,
     },
     Clip(Option<Rect>),
+    /// A ring: its centre, outer radius and width.
+    Ring {
+        cx: f32,
+        cy: f32,
+        r: f32,
+        w: f32,
+        c: u32,
+    },
     /// Text in the terminal's cell font, one character per cell (two for wide ones), with the
     /// row's top at `top`.
     Mono {
@@ -194,6 +202,11 @@ impl<'a> Desk<'a> {
         let t = self.u(1.0).max(1.0);
         self.fill(r, rad, line);
         self.fill(r.inset(t, t), (rad - t).max(0.0), fill);
+    }
+
+    /// A ring around (cx, cy): outer radius `r`, `w` wide (its middle shows what's under it).
+    pub fn ring(&mut self, cx: f32, cy: f32, r: f32, w: f32, c: u32) {
+        self.ops.push(Op::Ring { cx, cy, r, w, c });
     }
 
     pub fn clip(&mut self, r: Option<Rect>) {
@@ -492,6 +505,7 @@ pub fn play(ops: &[Op], r: &mut Renderer, fonts: &mut Fonts) {
             Op::Text { x, base, s, pt, bold, c, a } => {
                 r.text_at(fonts, *x, *base, s, *pt, *bold, rgba(*c, *a));
             }
+            Op::Ring { cx, cy, r: rad, w, c } => r.ring(*cx, *cy, *rad, *w, rgba(*c, 1.0)),
             Op::Clip(c) => r.clip(c.map(|q| [q.x, q.y, q.r(), q.b()])),
             Op::Mono { x, top, s, c } => {
                 let cw = fonts.m.cw as f32;

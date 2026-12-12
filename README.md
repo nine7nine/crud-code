@@ -165,7 +165,15 @@ and each account's settings.json, CLAUDE.md and settings.local.json. Edit opens 
   runs wait on disk: each is read when it comes into view, and let go once it hasn't been drawn
   for a minute.
 - **Tabs:** Ctrl+Tab and Alt+1…9 switch tabs, and Ctrl+Shift+W closes one. Drag tabs, or use
-  Ctrl+Shift+PgUp/PgDn, to reorder them.
+  Ctrl+Shift+PgUp/PgDn, to reorder them. When they don't all fit, they scroll along the bar (the
+  wheel, or ‹ › at its ends, which count the tabs out of sight and light up when one of them
+  needs you); the tab you're on is always in view.
+- **Sidebar:** ☰ beside the tabs (or Ctrl+Shift+B) lists every tab, then the Claude sessions
+  running on this computer outside Crud-Code (a click opens a copy in a new tab). The tabs go
+  into ☰ and the window grows by the sidebar's width, so the conversation keeps its size; hidden,
+  the window shrinks back. A maximized window can't grow, so there the conversation makes room.
+  Drag its edge to make it wider or narrower. It's the window's glass, tinted, as see-through as
+  the rest.
 - **Copying:** selecting copies the text's own lines, so wrapped rows join back up. The
   markers and indents around text aren't copied ("⏺ ", "> ", "$ ", line numbers). A long
   command pastes into a terminal as the one line it is. Every code block has a **copy** button

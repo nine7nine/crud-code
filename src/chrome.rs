@@ -1,11 +1,18 @@
 //! The window's own decorations: a borderless glass window with a title bar holding the window
-//! buttons (coloured dots, on the side the desktop puts them) and one tab per session, each marked
-//! with its account. Move and resize go through SDL's hit-test, so the compositor runs them.
+//! buttons (coloured dots, on the side the desktop puts them), ☰ (the sidebar) and one tab per
+//! session, each marked with its account. Move and resize go through SDL's hit-test, so the
+//! compositor runs them.
+//!
+//! Tabs that don't all fit scroll along the bar (the wheel, the ‹ › buttons at its ends, which
+//! count the tabs out of sight that way and light up when one of them wants you); the current
+//! tab is always brought into view. ☰ draws the tabs into itself, quickly, fading as they go, for
+//! the sidebar to show in their place (main.rs); closing it sends them back out.
 //!
 //! The button layout and hit-test follow CodeName's csd.rs (same owner; it came from
 //! teams-sdl-cef's), the look AzVPNlx's title bar.
 
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use sdl3::video::HitTestResult;
 
@@ -24,6 +31,15 @@ const EDGE_MARGIN: f32 = 18.0;
 const TAB_GAP: f32 = 6.0;
 const TAB_PAD: f32 = 14.0;
 const TAB_MAX_W: f32 = 260.0;
+/// When they don't all fit, no tab is wider than this.
+const TAB_SQUEEZED_W: f32 = 180.0;
+/// The ‹ › buttons' width.
+const MORE_W: f32 = 44.0;
+/// One wheel line along the tabs, and a held tab at an edge's speed (per second).
+const WHEEL_PX: f32 = 60.0;
+const EDGE_PX: f32 = 700.0;
+/// How long the tabs take to go into ☰ (or come back out).
+const AWAY_SECS: f32 = 0.14;
 
 const CLOSE: u32 = 0xe0606a;
 const MIN: u32 = 0xebcb8b;
@@ -101,6 +117,10 @@ pub enum Hit {
     CloseTab(usize),
     NewTab,
     Settings,
+    /// ☰: the sidebar.
+    Menu,
+    /// ‹ ›: the tabs out of sight that way.
+    More(i8),
 }
 
 pub struct Chrome {
@@ -109,34 +129,198 @@ pub struct Chrome {
     pub hover: Option<Hit>,
     /// A tab being dragged: its index and where its left edge is (it follows the pointer).
     pub drag: Option<(usize, f32)>,
+    /// The tabs put away in ☰ (for the sidebar), and how far they've gone (0 here … 1 away).
+    away: bool,
+    away_t: f32,
+    /// The tabs' scroll along the bar (pixels): where it is, where it's going, how far it goes.
+    scroll: f32,
+    scroll_to: f32,
+    scroll_max: f32,
+    /// The stretch they scroll in, as last drawn.
+    view: (f32, f32),
+    /// The bar from ☰ to the settings button: the wheel scrolls the tabs there.
+    strip: Rect,
+    /// The current tab and how many there were, as last brought into view.
+    shown: Option<(usize, usize)>,
+    /// A held tab is at an edge: the way the tabs scroll under it.
+    edge: f32,
+    /// Each tab's (left, right) as last laid out, in view or not.
+    slots: Vec<(f32, f32)>,
+    /// The tabs out of sight to the left and the right, as last drawn.
+    pub hidden: (usize, usize),
+    last: Option<Instant>,
     /// This frame's clickable rectangles.
     hits: Vec<(Rect, Hit)>,
+}
+
+/// Where the tabs go along the bar, for tabs `natural` wide from `start` to `limit` (the new-tab
+/// button, `plus` wide, included).
+#[derive(Clone, Debug)]
+pub struct Strip {
+    /// Each tab's width, and its left edge from the strip's start (before scrolling).
+    pub widths: Vec<f32>,
+    pub offsets: Vec<f32>,
+    /// What shows of them: the stretch they scroll in.
+    pub x0: f32,
+    pub x1: f32,
+    /// How far they scroll (0: they all fit), and the ‹ › buttons then.
+    pub max: f32,
+    pub more: Option<(Rect, Rect)>,
+    /// The new-tab button's left edge: after the last tab, or at the end when they don't fit.
+    pub plus_x: f32,
+}
+
+impl Strip {
+    pub fn new(natural: &[f32], start: f32, limit: f32, plus: f32, gap: f32, more_w: f32, squeezed: f32) -> Strip {
+        let total = |w: &[f32]| w.iter().sum::<f32>() + gap * w.len().saturating_sub(1) as f32;
+        let room = limit - start - plus - gap;
+        let mut widths = natural.to_vec();
+        if total(&widths) > room {
+            for w in &mut widths {
+                *w = w.min(squeezed);
+            }
+        }
+        let mut offsets = Vec::with_capacity(widths.len());
+        let mut at = 0.0;
+        for w in &widths {
+            offsets.push(at);
+            at += w + gap;
+        }
+        let all = total(&widths);
+        if all <= room {
+            let plus_x = if widths.is_empty() { start } else { start + all + gap };
+            return Strip { widths, offsets, x0: start, x1: start + all, max: 0.0, more: None, plus_x };
+        }
+        let plus_x = limit - plus;
+        let left = Rect { x0: start, y0: 0.0, x1: start + more_w, y1: 0.0 };
+        let right = Rect { x0: plus_x - gap - more_w, y0: 0.0, x1: plus_x - gap, y1: 0.0 };
+        let (x0, x1) = (left.x1 + gap, right.x0 - gap);
+        Strip { widths, offsets, x0, x1, max: (all - (x1 - x0)).max(0.0), more: Some((left, right)), plus_x }
+    }
+
+    /// The scroll nearest `scroll` that shows all of tab `i`.
+    pub fn reveal(&self, i: usize, scroll: f32) -> f32 {
+        let (Some(&a), Some(&w)) = (self.offsets.get(i), self.widths.get(i)) else { return scroll };
+        let view = self.x1 - self.x0;
+        let s = if a < scroll {
+            a
+        } else if a + w > scroll + view {
+            a + w - view
+        } else {
+            scroll
+        };
+        s.clamp(0.0, self.max)
+    }
 }
 
 impl Chrome {
     pub fn from_system() -> Chrome {
         let (left, buttons) = kde_layout().or_else(gnome_layout).unwrap_or((true, vec![Button::Close, Button::Minimize, Button::Maximize]));
-        Chrome { buttons, left, hover: None, drag: None, hits: Vec::new() }
+        Chrome {
+            buttons,
+            left,
+            hover: None,
+            drag: None,
+            away: false,
+            away_t: 0.0,
+            scroll: 0.0,
+            scroll_to: 0.0,
+            scroll_max: 0.0,
+            view: (0.0, 0.0),
+            strip: Rect::default(),
+            shown: None,
+            edge: 0.0,
+            slots: Vec::new(),
+            hidden: (0, 0),
+            last: None,
+            hits: Vec::new(),
+        }
+    }
+
+    /// Put the tabs away in ☰ (for the sidebar), or bring them back out.
+    pub fn put_away(&mut self, away: bool) {
+        self.away = away;
+        self.hover = None;
+    }
+
+    /// Put away already (the window opens with the sidebar shown).
+    pub fn put_away_now(&mut self) {
+        self.away = true;
+        self.away_t = 1.0;
+    }
+
+    /// How far the tabs have gone into ☰: 0 here … 1 away.
+    pub fn tabs_gone(&self) -> f32 {
+        self.away_t
+    }
+
+    /// Something is on its way (the tabs going or coming, or scrolling).
+    pub fn animating(&self) -> bool {
+        self.away_t != if self.away { 1.0 } else { 0.0 } || (self.scroll - self.scroll_to).abs() > 0.5 || self.edge != 0.0
+    }
+
+    /// Move what's on its way on to `now` (once a frame, before drawing).
+    pub fn tick(&mut self, now: Instant, scale: f32) {
+        // A frame's step at most: after a quiet spell, the first frame doesn't jump.
+        let dt = self.last.map_or(0.0, |l| now.saturating_duration_since(l).as_secs_f32()).min(1.0 / 30.0);
+        self.last = Some(now);
+        let target = if self.away { 1.0 } else { 0.0 };
+        let step = dt / AWAY_SECS;
+        self.away_t = if self.away_t < target { (self.away_t + step).min(target) } else { (self.away_t - step).max(target) };
+        if self.edge != 0.0 {
+            self.scroll_to = (self.scroll_to + self.edge * EDGE_PX * scale * dt).clamp(0.0, self.scroll_max);
+        }
+        self.scroll += (self.scroll_to - self.scroll) * (1.0 - (-dt * 16.0).exp());
+        if (self.scroll_to - self.scroll).abs() <= 0.5 {
+            self.scroll = self.scroll_to;
+        }
+    }
+
+    /// The wheel over the bar: `down` lines (positive: away, toward the first tab), `across`
+    /// (positive: to the right). False when it wasn't over the tabs.
+    pub fn wheel(&mut self, x: f32, y: f32, down: f32, across: f32, scale: f32) -> bool {
+        if !self.strip.contains(x, y) || self.away {
+            return false;
+        }
+        self.scroll_to = (self.scroll_to + (across - down) * WHEEL_PX * scale).clamp(0.0, self.scroll_max);
+        true
+    }
+
+    /// ‹ or › (`way` -1 or 1): most of a view along.
+    pub fn page(&mut self, way: i8) {
+        let view = self.view.1 - self.view.0;
+        self.scroll_to = (self.scroll_to + way as f32 * view * 0.8).clamp(0.0, self.scroll_max);
     }
 
     pub fn hit(&self, x: f32, y: f32) -> Option<Hit> {
         self.hits.iter().find(|(r, _)| r.contains(x, y)).map(|(_, h)| *h)
     }
 
-    /// The tabs drawn last frame, in order: each one's (left, right).
+    /// The tabs as last laid out, in order, in view or not: each one's (left, right).
     pub fn tab_slots(&self) -> Vec<(f32, f32)> {
-        self.hits.iter().filter(|(_, h)| matches!(h, Hit::Tab(_))).map(|(r, _)| (r.x0, r.x1)).collect()
+        self.slots.clone()
     }
 
     /// Draw the glass and the title bar for a `w`×`h` window; record what's clickable.
     #[allow(clippy::too_many_arguments)]
-    pub fn draw(&mut self, r: &mut Renderer, fonts: &mut Fonts, p: &Palette, w: f32, h: f32, scale: f32, maximized: bool, tabs: &[Tab], current: usize) {
+    pub fn draw(&mut self, r: &mut Renderer, fonts: &mut Fonts, p: &Palette, w: f32, h: f32, scale: f32, maximized: bool, tabs: &[Tab], current: usize, side_w: f32) {
         self.hits.clear();
         let rad = if maximized { 0.0 } else { WINDOW_RADIUS * scale };
         let bar_h = (BAR_H * scale).round();
         // The bar (a little more opaque) and the glass below it, side by side; then a divider.
         r.rounded_top(0.0, 0.0, w, bar_h, rad, rgba(p.bars, p.bars_alpha));
-        r.rounded_bottom(0.0, bar_h, w, h, rad, rgba(p.background, p.body_alpha));
+        // With the sidebar shown, its strip of the glass takes the sidebar's tint, as see-through
+        // as the rest (each part drawn once, clipped, so neither is doubled).
+        if side_w > 0.0 {
+            let tint = crate::sidebar::panel(&crate::desk::Look::new(p));
+            r.clip(Some([0.0, bar_h, side_w, h]));
+            r.rounded_bottom(0.0, bar_h, w, h, rad, rgba(tint, p.body_alpha));
+            r.clip(Some([side_w, bar_h, w, h]));
+            r.rounded_bottom(0.0, bar_h, w, h, rad, rgba(p.background, p.body_alpha));
+            r.clip(None);
+        } else {
+            r.rounded_bottom(0.0, bar_h, w, h, rad, rgba(p.background, p.body_alpha));
+        }
         r.rect(0.0, bar_h, w, bar_h + scale.max(1.0).round(), rgba(p.divider, 0.9));
 
         // Window buttons.
@@ -161,11 +345,26 @@ impl Chrome {
             }
         }
 
-        // Tabs: after the buttons (or from the left edge when the buttons are on the right).
+        // ☰, then the tabs: after the buttons (or from the left edge when they're on the right).
         let (asc, desc) = fonts.ui_metrics(false);
         let baseline = (cy + (asc + desc) / 2.0).round();
-        let mut x = if self.left { strip_end + 18.0 * scale } else { 12.0 * scale };
+        let x = if self.left { strip_end + 14.0 * scale } else { 12.0 * scale };
         let right_end = if self.left { w - 12.0 * scale } else { w - (EDGE_MARGIN + n as f32 * DOT_SPACING) * scale };
+        let pill_h = bar_h - 12.0 * scale;
+        let (py0, py1) = (cy - pill_h / 2.0, cy + pill_h / 2.0);
+        let menu = Rect { x0: x, y0: py0, x1: x + pill_h, y1: py1 };
+        if self.away || self.hover == Some(Hit::Menu) {
+            let a = if self.away { 0.12 } else { 0.08 };
+            r.rounded(menu.x0, menu.y0, menu.x1, menu.y1, pill_h / 2.0, rgba(p.bars_fg, a));
+        }
+        {
+            let (mcx, half, t) = ((menu.x0 + menu.x1) / 2.0, 6.0 * scale, (1.5 * scale).max(1.0));
+            for k in [-1.0f32, 0.0, 1.0] {
+                let y = (cy + k * 4.5 * scale).round();
+                r.rect(mcx - half, y - t / 2.0, mcx + half, y + t / 2.0, rgba(p.bars_fg, if self.away { 0.95 } else { 0.7 }));
+            }
+        }
+        self.hits.push((menu, Hit::Menu));
         // Settings: a sliders icon at the bar's right end (before the buttons when they're there).
         let gs = bar_h - 14.0 * scale;
         let gear = Rect { x0: right_end - gs, y0: cy - gs / 2.0, x1: right_end, y1: cy + gs / 2.0 };
@@ -182,51 +381,177 @@ impl Chrome {
             }
         }
         self.hits.push((gear, Hit::Settings));
+
+        // Where the tabs go; the current one is brought into view when it changes (or the tabs
+        // do), unless one is held.
+        let start = menu.x1 + 6.0 * scale;
         let limit = gear.x0 - 8.0 * scale;
-        let pill_h = bar_h - 12.0 * scale;
-        let (py0, py1) = (cy - pill_h / 2.0, cy + pill_h / 2.0);
-        let first_x = x;
+        let gap = TAB_GAP * scale;
+        let natural: Vec<f32> =
+            tabs.iter().enumerate().map(|(i, t)| (TAB_PAD * 2.0 * scale + 10.0 * scale + 8.0 * scale + fonts.ui_width(&t.label(), i == current) + 18.0 * scale).min(TAB_MAX_W * scale)).collect();
+        let st = Strip::new(&natural, start, limit, pill_h, gap, MORE_W * scale, TAB_SQUEEZED_W * scale);
+        self.view = (st.x0, st.x1);
+        self.strip = Rect { x0: menu.x1, y0: 0.0, x1: limit, y1: bar_h };
+        self.scroll_max = st.max;
+        if self.drag.is_none() && self.shown != Some((current, tabs.len())) {
+            self.scroll_to = st.reveal(current, self.scroll_to);
+            self.shown = Some((current, tabs.len()));
+        }
+        self.scroll_to = self.scroll_to.clamp(0.0, st.max);
+        self.scroll = self.scroll.clamp(0.0, st.max);
+        // A held tab at an edge scrolls them under it.
+        self.edge = match self.drag {
+            Some((i, at)) if st.max > 0.0 => {
+                let tw = st.widths.get(i).copied().unwrap_or(0.0);
+                if at < st.x0 && self.scroll_to > 0.0 {
+                    -1.0
+                } else if at + tw > st.x1 && self.scroll_to < st.max {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            _ => 0.0,
+        };
+
+        // Put away, the tabs go into ☰, the nearest first, fading as they go; back, they come out.
+        let gone = self.tabs_gone();
+        let live = gone == 0.0;
+        r.clip(Some([if live { st.x0 } else { menu.x1 }, 0.0, st.x1, bar_h]));
+        self.slots.clear();
+        let (mut hid, mut wants) = ([0usize; 2], [false; 2]);
         let mut lifted: Option<(usize, f32)> = None;
         for (i, t) in tabs.iter().enumerate() {
-            let label = t.label();
-            let dot = 10.0 * scale;
-            let text_w = fonts.ui_width(&label, i == current);
-            let close_w = 18.0 * scale;
-            let tw = (TAB_PAD * 2.0 * scale + dot + 8.0 * scale + text_w + close_w).min(TAB_MAX_W * scale);
-            if x + tw > limit - 40.0 * scale {
-                break;
+            let tw = st.widths[i];
+            let x0 = st.x0 + st.offsets[i] - self.scroll;
+            self.slots.push((x0, x0 + tw));
+            for (side, out) in [(0, x0 < st.x0 - 0.5), (1, x0 + tw > st.x1 + 0.5)] {
+                if out {
+                    hid[side] += 1;
+                    wants[side] |= t.attention && i != current;
+                }
             }
-            let rect = Rect { x0: x, y0: py0, x1: x + tw, y1: py1 };
-            self.hits.push((rect, Hit::Tab(i)));
+            if x0 + tw <= st.x0 || x0 >= st.x1 {
+                continue;
+            }
+            // Cut by an edge: fainter the less of it shows.
+            let shows = ((x0 + tw).min(st.x1) - x0.max(st.x0)) / tw;
+            let mut fade = 0.35 + 0.65 * shows;
+            let mut xd = x0;
+            if !live {
+                let along = ((x0 - st.x0) / (st.x1 - st.x0).max(1.0)).clamp(0.0, 1.0);
+                let k = ((gone * 1.5 - 0.5 * along).clamp(0.0, 1.0)).powi(2);
+                xd = x0 + (menu.x0 - x0) * k;
+                fade *= 1.0 - k;
+                if fade <= 0.01 {
+                    continue;
+                }
+            }
+            let rect = Rect { x0: xd, y0: py0, x1: xd + tw, y1: py1 };
+            if live {
+                // Only what shows takes a click.
+                self.hits.push((Rect { x0: rect.x0.max(st.x0), x1: rect.x1.min(st.x1), ..rect }, Hit::Tab(i)));
+            }
             if self.drag.is_some_and(|d| d.0 == i) {
                 // Drawn last, on top, where the pointer has it.
                 lifted = Some((i, tw));
-                x += tw + TAB_GAP * scale;
                 continue;
             }
-            self.draw_tab(r, fonts, p, scale, rect, t, i, current, cy, baseline, false);
-            x += tw + TAB_GAP * scale;
+            self.draw_tab(r, fonts, p, scale, rect, t, i, current, cy, baseline, false, fade, live.then_some((st.x0, st.x1)));
         }
-        let tabs_end = x - TAB_GAP * scale;
         if let (Some((i, tw)), Some((_, at))) = (lifted, self.drag) {
-            let x0 = at.clamp(first_x, (tabs_end - tw).max(first_x));
+            let x0 = at.clamp(st.x0, (st.x1 - tw).max(st.x0));
             let rect = Rect { x0, y0: py0, x1: x0 + tw, y1: py1 };
-            self.draw_tab(r, fonts, p, scale, rect, &tabs[i], i, current, cy, baseline, true);
+            self.draw_tab(r, fonts, p, scale, rect, &tabs[i], i, current, cy, baseline, true, 1.0, None);
         }
-        // New tab.
-        let plus = Rect { x0: x, y0: py0, x1: x + pill_h, y1: py1 };
-        if self.hover == Some(Hit::NewTab) {
-            r.rounded(plus.x0, plus.y0, plus.x1, plus.y1, pill_h / 2.0, rgba(p.bars_fg, 0.08));
+        r.clip(None);
+        self.hidden = (hid[0], hid[1]);
+
+        // ‹ › and the new-tab button go with the tabs.
+        let a = 1.0 - gone;
+        if let Some((l, rt)) = st.more
+            && a > 0.01
+        {
+            for (way, b, k) in [(-1i8, l, 0), (1, rt, 1)] {
+                let b = Rect { y0: py0, y1: py1, ..b };
+                self.more_button(r, fonts, p, scale, b, way, hid[k], wants[k], a, cy, baseline);
+                if live {
+                    self.hits.push((b, Hit::More(way)));
+                }
+            }
         }
-        let (pcx, arm, t) = (x + pill_h / 2.0, 5.0 * scale, (1.5 * scale).max(1.0));
-        r.rect(pcx - arm, cy - t / 2.0, pcx + arm, cy + t / 2.0, rgba(p.bars_fg, 0.7));
-        r.rect(pcx - t / 2.0, cy - arm, pcx + t / 2.0, cy + arm, rgba(p.bars_fg, 0.7));
-        self.hits.push((plus, Hit::NewTab));
+        if a > 0.01 {
+            let x = st.plus_x;
+            let plus = Rect { x0: x, y0: py0, x1: x + pill_h, y1: py1 };
+            if live && self.hover == Some(Hit::NewTab) {
+                r.rounded(plus.x0, plus.y0, plus.x1, plus.y1, pill_h / 2.0, rgba(p.bars_fg, 0.08));
+            }
+            let (pcx, arm, t) = (x + pill_h / 2.0, 5.0 * scale, (1.5 * scale).max(1.0));
+            r.rect(pcx - arm, cy - t / 2.0, pcx + arm, cy + t / 2.0, rgba(p.bars_fg, 0.7 * a));
+            r.rect(pcx - t / 2.0, cy - arm, pcx + t / 2.0, cy + arm, rgba(p.bars_fg, 0.7 * a));
+            if live {
+                self.hits.push((plus, Hit::NewTab));
+            }
+        }
+    }
+
+    /// ‹ (`way` -1) or › (1), with how many tabs are out of sight that way; in the accent when
+    /// one of them wants you, faint when there are none.
+    #[allow(clippy::too_many_arguments)]
+    fn more_button(&mut self, r: &mut Renderer, fonts: &mut Fonts, p: &Palette, scale: f32, b: Rect, way: i8, n: usize, wants: bool, a: f32, cy: f32, baseline: f32) {
+        let pill_h = b.y1 - b.y0;
+        if n > 0 && self.hover == Some(Hit::More(way)) {
+            r.rounded(b.x0, b.y0, b.x1, b.y1, pill_h / 2.0, rgba(p.bars_fg, 0.08 * a));
+        }
+        let (col, ca) = if wants {
+            (p.accent, 1.0)
+        } else if n > 0 {
+            (p.bars_fg, 0.8)
+        } else {
+            (p.bars_fg, 0.25)
+        };
+        let c = rgba(col, ca * a);
+        let num = if n > 0 { n.min(99).to_string() } else { String::new() };
+        let nw = fonts.ui_width(&num, false);
+        let arm = 4.0 * scale;
+        let gap = if n > 0 { 5.0 * scale } else { 0.0 };
+        // The chevron and the count, centred together; the chevron on its own side.
+        let total = arm + gap + nw;
+        let x0 = (b.x0 + b.x1 - total) / 2.0;
+        let (gx, tx) = if way < 0 { (x0 + arm / 2.0, x0 + arm + gap) } else { (x0 + nw + gap + arm / 2.0, x0) };
+        let th = (1.6 * scale).max(1.0);
+        let steps = (arm * 2.0).ceil() as i32;
+        let dir = way as f32;
+        for k in 0..=steps {
+            let f = k as f32 / steps as f32;
+            // From the tip (the side it points to) out to the two ends.
+            let x = gx + dir * arm / 2.0 - dir * arm * f;
+            r.rect(x - th / 2.0, cy - arm * f - th / 2.0, x + th / 2.0, cy - arm * f + th / 2.0, c);
+            r.rect(x - th / 2.0, cy + arm * f - th / 2.0, x + th / 2.0, cy + arm * f + th / 2.0, c);
+        }
+        if n > 0 {
+            r.text(fonts, tx, baseline, &num, false, c);
+        }
     }
 
     /// One tab's pill: its mark, account · title, and × (`lifted`: being dragged).
     #[allow(clippy::too_many_arguments)]
-    fn draw_tab(&mut self, r: &mut Renderer, fonts: &mut Fonts, p: &Palette, scale: f32, rect: Rect, t: &Tab, i: usize, current: usize, cy: f32, baseline: f32, lifted: bool) {
+    fn draw_tab(
+        &mut self,
+        r: &mut Renderer,
+        fonts: &mut Fonts,
+        p: &Palette,
+        scale: f32,
+        rect: Rect,
+        t: &Tab,
+        i: usize,
+        current: usize,
+        cy: f32,
+        baseline: f32,
+        lifted: bool,
+        fade: f32,
+        view: Option<(f32, f32)>,
+    ) {
         let pill_h = rect.y1 - rect.y0;
         let x = rect.x0;
         let label = t.label();
@@ -236,17 +561,17 @@ impl Chrome {
             r.rounded(rect.x0, rect.y0, rect.x1, rect.y1, pill_h / 2.0, rgba(p.bars, 0.96));
             r.rounded(rect.x0, rect.y0, rect.x1, rect.y1, pill_h / 2.0, rgba(p.bars_fg, 0.16));
         } else if i == current {
-            r.rounded(rect.x0, rect.y0, rect.x1, rect.y1, pill_h / 2.0, rgba(p.bars_fg, 0.10));
+            r.rounded(rect.x0, rect.y0, rect.x1, rect.y1, pill_h / 2.0, rgba(p.bars_fg, 0.10 * fade));
         } else if hovered {
-            r.rounded(rect.x0, rect.y0, rect.x1, rect.y1, pill_h / 2.0, rgba(p.bars_fg, 0.05));
+            r.rounded(rect.x0, rect.y0, rect.x1, rect.y1, pill_h / 2.0, rgba(p.bars_fg, 0.05 * fade));
         }
         let mark = if t.work { WORK_COLOUR } else { p.accent };
         let tx = x + TAB_PAD * scale;
         if t.scratch {
             // Not kept: the account's colour, hollow.
-            r.ring(tx + dot / 2.0, cy, dot / 2.0, 2.0 * scale, rgba(mark, 1.0));
+            r.ring(tx + dot / 2.0, cy, dot / 2.0, 2.0 * scale, rgba(mark, fade));
         } else {
-            r.circle(tx + dot / 2.0, cy, dot / 2.0, rgba(mark, 1.0));
+            r.circle(tx + dot / 2.0, cy, dot / 2.0, rgba(mark, fade));
         }
         let fg_a = if i == current {
             1.0
@@ -261,14 +586,14 @@ impl Chrome {
         // The title stops short of the ×: a long one is cut, with "…".
         let text_x = tx + dot + 8.0 * scale;
         let label = elide(fonts, &label, i == current, ccx - 12.0 * scale - text_x);
-        r.text(fonts, text_x, baseline, &label, i == current, rgba(fg, fg_a));
+        r.text(fonts, text_x, baseline, &label, i == current, rgba(fg, fg_a * fade));
         let cr = Rect { x0: ccx - 8.0 * scale, y0: cy - 8.0 * scale, x1: ccx + 8.0 * scale, y1: cy + 8.0 * scale };
         let over_x = self.hover == Some(Hit::CloseTab(i)) && self.drag.is_none();
         if i == current || hovered || over_x {
             if over_x {
-                r.circle(ccx, cy, 8.0 * scale, rgba(p.bars_fg, 0.14));
+                r.circle(ccx, cy, 8.0 * scale, rgba(p.bars_fg, 0.14 * fade));
             }
-            let a = if over_x { 0.95 } else { 0.55 };
+            let a = if over_x { 0.95 } else { 0.55 } * fade;
             let arm = 3.5 * scale;
             let th = (1.4 * scale).max(1.0);
             // Two diagonals from short steps (the renderer draws axis-aligned rects).
@@ -279,16 +604,17 @@ impl Chrome {
                 r.rect(ccx + f - th / 2.0, cy - f - th / 2.0, ccx + f + th / 2.0, cy - f + th / 2.0, rgba(p.bars_fg, a));
             }
         }
-        if !lifted {
-            // Ahead of the tab's own rect, so the × wins.
+        if !lifted && view.is_some_and(|(a, b)| cr.x0 >= a && cr.x1 <= b) {
+            // Ahead of the tab's own rect, so the × wins (when all of it shows).
             let at = self.hits.iter().position(|h| h.1 == Hit::Tab(i)).unwrap_or(self.hits.len());
             self.hits.insert(at, (cr, Hit::CloseTab(i)));
         }
     }
 
-    /// The bar's free stretch, between the new-tab button and the settings button (last drawn).
+    /// The bar's free stretch, between the new-tab button (☰ when the tabs are away) and the
+    /// settings button (last drawn).
     pub fn free_span(&self) -> Option<(f32, f32)> {
-        let plus = self.hits.iter().find(|h| h.1 == Hit::NewTab)?.0;
+        let plus = self.hits.iter().find(|h| h.1 == Hit::NewTab).or_else(|| self.hits.iter().find(|h| h.1 == Hit::Menu))?.0;
         let gear = self.hits.iter().find(|h| h.1 == Hit::Settings)?.0;
         (gear.x0 > plus.x1).then_some((plus.x1, gear.x0))
     }
@@ -465,5 +791,34 @@ mod tests {
         assert_eq!(drop_slot(&slots, 2, 20.0), 0);
         // A tab that wasn't drawn (the bar ran out of room) stays.
         assert_eq!(drop_slot(&slots, 5, 20.0), 5);
+    }
+
+    #[test]
+    fn tabs_that_fit_sit_in_a_row_with_the_new_tab_button_after_them() {
+        // Two tabs from x = 100, the bar's room to 1000, the + 30 wide, gaps of 5.
+        let st = Strip::new(&[200.0, 150.0], 100.0, 1000.0, 30.0, 5.0, 40.0, 120.0);
+        assert_eq!((st.offsets.clone(), st.x0, st.x1, st.max, st.more.is_some()), (vec![0.0, 205.0], 100.0, 455.0, 0.0, false));
+        assert_eq!(st.plus_x, 460.0);
+        assert_eq!(Strip::new(&[], 100.0, 1000.0, 30.0, 5.0, 40.0, 120.0).plus_x, 100.0);
+    }
+
+    #[test]
+    fn tabs_that_dont_fit_shrink_then_scroll_between_the_buttons() {
+        // Ten 200 wide in 900 px: squeezed to 120 (1245 in all) they still don't fit.
+        let st = Strip::new(&[200.0; 10], 100.0, 1000.0, 30.0, 5.0, 40.0, 120.0);
+        assert!(st.widths.iter().all(|&w| w == 120.0));
+        let (l, r) = st.more.expect("‹ ›");
+        // ‹ at the start, › before the + (which goes to the end), the tabs between.
+        assert_eq!((l.x0, l.x1, r.x0, r.x1, st.plus_x), (100.0, 140.0, 925.0, 965.0, 970.0));
+        assert_eq!((st.x0, st.x1), (145.0, 920.0));
+        assert_eq!(st.max, 1245.0 - 775.0);
+        // The last tab brought into view: its right edge at the view's; the first: from 0.
+        assert_eq!(st.reveal(9, 0.0), st.max);
+        assert_eq!(st.reveal(0, st.max), 0.0);
+        // One already in view stays where it is.
+        assert_eq!(st.reveal(3, 100.0), 100.0);
+        // Squeezing is enough: no buttons, nothing to scroll.
+        let st = Strip::new(&[200.0; 6], 100.0, 1000.0, 30.0, 5.0, 40.0, 120.0);
+        assert_eq!((st.more.is_some(), st.max, st.widths[0]), (false, 0.0, 120.0));
     }
 }

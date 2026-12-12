@@ -361,6 +361,8 @@ pub enum Pointer {
     Arrow,
     Text,
     Hand,
+    /// ↔: an edge to drag (the sidebar's).
+    ResizeH,
 }
 
 struct BashDone {
@@ -1080,6 +1082,26 @@ impl Pane {
         }
         if more {
             self.front = Some(front_len);
+        }
+    }
+
+    /// What the sidebar shows of this tab.
+    pub fn sidebar_info(&self) -> crate::sidebar::TabInfo {
+        let state = if self.s.perm.is_some() || self.handoff.is_some() || self.s.attention {
+            "needs you"
+        } else if self.s.busy {
+            "working"
+        } else {
+            ""
+        };
+        crate::sidebar::TabInfo {
+            title: self.s.title(),
+            account: self.s.account.name.clone(),
+            work: self.s.account.is_work(),
+            scratch: self.s.scratch && !self.s.kept,
+            cwd: self.s.cwd.clone(),
+            state,
+            session: self.s.session_id.clone(),
         }
     }
 

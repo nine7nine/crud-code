@@ -44,6 +44,7 @@ mod search;
 mod session;
 mod settings;
 mod shadow;
+mod sidebar;
 mod sprites;
 mod statusline;
 mod textarea;
@@ -104,11 +105,13 @@ struct Args {
     size_given: bool,
     /// --new-window: a window of its own, even with Crud-Code already running.
     new_window: bool,
+    /// --sidebar: start with the sidebar shown.
+    sidebar: bool,
     /// The first tab's start: crud-cli's flags and a first message.
     start: instance::Start,
 }
 
-const USAGE: &str = "usage: crud-code [dir] [message…] [--account <name>] [-c | -r <name|id>] [--model <m>] [--effort <level>] [--permission-mode <mode>]\n                [-n <name>] [--agent <agent>] [--add-dir <dir>]… [--pick] [--scratch] [--settings] [--claude-bin <path>]\n                [--theme <preset>] [--font <family>] [--font-size <pt>] [--size WxH] [--new-window] [--snapshot <out.png>]\n\nWith Crud-Code already running, it opens what was asked for in that window (--new-window: a window of its own).";
+const USAGE: &str = "usage: crud-code [dir] [message…] [--account <name>] [-c | -r <name|id>] [--model <m>] [--effort <level>] [--permission-mode <mode>]\n                [-n <name>] [--agent <agent>] [--add-dir <dir>]… [--pick] [--scratch] [--settings] [--claude-bin <path>]\n                [--theme <preset>] [--font <family>] [--font-size <pt>] [--size WxH] [--new-window] [--sidebar] [--snapshot <out.png>]\n\nWith Crud-Code already running, it opens what was asked for in that window (--new-window: a window of its own).";
 
 fn args() -> Args {
     let mut a = Args {
@@ -131,6 +134,7 @@ fn args() -> Args {
         scratch: false,
         size_given: false,
         new_window: false,
+        sidebar: false,
         start: instance::Start::default(),
     };
     let mut words: Vec<String> = Vec::new();
@@ -167,6 +171,7 @@ fn args() -> Args {
             }
             "--settings" => a.settings = true,
             "--new-window" => a.new_window = true,
+            "--sidebar" => a.sidebar = true,
             "-h" | "--help" => {
                 eprintln!("{USAGE}");
                 eprintln!("themes: {}", theme::PRESETS.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", "));
@@ -232,13 +237,14 @@ struct Wake;
 /// Notifications clicked: (the tab, the activation token to come forward with).
 type Clicked = Arc<Mutex<Vec<(u64, Option<String>)>>>;
 
-/// The grid's place in the window: (x, y, rows, cols) for a `w`×`h` pixel window.
-fn layout(w: f32, h: f32, scale: f32, m: &fonts::Metrics) -> (f32, f32, i32, i32) {
+/// The grid's place in the window: (x, y, rows, cols) for the conversation from `x`, `w` pixels
+/// wide, in a window `h` pixels tall.
+fn layout(x: f32, w: f32, h: f32, scale: f32, m: &fonts::Metrics) -> (f32, f32, i32, i32) {
     let top = (chrome::BAR_H * scale).round() + (PAD_Y * scale).round();
     let pad = (PAD_X * scale).round();
     let rows = ((h - top - PAD_Y * scale) / m.ch as f32).floor().max(1.0) as i32;
     let cols = ((w - 2.0 * pad) / m.cw as f32).floor().max(1.0) as i32;
-    (pad, top, rows, cols)
+    (x + pad, top, rows, cols)
 }
 
 /// The window's palette and the conversation's colours for theme `name`.
@@ -450,6 +456,10 @@ fn main() {
         opacity_preview: None,
         mru: Vec::new(),
         tab_drag: None,
+        sidebar: sidebar::Sidebar::new(sidebar::DEFAULT),
+        side: Side::Closed,
+        side_w: 0.0,
+        side_drag: false,
         keys: None,
         pics: pics::Pics::new(pic_waker),
         pic_hits: Vec::new(),
@@ -461,6 +471,31 @@ fn main() {
     };
     if let Some(p) = app.panes.first() {
         app.mru.push(p.id);
+    }
+    // Snapshots: CRUD_TABS=<n> more tabs on the first one's folder ("tab 2", "tab 3"…),
+    // CRUD_TAB=<k> the one shown (from 1), CRUD_ATTENTION=<k> one that wants you.
+    if !app.record
+        && let Some(n) = std::env::var("CRUD_TABS").ok().and_then(|v| v.parse::<usize>().ok())
+        && let Some((account, cwd)) = app.panes.first().map(|p| (p.s.account.clone(), p.s.cwd.clone()))
+    {
+        for k in 0..n {
+            app.new_tab(account.clone(), cwd.clone());
+            if let Some(p) = app.panes.last_mut() {
+                p.s.renamed(&format!("tab {}", k + 2));
+            }
+        }
+        if let Some(k) = std::env::var("CRUD_ATTENTION").ok().and_then(|v| v.parse::<usize>().ok())
+            && let Some(p) = app.panes.get_mut(k.saturating_sub(1))
+        {
+            p.s.attention = true;
+        }
+        let k = std::env::var("CRUD_TAB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1);
+        app.switch(k.clamp(1, app.panes.len()) - 1);
+    }
+    if a.sidebar {
+        // Shown from the start: the tabs are already away.
+        app.toggle_sidebar(&mut window);
+        app.chrome.put_away_now();
     }
     if app.record
         && let Some(p) = app.panes.first()
@@ -498,15 +533,25 @@ fn main() {
             app.open_launcher();
             app.dirty = true;
         }
+        // The sidebar's next step (the window's size it asked for, or the tabs gone).
+        {
+            let (pw, _) = window.size_in_pixels();
+            app.side_step(&mut window, pw as f32);
+        }
         // Every tab knows the grid's size before it's drawn (its status line's COLUMNS and LINES).
         {
             let (pw, ph) = window.size_in_pixels();
-            let (_, _, rows, cols) = layout(pw as f32, ph as f32, app.scale, &app.fonts.m);
+            let (cx, cw, _) = app.content_span(pw as f32);
+            let (_, _, rows, cols) = layout(cx, cw, ph as f32, app.scale, &app.fonts.m);
             for p in app.panes.iter_mut() {
                 p.set_grid_size(cols, rows);
             }
         }
         // Spinners tick while a turn runs; otherwise sleep until something happens.
+        // The bar's animations (and the sidebar waiting on the window) draw every frame.
+        if app.chrome.animating() || matches!(app.side, Side::Opening | Side::Growing { .. } | Side::Shrinking { .. }) {
+            app.dirty = true;
+        }
         let busy = app.panes.iter().any(|p| p.animating())
             || match &app.page {
                 Some(Page::Settings(st)) => st.animating(),
@@ -535,7 +580,8 @@ fn main() {
             // --send for the turn to end or stop on a question.
             let ready = app.panes.iter().all(|p| (p.s.settled() && !p.status_line_pending() && p.first_prompt.is_none() && !p.s.busy && !p.jobs_running()) || !p.s.alive)
                 && !matches!(&app.page, Some(Page::Launcher(l)) if !l.settled())
-                && !matches!(&app.page, Some(Page::Settings(st)) if st.animating());
+                && !matches!(&app.page, Some(Page::Settings(st)) if st.animating())
+                && !(app.side_w > 0.0 && app.running.borrow().live_loading());
             if ready
                 && !sent
                 && let Some(t) = &a.send
@@ -651,15 +697,19 @@ fn main() {
         if want != window.title() {
             let _ = window.set_title(&want);
         }
+        app.chrome.tick(now, app.scale);
+        let (cx, cw, side_w) = app.content_span(pw as f32);
+        app.side_w = side_w;
+        let side_tabs: Vec<sidebar::TabInfo> = if side_w > 0.0 { app.panes.iter().map(|p| p.sidebar_info()).collect() } else { Vec::new() };
         loop {
             r.begin(pw, ph);
-            app.chrome.draw(&mut r, &mut app.fonts, &palette, pw as f32, ph as f32, app.scale, app.maximized, &tabs, app.current);
-            let (gx, gy, rows, cols) = layout(pw as f32, ph as f32, app.scale, &app.fonts.m);
+            app.chrome.draw(&mut r, &mut app.fonts, &palette, pw as f32, ph as f32, app.scale, app.maximized, &tabs, app.current, side_w);
+            let (gx, gy, rows, cols) = layout(cx, cw, ph as f32, app.scale, &app.fonts.m);
             app.grid_at = (gx, gy);
             grid.resize(rows, cols);
             // Crud-Code's own pages are drawn desktop-style (desk.rs); the conversation is the grid.
             let bar_h = (chrome::BAR_H * app.scale).round() + app.scale.max(1.0).round();
-            let area = desk::Rect::new(0.0, bar_h, pw as f32, ph as f32 - bar_h);
+            let area = desk::Rect::new(cx, bar_h, cw, ph as f32 - bar_h);
             let mut ops: Vec<desk::Op> = Vec::new();
             // The keys sheet: a page of its own, over whatever is open (its search in the bar).
             let keys_bar = app.chrome.free_span().map(|(a, b)| desk::Rect::new(a, 0.0, b - a, (chrome::BAR_H * app.scale).round()));
@@ -698,6 +748,13 @@ fn main() {
                     None => grid.erase(),
                 },
             }
+            // The sidebar, in its strip of tinted glass.
+            if side_w > 0.0 {
+                let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), app.scale);
+                let current = if app.page.is_none() && app.keys.is_none() && app.viewer.is_none() { app.current } else { usize::MAX };
+                app.sidebar.draw(&mut d, desk::Rect::new(0.0, bar_h, side_w, ph as f32 - bar_h), &app.cfg, &app.running.borrow(), &side_tabs, current);
+                ops.extend(d.ops);
+            }
             r.grid(&grid, &mut app.fonts, gx, gy, &grid_theme);
             desk::play(&ops, &mut r, &mut app.fonts);
             // Pictures: the one shown whole, or the tab's over the rows kept for them.
@@ -729,8 +786,8 @@ fn main() {
             }
             *g = HitGeom { w: pw as f32, h: ph as f32, bar_h: (chrome::BAR_H * app.scale).round(), controls, density: app.density, scale: app.scale, maximized: app.maximized };
         }
-        // A snapshot waits for the pictures it shows.
-        if a.snapshot.is_some() && !app.pics.idle() && Instant::now() < snap_deadline {
+        // A snapshot waits for the pictures it shows, and for the bar to settle.
+        if a.snapshot.is_some() && (!app.pics.idle() || app.chrome.animating()) && Instant::now() < snap_deadline {
             continue;
         }
         if let Some(path) = &a.snapshot {
@@ -816,6 +873,12 @@ struct App {
     mru: Vec<u64>,
     /// A tab held by the mouse (dragging it reorders the tabs).
     tab_drag: Option<TabDrag>,
+    /// The sidebar, where it's at, its width as shown last frame (0: not shown), and its edge
+    /// being dragged.
+    sidebar: sidebar::Sidebar,
+    side: Side,
+    side_w: f32,
+    side_drag: bool,
     /// The sheet of every key (F1), over whatever is open.
     keys: Option<keymap::Keys>,
     /// Pictures being read and decoded; where the tab's were drawn (to click); one shown whole.
@@ -823,6 +886,34 @@ struct App {
     pic_hits: Vec<pics::Hit>,
     viewer: Option<pics::Viewer>,
 }
+
+/// The sidebar: ☰ puts the tabs away, then it shows, the window grown by its width so the
+/// conversation keeps its size. Hiding it, the window shrinks back, then the tabs come out.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Side {
+    Closed,
+    /// The tabs going into ☰.
+    Opening,
+    /// The window asked to grow by `want` pixels wide: the sidebar shows when it has.
+    Growing {
+        asked: Instant,
+        want: f32,
+    },
+    /// Shown. `content`: the conversation's width, kept (None: the window couldn't grow, so the
+    /// conversation makes room); `asked`: when the window was last asked to change for it.
+    Open {
+        content: Option<f32>,
+        asked: Option<Instant>,
+    },
+    /// The window asked to shrink back to `content` pixels: the sidebar goes when it has.
+    Shrinking {
+        asked: Instant,
+        content: f32,
+    },
+}
+
+/// How long the window has to take a size Crud-Code asked for (else it's refused).
+const RESIZE_WAIT: Duration = Duration::from_millis(500);
 
 struct TabDrag {
     id: u64,
@@ -923,6 +1014,11 @@ impl App {
                 self.toggle_settings();
                 return;
             }
+            Input::Key(Key::Char('b'), m) if m.ctrl && m.shift => {
+                self.toggle_sidebar(window);
+                return;
+            }
+            Input::Wheel { lines, across, x, y } if self.chrome.wheel(*x, *y, *lines, *across, self.scale) => return,
             // A held tab follows the pointer and changes places with the tabs it passes.
             Input::Motion { x, held, .. } if self.tab_drag.is_some() => {
                 if !*held {
@@ -1000,6 +1096,14 @@ impl App {
                     self.toggle_settings();
                     return;
                 }
+                Some(Hit::Menu) => {
+                    self.toggle_sidebar(window);
+                    return;
+                }
+                Some(Hit::More(way)) => {
+                    self.chrome.page(way);
+                    return;
+                }
                 None => {}
             },
             Input::Press { x, y, button: 2, .. } => {
@@ -1009,6 +1113,9 @@ impl App {
                 }
             }
             _ => {}
+        }
+        if self.side_w > 0.0 && self.sidebar_input(&inp, window) {
+            return;
         }
         if self.keys.is_some() {
             self.keys_input(inp);
@@ -1117,7 +1224,7 @@ impl App {
                 let (row, col) = self.cell_at(x, y);
                 self.panes[cur].mouse(Mouse::Release, row, col)
             }
-            Input::Wheel { lines, x, y } => {
+            Input::Wheel { lines, x, y, .. } => {
                 let n = self.wheel_lines(lines);
                 if n == 0 {
                     return;
@@ -1433,6 +1540,7 @@ impl App {
             ui::Pointer::Arrow => sdl3::mouse::SystemCursor::Arrow,
             ui::Pointer::Text => sdl3::mouse::SystemCursor::IBeam,
             ui::Pointer::Hand => sdl3::mouse::SystemCursor::Hand,
+            ui::Pointer::ResizeH => sdl3::mouse::SystemCursor::SizeWE,
         };
         if let Ok(c) = sdl3::mouse::Cursor::from_system(sys) {
             c.set();
@@ -1775,6 +1883,160 @@ impl App {
             window.raise();
         }
         self.dirty = true;
+    }
+
+    /// Show the sidebar (the tabs go into ☰ first), or hide it (the window shrinks back, then the
+    /// tabs come out). Showing it asks again what's running on this computer.
+    fn toggle_sidebar(&mut self, window: &mut sdl3::video::Window) {
+        self.sidebar.hover = None;
+        match self.side {
+            Side::Closed => {
+                self.side = Side::Opening;
+                self.chrome.put_away(true);
+                self.running.borrow_mut().load_live(&self.bin, &self.cfg.accounts, self.waker.clone());
+            }
+            // Changed its mind while the tabs were going: they come back.
+            Side::Opening => {
+                self.side = Side::Closed;
+                self.chrome.put_away(false);
+            }
+            Side::Open { content: Some(c), .. } if !self.maximized => {
+                let (_, hp) = window.size();
+                let _ = window.set_size((c / self.density).round().max(config::MIN_WINDOW.0 as f32) as u32, hp);
+                self.side = Side::Shrinking { asked: Instant::now(), content: c };
+            }
+            Side::Open { .. } => {
+                self.side = Side::Closed;
+                self.chrome.put_away(false);
+            }
+            // Waiting on the window: a moment.
+            Side::Growing { .. } | Side::Shrinking { .. } => {}
+        }
+        self.dirty = true;
+    }
+
+    /// The sidebar's next step, in a window `pw` pixels wide now.
+    fn side_step(&mut self, window: &mut sdl3::video::Window, pw: f32) {
+        let w = self.sidebar.width(self.scale);
+        match self.side {
+            Side::Opening if self.chrome.tabs_gone() >= 1.0 => {
+                // The window grows by its width (not when it can't: maximized, or a snapshot).
+                let (wp, hp) = window.size();
+                let room = window.get_display().ok().and_then(|d| d.get_usable_bounds().ok()).map_or(u32::MAX, |r| r.width());
+                let want = (wp + (w / self.density).round() as u32).min(room);
+                if self.maximized || !self.record || want <= wp {
+                    self.side = Side::Open { content: None, asked: None };
+                } else {
+                    let _ = window.set_size(want, hp);
+                    self.side = Side::Growing { asked: Instant::now(), want: pw + (want - wp) as f32 * self.density };
+                }
+            }
+            Side::Growing { asked, want } => {
+                if pw >= want - 2.0 {
+                    self.side = Side::Open { content: Some(pw - w), asked: None };
+                } else if asked.elapsed() > RESIZE_WAIT {
+                    // Refused: the conversation makes room.
+                    self.side = Side::Open { content: None, asked: None };
+                }
+            }
+            // The window resized by hand (or maximized): the conversation takes what's left.
+            Side::Open { content: Some(c), asked } if !self.side_drag && asked.is_none_or(|a| a.elapsed() > RESIZE_WAIT) && (pw - (c + w)).abs() > 2.0 => {
+                self.side = Side::Open { content: Some((pw - w).max(1.0)), asked: None };
+            }
+            Side::Shrinking { asked, content } if pw <= content + 2.0 || asked.elapsed() > RESIZE_WAIT => {
+                self.side = Side::Closed;
+                self.chrome.put_away(false);
+            }
+            _ => {}
+        }
+    }
+
+    /// Across a window `pw` pixels wide: where the conversation (or a page) starts and how wide it
+    /// is, and the sidebar's width (0: not shown).
+    fn content_span(&self, pw: f32) -> (f32, f32, f32) {
+        let w = self.sidebar.width(self.scale);
+        match self.side {
+            Side::Open { content: Some(c), .. } | Side::Shrinking { content: c, .. } => (w, c, w),
+            Side::Open { content: None, .. } => {
+                // Making room, it never takes more than half.
+                let w = w.min((pw * 0.5).round());
+                (w, (pw - w).max(1.0), w)
+            }
+            _ => (0.0, pw, 0.0),
+        }
+    }
+
+    /// The pointer or the wheel over the sidebar (or its edge). True if it was the sidebar's.
+    fn sidebar_input(&mut self, inp: &Input, window: &mut sdl3::video::Window) -> bool {
+        let bar = (chrome::BAR_H * self.scale).round();
+        let w = self.side_w;
+        let over = |x: f32, y: f32| x < w && y > bar;
+        let edge = |x: f32, y: f32| (x - w).abs() <= 4.0 * self.scale && y > bar;
+        match *inp {
+            Input::Press { x, y, button: 1, .. } if edge(x, y) => {
+                self.side_drag = true;
+                true
+            }
+            Input::Motion { x, held: true, .. } if self.side_drag => {
+                self.sidebar.drag_to(x, self.scale);
+                true
+            }
+            Input::Release { .. } | Input::Motion { held: false, .. } if self.side_drag => {
+                self.side_drag = false;
+                // The window follows, so the conversation keeps its size.
+                if let Side::Open { content: Some(c), .. } = self.side
+                    && !self.maximized
+                {
+                    let (_, hp) = window.size();
+                    let _ = window.set_size(((c + self.sidebar.width(self.scale)) / self.density).round() as u32, hp);
+                    self.side = Side::Open { content: Some(c), asked: Some(Instant::now()) };
+                }
+                true
+            }
+            Input::Motion { x, y, held: false } if edge(x, y) => {
+                self.sidebar.hover = None;
+                self.set_pointer(ui::Pointer::ResizeH);
+                true
+            }
+            Input::Motion { x, y, held: false } if over(x, y) => {
+                self.sidebar.hover = self.sidebar.at(x, y);
+                self.set_pointer(if self.sidebar.hover.is_some() { ui::Pointer::Hand } else { ui::Pointer::Arrow });
+                true
+            }
+            Input::Press { x, y, button, .. } if over(x, y) => {
+                match (self.sidebar.at(x, y), button) {
+                    (Some(sidebar::Act::Tab(i) | sidebar::Act::Close(i)), 2) | (Some(sidebar::Act::Close(i)), 1) => self.close_tab(i),
+                    (Some(sidebar::Act::Tab(i)), 1) => {
+                        self.page = None;
+                        self.keys = None;
+                        self.viewer = None;
+                        self.switch(i);
+                    }
+                    (Some(sidebar::Act::New), 1) => self.open_launcher(),
+                    (Some(sidebar::Act::Here(i)), 1) => {
+                        let live = self.running.borrow().live.get(i).map(|s| (s.account, s.cwd.clone(), s.session.clone()));
+                        if let Some((a, cwd, id)) = live
+                            && let Some(account) = self.cfg.accounts.get(a).cloned()
+                        {
+                            self.page = None;
+                            self.open_copy(account, cwd, &id);
+                        }
+                    }
+                    _ => {}
+                }
+                true
+            }
+            Input::Wheel { lines, x, y, .. } if over(x, y) => {
+                let n = self.wheel_lines(lines);
+                self.sidebar.wheel(n);
+                true
+            }
+            Input::Motion { .. } => {
+                self.sidebar.hover = None;
+                false
+            }
+            _ => false,
+        }
     }
 
     /// A new tab carrying on a copy of a session running elsewhere on this computer (a fork: the

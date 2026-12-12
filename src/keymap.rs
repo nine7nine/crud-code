@@ -106,6 +106,7 @@ static TABS: Section = Section {
         (&["Alt+1…9"], "that tab"),
         (&["Ctrl+Shift+PgUp", "Ctrl+Shift+PgDn"], "move this tab left or right"),
         (&["Ctrl+Shift+W"], "close this tab"),
+        (&["Ctrl+Shift+B", "☰"], "the sidebar: every tab, and what else is running here"),
         (&["Ctrl+Shift+R"], "restart this tab's engine"),
         (&["Ctrl+,"], "settings (again: back)"),
         (&["Ctrl+Q"], "quit"),
@@ -115,8 +116,10 @@ static TABS: Section = Section {
 static MOUSE: Section = Section {
     title: "The mouse",
     rows: &[
-        (&["Drag a tab"], "move it along the bar"),
-        (&["Middle-click a tab"], "close it"),
+        (&["Drag a tab"], "move it along the bar (to an end: the others scroll)"),
+        (&["Middle-click a tab"], "close it (in the sidebar too)"),
+        (&["Wheel over the tabs", "‹ ›"], "more tabs than fit: scroll them (‹ › count those out of sight)"),
+        (&["Drag the sidebar's edge"], "wider or narrower"),
         (&["Drag", "Double-click"], "select text (it's also put in the middle-click paste)"),
         (&["Middle-click"], "paste what's selected anywhere"),
         (&["Click"], "a link: open it · \"+N lines\": all of it · a tool's name: fold it"),
