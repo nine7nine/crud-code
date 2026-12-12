@@ -141,24 +141,41 @@ fn ask_work_tool() -> Value {
 #[derive(Clone, Debug)]
 enum Req {
     /// get_usage; `show`: print it (/usage), else just fill the meters.
-    Usage { show: bool },
-    Context { show: bool },
+    Usage {
+        show: bool,
+    },
+    Context {
+        show: bool,
+    },
     Status,
     Model(String),
     /// get_settings: effective settings and which file set each.
     Settings,
     /// rewind_files for the prompt `uuid` (`dry`: only what would change).
-    RewindFiles { uuid: String, dry: bool },
-    RewindConversation { uuid: String },
+    RewindFiles {
+        uuid: String,
+        dry: bool,
+    },
+    RewindConversation {
+        uuid: String,
+    },
     /// A background task's output so far, for /tasks.
-    TaskOutput { id: String },
-    StopTask { id: String },
+    TaskOutput {
+        id: String,
+    },
+    StopTask {
+        id: String,
+    },
     /// Ctrl+B: the running command, into the background.
     Background,
     /// /btw: a side question, answered without joining the conversation.
-    Side { question: String },
+    Side {
+        question: String,
+    },
     /// Remote Control on or off.
-    Remote { on: bool },
+    Remote {
+        on: bool,
+    },
 }
 
 /// Remote Control for a tab: it shows in the Claude app and on claude.ai/code, and Claude in it
@@ -403,7 +420,10 @@ impl Session {
             (Req::TaskOutput { id: t }, _) => protocol::control(&id, serde_json::json!({"subtype": "get_task_output", "task_id": t})),
             (Req::StopTask { id: t }, _) => protocol::control(&id, serde_json::json!({"subtype": "stop_task", "task_id": t})),
             (Req::Background, _) => protocol::control(&id, serde_json::json!({"subtype": "background_tasks", "tool_use_id": self.foreground.as_ref().map(|f| f.1.clone()).unwrap_or_default()})),
-            (Req::Side { question }, _) => protocol::control(&id, serde_json::json!({"subtype": "side_question", "question": question, "history": self.side_history.iter().map(|(q, a)| serde_json::json!({"question": q, "response": a})).collect::<Vec<_>>()})),
+            (Req::Side { question }, _) => protocol::control(
+                &id,
+                serde_json::json!({"subtype": "side_question", "question": question, "history": self.side_history.iter().map(|(q, a)| serde_json::json!({"question": q, "response": a})).collect::<Vec<_>>()}),
+            ),
             (Req::Remote { on }, _) => protocol::control(&id, serde_json::json!({"subtype": "remote_control", "enabled": on})),
             _ => protocol::query(&id, "get_status"),
         };
@@ -486,12 +506,15 @@ impl Session {
                     self.note(Kind::Error, format!("The files couldn't go back: {why}"));
                 } else {
                     let n = self.rewind_info.as_ref().filter(|i| i.uuid == uuid).and_then(|i| i.files.as_ref()).map(Vec::len);
-                    self.note(Kind::Sys, match n {
-                        Some(0) => "⎿ No files had changed since then.".to_string(),
-                        Some(1) => "⎿ 1 file is back to how it was before that prompt.".to_string(),
-                        Some(k) => format!("⎿ {k} files are back to how they were before that prompt."),
-                        None => "⎿ The files are back to how they were before that prompt.".to_string(),
-                    });
+                    self.note(
+                        Kind::Sys,
+                        match n {
+                            Some(0) => "⎿ No files had changed since then.".to_string(),
+                            Some(1) => "⎿ 1 file is back to how it was before that prompt.".to_string(),
+                            Some(k) => format!("⎿ {k} files are back to how they were before that prompt."),
+                            None => "⎿ The files are back to how they were before that prompt.".to_string(),
+                        },
+                    );
                 }
             }
             Req::RewindConversation { uuid } => {
@@ -667,7 +690,12 @@ impl Session {
     pub fn reindex(&mut self) {
         self.seen_tools = self.blocks.iter().filter_map(|b| b.tool_use_id.clone()).collect();
         self.tool_names = self.blocks.iter().filter(|b| b.kind == Kind::Tool).filter_map(|b| Some((b.tool_use_id.clone()?, b.tool.clone()?))).collect();
-        let reads: HashMap<String, Value> = self.blocks.iter().filter(|b| b.kind == Kind::Tool && matches!(b.tool.as_deref(), Some("Read" | "Bash" | "AskUserQuestion"))).filter_map(|b| Some((b.tool_use_id.clone()?, b.input.clone()?))).collect();
+        let reads: HashMap<String, Value> = self
+            .blocks
+            .iter()
+            .filter(|b| b.kind == Kind::Tool && matches!(b.tool.as_deref(), Some("Read" | "Bash" | "AskUserQuestion")))
+            .filter_map(|b| Some((b.tool_use_id.clone()?, b.input.clone()?)))
+            .collect();
         for b in &mut self.blocks {
             if b.kind == Kind::Result && b.input.is_none() && matches!(b.tool.as_deref(), Some("Read" | "Bash" | "AskUserQuestion")) {
                 b.input = b.tool_use_id.as_ref().and_then(|id| reads.get(id)).cloned();
@@ -747,7 +775,9 @@ impl Session {
         let id = m.get("id").cloned();
         let reply = |result: Value| serde_json::json!({"jsonrpc": "2.0", "id": id.clone().unwrap_or(Value::Null), "result": result});
         let rpc = match (method.as_str(), &id) {
-            _ if server != HANDOFF_SERVER || !self.handoff_tool => serde_json::json!({"jsonrpc": "2.0", "id": id.clone().unwrap_or(Value::Null), "error": {"code": -32601, "message": "unknown server"}}),
+            _ if server != HANDOFF_SERVER || !self.handoff_tool => {
+                serde_json::json!({"jsonrpc": "2.0", "id": id.clone().unwrap_or(Value::Null), "error": {"code": -32601, "message": "unknown server"}})
+            }
             ("initialize", _) => reply(serde_json::json!({
                 "protocolVersion": m["params"].get("protocolVersion").cloned().unwrap_or_else(|| "2025-06-18".into()),
                 "capabilities": {"tools": {}},
@@ -1042,7 +1072,15 @@ impl Session {
                 "compact_boundary" => self.note(Kind::Sys, "↯ context compacted"),
                 "background_tasks_changed" => {
                     let s = |t: &Value, k: &str| t.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-                    self.tasks = raw.get("tasks").and_then(Value::as_array).map(|a| a.iter().map(|t| Task { id: s(t, "task_id"), kind: s(t, "task_type"), description: s(t, "description"), started: t.get("start_time").and_then(Value::as_i64).unwrap_or(0) }).collect()).unwrap_or_default();
+                    self.tasks = raw
+                        .get("tasks")
+                        .and_then(Value::as_array)
+                        .map(|a| {
+                            a.iter()
+                                .map(|t| Task { id: s(t, "task_id"), kind: s(t, "task_type"), description: s(t, "description"), started: t.get("start_time").and_then(Value::as_i64).unwrap_or(0) })
+                                .collect()
+                        })
+                        .unwrap_or_default();
                     self.backgrounded.extend(self.tasks.iter().map(|t| t.id.clone()));
                     if self.foreground.as_ref().is_some_and(|f| self.backgrounded.contains(&f.0)) {
                         self.foreground = None;
@@ -1361,11 +1399,7 @@ fn k(n: f64) -> String {
 fn until(at: i64) -> String {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
     let s = (at - now).max(0);
-    if s >= 86_400 {
-        format!("{}d {}h", s / 86_400, (s % 86_400) / 3600)
-    } else {
-        format!("{}h {}m", s / 3600, (s % 3600) / 60)
-    }
+    if s >= 86_400 { format!("{}d {}h", s / 86_400, (s % 86_400) / 3600) } else { format!("{}h {}m", s / 3600, (s % 3600) / 60) }
 }
 
 /// /usage, from get_usage.
@@ -1457,7 +1491,10 @@ mod tests {
         feed(&mut s, json!({"type": "result", "subtype": "success", "is_error": false, "result": "", "session_id": "s"}));
         assert!(!s.busy);
         // Another session's message; our own prompt echoed back is not shown twice.
-        feed(&mut s, json!({"type": "user", "isReplay": true, "isSynthetic": true, "origin": {"kind": "peer", "name": "laptop", "body": "ping"}, "message": {"role": "user", "content": "Another Claude session sent a message: …"}}));
+        feed(
+            &mut s,
+            json!({"type": "user", "isReplay": true, "isSynthetic": true, "origin": {"kind": "peer", "name": "laptop", "body": "ping"}, "message": {"role": "user", "content": "Another Claude session sent a message: …"}}),
+        );
         assert_eq!(s.blocks.last().unwrap().text, "⇄ from laptop: ping");
         let n = s.blocks.len();
         feed(&mut s, json!({"type": "user", "isReplay": true, "message": {"role": "user", "content": "my own prompt"}}));
@@ -1534,7 +1571,10 @@ mod tests {
     #[test]
     fn notices_say_what_claude_wants_in_a_line() {
         let mut s = session();
-        feed(&mut s, json!({"type":"control_request","request_id":"r2","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Which database?\nMore detail.","options":[]}]}}}));
+        feed(
+            &mut s,
+            json!({"type":"control_request","request_id":"r2","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Which database?\nMore detail.","options":[]}]}}}),
+        );
         assert_eq!(s.notice.take(), Some(("Claude is asking".to_string(), "Which database?".to_string())));
         assert_eq!(first_line("\n\n## Done: tests pass\nmore"), "Done: tests pass");
         assert_eq!(first_line(&"x".repeat(200)).chars().count(), 140);
@@ -1543,7 +1583,10 @@ mod tests {
     #[test]
     fn permission_options_are_yes_suggestions_no() {
         let mut s = session();
-        feed(&mut s, json!({"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"curl x"},"permission_suggestions":[{"type":"setMode","mode":"acceptEdits","destination":"session"}]}}));
+        feed(
+            &mut s,
+            json!({"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"curl x"},"permission_suggestions":[{"type":"setMode","mode":"acceptEdits","destination":"session"}]}}),
+        );
         assert_eq!(s.perm_options(), ["Yes", "Yes, and accept all edits this session", "No, and tell Claude what to do differently"]);
         assert!(s.attention);
         assert_eq!(s.notice, Some(("Allow Bash?".to_string(), "$ curl x".to_string())));

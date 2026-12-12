@@ -346,12 +346,7 @@ impl Out {
             };
             let start = row.len();
             let kept = if j == 0 && self.keep_first { first.len() } else { 0 };
-            let mut copy = CopySpan {
-                skip: start + if j == 0 { first.len() } else { cont.len() } - kept,
-                len: kept + (b - a),
-                join: j > 0,
-                gap: ranges.get(j + 1).map_or(0, |n| n.0 - b),
-            };
+            let mut copy = CopySpan { skip: start + if j == 0 { first.len() } else { cont.len() } - kept, len: kept + (b - a), join: j > 0, gap: ranges.get(j + 1).map_or(0, |n| n.0 - b) };
             row.extend_from_slice(if j == 0 { first } else { cont });
             row.extend_from_slice(&body[a..b]);
             if let Some(bg) = fill {
@@ -668,7 +663,13 @@ fn tool(o: &mut Out, b: &Block, expand: bool) {
         "Skill" => named(&mut head, "Skill", &s("skill")),
         _ => {
             let j = sanitize(&input.to_string()).replace('\n', " ");
-            let j = if input.is_null() { String::new() } else if j.chars().count() > 160 { format!("{}…", j.chars().take(160).collect::<String>()) } else { j };
+            let j = if input.is_null() {
+                String::new()
+            } else if j.chars().count() > 160 {
+                format!("{}…", j.chars().take(160).collect::<String>())
+            } else {
+                j
+            };
             push(&mut head, &name, brand);
             if st {
                 push(&mut head, "(", arg);
@@ -752,7 +753,8 @@ fn tool(o: &mut Out, b: &Block, expand: bool) {
 /// Programs that print a file's text (their file arguments name its language).
 const READERS: &[&str] = &["sed", "cat", "head", "tail", "grep", "egrep", "fgrep", "rg", "nl", "awk", "bat", "less"];
 /// Programs that print nothing of their own, or only pass text through.
-const QUIET: &[&str] = &["cd", "pushd", "popd", "export", "set", "unset", "ulimit", "true", "source", ".", "sleep", "cut", "sort", "uniq", "tr", "fold", "column", "wc", "more", "nice", "timeout", "env", "time"];
+const QUIET: &[&str] =
+    &["cd", "pushd", "popd", "export", "set", "unset", "ulimit", "true", "source", ".", "sleep", "cut", "sort", "uniq", "tr", "fold", "column", "wc", "more", "nice", "timeout", "env", "time"];
 
 /// What a shell command prints, judging by the command: the language of the code it shows (one
 /// kind of file), whether only that code (no other program's output), whether lines come numbered
@@ -1015,7 +1017,11 @@ enum DKind {
 
 #[derive(Clone, Debug, PartialEq)]
 enum DRow {
-    Line { kind: DKind, num: i64, text: String },
+    Line {
+        kind: DKind,
+        num: i64,
+        text: String,
+    },
     /// ⋯ lines left out.
     Elide,
 }
@@ -1612,7 +1618,8 @@ impl Lang {
     fn from_ext(e: &str) -> Option<Lang> {
         Some(match e {
             "rs" => Lang::Rust,
-            "c" | "h" | "cc" | "cpp" | "cxx" | "c++" | "hpp" | "hh" | "hxx" | "ino" | "m" | "mm" | "java" | "kt" | "kts" | "cs" | "swift" | "scala" | "dart" | "zig" | "glsl" | "vert" | "frag" | "hlsl" | "proto" => Lang::C,
+            "c" | "h" | "cc" | "cpp" | "cxx" | "c++" | "hpp" | "hh" | "hxx" | "ino" | "m" | "mm" | "java" | "kt" | "kts" | "cs" | "swift" | "scala" | "dart" | "zig" | "glsl" | "vert" | "frag"
+            | "hlsl" | "proto" => Lang::C,
             "go" => Lang::Go,
             "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx" | "mts" | "cts" => Lang::Js,
             "py" | "pyi" | "pyw" => Lang::Python,
@@ -1660,55 +1667,445 @@ struct Spec {
 }
 
 const RUST_KW: &[&str] = &[
-    "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref",
-    "return", "self", "Self", "static", "struct", "super", "trait", "true", "type", "unsafe", "use", "where", "while", "yield", "union", "macro_rules",
+    "as",
+    "async",
+    "await",
+    "break",
+    "const",
+    "continue",
+    "crate",
+    "dyn",
+    "else",
+    "enum",
+    "extern",
+    "false",
+    "fn",
+    "for",
+    "if",
+    "impl",
+    "in",
+    "let",
+    "loop",
+    "match",
+    "mod",
+    "move",
+    "mut",
+    "pub",
+    "ref",
+    "return",
+    "self",
+    "Self",
+    "static",
+    "struct",
+    "super",
+    "trait",
+    "true",
+    "type",
+    "unsafe",
+    "use",
+    "where",
+    "while",
+    "yield",
+    "union",
+    "macro_rules",
 ];
 const RUST_TY: &[&str] = &["i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64", "bool", "char", "str"];
 const C_KW: &[&str] = &[
-    "auto", "break", "case", "const", "continue", "default", "do", "else", "enum", "extern", "for", "goto", "if", "inline", "register", "restrict", "return", "sizeof", "static", "struct", "switch",
-    "typedef", "union", "volatile", "while", "alignas", "alignof", "asm", "catch", "class", "constexpr", "const_cast", "decltype", "delete", "dynamic_cast", "explicit", "export", "false", "friend",
-    "mutable", "namespace", "new", "noexcept", "nullptr", "operator", "private", "protected", "public", "reinterpret_cast", "static_assert", "static_cast", "template", "this", "throw", "true", "try",
-    "typeid", "typename", "using", "virtual", "abstract", "extends", "final", "finally", "implements", "import", "instanceof", "interface", "native", "package", "super", "synchronized", "throws",
-    "transient", "var", "val", "fun", "let", "func", "override", "internal", "is", "in", "out", "object", "when", "guard", "self", "nil", "null", "async", "await", "yield", "defer",
+    "auto",
+    "break",
+    "case",
+    "const",
+    "continue",
+    "default",
+    "do",
+    "else",
+    "enum",
+    "extern",
+    "for",
+    "goto",
+    "if",
+    "inline",
+    "register",
+    "restrict",
+    "return",
+    "sizeof",
+    "static",
+    "struct",
+    "switch",
+    "typedef",
+    "union",
+    "volatile",
+    "while",
+    "alignas",
+    "alignof",
+    "asm",
+    "catch",
+    "class",
+    "constexpr",
+    "const_cast",
+    "decltype",
+    "delete",
+    "dynamic_cast",
+    "explicit",
+    "export",
+    "false",
+    "friend",
+    "mutable",
+    "namespace",
+    "new",
+    "noexcept",
+    "nullptr",
+    "operator",
+    "private",
+    "protected",
+    "public",
+    "reinterpret_cast",
+    "static_assert",
+    "static_cast",
+    "template",
+    "this",
+    "throw",
+    "true",
+    "try",
+    "typeid",
+    "typename",
+    "using",
+    "virtual",
+    "abstract",
+    "extends",
+    "final",
+    "finally",
+    "implements",
+    "import",
+    "instanceof",
+    "interface",
+    "native",
+    "package",
+    "super",
+    "synchronized",
+    "throws",
+    "transient",
+    "var",
+    "val",
+    "fun",
+    "let",
+    "func",
+    "override",
+    "internal",
+    "is",
+    "in",
+    "out",
+    "object",
+    "when",
+    "guard",
+    "self",
+    "nil",
+    "null",
+    "async",
+    "await",
+    "yield",
+    "defer",
 ];
 const C_TY: &[&str] = &[
-    "void", "char", "short", "int", "long", "float", "double", "signed", "unsigned", "bool", "size_t", "ssize_t", "ptrdiff_t", "intptr_t", "uintptr_t", "wchar_t", "uint8_t", "uint16_t", "uint32_t",
-    "uint64_t", "int8_t", "int16_t", "int32_t", "int64_t", "string", "byte", "boolean",
+    "void",
+    "char",
+    "short",
+    "int",
+    "long",
+    "float",
+    "double",
+    "signed",
+    "unsigned",
+    "bool",
+    "size_t",
+    "ssize_t",
+    "ptrdiff_t",
+    "intptr_t",
+    "uintptr_t",
+    "wchar_t",
+    "uint8_t",
+    "uint16_t",
+    "uint32_t",
+    "uint64_t",
+    "int8_t",
+    "int16_t",
+    "int32_t",
+    "int64_t",
+    "string",
+    "byte",
+    "boolean",
 ];
 const GO_KW: &[&str] = &[
-    "break", "case", "chan", "const", "continue", "default", "defer", "else", "fallthrough", "for", "func", "go", "goto", "if", "import", "interface", "map", "package", "range", "return", "select",
-    "struct", "switch", "type", "var", "true", "false", "nil", "iota",
+    "break",
+    "case",
+    "chan",
+    "const",
+    "continue",
+    "default",
+    "defer",
+    "else",
+    "fallthrough",
+    "for",
+    "func",
+    "go",
+    "goto",
+    "if",
+    "import",
+    "interface",
+    "map",
+    "package",
+    "range",
+    "return",
+    "select",
+    "struct",
+    "switch",
+    "type",
+    "var",
+    "true",
+    "false",
+    "nil",
+    "iota",
 ];
 const GO_TY: &[&str] = &[
-    "bool", "byte", "complex64", "complex128", "error", "float32", "float64", "int", "int8", "int16", "int32", "int64", "rune", "string", "uint", "uint8", "uint16", "uint32", "uint64", "uintptr", "any",
+    "bool",
+    "byte",
+    "complex64",
+    "complex128",
+    "error",
+    "float32",
+    "float64",
+    "int",
+    "int8",
+    "int16",
+    "int32",
+    "int64",
+    "rune",
+    "string",
+    "uint",
+    "uint8",
+    "uint16",
+    "uint32",
+    "uint64",
+    "uintptr",
+    "any",
 ];
 const JS_KW: &[&str] = &[
-    "async", "await", "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else", "export", "extends", "false", "finally", "for", "from", "function", "if",
-    "import", "in", "instanceof", "let", "new", "null", "of", "return", "static", "super", "switch", "this", "throw", "true", "try", "typeof", "undefined", "var", "void", "while", "with", "yield", "as",
-    "type", "interface", "enum", "implements", "declare", "namespace", "readonly", "private", "protected", "public", "abstract", "keyof", "infer", "is", "satisfies", "get", "set",
+    "async",
+    "await",
+    "break",
+    "case",
+    "catch",
+    "class",
+    "const",
+    "continue",
+    "debugger",
+    "default",
+    "delete",
+    "do",
+    "else",
+    "export",
+    "extends",
+    "false",
+    "finally",
+    "for",
+    "from",
+    "function",
+    "if",
+    "import",
+    "in",
+    "instanceof",
+    "let",
+    "new",
+    "null",
+    "of",
+    "return",
+    "static",
+    "super",
+    "switch",
+    "this",
+    "throw",
+    "true",
+    "try",
+    "typeof",
+    "undefined",
+    "var",
+    "void",
+    "while",
+    "with",
+    "yield",
+    "as",
+    "type",
+    "interface",
+    "enum",
+    "implements",
+    "declare",
+    "namespace",
+    "readonly",
+    "private",
+    "protected",
+    "public",
+    "abstract",
+    "keyof",
+    "infer",
+    "is",
+    "satisfies",
+    "get",
+    "set",
 ];
 const JS_TY: &[&str] = &["number", "string", "boolean", "any", "unknown", "never", "object", "symbol", "bigint"];
 const PY_KW: &[&str] = &[
-    "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del", "elif", "else", "except", "False", "finally", "for", "from", "global", "if", "import", "in", "is", "lambda", "None",
-    "nonlocal", "not", "or", "pass", "raise", "return", "True", "try", "while", "with", "yield", "match", "case", "self", "cls",
+    "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del", "elif", "else", "except", "False", "finally", "for", "from", "global", "if", "import", "in", "is", "lambda",
+    "None", "nonlocal", "not", "or", "pass", "raise", "return", "True", "try", "while", "with", "yield", "match", "case", "self", "cls",
 ];
 const PY_TY: &[&str] = &["int", "float", "str", "bool", "list", "dict", "set", "tuple", "bytes", "object", "type", "complex", "frozenset"];
 const GENERIC_KW: &[&str] = &[
-    "if", "else", "for", "while", "do", "switch", "case", "default", "return", "break", "continue", "struct", "enum", "union", "typedef", "static", "const", "extern", "class", "public", "private",
-    "protected", "new", "delete", "import", "export", "from", "def", "function", "fn", "let", "var", "mut", "pub", "use", "impl", "trait", "async", "await", "yield", "try", "catch", "finally", "throw",
-    "this", "self", "lambda", "with", "as", "in", "is", "and", "or", "not", "true", "false", "null", "nil", "None", "True", "False", "local", "end", "then", "elif", "func", "package", "select", "where",
+    "if",
+    "else",
+    "for",
+    "while",
+    "do",
+    "switch",
+    "case",
+    "default",
+    "return",
+    "break",
+    "continue",
+    "struct",
+    "enum",
+    "union",
+    "typedef",
+    "static",
+    "const",
+    "extern",
+    "class",
+    "public",
+    "private",
+    "protected",
+    "new",
+    "delete",
+    "import",
+    "export",
+    "from",
+    "def",
+    "function",
+    "fn",
+    "let",
+    "var",
+    "mut",
+    "pub",
+    "use",
+    "impl",
+    "trait",
+    "async",
+    "await",
+    "yield",
+    "try",
+    "catch",
+    "finally",
+    "throw",
+    "this",
+    "self",
+    "lambda",
+    "with",
+    "as",
+    "in",
+    "is",
+    "and",
+    "or",
+    "not",
+    "true",
+    "false",
+    "null",
+    "nil",
+    "None",
+    "True",
+    "False",
+    "local",
+    "end",
+    "then",
+    "elif",
+    "func",
+    "package",
+    "select",
+    "where",
 ];
 const SH_KW: &[&str] = &[
-    "if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case", "esac", "in", "function", "select", "return", "local", "export", "readonly", "declare", "unset", "shift", "exit",
-    "break", "continue", "source", "alias", "set", "trap", "eval", "exec", "time",
+    "if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case", "esac", "in", "function", "select", "return", "local", "export", "readonly", "declare", "unset", "shift",
+    "exit", "break", "continue", "source", "alias", "set", "trap", "eval", "exec", "time",
 ];
 
-static RUST: Spec = Spec { kw: RUST_KW, ty: RUST_TY, line: &["//"], block: Some(("/*", "*/")), hash_comment: false, sq: Sq::Char, backtick: false, triple: false, preproc: false, rust: true, decorators: false, caps_types: true };
-static C: Spec = Spec { kw: C_KW, ty: C_TY, line: &["//"], block: Some(("/*", "*/")), hash_comment: false, sq: Sq::Char, backtick: false, triple: false, preproc: true, rust: false, decorators: true, caps_types: true };
-static GO: Spec = Spec { kw: GO_KW, ty: GO_TY, line: &["//"], block: Some(("/*", "*/")), hash_comment: false, sq: Sq::Char, backtick: true, triple: false, preproc: false, rust: false, decorators: false, caps_types: true };
-static JS: Spec = Spec { kw: JS_KW, ty: JS_TY, line: &["//"], block: Some(("/*", "*/")), hash_comment: false, sq: Sq::Str, backtick: true, triple: false, preproc: false, rust: false, decorators: true, caps_types: true };
-static PY: Spec = Spec { kw: PY_KW, ty: PY_TY, line: &[], block: None, hash_comment: true, sq: Sq::Str, backtick: false, triple: true, preproc: false, rust: false, decorators: true, caps_types: true };
-static GENERIC: Spec = Spec { kw: GENERIC_KW, ty: C_TY, line: &["//", "--"], block: Some(("/*", "*/")), hash_comment: false, sq: Sq::Str, backtick: true, triple: false, preproc: true, rust: false, decorators: false, caps_types: true };
+static RUST: Spec = Spec {
+    kw: RUST_KW,
+    ty: RUST_TY,
+    line: &["//"],
+    block: Some(("/*", "*/")),
+    hash_comment: false,
+    sq: Sq::Char,
+    backtick: false,
+    triple: false,
+    preproc: false,
+    rust: true,
+    decorators: false,
+    caps_types: true,
+};
+static C: Spec = Spec {
+    kw: C_KW,
+    ty: C_TY,
+    line: &["//"],
+    block: Some(("/*", "*/")),
+    hash_comment: false,
+    sq: Sq::Char,
+    backtick: false,
+    triple: false,
+    preproc: true,
+    rust: false,
+    decorators: true,
+    caps_types: true,
+};
+static GO: Spec = Spec {
+    kw: GO_KW,
+    ty: GO_TY,
+    line: &["//"],
+    block: Some(("/*", "*/")),
+    hash_comment: false,
+    sq: Sq::Char,
+    backtick: true,
+    triple: false,
+    preproc: false,
+    rust: false,
+    decorators: false,
+    caps_types: true,
+};
+static JS: Spec = Spec {
+    kw: JS_KW,
+    ty: JS_TY,
+    line: &["//"],
+    block: Some(("/*", "*/")),
+    hash_comment: false,
+    sq: Sq::Str,
+    backtick: true,
+    triple: false,
+    preproc: false,
+    rust: false,
+    decorators: true,
+    caps_types: true,
+};
+static PY: Spec =
+    Spec { kw: PY_KW, ty: PY_TY, line: &[], block: None, hash_comment: true, sq: Sq::Str, backtick: false, triple: true, preproc: false, rust: false, decorators: true, caps_types: true };
+static GENERIC: Spec = Spec {
+    kw: GENERIC_KW,
+    ty: C_TY,
+    line: &["//", "--"],
+    block: Some(("/*", "*/")),
+    hash_comment: false,
+    sq: Sq::Str,
+    backtick: true,
+    triple: false,
+    preproc: true,
+    rust: false,
+    decorators: false,
+    caps_types: true,
+};
 
 /// One line of code, coloured for `lang`; `st` carries comments and strings across lines.
 fn highlight(line: &str, lang: Lang, st: &mut HlState, base: Sty) -> Vec<Cell> {
@@ -2282,7 +2679,9 @@ fn hl_value(c: &[char], mut i: usize, st: &mut HlState, base: Sty, yaml: bool, o
             let lw = w.to_ascii_lowercase();
             let sty = if matches!(lw.as_str(), "true" | "false" | "yes" | "no" | "on" | "off" | "null" | "~" | "inf" | "nan" | "+inf" | "-inf") {
                 base.fg(HL_KW)
-            } else if w.trim_start_matches(['+', '-']).starts_with(|x: char| x.is_ascii_digit()) && w.chars().all(|x| x.is_ascii_digit() || matches!(x, '.' | '_' | '-' | '+' | ':' | 'e' | 'E' | 'T' | 'Z' | 'x' | 'o' | 'b')) {
+            } else if w.trim_start_matches(['+', '-']).starts_with(|x: char| x.is_ascii_digit())
+                && w.chars().all(|x| x.is_ascii_digit() || matches!(x, '.' | '_' | '-' | '+' | ':' | 'e' | 'E' | 'T' | 'Z' | 'x' | 'o' | 'b'))
+            {
                 base.fg(HL_NUM)
             } else {
                 base
@@ -2424,10 +2823,7 @@ fn hl_markdown(c: &[char], base: Sty, out: &mut Vec<Cell>) {
 /// landed. None if it can't be found (or the file is over 8 MiB).
 pub fn edit_start_line(input: &Value) -> Option<i64> {
     let path = input.get("file_path").and_then(Value::as_str)?;
-    let needle = input
-        .get("old_string")
-        .and_then(Value::as_str)
-        .or_else(|| input.get("edits")?.get(0)?.get("old_string")?.as_str())?;
+    let needle = input.get("old_string").and_then(Value::as_str).or_else(|| input.get("edits")?.get(0)?.get("old_string")?.as_str())?;
     if needle.is_empty() {
         return None;
     }
@@ -2658,11 +3054,14 @@ mod tests {
 
     #[test]
     fn todos_show_as_a_checklist() {
-        let b = tool_block("TodoWrite", json!({"todos": [
-            {"content": "port markup", "status": "completed"},
-            {"content": "port editor", "status": "in_progress"},
-            {"content": "ship it", "status": "pending"}
-        ]}));
+        let b = tool_block(
+            "TodoWrite",
+            json!({"todos": [
+                {"content": "port markup", "status": "completed"},
+                {"content": "port editor", "status": "in_progress"},
+                {"content": "ship it", "status": "pending"}
+            ]}),
+        );
         let lines = block_lines(&b, 40, false);
         assert_eq!(texts(&lines), ["● Update todos", "  ⎿  ✔ port markup", "     ▸ port editor", "     ☐ ship it"]);
         assert_eq!(span_of(&lines, "▸").fg, COL_WARN);

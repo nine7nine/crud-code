@@ -43,9 +43,7 @@ fn now_ms() -> i64 {
 fn read_recent() -> Vec<(PathBuf, String, i64)> {
     let Ok(t) = std::fs::read_to_string(recent_path()) else { return Vec::new() };
     let Ok(Value::Array(a)) = serde_json::from_str::<Value>(&t) else { return Vec::new() };
-    a.iter()
-        .filter_map(|e| Some((PathBuf::from(e.get("path")?.as_str()?), e.get("account")?.as_str()?.to_string(), e.get("at").and_then(Value::as_i64).unwrap_or(0))))
-        .collect()
+    a.iter().filter_map(|e| Some((PathBuf::from(e.get("path")?.as_str()?), e.get("account")?.as_str()?.to_string(), e.get("at").and_then(Value::as_i64).unwrap_or(0)))).collect()
 }
 
 /// Note that a tab opened `cwd` on `account` (recent folders).

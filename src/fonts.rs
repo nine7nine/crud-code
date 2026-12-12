@@ -150,9 +150,7 @@ impl Fonts {
             let pat = format!("{family}:style={style}");
             slots[n] = fc_match(&pat, false).into_iter().next().and_then(|(p, i)| f.face_at(&p, i));
         }
-        let regular = slots[0]
-            .or_else(|| f.face_at("/usr/share/fonts/TTF/DejaVuSansMono.ttf", 0))
-            .unwrap_or_else(|| panic!("no usable monospace font (fc-match {family})"));
+        let regular = slots[0].or_else(|| f.face_at("/usr/share/fonts/TTF/DejaVuSansMono.ttf", 0)).unwrap_or_else(|| panic!("no usable monospace font (fc-match {family})"));
         // A style the family lacks is drawn in its regular face.
         f.style_face = slots.map(|s| s.unwrap_or(regular));
         let ui_em = (ui_points * 96.0 / 72.0 * scale).max(4.0);

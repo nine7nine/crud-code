@@ -56,9 +56,22 @@ impl Rect {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Op {
-    Fill { r: Rect, rad: f32, c: u32, a: f32 },
+    Fill {
+        r: Rect,
+        rad: f32,
+        c: u32,
+        a: f32,
+    },
     /// Text with its baseline at `base`.
-    Text { x: f32, base: f32, s: String, pt: f32, bold: bool, c: u32, a: f32 },
+    Text {
+        x: f32,
+        base: f32,
+        s: String,
+        pt: f32,
+        bold: bool,
+        c: u32,
+        a: f32,
+    },
     Clip(Option<Rect>),
 }
 

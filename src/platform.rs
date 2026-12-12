@@ -217,12 +217,8 @@ fn read_shell_env() -> std::collections::HashMap<String, String> {
         for v in SHELL_VARS {
             script.push_str(&format!(" printf '{v}=%s\\n' \"${v}\";"));
         }
-        let Ok(mut child) = std::process::Command::new(&shell)
-            .args(["-i", "-l", "-c", &script])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
+        let Ok(mut child) =
+            std::process::Command::new(&shell).args(["-i", "-l", "-c", &script]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn()
         else {
             return out;
         };

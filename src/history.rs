@@ -267,7 +267,13 @@ fn prompt_text(c: &Value) -> Option<String> {
             if parts.iter().any(|p| part_type(p) == "tool_result") {
                 return None;
             }
-            let texts: Vec<&str> = parts.iter().filter(|p| part_type(p) == "text").filter_map(|p| p.get("text").and_then(Value::as_str)).map(str::trim).filter(|t| !t.is_empty() && !is_injected(t) && !is_interrupt(t)).collect();
+            let texts: Vec<&str> = parts
+                .iter()
+                .filter(|p| part_type(p) == "text")
+                .filter_map(|p| p.get("text").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|t| !t.is_empty() && !is_injected(t) && !is_interrupt(t))
+                .collect();
             if !texts.is_empty() {
                 Some(texts.join(" "))
             } else if parts.iter().any(|p| part_type(p) == "image") {
@@ -485,7 +491,14 @@ impl Loader {
                 self.push(Block::new(Kind::User, cmd));
             }
         } else if t.starts_with("<local-command-stdout>") || t.starts_with("<local-command-stderr>") {
-            let out = [tag(t, "local-command-stdout"), tag(t, "local-command-stderr")].into_iter().flatten().map(strip_ansi).map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect::<Vec<_>>().join("\n");
+            let out = [tag(t, "local-command-stdout"), tag(t, "local-command-stderr")]
+                .into_iter()
+                .flatten()
+                .map(strip_ansi)
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
             if !out.is_empty() {
                 self.note(Kind::Sys, out);
             }
@@ -892,10 +905,15 @@ mod tests {
         format!(r#"{{"parentUuid":null,"isSidechain":false,"promptId":"p","type":"user","message":{{"role":"user","content":{content}}}{extra},"uuid":"u","sessionId":"s"}}"#)
     }
     fn assistant(parts: Value) -> String {
-        format!(r#"{{"parentUuid":"u","isSidechain":false,"message":{{"model":"m","id":"msg_1","type":"message","role":"assistant","content":{parts}}},"requestId":"r","type":"assistant","uuid":"a","sessionId":"s"}}"#)
+        format!(
+            r#"{{"parentUuid":"u","isSidechain":false,"message":{{"model":"m","id":"msg_1","type":"message","role":"assistant","content":{parts}}},"requestId":"r","type":"assistant","uuid":"a","sessionId":"s"}}"#
+        )
     }
     fn assistant_error(text: &str) -> String {
-        format!(r#"{{"parentUuid":"u","isSidechain":false,"message":{{"role":"assistant","content":[{{"type":"text","text":{}}}]}},"type":"assistant","isApiErrorMessage":true,"uuid":"e"}}"#, json!(text))
+        format!(
+            r#"{{"parentUuid":"u","isSidechain":false,"message":{{"role":"assistant","content":[{{"type":"text","text":{}}}]}},"type":"assistant","isApiErrorMessage":true,"uuid":"e"}}"#,
+            json!(text)
+        )
     }
     fn meta(ty: &str, k: &str, val: &str) -> String {
         format!(r#"{{"type":"{ty}","{k}":{},"sessionId":"s"}}"#, json!(val))
@@ -904,7 +922,9 @@ mod tests {
         format!(r#"{{"parentUuid":"u","isSidechain":false,"type":"system","subtype":"{subtype}","content":{},"uuid":"y"}}"#, json!(content))
     }
     fn queued(prompt: Value) -> String {
-        format!(r#"{{"parentUuid":"u","isSidechain":false,"attachment":{{"type":"queued_command","prompt":{prompt},"source_uuid":"x","commandMode":"prompt","humanTurn":true}},"type":"attachment","uuid":"q"}}"#)
+        format!(
+            r#"{{"parentUuid":"u","isSidechain":false,"attachment":{{"type":"queued_command","prompt":{prompt},"source_uuid":"x","commandMode":"prompt","humanTurn":true}},"type":"attachment","uuid":"q"}}"#
+        )
     }
 
     #[test]
@@ -912,8 +932,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("crud-rewind-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("s.jsonl");
-        let u = |id: &str, parent: &str, text: &str| json!({"parentUuid": if parent.is_empty() { Value::Null } else { json!(parent) }, "isSidechain": false, "type": "user", "message": {"role": "user", "content": text}, "uuid": id}).to_string();
-        let a = |id: &str, parent: &str, text: &str| json!({"parentUuid": parent, "isSidechain": false, "type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}, "uuid": id}).to_string();
+        let u = |id: &str, parent: &str, text: &str| {
+            json!({"parentUuid": if parent.is_empty() { Value::Null } else { json!(parent) }, "isSidechain": false, "type": "user", "message": {"role": "user", "content": text}, "uuid": id})
+                .to_string()
+        };
+        let a = |id: &str, parent: &str, text: &str| {
+            json!({"parentUuid": parent, "isSidechain": false, "type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}, "uuid": id}).to_string()
+        };
         let lines = [
             u("u1", "", "first"),
             a("a1", "u1", "one"),
@@ -940,7 +965,18 @@ mod tests {
         let t = Tmp::new("list");
         let d = &t.0;
         write(d, "old", &[user(json!("first old prompt\nsecond line")), assistant(json!([{"type": "text", "text": "hi"}]))], 300);
-        write(d, "new", &[meta("ai-title", "aiTitle", "Generated"), user(json!("<local-command-caveat>Caveat</local-command-caveat>")), user_with(json!("<task-notification>x</task-notification>"), r#""origin":{"kind":"task-notification"}"#), user(json!("<command-name>/model</command-name><command-args>opus</command-args>")), user(json!("the real one"))], 100);
+        write(
+            d,
+            "new",
+            &[
+                meta("ai-title", "aiTitle", "Generated"),
+                user(json!("<local-command-caveat>Caveat</local-command-caveat>")),
+                user_with(json!("<task-notification>x</task-notification>"), r#""origin":{"kind":"task-notification"}"#),
+                user(json!("<command-name>/model</command-name><command-args>opus</command-args>")),
+                user(json!("the real one")),
+            ],
+            100,
+        );
         write(d, "titled", &[user(json!("typed")), meta("custom-title", "customTitle", "Old title"), meta("custom-title", "customTitle", "Engine title")], 200);
         write(d, "empty", &[meta("ai-title", "aiTitle", "No prompt here"), user_with(json!("meta"), r#""isMeta":true"#)], 50);
         set_name_in(d, "old", "My name").unwrap();

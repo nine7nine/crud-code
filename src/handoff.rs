@@ -434,9 +434,14 @@ impl Handoffs {
                         options,
                         sel: h.pick,
                         // Each target in its account's colour; "don't send it" in neither.
-                        tints: h.targets.iter().map(|t| match t {
-                            Target::Tab(_, a, _) | Target::Folder(a, _) => Some(a.is_work()),
-                        }).chain([None]).collect(),
+                        tints: h
+                            .targets
+                            .iter()
+                            .map(|t| match t {
+                                Target::Tab(_, a, _) | Target::Folder(a, _) => Some(a.is_work()),
+                            })
+                            .chain([None])
+                            .collect(),
                     }
                 }
                 State::AskBack if Self::must_ask(cfg, h) || h.answer.as_ref().is_some_and(|a| a.1) => {
@@ -452,13 +457,25 @@ impl Handoffs {
                             (false, false) => format!("▌ Return work's answer to this conversation?  ({} chars)", text.chars().count()),
                             (false, true) => format!("▌ {who} answered (shown above, {} chars). Give it to Claude here too?", text.chars().count()),
                         },
-                        body: if mine { String::new() } else if text.trim().is_empty() { "(no answer)".into() } else { text },
+                        body: if mine {
+                            String::new()
+                        } else if text.trim().is_empty() {
+                            "(no answer)".into()
+                        } else {
+                            text
+                        },
                         options: if mine {
                             vec!["Give it to Claude with my next message".into(), "Give Claude only its first paragraph".into(), "Just keep it here".into()]
                         } else {
                             vec!["Return the full answer".into(), "Return only its first paragraph".into(), "Don't return it".into()]
                         },
-                        sel: if mine && err { 2 } else if cfg.handoff.return_full { 0 } else { 1 },
+                        sel: if mine && err {
+                            2
+                        } else if cfg.handoff.return_full {
+                            0
+                        } else {
+                            1
+                        },
                         tints: vec![Some(h.account.is_work()), Some(h.account.is_work()), None],
                     }
                 }

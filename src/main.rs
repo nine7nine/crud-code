@@ -15,26 +15,26 @@
 mod ask;
 mod browser;
 mod chrome;
-mod desk;
 mod config;
-mod links;
-mod platform;
-mod scratch;
+mod desk;
 mod editor;
 mod engine;
 mod fonts;
 mod grid;
 mod handoff;
 mod history;
-mod instance;
-mod running;
 mod input;
+mod instance;
 mod keys;
 mod launcher;
+mod links;
 mod markup;
+mod platform;
 mod protocol;
 mod render;
+mod running;
 mod sandbox;
+mod scratch;
 mod session;
 mod settings;
 mod shadow;
@@ -99,7 +99,27 @@ struct Args {
 const USAGE: &str = "usage: crud-code [dir] [--account <name>] [-c | -r <name|id>] [--model <m>] [--pick] [--scratch] [--settings] [--claude-bin <path>]\n                [--theme <preset>] [--font <family>] [--font-size <pt>] [--size WxH] [--new-window] [--snapshot <out.png>]\n\nWith Crud-Code already running, it opens what was asked for in that window (--new-window: a window of its own).";
 
 fn args() -> Args {
-    let mut a = Args { theme: String::new(), font: "Hack".into(), font_pt: 0.0, snapshot: None, size: config::DEFAULT_WINDOW, dir: None, account: None, resume: None, model: None, claude_bin: None, send: None, cont: false, type_: None, pick: false, browse: false, settings: false, scratch: false, size_given: false, new_window: false };
+    let mut a = Args {
+        theme: String::new(),
+        font: "Hack".into(),
+        font_pt: 0.0,
+        snapshot: None,
+        size: config::DEFAULT_WINDOW,
+        dir: None,
+        account: None,
+        resume: None,
+        model: None,
+        claude_bin: None,
+        send: None,
+        cont: false,
+        type_: None,
+        pick: false,
+        browse: false,
+        settings: false,
+        scratch: false,
+        size_given: false,
+        new_window: false,
+    };
     let mut it = std::env::args().skip(1).peekable();
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -222,7 +242,9 @@ fn main() {
     // usable area (less room for the title bar and the window's shadow).
     let size = if a.size_given { a.size } else { cfg.window_size.unwrap_or(a.size) };
     let size = match video.get_primary_display().and_then(|d| d.get_usable_bounds()) {
-        Ok(r) if !a.size_given && r.width() > 0 && r.height() > 0 => (size.0.min(r.width().saturating_sub(24)).max(config::MIN_WINDOW.0), size.1.min(r.height().saturating_sub(48)).max(config::MIN_WINDOW.1)),
+        Ok(r) if !a.size_given && r.width() > 0 && r.height() > 0 => {
+            (size.0.min(r.width().saturating_sub(24)).max(config::MIN_WINDOW.0), size.1.min(r.height().saturating_sub(48)).max(config::MIN_WINDOW.1))
+        }
         _ => size,
     };
     let mut b = video.window("Crud-Code", size.0, size.1);
@@ -401,7 +423,10 @@ fn main() {
             // Snapshots wait for the engine's handshake, so the header shows real data, and with
             // --send for the turn to end or stop on a question.
             let ready = app.panes.iter().all(|p| p.s.settled() || !p.s.alive) && !matches!(&app.page, Some(Page::Launcher(l)) if !l.settled());
-            if ready && !sent && let Some(t) = &a.send {
+            if ready
+                && !sent
+                && let Some(t) = &a.send
+            {
                 // As if typed and entered, so Crud-Code's own commands run too.
                 app.panes[0].paste_text(t);
                 let fx = app.panes[0].key(Key::Enter, keys::Mods::default());
@@ -412,7 +437,10 @@ fn main() {
             // After --type, give what it started (an answer sent, a menu) a moment to land.
             let typed_settled = typed_at.is_none_or(|t| t.elapsed() > Duration::from_millis(600));
             let done = done && typed_settled;
-            if ready && done && let Some(all) = a.type_.take() {
+            if ready
+                && done
+                && let Some(all) = a.type_.take()
+            {
                 // \x1e separates stages: each is typed into whatever is in front once things settle.
                 let t = match all.split_once('\x1e') {
                     Some((t, rest)) => {
@@ -475,7 +503,18 @@ fn main() {
         if a.snapshot.is_some() {
             r.offscreen(pw, ph);
         }
-        let tabs: Vec<Tab> = app.panes.iter().map(|p| Tab { title: p.s.title(), account: p.s.account.name.clone(), work: p.s.account.is_work(), scratch: p.s.scratch && !p.s.kept, named: app.cfg.colour_shared(&p.s.account), attention: p.s.attention }).collect();
+        let tabs: Vec<Tab> = app
+            .panes
+            .iter()
+            .map(|p| Tab {
+                title: p.s.title(),
+                account: p.s.account.name.clone(),
+                work: p.s.account.is_work(),
+                scratch: p.s.scratch && !p.s.kept,
+                named: app.cfg.colour_shared(&p.s.account),
+                attention: p.s.attention,
+            })
+            .collect();
         let now = Instant::now();
         // The window's title follows the tab (task switchers, docks).
         let want = match tabs.get(app.current) {
@@ -833,11 +872,7 @@ impl App {
                 let (row, col) = self.cell_at(x, y);
                 let shape = self.panes[cur].pointer(row, col);
                 self.set_pointer(shape);
-                if !held {
-                    self.panes[cur].mouse(Mouse::Hover, row, col)
-                } else {
-                    self.panes[cur].mouse(Mouse::Drag, row, col)
-                }
+                if !held { self.panes[cur].mouse(Mouse::Hover, row, col) } else { self.panes[cur].mouse(Mouse::Drag, row, col) }
             }
             Input::Press { x, y, button: 1, clicks, .. } => {
                 let (row, col) = self.cell_at(x, y);

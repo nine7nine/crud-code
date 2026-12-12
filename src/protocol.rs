@@ -224,36 +224,83 @@ pub struct ToolResult {
 #[derive(Clone, Debug)]
 pub enum Msg {
     InitReply(InitReply),
-    ControlError { request_id: String, error: String },
+    ControlError {
+        request_id: String,
+        error: String,
+    },
     /// A reply to one of our control requests (other than initialize).
-    ControlReply { request_id: String, body: Value },
+    ControlReply {
+        request_id: String,
+        body: Value,
+    },
     /// Output of a command the engine ran itself (`<local-command-stdout>` in a user message).
     LocalOutput(String),
     /// A message that didn't come from this window: typed in the Claude app or on claude.ai
     /// (Remote Control; `peer` None), or sent by another Claude session (`peer`: its name).
-    Elsewhere { peer: Option<String>, text: String },
+    Elsewhere {
+        peer: Option<String>,
+        text: String,
+    },
     /// Remote Control's connection: "ready", "connected", "reconnecting", "failed", …
     Bridge(String),
     /// The engine withdrew one of its requests (a permission or question answered elsewhere).
     Cancelled(String),
     /// JSON-RPC for an MCP server Crud-Code serves in-process.
-    Mcp { request_id: String, server: String, message: Value },
-    Init { session_id: String, model: String, cwd: String, permission_mode: Option<String>, mcp_servers: Value },
+    Mcp {
+        request_id: String,
+        server: String,
+        message: Value,
+    },
+    Init {
+        session_id: String,
+        model: String,
+        cwd: String,
+        permission_mode: Option<String>,
+        mcp_servers: Value,
+    },
     Status(String),
-    MessageStart { parent: Option<String> },
-    TextDelta { text: String, parent: Option<String> },
-    ThinkingDelta { text: String, parent: Option<String> },
+    MessageStart {
+        parent: Option<String>,
+    },
+    TextDelta {
+        text: String,
+        parent: Option<String>,
+    },
+    ThinkingDelta {
+        text: String,
+        parent: Option<String>,
+    },
     /// Tokens in context after an API call (input incl. cache, plus output).
     ContextTokens(u64),
     /// A complete assistant message's content blocks (text, thinking, tool_use).
-    Assistant { content: Vec<Value>, parent: Option<String> },
-    ToolResults { results: Vec<ToolResult>, parent: Option<String> },
+    Assistant {
+        content: Vec<Value>,
+        parent: Option<String>,
+    },
+    ToolResults {
+        results: Vec<ToolResult>,
+        parent: Option<String>,
+    },
     Permission(PermissionRequest),
-    Result { cost: f64, duration_ms: f64, is_error: bool, subtype: String, text: String, context_window: Option<u64>, session_id: String },
-    RateLimit { five_hour: Option<Window>, seven_day: Option<Window> },
+    Result {
+        cost: f64,
+        duration_ms: f64,
+        is_error: bool,
+        subtype: String,
+        text: String,
+        context_window: Option<u64>,
+        session_id: String,
+    },
+    RateLimit {
+        five_hour: Option<Window>,
+        seven_day: Option<Window>,
+    },
     ThinkingTokens(f64),
     /// Any other `system` message (api_retry, compact_boundary, hook events, …).
-    System { subtype: String, raw: Value },
+    System {
+        subtype: String,
+        raw: Value,
+    },
     Other(Value),
 }
 
@@ -352,7 +399,11 @@ pub fn parse(v: Value) -> Msg {
                 .map(|c| {
                     c.iter()
                         .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
-                        .map(|b| ToolResult { tool_use_id: s(b, "tool_use_id").unwrap_or_default(), text: tool_result_text(b.get("content")), is_error: b.get("is_error").and_then(Value::as_bool).unwrap_or(false) })
+                        .map(|b| ToolResult {
+                            tool_use_id: s(b, "tool_use_id").unwrap_or_default(),
+                            text: tool_result_text(b.get("content")),
+                            is_error: b.get("is_error").and_then(Value::as_bool).unwrap_or(false),
+                        })
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
@@ -397,11 +448,8 @@ pub fn parse(v: Value) -> Msg {
             if r.get("subtype").and_then(Value::as_str) != Some("can_use_tool") {
                 return Msg::Other(v);
             }
-            let suggestions = r
-                .get("permission_suggestions")
-                .and_then(Value::as_array)
-                .map(|a| a.iter().map(|o| Suggestion { raw: o.clone(), label: suggestion_label(o) }).collect())
-                .unwrap_or_default();
+            let suggestions =
+                r.get("permission_suggestions").and_then(Value::as_array).map(|a| a.iter().map(|o| Suggestion { raw: o.clone(), label: suggestion_label(o) }).collect()).unwrap_or_default();
             Msg::Permission(PermissionRequest {
                 request_id: s(&v, "request_id").unwrap_or_default(),
                 tool: s(r, "tool_name").unwrap_or_else(|| "tool".into()),
@@ -421,7 +469,9 @@ pub fn parse(v: Value) -> Msg {
             let b = &r["response"];
             if b.get("commands").is_some() || b.get("claude_code_version").is_some() {
                 let acc = &b["account"];
-                let list = |k: &str| -> Vec<(String, String)> { b.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(|c| Some((s(c, "name")?, s(c, "description").unwrap_or_default()))).collect()).unwrap_or_default() };
+                let list = |k: &str| -> Vec<(String, String)> {
+                    b.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(|c| Some((s(c, "name")?, s(c, "description").unwrap_or_default()))).collect()).unwrap_or_default()
+                };
                 return Msg::InitReply(InitReply {
                     version: s(b, "claude_code_version").unwrap_or_default(),
                     account: AccountInfo { email: s(acc, "email").unwrap_or_default(), organization: s(acc, "organization").unwrap_or_default(), plan: s(acc, "subscriptionType").unwrap_or_default() },
@@ -540,7 +590,10 @@ mod tests {
 
     #[test]
     fn tool_results_and_messages_round_trip() {
-        let v: Value = serde_json::from_str(r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"Denied by user","is_error":true,"tool_use_id":"t1"}]},"parent_tool_use_id":null}"#).unwrap();
+        let v: Value = serde_json::from_str(
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"Denied by user","is_error":true,"tool_use_id":"t1"}]},"parent_tool_use_id":null}"#,
+        )
+        .unwrap();
         let Msg::ToolResults { results, parent } = parse(v) else { panic!() };
         assert!(results[0].is_error && results[0].text == "Denied by user" && parent.is_none());
         let m = user_message("hi", &[Image { media_type: "image/png".into(), data: "AAAA".into() }], "");

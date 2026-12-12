@@ -255,7 +255,15 @@ mod tests {
         let acct = root.join("acct");
         let sid = "0123abcd-0000-4000-8000-00000000beef";
         let other = "99999999-0000-4000-8000-000000000000";
-        for p in [format!("projects/-p/{sid}.jsonl"), format!("projects/-p/{other}.jsonl"), format!("projects/-p/{sid}/tool-results/a.txt"), format!("file-history/{sid}/x"), format!("session-env/{sid}/y"), format!("todos/{sid}-agent-{sid}.json"), format!("todos/{other}-agent.json")] {
+        for p in [
+            format!("projects/-p/{sid}.jsonl"),
+            format!("projects/-p/{other}.jsonl"),
+            format!("projects/-p/{sid}/tool-results/a.txt"),
+            format!("file-history/{sid}/x"),
+            format!("session-env/{sid}/y"),
+            format!("todos/{sid}-agent-{sid}.json"),
+            format!("todos/{other}-agent.json"),
+        ] {
             let f = acct.join(p);
             std::fs::create_dir_all(f.parent().unwrap()).unwrap();
             std::fs::write(&f, "x").unwrap();

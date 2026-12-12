@@ -28,4 +28,3 @@ pub struct Mods {
     pub alt: bool,
     pub sup: bool,
 }
-

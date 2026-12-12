@@ -161,7 +161,6 @@ pub fn list_running(bin: &str, accounts: &[Account]) -> (Vec<Live>, Vec<String>)
     (all, errors)
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;

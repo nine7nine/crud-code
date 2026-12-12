@@ -106,7 +106,16 @@ impl Ask {
             return None;
         }
         let n = qs.len();
-        Some(Ask { key: key.to_string(), picked: qs.iter().map(|q| vec![false; q.options.len()]).collect(), qs, cur: 0, sel: vec![0; n + 1], other: vec![String::new(); n], other_on: vec![false; n], done: vec![false; n] })
+        Some(Ask {
+            key: key.to_string(),
+            picked: qs.iter().map(|q| vec![false; q.options.len()]).collect(),
+            qs,
+            cur: 0,
+            sel: vec![0; n + 1],
+            other: vec![String::new(); n],
+            other_on: vec![false; n],
+            done: vec![false; n],
+        })
     }
 
     pub fn review(&self) -> bool {
@@ -148,7 +157,15 @@ impl Ask {
     /// The label shown for a row, and the dim note after it.
     pub fn label(&self, r: Row) -> (String, String) {
         let multi = !self.review() && self.qs[self.cur].multi;
-        let mark = |on: bool| if !multi { "" } else if on { "[✓] " } else { "[ ] " };
+        let mark = |on: bool| {
+            if !multi {
+                ""
+            } else if on {
+                "[✓] "
+            } else {
+                "[ ] "
+            }
+        };
         match r {
             Row::Option(i) => {
                 let o = &self.qs[self.cur].options[i];
@@ -157,13 +174,18 @@ impl Ask {
             Row::Other => {
                 let t = &self.other[self.cur];
                 let on = self.other_on[self.cur] && !t.is_empty();
-                if t.is_empty() && !self.typing() {
-                    (format!("{}Other", mark(false)), "type your own answer".into())
-                } else {
-                    (format!("{}Other: {t}", mark(on)), String::new())
-                }
+                if t.is_empty() && !self.typing() { (format!("{}Other", mark(false)), "type your own answer".into()) } else { (format!("{}Other: {t}", mark(on)), String::new()) }
             }
-            Row::Next => (if self.cur + 1 < self.qs.len() { "Next question →".into() } else if self.qs.len() > 1 { "Review answers →".into() } else { "Submit".into() }, String::new()),
+            Row::Next => (
+                if self.cur + 1 < self.qs.len() {
+                    "Next question →".into()
+                } else if self.qs.len() > 1 {
+                    "Review answers →".into()
+                } else {
+                    "Submit".into()
+                },
+                String::new(),
+            ),
             Row::Submit => ("Submit answers".into(), String::new()),
             Row::Dismiss => ("Don't answer".into(), "Claude is told you closed it".into()),
         }

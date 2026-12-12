@@ -310,7 +310,20 @@ impl Config {
             personal_hides_work: sb.personal_hides_work.unwrap_or(false),
             sign_commits: sb.sign_commits.unwrap_or(true),
         };
-        Config { claude_bin: raw.claude_bin, accounts, default_account, folders, handoff, sandbox, theme: raw.theme, font_size: raw.font_size, opacity: raw.opacity.map(|o| o.clamp(crate::theme::MIN_OPACITY, 100)), reverse_scroll: raw.reverse_scroll.unwrap_or(false), notifications: raw.notifications.unwrap_or(true), window_size: raw.window_size.filter(|v| v.len() == 2 && window_size_ok(v[0], v[1])).map(|v| (v[0], v[1])) }
+        Config {
+            claude_bin: raw.claude_bin,
+            accounts,
+            default_account,
+            folders,
+            handoff,
+            sandbox,
+            theme: raw.theme,
+            font_size: raw.font_size,
+            opacity: raw.opacity.map(|o| o.clamp(crate::theme::MIN_OPACITY, 100)),
+            reverse_scroll: raw.reverse_scroll.unwrap_or(false),
+            notifications: raw.notifications.unwrap_or(true),
+            window_size: raw.window_size.filter(|v| v.len() == 2 && window_size_ok(v[0], v[1])).map(|v| (v[0], v[1])),
+        }
     }
 
     pub fn account(&self, name: &str) -> Option<&Account> {

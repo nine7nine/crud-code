@@ -78,7 +78,21 @@ const CLIENT_COMMANDS: &[(&str, &str)] = &[
 ];
 
 /// Interactive screens of the official CLI that a headless engine can't host.
-const NOT_HOSTED: &[&str] = &["/statusline", "/install-github-app", "/permissions", "/hooks", "/keybindings", "/terminal-setup", "/release-notes", "/remote-env", "/feedback", "/doctor", "/logout", "/privacy-settings", "/theme"];
+const NOT_HOSTED: &[&str] = &[
+    "/statusline",
+    "/install-github-app",
+    "/permissions",
+    "/hooks",
+    "/keybindings",
+    "/terminal-setup",
+    "/release-notes",
+    "/remote-env",
+    "/feedback",
+    "/doctor",
+    "/logout",
+    "/privacy-settings",
+    "/theme",
+];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ChoiceKind {
@@ -217,7 +231,9 @@ pub struct Fx {
 
 /// Mouse events in cell coordinates.
 pub enum Mouse {
-    Press { clicks: u8 },
+    Press {
+        clicks: u8,
+    },
     /// Moved with no button held.
     Hover,
     Drag,
@@ -420,7 +436,8 @@ pub(crate) fn ucol(pct: f64) -> u32 {
 }
 
 fn spin_word(n: usize) -> &'static str {
-    const W: [&str; 14] = ["Baking", "Churning", "Cooking", "Brewing", "Crafting", "Conjuring", "Pondering", "Noodling", "Whirring", "Computing", "Tinkering", "Simmering", "Percolating", "Marinating"];
+    const W: [&str; 14] =
+        ["Baking", "Churning", "Cooking", "Brewing", "Crafting", "Conjuring", "Pondering", "Noodling", "Whirring", "Computing", "Tinkering", "Simmering", "Percolating", "Marinating"];
     W[n % W.len()]
 }
 
@@ -1011,7 +1028,13 @@ impl Pane {
         // Zones, top to bottom: header | sep | transcript | status | perm/spinner | input | footer | pad.
         let pad = if h >= 12 { 1 } else { 0 };
         let footer = h >= 9;
-        let top_rsv = if h >= 13 { 5 } else if h >= 8 { 2 } else { 0 };
+        let top_rsv = if h >= 13 {
+            5
+        } else if h >= 8 {
+            2
+        } else {
+            0
+        };
         let r_footer = if footer { h - 1 - pad } else { -1 };
         let ib_bot = (if footer { r_footer } else { h - 1 - pad }) - 1 - bx;
         let maxin = (ib_bot - top_rsv - 1).max(1);
@@ -1582,7 +1605,8 @@ impl Pane {
                 }
             }
         } else if let Some(p) = &self.s.perm {
-            let shows = matches!(p.tool.as_str(), "Edit" | "MultiEdit" | "Write" | "NotebookEdit" | "ExitPlanMode") || (p.tool == "Bash" && p.input.get("command").and_then(Value::as_str).is_some_and(|c| c.contains('\n') || c.len() > 80));
+            let shows = matches!(p.tool.as_str(), "Edit" | "MultiEdit" | "Write" | "NotebookEdit" | "ExitPlanMode")
+                || (p.tool == "Bash" && p.input.get("command").and_then(Value::as_str).is_some_and(|c| c.contains('\n') || c.len() > 80));
             if shows {
                 let mut b = Block::new(Kind::Tool, p.tool.clone());
                 b.tool = Some(p.tool.clone());
@@ -1765,16 +1789,7 @@ impl Pane {
             (" deny", COL_HINT),
         ];
         let sendcol = if self.sending.as_ref().is_some_and(|m| m.work) { COL_WORK } else { COL_BRAND };
-        let workseg: [(&str, u32); 8] = [
-            ("⇄ ", sendcol),
-            ("type your message", sendcol),
-            ("    ", 0),
-            ("enter", COL_OK),
-            (" send it", COL_HINT),
-            ("   ", 0),
-            ("esc", COL_WORK),
-            (" cancel", COL_HINT),
-        ];
+        let workseg: [(&str, u32); 8] = [("⇄ ", sendcol), ("type your message", sendcol), ("    ", 0), ("enter", COL_OK), (" send it", COL_HINT), ("   ", 0), ("esc", COL_WORK), (" cancel", COL_HINT)];
         let askseg: [(&str, u32); 14] = [
             ("? ", 0x9fb4ff),
             ("Claude is asking", 0x9fb4ff),
@@ -1949,7 +1964,15 @@ impl Pane {
             }
             mb += 1;
         }
-        let title = format!(" {} · {} ", match m.kind { '@' => "files", '>' => "send to", _ => "commands" }, m.items.len());
+        let title = format!(
+            " {} · {} ",
+            match m.kind {
+                '@' => "files",
+                '>' => "send to",
+                _ => "commands",
+            },
+            m.items.len()
+        );
         overlay_frame(g, ptop, px, pbot, pw, &title, "");
         let mut row = ptop + 1;
         for idx in mb..m.items.len() {
@@ -2167,7 +2190,11 @@ impl Pane {
                 self.s.cwd.join(dir)
             };
             if let Ok(rd) = std::fs::read_dir(&abs) {
-                let mut names: Vec<(String, bool)> = rd.filter_map(|e| e.ok()).map(|e| (e.file_name().to_string_lossy().into_owned(), e.file_type().map(|t| t.is_dir()).unwrap_or(false))).filter(|(n, _)| (!n.starts_with('.') || base.starts_with('.')) && n.starts_with(base)).collect();
+                let mut names: Vec<(String, bool)> = rd
+                    .filter_map(|e| e.ok())
+                    .map(|e| (e.file_name().to_string_lossy().into_owned(), e.file_type().map(|t| t.is_dir()).unwrap_or(false)))
+                    .filter(|(n, _)| (!n.starts_with('.') || base.starts_with('.')) && n.starts_with(base))
+                    .collect();
                 names.sort();
                 for (n, is_dir) in names.into_iter().take(256) {
                     let full = if dir.is_empty() && !path.starts_with('/') { n } else { format!("{dir}/{n}") };
@@ -3123,7 +3150,8 @@ impl Pane {
             }
             "/rewind" => {
                 // Each earlier prompt; its value is its message id ("text:…" when it has none).
-                let h: Vec<(String, String)> = self.s.blocks.iter().filter(|b| b.kind == Kind::User && !b.queued).map(|b| (b.text.clone(), b.uuid.clone().unwrap_or_else(|| format!("text:{}", b.text)))).collect();
+                let h: Vec<(String, String)> =
+                    self.s.blocks.iter().filter(|b| b.kind == Kind::User && !b.queued).map(|b| (b.text.clone(), b.uuid.clone().unwrap_or_else(|| format!("text:{}", b.text)))).collect();
                 if h.is_empty() {
                     self.note(Kind::Sys, "nothing to rewind to yet");
                 } else {
@@ -3248,22 +3276,36 @@ impl Pane {
                     self.note(Kind::Sys, "Nothing is running in the background.");
                 } else {
                     let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
-                    let items = self.s.tasks.iter().map(|t| {
-                        let kind = match t.kind.as_str() {
-                            "local_bash" => "shell",
-                            "local_agent" => "agent",
-                            k => k,
-                        };
-                        let age = if t.started > 0 { format!(" · {}", crate::session::human_secs((now - t.started) as f64 / 1000.0)) } else { String::new() };
-                        (format!("{} · {kind}{age}", t.description), t.id.clone())
-                    }).collect();
+                    let items = self
+                        .s
+                        .tasks
+                        .iter()
+                        .map(|t| {
+                            let kind = match t.kind.as_str() {
+                                "local_bash" => "shell",
+                                "local_agent" => "agent",
+                                k => k,
+                            };
+                            let age = if t.started > 0 { format!(" · {}", crate::session::human_secs((now - t.started) as f64 / 1000.0)) } else { String::new() };
+                            (format!("{} · {kind}{age}", t.description), t.id.clone())
+                        })
+                        .collect();
                     self.overlay = Some(Overlay::Choice { kind: ChoiceKind::Tasks, title: "background tasks · enter: output so far · del: stop".into(), items, sel: 0 });
                 }
             }
             "/cost" => {
                 let s = (self.s.duration_ms / 1000.0) as u64;
                 let turns = self.turn_number();
-                self.note(Kind::Sys, format!("Session cost\n  total:    ${:.4}\n  duration: {}m {:02}s (wall)\n  context:  {} tokens\n  turns:    {turns}", self.s.cost, s / 60, s % 60, fmt_k(self.s.context_tokens as f64)));
+                self.note(
+                    Kind::Sys,
+                    format!(
+                        "Session cost\n  total:    ${:.4}\n  duration: {}m {:02}s (wall)\n  context:  {} tokens\n  turns:    {turns}",
+                        self.s.cost,
+                        s / 60,
+                        s % 60,
+                        fmt_k(self.s.context_tokens as f64)
+                    ),
+                );
             }
             "/diff" => {
                 let out = std::process::Command::new("git").args(["--no-pager", "diff", "--color=never"]).current_dir(&self.s.cwd).output();

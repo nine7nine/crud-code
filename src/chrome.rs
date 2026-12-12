@@ -248,7 +248,13 @@ impl Chrome {
         } else {
             r.circle(tx + dot / 2.0, cy, dot / 2.0, rgba(mark, 1.0));
         }
-        let fg_a = if i == current { 1.0 } else if t.attention { 0.95 } else { 0.62 };
+        let fg_a = if i == current {
+            1.0
+        } else if t.attention {
+            0.95
+        } else {
+            0.62
+        };
         let fg = if t.attention && i != current { p.accent } else { p.bars_fg };
         // The × shows on the current tab and under the mouse; it's always there to click.
         let ccx = rect.x1 - TAB_PAD * scale - 4.0 * scale;

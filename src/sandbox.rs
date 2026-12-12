@@ -387,7 +387,12 @@ mod tests {
 
     #[test]
     fn signing_binds_the_restricted_socket_and_public_files_only() {
-        let g = Gpg { home: "/h/.gnupg".into(), public: vec!["/h/.gnupg/pubring.kbx".into(), "/h/.gnupg/trustdb.gpg".into()], socket: "/run/user/7/gnupg/S.gpg-agent".into(), extra: "/run/user/7/gnupg/S.gpg-agent.extra".into() };
+        let g = Gpg {
+            home: "/h/.gnupg".into(),
+            public: vec!["/h/.gnupg/pubring.kbx".into(), "/h/.gnupg/trustdb.gpg".into()],
+            socket: "/run/user/7/gnupg/S.gpg-agent".into(),
+            extra: "/run/user/7/gnupg/S.gpg-agent.extra".into(),
+        };
         let p = Policy { kind: Kind::Allow, rw: vec![], ro: vec![], hide: vec![], gpg: Some(g) };
         let a = bwrap_args(&p, Path::new("/h"), 7).join(" ");
         assert!(a.contains("--perms 0700 --dir /h/.gnupg --perms 0700 --dir /run/user/7/gnupg"), "{a}");

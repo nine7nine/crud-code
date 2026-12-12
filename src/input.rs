@@ -26,12 +26,30 @@ pub enum Input {
     /// Typed text (from the input method: composed characters arrive whole).
     Text(String),
     /// A mouse button went down at window pixel (x, y); `clicks` counts multi-clicks.
-    Press { x: f32, y: f32, button: u8, clicks: u8, mods: Mods },
-    Release { x: f32, y: f32, button: u8 },
+    Press {
+        x: f32,
+        y: f32,
+        button: u8,
+        clicks: u8,
+        mods: Mods,
+    },
+    Release {
+        x: f32,
+        y: f32,
+        button: u8,
+    },
     /// The pointer moved; `held` while the left button is down.
-    Motion { x: f32, y: f32, held: bool },
+    Motion {
+        x: f32,
+        y: f32,
+        held: bool,
+    },
     /// Wheel lines (positive: away from the user, i.e. scroll up) at window pixel (x, y).
-    Wheel { lines: f32, x: f32, y: f32 },
+    Wheel {
+        lines: f32,
+        x: f32,
+        y: f32,
+    },
 }
 
 fn key_of(kc: Keycode) -> Option<Key> {

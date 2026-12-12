@@ -46,7 +46,10 @@ pub struct SpawnOpts {
 impl SpawnOpts {
     /// The engine's arguments (after the binary).
     pub fn args(&self) -> Vec<String> {
-        let mut a: Vec<String> = ["-p", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json", "--include-partial-messages", "--include-hook-events", "--replay-user-messages"].map(String::from).to_vec();
+        let mut a: Vec<String> =
+            ["-p", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json", "--include-partial-messages", "--include-hook-events", "--replay-user-messages"]
+                .map(String::from)
+                .to_vec();
         // No mode given: the account's own default (permissions.defaultMode, e.g. auto).
         if !self.permission_mode.is_empty() {
             a.push("--permission-mode".into());
