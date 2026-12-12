@@ -46,6 +46,8 @@ pub struct SpawnOpts {
     pub sandbox: Option<Vec<String>>,
     /// More arguments, last.
     pub extra_args: Vec<String>,
+    /// `--settings` JSON laid over the account's (attribution_off).
+    pub settings: Option<String>,
     /// `--worktree <name>`: Claude Code makes a git worktree of the folder's repository and works
     /// there (only for the engine that makes it: later ones start in the worktree's folder).
     pub worktree: Option<String>,
@@ -115,6 +117,10 @@ impl SpawnOpts {
         if let Some(c) = &self.mcp_config {
             a.push("--mcp-config".into());
             a.push(c.clone());
+        }
+        if let Some(s) = &self.settings {
+            a.push("--settings".into());
+            a.push(s.clone());
         }
         for d in &self.add_dirs {
             a.push("--add-dir".into());
@@ -259,9 +265,43 @@ impl Drop for Engine {
     }
 }
 
+/// What Claude Code adds to the commits and pull requests Claude makes, kept off for Crud-Code's
+/// engines unless the account's settings (`user`) turn it on: the claude.ai session link, and
+/// Co-Authored-By (with its line in PR descriptions). None: the account says for itself.
+pub fn attribution_off(user: &Value) -> Option<Value> {
+    let set = |path: &[&str]| path.iter().try_fold(user, |v, k| v.get(k)).is_some();
+    let mut a = serde_json::Map::new();
+    if !set(&["attribution", "sessionUrl"]) {
+        a.insert("sessionUrl".into(), Value::Bool(false));
+    }
+    if !set(&["includeCoAuthoredBy"]) {
+        for k in ["commit", "pr"] {
+            if !set(&["attribution", k]) {
+                a.insert(k.into(), Value::String(String::new()));
+            }
+        }
+    }
+    (!a.is_empty()).then(|| serde_json::json!({ "attribution": a }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claudes_marks_on_commits_stay_off_unless_an_account_turns_them_on() {
+        use serde_json::json;
+        // Nothing said: all of it off.
+        assert_eq!(attribution_off(&json!({})), Some(json!({"attribution": {"sessionUrl": false, "commit": "", "pr": ""}})));
+        assert_eq!(attribution_off(&Value::Null), attribution_off(&json!({})));
+        // What the account says, it keeps.
+        assert_eq!(attribution_off(&json!({"includeCoAuthoredBy": true})), Some(json!({"attribution": {"sessionUrl": false}})));
+        assert_eq!(attribution_off(&json!({"attribution": {"sessionUrl": true, "commit": "Made with care"}})), Some(json!({"attribution": {"pr": ""}})));
+        assert_eq!(attribution_off(&json!({"includeCoAuthoredBy": false, "attribution": {"sessionUrl": false}})), None);
+        // Given to the engine as --settings.
+        let o = SpawnOpts { settings: attribution_off(&json!({})).map(|v| v.to_string()), ..Default::default() };
+        assert!(o.args().join(" ").contains(r#"--settings {"attribution":{"#));
+    }
 
     #[test]
     fn args_carry_the_session_settings() {

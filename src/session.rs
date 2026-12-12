@@ -871,6 +871,10 @@ impl Session {
             return;
         }
         self.opts.sandbox = self.sandbox.as_ref().map(|p| crate::sandbox::bwrap_args(p, &crate::config::home(), crate::sandbox::uid()));
+        // The session link and Co-Authored-By stay off Claude's commits unless the account turns
+        // them on (Settings › Claude Code).
+        let user = std::fs::read_to_string(self.account.dir().join("settings.json")).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).unwrap_or(Value::Null);
+        self.opts.settings = crate::engine::attribution_off(&user).map(|v| v.to_string());
         if let Some(p) = &self.sandbox
             && !self.sandbox_said
         {

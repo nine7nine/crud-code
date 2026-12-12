@@ -170,6 +170,11 @@ enum Ck {
         default: bool,
         invert: bool,
     },
+    /// A boolean written whichever way it's switched (so `claude` in a terminal goes by it too);
+    /// `default` when absent, as Crud-Code keeps it for its tabs (engine::attribution_off).
+    Explicit {
+        default: bool,
+    },
     /// An `env` flag ("1" when set); `invert`: the switch is on while the flag is absent.
     EnvFlag {
         invert: bool,
@@ -269,8 +274,15 @@ const CC_KEYS: &[CcKey] = &[
         group: "Behaviour",
         label: "Co-Authored-By in commits",
         path: &["includeCoAuthoredBy"],
-        kind: Ck::Bool { default: true, invert: false },
-        help: "includeCoAuthoredBy: add “Co-Authored-By: Claude” to the commits Claude makes.",
+        kind: Ck::Explicit { default: false },
+        help: "includeCoAuthoredBy: “Co-Authored-By: Claude” on the commits Claude makes, and its line in pull requests. Off unless you turn it on (Crud-Code keeps it off when it isn't set).",
+    },
+    CcKey {
+        group: "Behaviour",
+        label: "Session link in commits",
+        path: &["attribution", "sessionUrl"],
+        kind: Ck::Explicit { default: false },
+        help: "attribution.sessionUrl: a “Claude-Session: https://claude.ai/code/session_…” line on the commits and pull requests Claude makes from a session used on the web or by Remote Control. Off unless you turn it on (Crud-Code keeps it off when it isn't set).",
     },
     CcKey { group: "Behaviour", label: "Spinner tips", path: &["spinnerTipsEnabled"], kind: Ck::Bool { default: true, invert: false }, help: "spinnerTipsEnabled: tips under the working spinner." },
     CcKey {
@@ -1439,6 +1451,7 @@ impl Settings {
         let act = Act::Cc(k);
         let widget = match key.kind {
             Ck::Bool { default, invert } => Widget::Toggle { on: file.as_ref().and_then(Value::as_bool).unwrap_or(default) != invert, act },
+            Ck::Explicit { default } => Widget::Toggle { on: file.as_ref().and_then(Value::as_bool).unwrap_or(default), act },
             Ck::EnvFlag { invert } => Widget::Toggle { on: file.as_ref().is_some_and(env_truthy) != invert, act },
             Ck::Choice(opts) => {
                 let cur = file.as_ref().and_then(Value::as_str).unwrap_or("");
@@ -2872,6 +2885,7 @@ impl Settings {
                 let b = on != invert;
                 (b != default).then(|| json!(b))
             }
+            (Ck::Explicit { .. }, How::Toggle(on)) => Some(json!(on)),
             (Ck::EnvFlag { invert }, How::Toggle(on)) => (on != invert).then(|| json!("1")),
             (Ck::Choice(opts), How::Pick(i)) => match opts.get(i) {
                 Some(("", _)) => None,
@@ -3875,6 +3889,7 @@ fn env_truthy(v: &Value) -> bool {
 fn fmt_val(key: &CcKey, v: Option<&Value>) -> String {
     match key.kind {
         Ck::Bool { default, invert } => if v.and_then(Value::as_bool).unwrap_or(default) != invert { "on" } else { "off" }.into(),
+        Ck::Explicit { default } => if v.and_then(Value::as_bool).unwrap_or(default) { "on" } else { "off" }.into(),
         Ck::EnvFlag { invert } => if v.is_some_and(env_truthy) != invert { "on" } else { "off" }.into(),
         Ck::Choice(opts) => {
             let cur = v.and_then(Value::as_str).unwrap_or("");
@@ -4382,6 +4397,25 @@ mod tests {
         // Bad numbers are refused, and transcripts can't be set to vanish.
         s.run(Act::Cc(key_index(&["cleanupPeriodDays"])), How::Text("0".into()));
         assert!(!fs::read_to_string(&file).unwrap().contains("cleanupPeriodDays"));
+    }
+
+    #[test]
+    fn the_session_link_and_co_author_are_off_and_written_either_way() {
+        let (t, mut s) = setup("attribution");
+        let file = t.0.join("acct-personal/settings.json");
+        let (link, coauthor) = (key_index(&["attribution", "sessionUrl"]), key_index(&["includeCoAuthoredBy"]));
+        // Not set: shown off (as Crud-Code keeps them for its tabs).
+        assert_eq!(fmt_val(&CC_KEYS[link], None), "off");
+        assert_eq!(fmt_val(&CC_KEYS[coauthor], None), "off");
+        // Switched on, then off: written both times, so claude in a terminal goes by it too.
+        s.run(Act::Cc(link), How::Toggle(true));
+        s.run(Act::Cc(coauthor), How::Toggle(false));
+        let v: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(v, json!({"attribution": {"sessionUrl": true}, "includeCoAuthoredBy": false}));
+        s.run(Act::Cc(link), How::Toggle(false));
+        let v: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(v["attribution"], json!({"sessionUrl": false}));
+        assert_eq!(crate::engine::attribution_off(&v), None, "the account says it all");
     }
 
     #[test]

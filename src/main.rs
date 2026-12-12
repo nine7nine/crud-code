@@ -524,6 +524,10 @@ fn main() {
     }
     if a.settings {
         app.toggle_settings();
+        // CRUD_SETTINGS_AT=<section> (snapshots): that section.
+        if let (Ok(sec), Some(Page::Settings(st))) = (std::env::var("CRUD_SETTINGS_AT"), app.page.as_mut()) {
+            st.show_section(&sec);
+        }
     }
     let mut grid = Grid::new(1, 1);
 
