@@ -53,6 +53,8 @@ pub struct PicRow {
     pub rows: u8,
     /// Files shown to browse (browse.rs draws them), not pictures.
     pub browse: bool,
+    /// A display tool's panel (panel.rs draws it): processes, a profile.
+    pub panel: bool,
 }
 
 /// A band holds about this many cells across per picture (a 4:3 one, cells being about twice as
@@ -445,7 +447,7 @@ impl Out {
             };
             let mut line = to_line(&cells, row_bg);
             line.copy = Some(CopySpan { skip: cells.len(), len: 0, join: row > 0, gap: 0 });
-            line.pic = Some(PicRow { row, col: self.indent, first, count, rows: crate::pics::ROWS, browse: false });
+            line.pic = Some(PicRow { row, col: self.indent, first, count, rows: crate::pics::ROWS, browse: false, panel: false });
             self.lines.push(line);
         }
     }
@@ -461,7 +463,22 @@ impl Out {
             };
             let mut line = to_line(&cells, None);
             line.copy = Some(CopySpan { skip: cells.len(), len: 0, join: row > 0, gap: 0 });
-            line.pic = Some(PicRow { row, col: self.indent, first: 0, count: u16::MAX, rows, browse: true });
+            line.pic = Some(PicRow { row, col: self.indent, first: 0, count: u16::MAX, rows, browse: true, panel: false });
+            self.lines.push(line);
+        }
+    }
+    /// Rows kept for a display tool's panel (panel.rs draws it over them). Nothing in them is
+    /// copied.
+    fn panel(&mut self, rows: usize) {
+        let rows = rows.min(u8::MAX as usize) as u8;
+        for row in 0..rows {
+            let cells = match self.lead.take() {
+                Some(l) => l,
+                None => vec![(' ', Sty::new(FG_ARG)); self.indent as usize],
+            };
+            let mut line = to_line(&cells, None);
+            line.copy = Some(CopySpan { skip: cells.len(), len: 0, join: row > 0, gap: 0 });
+            line.pic = Some(PicRow { row, col: self.indent, first: 0, count: u16::MAX, rows, browse: false, panel: true });
             self.lines.push(line);
         }
     }
@@ -563,10 +580,17 @@ fn result(o: &mut Out, b: &Block, expand: bool) {
         o.browser();
         return;
     }
-    // A log's problems (show_sanitizer).
-    if let Some(crate::panel::Panel::Sanitizer(log)) = b.panel.as_deref() {
-        issues::draw(o, log, expand);
-        return;
+    // A log's problems (show_sanitizer); processes (show_processes): their panel.
+    match b.panel.as_deref() {
+        Some(crate::panel::Panel::Sanitizer(log)) => {
+            issues::draw(o, log, expand);
+            return;
+        }
+        Some(crate::panel::Panel::Processes(live)) => {
+            o.panel(live.height());
+            return;
+        }
+        None => {}
     }
     // A report (show_report): the card, from what Claude sent.
     if !b.is_error
@@ -804,6 +828,12 @@ fn tool(o: &mut Out, b: &Block, expand: bool) {
         crate::thumbs::SHOW_TOOL => named(&mut head, "Show files", &sanitize(&crate::thumbs::summary(&input))),
         report::TOOL => named(&mut head, "Report", &report::title(&input)),
         crate::sanitizer::TOOL => named(&mut head, "Sanitizer log", &sanitize(&crate::config::tilde(std::path::Path::new(&s("path"))))),
+        crate::procs::TOOL => {
+            let list =
+                |k: &str| input.get(k).and_then(Value::as_array).map(|a| a.iter().map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string)).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+            let what = [list("names"), list("pids")].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", ");
+            named(&mut head, "Processes", &sanitize(if what.is_empty() { "the busiest" } else { &what }))
+        }
         crate::gitview::GIT_TOOL => {
             let what = if input.get("changes").and_then(Value::as_bool) == Some(true) { "Show changes" } else { "Show git history" };
             named(&mut head, what, &sanitize(&crate::config::tilde(std::path::Path::new(&s("path")))))

@@ -37,6 +37,7 @@ mod markup;
 mod panel;
 mod pics;
 mod platform;
+mod procs;
 mod protocol;
 mod render;
 mod robot;
@@ -475,6 +476,7 @@ fn main() {
         pic_hits: Vec::new(),
         viewer: None,
         browse_hits: Vec::new(),
+        panel_hits: Vec::new(),
         strips: Vec::new(),
         mouse: (-1.0, -1.0),
         clicked: Arc::new(Mutex::new(Vec::new())),
@@ -544,6 +546,7 @@ fn main() {
     let snap_deadline = Instant::now() + Duration::from_secs(if a.send.is_some() { 120 } else { 8 });
     let mut sent = false;
     let mut typed_at: Option<Instant> = None;
+    let mut clicked = false;
     while !app.quit {
         // Settings offers this window's size as the one to open at.
         if let Some(Page::Settings(st)) = &mut app.page {
@@ -856,6 +859,7 @@ fn main() {
             // Pictures: the one shown whole, or the tab's over the rows kept for them.
             app.pic_hits.clear();
             app.browse_hits.clear();
+            app.panel_hits.clear();
             app.strips.clear();
             if app.keys.is_none() {
                 let cell = (app.fonts.m.cw as f32, app.fonts.m.ch as f32);
@@ -868,6 +872,7 @@ fn main() {
                     let bands = p.bands().to_vec();
                     app.pic_hits = pics::draw_bands(&mut r, &mut d, &mut app.pics, &bands, &p.s.blocks, (gx, gy), cell);
                     (app.browse_hits, app.strips) = browse::draw(&mut r, &mut d, &mut app.pics, &bands, &mut p.s.blocks, (gx, gy), cell, app.mouse);
+                    app.panel_hits = panel::draw(&mut r, &mut d, &bands, &p.s.blocks, (gx, gy), cell, app.mouse);
                 }
                 let ops = d.ops;
                 desk::play(&ops, &mut r, &mut app.fonts);
@@ -888,6 +893,18 @@ fn main() {
         }
         // A snapshot waits for the pictures it shows, and for the bar to settle.
         if a.snapshot.is_some() && (!app.pics.idle() || app.chrome.animating()) && Instant::now() < snap_deadline {
+            continue;
+        }
+        // CRUD_CLICK=<x,y>: a click there once it's drawn (what's to click is known then), then
+        // drawn again.
+        if a.snapshot.is_some()
+            && !clicked
+            && let Some((x, y)) = std::env::var("CRUD_CLICK").ok().and_then(|v| v.split_once(',').and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?))))
+        {
+            clicked = true;
+            app.input(Input::Motion { x, y, held: false }, &mut window);
+            app.input(Input::Press { x, y, button: 1, clicks: 1, mods: keys::Mods::default() }, &mut window);
+            app.input(Input::Release { x, y, button: 1 }, &mut window);
             continue;
         }
         if let Some(path) = &a.snapshot {
@@ -992,6 +1009,8 @@ struct App {
     /// Files shown to browse: what's to click in them, where their strips are; where the
     /// pointer is (to light what's under it).
     browse_hits: Vec<browse::Hit>,
+    /// Display tools' panels: what's to click in them (Stop, …).
+    panel_hits: Vec<panel::Hit>,
     strips: Vec<browse::Strip>,
     mouse: (f32, f32),
 }
@@ -1342,9 +1361,20 @@ impl App {
             Input::Motion { x, y, held } => {
                 self.mouse = (x, y);
                 let (row, col) = self.cell_at(x, y);
-                let shape = if self.pic_at(x, y).is_some() || self.browse_at(x, y).is_some() { ui::Pointer::Hand } else { self.panes[cur].pointer(row, col) };
+                let shape = if self.pic_at(x, y).is_some() || self.browse_at(x, y).is_some() || self.panel_hits.iter().any(|h| h.r.contains(x, y)) {
+                    ui::Pointer::Hand
+                } else {
+                    self.panes[cur].pointer(row, col)
+                };
                 self.set_pointer(shape);
                 if !held { self.panes[cur].mouse(Mouse::Hover, row, col) } else { self.panes[cur].mouse(Mouse::Drag, row, col) }
+            }
+            Input::Press { x, y, button: 1, .. } if self.panel_hits.iter().any(|h| h.r.contains(x, y)) => {
+                if let Some(h) = self.panel_hits.iter().find(|h| h.r.contains(x, y)).copied() {
+                    panel::act(&self.panes[cur].s.blocks, &h);
+                    self.dirty = true;
+                }
+                return;
             }
             Input::Press { x, y, button: 1, .. } if self.browse_at(x, y).is_some() => {
                 if let Some(h) = self.browse_at(x, y) {

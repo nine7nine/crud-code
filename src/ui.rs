@@ -1538,6 +1538,7 @@ impl Pane {
                     col: pr.col,
                     cols: (w - 2 - pr.col).max(0),
                     browse: pr.browse,
+                    panel: pr.panel,
                     open: Vec::new(),
                 });
             }

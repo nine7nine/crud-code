@@ -493,6 +493,8 @@ pub struct Band {
     pub rows: i32,
     /// Files shown to browse (browse.rs draws it), not pictures.
     pub browse: bool,
+    /// A display tool's panel (panel.rs draws it).
+    pub panel: bool,
     pub col: i32,
     pub cols: i32,
     pub open: Vec<(i32, i32)>,
@@ -633,7 +635,7 @@ fn file_card(d: &mut Desk, q: Rect, rad: f32, path: &Path, what: &str, size: &st
 pub fn draw_bands(r: &mut Renderer, d: &mut Desk, pics: &mut Pics, bands: &[Band], blocks: &[Block], at: (f32, f32), cell: (f32, f32)) -> Vec<Hit> {
     let (cw, ch) = cell;
     let mut hits = Vec::new();
-    for b in bands.iter().filter(|b| !b.browse) {
+    for b in bands.iter().filter(|b| !b.browse && !b.panel) {
         let Some(block) = blocks.get(b.block) else { continue };
         let pad = (ch * 0.35).round();
         let (x, top) = (at.0 + b.col as f32 * cw, at.1 + b.row as f32 * ch + pad);

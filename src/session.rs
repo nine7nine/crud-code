@@ -146,7 +146,7 @@ fn keeps_input(tool: Option<&str>) -> bool {
 
 /// Crud-Code's tools that only show the user something, asking nothing of them.
 pub fn only_shows(tool: &str) -> bool {
-    matches!(tool, crate::thumbs::SHOW_TOOL | crate::gitview::GIT_TOOL | crate::markup::report::TOOL | crate::sanitizer::TOOL)
+    matches!(tool, crate::thumbs::SHOW_TOOL | crate::gitview::GIT_TOOL | crate::markup::report::TOOL | crate::sanitizer::TOOL | crate::procs::TOOL)
 }
 
 fn show_files_tool() -> Value {
@@ -1135,7 +1135,7 @@ impl Session {
                 "serverInfo": {"name": "crud-code", "version": env!("CARGO_PKG_VERSION")}
             })),
             ("tools/list", _) => {
-                let mut tools = vec![show_files_tool(), show_git_tool(), crate::markup::report::definition(), crate::sanitizer::definition()];
+                let mut tools = vec![show_files_tool(), show_git_tool(), crate::markup::report::definition(), crate::sanitizer::definition(), crate::procs::definition()];
                 if self.handoff_tool {
                     tools.push(ask_work_tool());
                 }
@@ -1178,6 +1178,18 @@ impl Session {
                 self.start_job(request_id, rpc_id.clone(), "show_sanitizer", &args, move || {
                     let (text, is_error, log) = crate::sanitizer::run(&input, &cwd, sandbox.as_deref());
                     crate::panel::Done { text, is_error, panel: log.map(crate::panel::Panel::Sanitizer) }
+                });
+                return;
+            }
+            // Sampled off the window's thread (twice: CPU is a rate); a sandboxed tab sees only
+            // what's in its sandbox.
+            ("tools/call", Some(rpc_id)) if m["params"]["name"] == "show_processes" => {
+                let args = m["params"]["arguments"].clone();
+                let root = if self.sandbox.is_some() { Some(self.engine_pid().unwrap_or(u32::MAX)) } else { None };
+                let (spec, wake) = (crate::procs::Spec::from(&args, root), self.wake.clone());
+                self.start_job(request_id, rpc_id.clone(), "show_processes", &args, move || {
+                    let live = crate::procs::Live::new(spec, wake);
+                    crate::panel::Done { text: live.reply(), is_error: false, panel: Some(crate::panel::Panel::Processes(std::sync::Arc::new(live))) }
                 });
                 return;
             }

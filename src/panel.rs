@@ -8,6 +8,52 @@ use serde_json::Value;
 pub enum Panel {
     /// show_sanitizer: a log's problems.
     Sanitizer(crate::sanitizer::Log),
+    /// show_processes: processes, live.
+    Processes(std::sync::Arc<crate::procs::Live>),
+}
+
+/// What a click on a panel does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Act {
+    /// A live panel stops updating, or starts again.
+    Stop,
+    Resume,
+}
+
+/// Something in a panel to click: where, in which block.
+#[derive(Clone, Copy, Debug)]
+pub struct Hit {
+    pub r: crate::desk::Rect,
+    pub block: usize,
+    pub act: Act,
+}
+
+/// The tab's panels over the rows kept for them (`at`: the grid's corner, `cell`: a cell's size,
+/// `mouse`: where the pointer is). Backgrounds now; text in `d`, to play after. What to click.
+pub fn draw(
+    r: &mut crate::render::Renderer,
+    d: &mut crate::desk::Desk,
+    bands: &[crate::pics::Band],
+    blocks: &[crate::session::Block],
+    at: (f32, f32),
+    cell: (f32, f32),
+    mouse: (f32, f32),
+) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    for band in bands.iter().filter(|b| b.panel) {
+        match blocks.get(band.block).and_then(|b| b.panel.as_deref()) {
+            Some(Panel::Processes(live)) => crate::procs::draw(r, d, band, live, at, cell, mouse, &mut hits),
+            Some(Panel::Sanitizer(_)) | None => {}
+        }
+    }
+    hits
+}
+
+/// A click on a panel in `blocks`.
+pub fn act(blocks: &[crate::session::Block], h: &Hit) {
+    if let Some(Panel::Processes(live)) = blocks.get(h.block).and_then(|b| b.panel.as_deref()) {
+        live.stop(h.act == Act::Stop);
+    }
 }
 
 /// A call's work, done: what Claude hears, whether that's an error, and what's shown.

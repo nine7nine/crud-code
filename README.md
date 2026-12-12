@@ -204,6 +204,14 @@ it too.
   tables (figures set right; cells with a status, a bar or a sparkline) and progress bars. It's
   drawn as text in the conversation's own colours, so it follows the text colours and copies like
   the rest, and it costs about what the same thing in Markdown would.
+- **Running processes, live:** ask what's running or how much CPU or memory something takes
+  ("how much is crud-code using?") and Claude uses Crud-Code's `show_processes` tool rather than
+  `ps` and `top`: a small panel in the conversation with each process under its parent, its CPU
+  now (a bar of one core), its memory (its share, PSS, so shared memory isn't counted twice),
+  threads and age, the totals, and the last minute of CPU. Crud-Code reads `/proc` itself, every
+  second while the panel is on screen and not at all when it isn't; **Stop** freezes it,
+  **Resume** carries on. The pointer over a process shows its command line. Claude hears the
+  figures once, short. A work tab sees only the processes in its own sandbox.
 - **Sanitizer and Valgrind logs:** when a run under AddressSanitizer, LeakSanitizer,
   ThreadSanitizer, MemorySanitizer, UndefinedBehaviorSanitizer or Valgrind's Memcheck leaves a log,
   Claude hands its path to Crud-Code's `show_sanitizer` tool rather than reading it. The same problem
