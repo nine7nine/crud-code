@@ -27,6 +27,7 @@ mod fonts;
 mod grid;
 mod handoff;
 mod history;
+mod instance;
 mod input;
 mod keys;
 mod launcher;
@@ -91,12 +92,14 @@ struct Args {
     settings: bool,
     /// --size was given (else the config's size).
     size_given: bool,
+    /// --new-window: a window of its own, even with Crud-Code already running.
+    new_window: bool,
 }
 
-const USAGE: &str = "usage: crud-code [dir] [--account <name>] [-c | -r <name|id>] [--model <m>] [--pick] [--scratch] [--settings] [--claude-bin <path>]\n                [--theme <preset>] [--font <family>] [--font-size <pt>] [--size WxH] [--snapshot <out.png>]";
+const USAGE: &str = "usage: crud-code [dir] [--account <name>] [-c | -r <name|id>] [--model <m>] [--pick] [--scratch] [--settings] [--claude-bin <path>]\n                [--theme <preset>] [--font <family>] [--font-size <pt>] [--size WxH] [--new-window] [--snapshot <out.png>]\n\nWith Crud-Code already running, it opens what was asked for in that window (--new-window: a window of its own).";
 
 fn args() -> Args {
-    let mut a = Args { theme: String::new(), font: "Hack".into(), font_pt: 0.0, snapshot: None, size: config::DEFAULT_WINDOW, dir: None, account: None, resume: None, model: None, claude_bin: None, send: None, cont: false, type_: None, pick: false, browse: false, settings: false, scratch: false, size_given: false };
+    let mut a = Args { theme: String::new(), font: "Hack".into(), font_pt: 0.0, snapshot: None, size: config::DEFAULT_WINDOW, dir: None, account: None, resume: None, model: None, claude_bin: None, send: None, cont: false, type_: None, pick: false, browse: false, settings: false, scratch: false, size_given: false, new_window: false };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -124,6 +127,7 @@ fn args() -> Args {
                 a.browse = true;
             }
             "--settings" => a.settings = true,
+            "--new-window" => a.new_window = true,
             "-h" | "--help" => {
                 eprintln!("{USAGE}");
                 eprintln!("themes: {}", theme::PRESETS.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", "));
@@ -175,6 +179,32 @@ fn main() {
         a.font_pt = cfg.font_size.filter(|s| (6.0..=48.0).contains(s)).unwrap_or(12.0);
     }
     let (mut palette, mut grid_theme) = themed(&a.theme, cfg.opacity);
+
+    // From the desktop (no folder, started in $HOME) or with --pick: the launcher, no tab yet.
+    // (Started from the binary's own folder, as a file manager does, counts as the desktop too.)
+    let cwd = a.dir.clone().map(|d| std::fs::canonicalize(&d).unwrap_or(d)).or_else(|| std::env::current_dir().ok()).unwrap_or_else(config::home);
+    let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(PathBuf::from));
+    let plain = a.dir.is_none() && a.account.is_none() && !a.cont && a.resume.is_none();
+    let pick = !a.scratch && (a.pick || (plain && (cwd == config::home() || exe_dir.as_deref() == Some(cwd.as_path()))));
+    // Crud-Code already running: it opens this, and this start ends (snapshots and scripted runs
+    // are always their own).
+    let solo = a.snapshot.is_none() && a.type_.is_none() && a.send.is_none() && !a.new_window;
+    if solo {
+        let req = instance::Request {
+            dir: (!pick && !a.scratch && !a.settings || a.dir.is_some()).then(|| cwd.clone()),
+            account: a.account.clone(),
+            cont: a.cont,
+            resume: a.resume.clone(),
+            model: a.model.clone(),
+            scratch: a.scratch,
+            pick,
+            settings: a.settings,
+            token: std::env::var("XDG_ACTIVATION_TOKEN").ok().filter(|t| !t.is_empty()),
+        };
+        if instance::hand_over(&req) {
+            return;
+        }
+    }
 
     sdl3::hint::set("SDL_APP_ID", "crud-code");
     // GLVND's libOpenGL rather than libGL (as CodeName).
@@ -234,7 +264,11 @@ fn main() {
         })
     };
 
-    let cwd = a.dir.clone().map(|d| std::fs::canonicalize(&d).unwrap_or(d)).or_else(|| std::env::current_dir().ok()).unwrap_or_else(config::home);
+    // Later starts hand over to this one.
+    let (instance_rx, _listening) = match solo.then(|| instance::listen(waker.clone())).flatten() {
+        Some((rx, l)) => (Some(rx), Some(l)),
+        None => (None, None),
+    };
     let account = match a.account.as_deref() {
         Some(n) => cfg.account(n).cloned().unwrap_or_else(|| {
             eprintln!("crud-code: no account \"{n}\" (have: {})", cfg.accounts.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", "));
@@ -243,11 +277,6 @@ fn main() {
         None => cfg.account_for(&cwd).clone(),
     };
     let bin = a.claude_bin.clone().or_else(|| std::env::var("CRUD_CLAUDE_BIN").ok()).or_else(|| cfg.claude_bin.clone()).unwrap_or_else(|| "claude".into());
-    // From the desktop (no folder, started in $HOME) or with --pick: the launcher, no tab yet.
-    // (Started from the binary's own folder, as a file manager does, counts as the desktop too.)
-    let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(PathBuf::from));
-    let plain = a.dir.is_none() && a.account.is_none() && !a.cont && a.resume.is_none();
-    let pick = !a.scratch && (a.pick || (plain && (cwd == config::home() || exe_dir.as_deref() == Some(cwd.as_path()))));
     // --scratch: a scratch chat on --account, else the default account.
     let account = if a.scratch && a.account.is_none() { cfg.account(&cfg.default_account).cloned().unwrap_or(account) } else { account };
     let cwd = if a.scratch {
@@ -308,6 +337,7 @@ fn main() {
         mru: Vec::new(),
         tab_drag: None,
         clicked: Arc::new(Mutex::new(Vec::new())),
+        instance_rx,
     };
     if let Some(p) = app.panes.first() {
         app.mru.push(p.id);
@@ -552,6 +582,8 @@ struct App {
     record: bool,
     /// Notifications clicked (on their threads): the tab, and the token to come forward with.
     clicked: Arc<Mutex<Vec<(u64, Option<String>)>>>,
+    /// What later starts of Crud-Code handed over (see instance.rs).
+    instance_rx: Option<std::sync::mpsc::Receiver<instance::Request>>,
     handoffs: handoff::Handoffs,
     /// The wheel's leftover fraction of a step.
     wheel_acc: f32,
@@ -1125,6 +1157,11 @@ impl App {
                 window.raise();
             }
         }
+        // Crud-Code started again: open what it asked for, here.
+        let asked: Vec<instance::Request> = self.instance_rx.as_ref().map(|rx| rx.try_iter().collect()).unwrap_or_default();
+        for r in asked {
+            self.open_request(r, window);
+        }
         // Handoffs: new asks, cancellations, finished work turns.
         let open = self.handoffs.pump(&self.cfg, &mut self.panes, &self.mru);
         self.open_for_handoffs(open);
@@ -1228,6 +1265,53 @@ impl App {
     }
 
     /// A kept scratch chat, back where it left off (on its own account).
+    /// What a later start of Crud-Code asked for (its folder, a scratch chat, the launcher,
+    /// settings), opened here; then the window comes to the front.
+    fn open_request(&mut self, r: instance::Request, window: &mut sdl3::video::Window) {
+        let account = r.account.as_deref().and_then(|n| self.cfg.account(n).cloned());
+        if r.settings {
+            if !matches!(self.page, Some(Page::Settings(_))) {
+                self.toggle_settings();
+            }
+        } else if r.scratch {
+            if let Some(a) = account.or_else(|| self.cfg.account(&self.cfg.default_account).cloned()) {
+                self.new_scratch(a);
+            }
+        } else if let Some(dir) = r.dir.filter(|d| d.is_dir() && !r.pick) {
+            let a = account.unwrap_or_else(|| self.cfg.account_for(&dir).clone());
+            self.page = None;
+            if r.cont || r.resume.is_some() || r.model.is_some() {
+                if self.record {
+                    launcher::remember(&a.name, &dir);
+                }
+                let mut s = Session::new(a, dir, self.bin.clone(), self.waker.clone());
+                s.opts.model = r.model.clone();
+                prepare(&mut s, &self.cfg);
+                s.start(None, false);
+                let mut p = Pane::new(s, self.waker.clone());
+                if r.cont || r.resume.is_some() {
+                    p.resume_at_start(r.resume.as_deref());
+                }
+                self.panes.push(p);
+                self.switch(self.panes.len() - 1);
+            } else {
+                self.new_tab(a, dir);
+            }
+        } else {
+            self.open_launcher();
+            if let (Some(n), Some(Page::Launcher(l))) = (&r.account, &mut self.page) {
+                l.prefer(n);
+            }
+        }
+        if window.is_minimized() {
+            window.restore();
+        }
+        if !r.token.as_deref().is_some_and(|t| platform::activate(window.raw(), t)) {
+            window.raise();
+        }
+        self.dirty = true;
+    }
+
     /// A new tab carrying on a copy of a session running elsewhere on this computer (a fork: the
     /// original keeps going where it is).
     fn open_copy(&mut self, account: config::Account, cwd: PathBuf, id: &str) {

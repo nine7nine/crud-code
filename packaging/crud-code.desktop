@@ -8,6 +8,8 @@ Icon=utilities-terminal
 Terminal=false
 Categories=Development;
 StartupWMClass=crud-code
+StartupNotify=true
+SingleMainWindow=true
 Actions=personal;work;scratch;
 
 [Desktop Action personal]

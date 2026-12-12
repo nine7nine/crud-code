@@ -35,6 +35,10 @@ Personal is `~/.claude`; work is `~/.claude-work` if it exists. Settings → Acc
 `src/config.rs`. If you used crud-cli, the first start copies `~/.config/crud-cli` and
 `~/.local/state/crud-cli` over and leaves the old folders as they were.
 
+**One window.** Starting Crud-Code again opens what you asked for (a folder, a scratch chat, the
+launcher) as a tab in the window you have, and brings it to the front. `--new-window` gives a
+window of its own.
+
 **New tabs.** Ctrl+T (or +) opens the launcher, which shows:
 - recent folders from both accounts
 - a filter that also takes a path
