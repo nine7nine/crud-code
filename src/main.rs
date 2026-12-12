@@ -19,6 +19,8 @@ mod config;
 mod desk;
 mod editor;
 mod engine;
+mod filecheck;
+mod fileedit;
 mod fonts;
 mod grid;
 mod handoff;
@@ -40,6 +42,7 @@ mod session;
 mod settings;
 mod shadow;
 mod sprites;
+mod textarea;
 mod theme;
 mod ui;
 
@@ -431,6 +434,8 @@ fn main() {
             if let Some(ev) = pump.wait_event_timeout(Duration::from_millis(wait)) {
                 app.handle(ev, &mut window, keyboard.mod_state(), &pending);
             } else if busy {
+                // Timers (the file editor's check) run on this tick, not on a wake from a thread.
+                app.pump_engines(&mut window);
                 app.dirty = true;
             }
         }
@@ -440,7 +445,9 @@ fn main() {
         if a.snapshot.is_some() {
             // Snapshots wait for the engine's handshake, so the header shows real data, and with
             // --send for the turn to end or stop on a question.
-            let ready = app.panes.iter().all(|p| p.s.settled() || !p.s.alive) && !matches!(&app.page, Some(Page::Launcher(l)) if !l.settled());
+            let ready = app.panes.iter().all(|p| p.s.settled() || !p.s.alive)
+                && !matches!(&app.page, Some(Page::Launcher(l)) if !l.settled())
+                && !matches!(&app.page, Some(Page::Settings(st)) if st.animating());
             if ready
                 && !sent
                 && let Some(t) = &a.send
@@ -1019,15 +1026,35 @@ impl App {
     }
 
     fn toggle_settings(&mut self) {
-        if matches!(self.page, Some(Page::Settings(_))) {
-            self.page = None;
+        if let Some(Page::Settings(st)) = &mut self.page {
+            // A file with unsaved changes in the editor: ask first.
+            if st.unsaved() {
+                st.ask_close();
+            } else {
+                self.page = None;
+            }
             return;
         }
-        let st = settings::Settings::new(&self.cfg, self.live(), self.waker.clone());
+        let mut st = settings::Settings::new(&self.cfg, self.live(), self.waker.clone());
+        st.claude_bin = self.bin.clone();
         self.page = Some(Page::Settings(Box::new(st)));
     }
 
+    /// Open `path` in Settings' file editor (opening Settings if it isn't).
+    fn edit_file(&mut self, path: &std::path::Path) {
+        if !matches!(self.page, Some(Page::Settings(_))) {
+            self.toggle_settings();
+        }
+        if let Some(Page::Settings(st)) = &mut self.page {
+            st.edit_path(path);
+        }
+    }
+
     fn settings_effects(&mut self, fx: settings::SetFx) {
+        if let Some(t) = &fx.copy {
+            let _ = self.clipboard.set_clipboard_text(t);
+            let _ = self.clipboard.set_primary_selection_text(t);
+        }
         if let Some(o) = fx.preview_opacity
             && self.opacity_preview != Some(o)
         {
@@ -1118,6 +1145,9 @@ impl App {
         {
             self.panes[tab].paste_text(&t);
         }
+        if let Some(p) = &fx.edit {
+            self.edit_file(p);
+        }
         if fx.settings {
             self.toggle_settings();
         }
@@ -1158,6 +1188,11 @@ impl App {
             Some(Page::Launcher(l)) => l.pump(),
             None => false,
         };
+        if let Some(Page::Settings(st)) = self.page.as_mut()
+            && let Some(fx) = st.take_fx()
+        {
+            self.settings_effects(fx);
+        }
         if changed {
             self.dirty = true;
         }

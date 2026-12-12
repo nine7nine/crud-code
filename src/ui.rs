@@ -229,6 +229,8 @@ pub struct Fx {
     pub open_link: Option<String>,
     /// `/add-dir <path>` (checked against the sandbox's rules by main, which knows them).
     pub add_dir: Option<String>,
+    /// Open this file in the file editor (Enter on /memory's list).
+    pub edit: Option<std::path::PathBuf>,
 }
 
 /// Mouse events in cell coordinates.
@@ -2263,7 +2265,7 @@ impl Pane {
 
     /// Typed text (from the input method).
     pub fn text(&mut self, t: &str) -> Fx {
-        let fx = Fx::default();
+        let mut fx = Fx::default();
         let digit = (t.len() == 1).then(|| t.as_bytes()[0]).filter(u8::is_ascii_digit).map(|d| (d - b'0') as usize);
         if let Some(ov) = &mut self.overlay {
             match ov {
@@ -2281,7 +2283,7 @@ impl Pane {
                 Overlay::Choice { items, sel, .. } => {
                     if let Some(d) = digit.filter(|d| (1..=items.len()).contains(d)) {
                         *sel = d - 1;
-                        self.choice_apply();
+                        fx.edit = self.choice_apply();
                     }
                 }
             }
@@ -2395,7 +2397,7 @@ impl Pane {
                         Key::Down | Key::Tab => *sel = (*sel + 1) % n,
                         Key::PgUp => *sel = sel.saturating_sub(5),
                         Key::PgDown => *sel = (*sel + 5).min(n - 1),
-                        Key::Enter => self.choice_apply(),
+                        Key::Enter => fx.edit = self.choice_apply(),
                         Key::Esc => self.overlay = None,
                         _ if quitkey => self.overlay = None,
                         _ => {}
@@ -3449,9 +3451,10 @@ impl Pane {
         r.models.iter().find(|m| m.value == want).or_else(|| r.models.iter().find(|m| m.resolved == self.s.model)).map(|m| m.efforts.clone()).unwrap_or_default()
     }
 
-    fn choice_apply(&mut self) {
-        let Some(Overlay::Choice { kind, items, sel, .. }) = self.overlay.take() else { return };
-        let Some((_, value)) = items.get(sel).cloned() else { return };
+    /// The choice made; a file to open in the editor, if that's what it was.
+    fn choice_apply(&mut self) -> Option<std::path::PathBuf> {
+        let Some(Overlay::Choice { kind, items, sel, .. }) = self.overlay.take() else { return None };
+        let (_, value) = items.get(sel).cloned()?;
         match kind {
             ChoiceKind::Model => self.s.set_model(&value),
             ChoiceKind::Effort => self.s.set_effort(&value),
@@ -3472,7 +3475,7 @@ impl Pane {
                 }
             }
             ChoiceKind::Tasks => self.s.task_output(&value),
-            ChoiceKind::Memory => crate::platform::open(std::ffi::OsStr::new(&value)),
+            ChoiceKind::Memory => return Some(std::path::PathBuf::from(value)),
             ChoiceKind::RewindHow => {
                 if let Some((uuid, _)) = self.rewind_to.take() {
                     match value.as_str() {
@@ -3485,6 +3488,7 @@ impl Pane {
             }
         }
         self.scroll = 0;
+        None
     }
 
     /// Rewind's choices, with what putting the files back would do once the engine has said.

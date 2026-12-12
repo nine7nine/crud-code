@@ -73,6 +73,14 @@ pub enum Op {
         a: f32,
     },
     Clip(Option<Rect>),
+    /// Text in the terminal's cell font, one character per cell (two for wide ones), with the
+    /// row's top at `top`.
+    Mono {
+        x: f32,
+        top: f32,
+        s: String,
+        c: u32,
+    },
 }
 
 /// The page's colours, from the window's theme: the fg mixed into the background at the
@@ -197,6 +205,19 @@ impl<'a> Desk<'a> {
         for (k, a) in [(1.0f32, 0.16f32), (3.0, 0.10), (6.0, 0.06), (10.0, 0.035)] {
             let d = self.u(k);
             self.fill_a(Rect::new(r.x - d, r.y - d + self.u(k / 2.0), r.w + 2.0 * d, r.h + 2.0 * d), rad + d, 0x000000, a);
+        }
+    }
+
+    /// The terminal font's cell: (width, height) in pixels.
+    pub fn cell(&self) -> (f32, f32) {
+        (self.fonts.m.cw.max(1) as f32, self.fonts.m.ch.max(1) as f32)
+    }
+
+    /// Text in the cell font at (x, top). Tabs and control characters take no room: the caller
+    /// lays the text out (crate::textarea::width).
+    pub fn mono(&mut self, x: f32, top: f32, s: &str, c: u32) {
+        if !s.trim().is_empty() {
+            self.ops.push(Op::Mono { x: x.round(), top: top.round(), s: s.to_string(), c });
         }
     }
 
@@ -472,6 +493,20 @@ pub fn play(ops: &[Op], r: &mut Renderer, fonts: &mut Fonts) {
                 r.text_at(fonts, *x, *base, s, *pt, *bold, rgba(*c, *a));
             }
             Op::Clip(c) => r.clip(c.map(|q| [q.x, q.y, q.r(), q.b()])),
+            Op::Mono { x, top, s, c } => {
+                let cw = fonts.m.cw as f32;
+                let mut pen = *x;
+                for ch in s.chars() {
+                    let cells = crate::grid::char_width(ch).clamp(0, 2) as u8;
+                    if cells > 0
+                        && ch != ' '
+                        && let Some(g) = fonts.glyph(ch, 0, cells)
+                    {
+                        r.glyph(pen, *top, &g, rgba(*c, 1.0));
+                    }
+                    pen += cw * cells as f32;
+                }
+            }
         }
     }
     r.clip(None);

@@ -102,6 +102,21 @@ to the tab that sent it.
   to send anything from work to personal: only you can.
 - Every step is logged to `~/.local/state/crud-code/handoffs.jsonl`.
 
+**Editing config files.** Settings → Files lists the files behind it all: Crud-Code's config.json,
+and each account's settings.json, CLAUDE.md and settings.local.json. Edit opens one here:
+- **Checked as you type:** JSON mistakes (where, in plain words), a key set twice, a setting name
+  that looks misspelt ("modle": did you mean "model"?), and imports in CLAUDE.md that point at
+  nothing.
+- **Checked by Claude Code itself:** a moment after you stop typing, the settings are read by
+  Claude Code, in a sandbox with no network and with every command in them replaced by `true`,
+  so nothing in the file runs. It reports wrong types (one makes Claude Code ignore the whole
+  file) and what it drops without a word, like a hook for an event that doesn't exist.
+- **Saving:** broken JSON is never saved. You're asked first if Claude Code would ignore the file,
+  or if the file changed on disk since you opened it (Claude Code writes settings.local.json
+  itself). The old version is kept as `<file>.bak`; Load .bak brings it back into the editor.
+- **Keys:** Ctrl+S saves, Ctrl+Z/Ctrl+Y undo and redo, F8 goes to the next problem,
+  Ctrl+Shift+F formats JSON, Esc closes. Claude Code's own `.claude.json` is shown, never written.
+
 **Remote Control.** `/remote-control` in a tab turns on Claude Code's Remote Control for it:
 - The tab shows up in the Claude app and on claude.ai/code, so you can carry on from your phone.
   What you type there, and the answers you give to its prompts, show in the tab too.
@@ -123,7 +138,7 @@ to the tab that sent it.
 - **Engine:** Ctrl+Shift+R restarts a tab's engine.
 - **Settings:** Ctrl+, opens them.
 - **Memory and context:** `/memory` lists the memory files Claude reads in this tab, with what
-  each costs; Enter opens one. `/context 150k` sets this tab's limit: from 100k the engine
+  each costs; Enter opens one in the file editor. `/context 150k` sets this tab's limit: from 100k the engine
   compacts within it; under that, you're told when it's passed, to `/compact`. The header meter
   turns red as the context nears where it compacts. Settings sets an account's default.
 - **Everything else:** `/help` lists the rest.

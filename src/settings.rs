@@ -29,6 +29,7 @@ use crate::config::{self, Account, Config, SandboxMode};
 use crate::desk::{BIG, BODY, Btn, Desk, Look, Rect, SMALL, TITLE, mix};
 use crate::editor::Editor;
 use crate::engine::{SCRUBBED_ENV, Waker};
+use crate::fileedit::{self, FileEditor};
 use crate::keys::{Key, Mods};
 use crate::protocol::InitReply;
 use crate::theme::PRESETS;
@@ -56,6 +57,8 @@ pub struct SetFx {
     pub accounts_changed: Vec<String>,
     /// Open this file or folder with the desktop's handler (or $VISUAL).
     pub open: Option<PathBuf>,
+    /// Put this on the clipboard (the file editor's Ctrl+C and Ctrl+X).
+    pub copy: Option<String>,
     /// The opacity slider is being dragged: show the window this solid (percent) until it's
     /// let go and saved.
     pub preview_opacity: Option<u8>,
@@ -72,6 +75,9 @@ impl SetFx {
         }
         if b.open.is_some() {
             self.open = b.open;
+        }
+        if b.copy.is_some() {
+            self.copy = b.copy;
         }
         if b.preview_opacity.is_some() {
             self.preview_opacity = b.preview_opacity;
@@ -360,7 +366,8 @@ enum Act {
     WindowSize,
     /// … or this window's.
     WindowSizeNow,
-    OpenFile(usize),
+    /// Open file `n` in the editor.
+    EditFile(usize),
     RestoreBak(usize),
     Confirm,
     Cancel,
@@ -678,6 +685,10 @@ pub struct Settings {
     /// A slider held by the mouse: (row, widget, value so far). Saved when it's let go.
     slide: Option<(usize, usize, i32)>,
     started: Instant,
+    /// A file open in the editor (it takes the page's content side).
+    fe: Option<Box<FileEditor>>,
+    /// The claude binary the window runs (the file editor's check uses it).
+    pub claude_bin: String,
 }
 
 impl Settings {
@@ -715,12 +726,29 @@ impl Settings {
                 }
             }
             // A fifth number: open the focused choice's list (dropdowns are known only once drawn).
+            // (After the section's keys, below: CRUD_EDIT_FILE.)
             if let Some(Some(1)) = it.next() {
                 let rows = s.rows();
                 let (row, w) = s.focus[s.sec];
                 if let Some(Widget::Pills { sel, .. }) = s.focused(&rows) {
                     s.menu = Some(Menu { row, w, hi: sel.unwrap_or(0) });
                 }
+            }
+        }
+        // Snapshot test hook: CRUD_EDIT_FILE=<path>[:<line>] opens a file in the editor. --type can
+        // then press keys (Ctrl+S too), so it opens only files in the temp folder.
+        if let Ok(v) = std::env::var("CRUD_EDIT_FILE") {
+            let (p, line) = match v.rsplit_once(':') {
+                Some((p, n)) if n.parse::<usize>().is_ok() => (p.to_string(), n.parse().ok()),
+                _ => (v.clone(), None),
+            };
+            if Path::new(&p).starts_with(std::env::temp_dir()) {
+                s.edit_path(Path::new(&p));
+            } else {
+                eprintln!("crud-code: CRUD_EDIT_FILE: only files in {} are opened", std::env::temp_dir().display());
+            }
+            if let (Some(f), Some(n)) = (s.fe.as_mut(), line) {
+                f.goto_line(n);
             }
         }
         s
@@ -765,6 +793,8 @@ impl Settings {
             tracks: Vec::new(),
             slide: None,
             started: Instant::now(),
+            fe: None,
+            claude_bin: cfg.claude_bin.clone().unwrap_or_else(|| "claude".into()),
         };
         s.reload();
         for i in 0..s.cfg.accounts.len() {
@@ -789,7 +819,7 @@ impl Settings {
 
     /// Background work finished (auth status checks, …). True if anything changed.
     pub fn pump(&mut self) -> bool {
-        let mut changed = false;
+        let mut changed = self.fe.as_mut().is_some_and(|f| f.pump());
         while let Ok(m) = self.rx.try_recv() {
             changed = true;
             match m {
@@ -813,7 +843,85 @@ impl Settings {
     }
 
     pub fn animating(&self) -> bool {
-        self.auth.values().any(|s| *s == AuthState::Checking)
+        self.auth.values().any(|s| *s == AuthState::Checking) || self.fe.as_ref().is_some_and(|f| f.animating())
+    }
+
+    /// What happened in the background that the window should act on (a file the editor saved
+    /// once Claude Code had checked it).
+    pub fn take_fx(&mut self) -> Option<SetFx> {
+        let out = self.fe.as_mut()?.take_out()?;
+        Some(self.fe_out(out))
+    }
+
+    /// A file in the editor has unsaved changes.
+    pub fn unsaved(&self) -> bool {
+        self.fe.as_ref().is_some_and(|f| f.dirty())
+    }
+
+    /// Ask whether to drop the editor's unsaved changes (closing the page with them).
+    pub fn ask_close(&mut self) {
+        if let Some(f) = self.fe.as_mut() {
+            f.ask = Some(fileedit::Ask::Discard);
+        }
+    }
+
+    /// Open `path` in the file editor (from /memory's list, or the Files section).
+    pub fn edit_path(&mut self, path: &Path) {
+        let who = match self.cfg.accounts.iter().find(|a| path.starts_with(self.acct_dir(a))) {
+            Some(a) => a.name.clone(),
+            None if path == self.paths.config => "Crud-Code".into(),
+            None => {
+                // A project's: the folder it belongs to (the one holding .claude/, or its own).
+                let dir = path.ancestors().skip(1).find(|d| d.file_name().is_some_and(|n| n != ".claude" && n != "rules")).unwrap_or(Path::new("/"));
+                self.tilde(dir)
+            }
+        };
+        self.open_editor(path, who);
+    }
+
+    fn open_editor(&mut self, path: &Path, who: String) {
+        if fileedit::refused(path) {
+            self.say("Crud-Code doesn't open credentials.", COL_ERR);
+            return;
+        }
+        self.commit_quietly();
+        self.menu = None;
+        self.confirm = None;
+        let kind = fileedit::Kind::of(path, &self.paths.config);
+        let title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        self.fe = Some(Box::new(FileEditor::open(path, title, who, kind, &self.claude_bin, self.wake.clone())));
+        if let Some(i) = SECS.iter().position(|s| *s == Sec::Files) {
+            self.sec = i;
+            self.nav = false;
+        }
+    }
+
+    /// What the editor asked for, as the page's effects.
+    fn fe_out(&mut self, out: fileedit::Out) -> SetFx {
+        let mut fx = SetFx { copy: out.copy, open: out.open, ..SetFx::default() };
+        if out.saved
+            && let Some(f) = &self.fe
+        {
+            match f.kind {
+                fileedit::Kind::Config => {
+                    self.cfg = Config::load_from(&self.paths.config);
+                    fx.config_changed = true;
+                }
+                fileedit::Kind::Claude => {
+                    // An account's own settings: its tabs; a project's: every tab looks again.
+                    let own: Vec<String> = self.cfg.accounts.iter().filter(|a| f.path.starts_with(self.acct_dir(a))).map(|a| a.name.clone()).collect();
+                    fx.accounts_changed = if own.is_empty() { self.names() } else { own };
+                }
+                _ => {}
+            }
+            self.reload();
+        }
+        if out.close {
+            self.fe = None;
+            self.reload();
+            self.follow = true;
+        }
+        fx
     }
 
     // ------------------------------------------------------------------- reading ---
@@ -1624,9 +1732,10 @@ impl Settings {
             let mut b = Vec::new();
             let exists = f.size.is_some();
             if exists {
-                b.push(Widget::button("Open", Act::OpenFile(i)));
-            } else if f.path.parent().is_some_and(Path::is_dir) {
-                b.push(Widget::button("Open folder", Act::OpenFile(i)));
+                let label = if f.kind == FileKind::Main { "View" } else { "Edit" };
+                b.push(Widget::Button { label: label.into(), act: Act::EditFile(i), tone: if f.kind == FileKind::Main { Tone::Normal } else { Tone::Primary } });
+            } else if f.kind != FileKind::Main && (f.kind == FileKind::Config || f.path.parent().is_some_and(Path::is_dir)) {
+                b.push(Widget::button("Create", Act::EditFile(i)));
             }
             if f.bak && f.kind != FileKind::Main {
                 b.push(Widget::button("Restore .bak", Act::RestoreBak(i)));
@@ -1638,7 +1747,7 @@ impl Settings {
             }];
             let mut col = COL_DIM;
             if f.kind == FileKind::Main {
-                note.push("advanced: open only".into());
+                note.push("Claude Code's own state: view only".into());
             } else if f.bak {
                 note.push(".bak".into());
             }
@@ -1653,7 +1762,7 @@ impl Settings {
                 FileKind::Settings => "This account's Claude Code settings (the Claude Code page edits it).",
                 FileKind::Memory => "This account's memory: instructions every session on it reads.",
                 FileKind::Local => "Local overrides of this account's settings.",
-                FileKind::Main => "Claude Code's own state (MCP servers, projects). Crud-Code never writes it; edit it only with Claude Code closed.",
+                FileKind::Main => "Claude Code's own state (MCP servers, projects). Claude Code rewrites it while it runs, so Crud-Code only shows it.",
             };
             note.insert(0, self.tilde(&f.path));
             v.push(Row::control(f.label.clone(), help, b).note(note.join(" · "), col).tint(if f.kind == FileKind::Main { COL_DIM } else { COL_OV_ITEM }));
@@ -1721,6 +1830,10 @@ impl Settings {
     // -------------------------------------------------------------------- input ---
 
     pub fn key(&mut self, k: Key, m: Mods) -> SetFx {
+        if let Some(f) = self.fe.as_mut() {
+            let out = f.key(k, m);
+            return self.fe_out(out);
+        }
         if self.menu.is_some() {
             let rows = self.rows();
             let Some(menu) = self.menu.as_mut() else { return SetFx::default() };
@@ -1925,6 +2038,10 @@ impl Settings {
     }
 
     pub fn text(&mut self, t: &str) -> SetFx {
+        if let Some(f) = self.fe.as_mut() {
+            f.text_input(t);
+            return SetFx::default();
+        }
         if let Some(e) = self.editing.as_mut() {
             e.ed.insert(&one_line(t));
             return SetFx::default();
@@ -1956,6 +2073,10 @@ impl Settings {
     }
 
     pub fn paste(&mut self, t: &str) {
+        if let Some(f) = self.fe.as_mut() {
+            f.paste(t);
+            return;
+        }
         if self.editing.is_none() {
             let rows = self.rows();
             if !self.nav
@@ -2022,6 +2143,27 @@ impl Settings {
 
     /// The mouse at (x, y), window pixels.
     pub fn mouse(&mut self, ev: Mouse, x: f32, y: f32) -> SetFx {
+        if self.fe.is_some() {
+            // The section list beside it still works (once the file's saved or let go).
+            let hit = self.hit(x, y).filter(|h| matches!(h, Target::Nav(_)));
+            if matches!(ev, Mouse::Hover | Mouse::Drag) {
+                self.hover = hit.clone();
+            }
+            if let (Mouse::Press { .. }, Some(Target::Nav(i))) = (&ev, hit) {
+                if self.unsaved() {
+                    self.ask_close();
+                } else {
+                    self.fe = None;
+                    self.go_sec(i);
+                    self.reload();
+                    self.nav = true;
+                }
+                return SetFx::default();
+            }
+            let Some(f) = self.fe.as_mut() else { return SetFx::default() };
+            let out = f.mouse(ev, x, y);
+            return self.fe_out(out);
+        }
         match ev {
             Mouse::Drag if self.slide.is_some() => {
                 let Some((row, w, _)) = self.slide else { return SetFx::default() };
@@ -2132,6 +2274,9 @@ impl Settings {
     }
 
     pub fn pointer(&self, x: f32, y: f32) -> Pointer {
+        if let Some(f) = &self.fe {
+            return if matches!(self.hit(x, y), Some(Target::Nav(_))) { Pointer::Hand } else { f.pointer(x, y) };
+        }
         match self.hit(x, y) {
             None | Some(Target::MenuOutside) => Pointer::Arrow,
             Some(Target::W { row, w, part }) => match self.rows().get(row).and_then(|r| r.widgets.get(w)) {
@@ -2373,11 +2518,16 @@ impl Settings {
                 }),
                 None => SetFx::default(),
             },
-            Act::OpenFile(i) => match self.files.get(i) {
-                Some(f) if f.size.is_some() => SetFx::open(f.path.clone()),
-                Some(f) => f.path.parent().map(|p| SetFx::open(p.to_path_buf())).unwrap_or_default(),
-                None => SetFx::default(),
-            },
+            Act::EditFile(i) => {
+                if let Some(f) = self.files.get(i).cloned() {
+                    let who = match f.account.and_then(|a| self.cfg.accounts.get(a)) {
+                        Some(a) => a.name.clone(),
+                        None => "Crud-Code".into(),
+                    };
+                    self.open_editor(&f.path, who);
+                }
+                SetFx::default()
+            }
             Act::RestoreBak(i) => self.restore(i),
             Act::Confirm => match self.confirm.take() {
                 Some(a) => self.run(a, How::Press),
@@ -2891,6 +3041,14 @@ impl Settings {
             (area.x + d.u(20.0), area.y + d.u(58.0))
         };
         let cx1 = area.r() - d.u(if side { 32.0 } else { 20.0 });
+
+        // ---- a file open in the editor takes the rest ----
+        if let Some(f) = self.fe.as_mut() {
+            let foot_h = d.u(46.0);
+            d.fill(Rect::new(area.x + if side { d.u(232.0) } else { 0.0 }, area.b() - foot_h, area.w, d.u(1.0).max(1.0)), 0.0, l.sep);
+            f.draw(d, Rect::new(cx0, top, cx1 - cx0, area.b() - top), now);
+            return;
+        }
 
         // ---- the page's title and what it's for; Close ----
         let mut title = sec.name().to_string();
@@ -3830,7 +3988,7 @@ fn seed_config(cfg: &Config, home: &Path) -> Value {
 }
 
 /// The shape config.rs reads; a file that fails this would load as the defaults.
-fn check_config(v: &Value) -> Result<(), String> {
+pub(crate) fn check_config(v: &Value) -> Result<(), String> {
     let m = v.as_object().ok_or("not an object")?;
     let is = |k: &str, ok: fn(&Value) -> bool| -> Result<(), String> { if m.get(k).is_none_or(|x| x.is_null() || ok(x)) { Ok(()) } else { Err(format!("{k} has the wrong type")) } };
     is("claude_bin", Value::is_string)?;
@@ -3883,14 +4041,14 @@ fn clean(p: &Path) -> PathBuf {
     p.components().collect()
 }
 
-fn bak_of(p: &Path) -> PathBuf {
+pub(crate) fn bak_of(p: &Path) -> PathBuf {
     let mut s = p.as_os_str().to_owned();
     s.push(".bak");
     PathBuf::from(s)
 }
 
 /// A symlinked file is written where it points (a dotfiles checkout keeps its link).
-fn resolve(p: &Path) -> PathBuf {
+pub(crate) fn resolve(p: &Path) -> PathBuf {
     match fs::symlink_metadata(p) {
         Ok(m) if m.file_type().is_symlink() => fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()),
         _ => p.to_path_buf(),
@@ -3899,7 +4057,7 @@ fn resolve(p: &Path) -> PathBuf {
 
 /// Write via a temp file in the same folder, renamed over the target; the target's permissions
 /// carry over.
-fn write_atomic(target: &Path, data: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_atomic(target: &Path, data: &[u8]) -> std::io::Result<()> {
     let dir = target.parent().ok_or_else(|| std::io::Error::other("no parent folder"))?;
     let name = target.file_name().ok_or_else(|| std::io::Error::other("no file name"))?.to_string_lossy().into_owned();
     let tmp = dir.join(format!(".{name}.crud-code-{}.tmp", std::process::id()));

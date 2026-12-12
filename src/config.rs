@@ -250,6 +250,29 @@ struct Raw {
     window_size: Option<Vec<u32>>,
 }
 
+/// The keys an object at `path` in config.json may have (None: any, as in `accounts` and
+/// `folders`, whose keys are names). Keep in step with the Raw structs above (a test checks).
+pub fn known_keys(path: &[&str]) -> Option<&'static [&'static str]> {
+    Some(match path {
+        [] => &["claude_bin", "default_account", "accounts", "folders", "handoff", "sandbox", "theme", "font_size", "opacity", "reverse_scroll", "notifications", "window_size"],
+        ["accounts", _] => &["config_dir", "role"],
+        ["handoff"] => &["enabled", "approve_out", "approve_back", "returns"],
+        ["sandbox"] => &["work", "allow", "allow_ro", "personal_hides_work", "sign_commits", "accounts"],
+        ["sandbox", "accounts", _] => &["mode", "allow", "allow_ro", "hide", "sign_commits"],
+        _ => return None,
+    })
+}
+
+/// Whether Crud-Code can read `text` as its config: the parse it makes at start (where it fails,
+/// it runs on its defaults). Err: (message, line, column).
+pub fn parse_error(text: &str) -> Option<(String, usize, usize)> {
+    serde_json::from_str::<Raw>(text).err().map(|e| {
+        let m = e.to_string();
+        let m = m.rsplit_once(" at line ").map_or(m.as_str(), |(m, _)| m).to_string();
+        (m, e.line(), e.column())
+    })
+}
+
 pub fn home() -> PathBuf {
     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
 }
@@ -503,6 +526,25 @@ mod tests {
         let w = c.sandbox_for(&work);
         assert_eq!((w.mode, w.allow, w.allow_ro, w.sign_commits), (SandboxMode::OwnFolders, vec![PathBuf::from("/shared")], vec![PathBuf::from("/docs")], true));
         assert!(c.sandbox_for(&personal).allow.is_empty(), "the global lists are work's");
+    }
+
+    #[test]
+    fn every_known_key_is_one_the_loader_reads() {
+        // A key the loader reads rejects a value of the wrong kind; one it ignores doesn't.
+        let wrong = serde_json::json!([[[]]]);
+        let check = |path: &[&str], wrap: &dyn Fn(serde_json::Value) -> serde_json::Value| {
+            for k in known_keys(path).unwrap() {
+                let v = wrap(serde_json::json!({ *k: wrong.clone() }));
+                assert!(parse_error(&v.to_string()).is_some(), "{path:?}.{k} isn't read");
+            }
+            assert!(parse_error(&wrap(serde_json::json!({"not_a_key": wrong.clone()})).to_string()).is_none());
+        };
+        check(&[], &|v| v);
+        check(&["accounts", "x"], &|v| serde_json::json!({"accounts": {"x": v}}));
+        check(&["handoff"], &|v| serde_json::json!({"handoff": v}));
+        check(&["sandbox"], &|v| serde_json::json!({"sandbox": v}));
+        check(&["sandbox", "accounts", "x"], &|v| serde_json::json!({"sandbox": {"accounts": {"x": v}}}));
+        assert!(known_keys(&["folders"]).is_none());
     }
 
     #[test]
