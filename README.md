@@ -75,8 +75,8 @@ its tab's dot is hollow:
   files, and a chat can't touch a project unless you point it at one.
 - **Closing it:** deletes everything it left: its sessions, file checkpoints and leftovers, the
   engine's project folder for it, and the folder itself. A crash is cleaned up at the next start.
-- **Keeping it:** `/keep [name]` keeps it (named after your first question unless you give a
-  name). The launcher lists it by that name, to pick up where you left off.
+- **Keeping it:** `/keep [name]` keeps it under that name (with none: its `/rename` name, else
+  `scratch-1`, `scratch-2`, …). The launcher lists it by that name, to pick up where you left off.
 
 **Sandboxes.** Each account picks how much of this computer its Claude sees (Settings →
 Sandbox & handoffs), using bubblewrap:

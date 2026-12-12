@@ -3390,11 +3390,18 @@ impl Pane {
                 if !self.s.scratch {
                     self.note(Kind::Sys, "This conversation is already kept, like every one that isn't a scratch chat.");
                 } else {
-                    // Its name: as given, else the session's own (/rename), else the first thing asked.
-                    let first = self.s.blocks.iter().find(|b| b.kind == Kind::User).map(|b| b.text.lines().next().unwrap_or("").trim().to_string()).unwrap_or_default();
-                    let name: String = if !arg.is_empty() { arg.to_string() } else { self.s.name.clone().unwrap_or(first) };
+                    // Its name: as given, else the session's own (/rename), else what it had when
+                    // kept before, else a short one: scratch-N.
+                    let name: String = if !arg.is_empty() {
+                        arg.to_string()
+                    } else if let Some(n) = self.s.name.clone().filter(|n| !n.trim().is_empty()) {
+                        n
+                    } else if let Some(n) = self.s.scratch_name.clone().filter(|_| self.s.kept) {
+                        n
+                    } else {
+                        crate::scratch::next_name()
+                    };
                     let name = if name.chars().count() > 60 { format!("{}…", name.chars().take(59).collect::<String>()) } else { name };
-                    let name = if name.is_empty() { "Scratch chat".to_string() } else { name };
                     let was = self.s.kept;
                     self.s.kept = true;
                     self.s.scratch_name = Some(name.clone());

@@ -153,6 +153,16 @@ pub fn keep(folder: &Path, name: &str) {
     });
 }
 
+/// A short name for a kept chat that wasn't given one: `scratch-N`, one past the highest in
+/// use (N from 1).
+pub fn next_name() -> String {
+    format!("scratch-{}", next_number(read_list().iter().filter(|c| c.kept).map(|c| c.name.as_str())))
+}
+
+fn next_number<'a>(names: impl Iterator<Item = &'a str>) -> u32 {
+    names.filter_map(|n| n.strip_prefix("scratch-")?.parse::<u32>().ok()).max().unwrap_or(0) + 1
+}
+
 /// The kept chats whose folders are still there, newest first.
 pub fn kept() -> Vec<Chat> {
     let _g = LOCK.lock();
@@ -250,6 +260,12 @@ fn remove_session(account_dir: &Path, session: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unnamed_kept_chats_count_up_from_the_highest() {
+        assert_eq!(next_number([].into_iter()), 1);
+        assert_eq!(next_number(["lero-scan", "scratch-2", "scratch-x", "scratch-7"].into_iter()), 8);
+    }
 
     #[test]
     fn alive_is_another_running_process() {
