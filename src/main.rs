@@ -278,10 +278,8 @@ fn main() {
         None => cfg.account_for(&cwd).clone(),
     };
     let bin = a.claude_bin.clone().or_else(|| std::env::var("CRUD_CLAUDE_BIN").ok()).or_else(|| cfg.claude_bin.clone()).unwrap_or_else(|| "claude".into());
-    // --scratch: a scratch chat on --account, else the account the last one started on, else the
-    // default account.
-    // (The account the last scratch chat started on, else the default one.)
-    let account = if a.scratch && a.account.is_none() { launcher::last_scratch(&cfg).or_else(|| cfg.account(&cfg.default_account).cloned()).unwrap_or(account) } else { account };
+    // --scratch: a scratch chat on --account, else the default account.
+    let account = if a.scratch && a.account.is_none() { cfg.account(&cfg.default_account).cloned().unwrap_or(account) } else { account };
     let cwd = if a.scratch {
         scratch::open(&account).unwrap_or_else(|e| {
             eprintln!("crud-code: couldn't make a scratch folder: {e}");
@@ -938,9 +936,6 @@ impl App {
                     self.page = None;
                     self.new_tab(account, cwd);
                 } else if let Some(account) = fx.scratch {
-                    if self.record {
-                        launcher::remember_scratch(&account.name);
-                    }
                     self.new_scratch(account);
                 } else if let Some(t) = fx.switch_to {
                     self.page = None;
@@ -1290,7 +1285,7 @@ impl App {
                 self.toggle_settings();
             }
         } else if r.scratch {
-            if let Some(a) = account.or_else(|| launcher::last_scratch(&self.cfg)).or_else(|| self.cfg.account(&self.cfg.default_account).cloned()) {
+            if let Some(a) = account.or_else(|| self.cfg.account(&self.cfg.default_account).cloned()) {
                 self.new_scratch(a);
             }
         } else if let Some(dir) = r.dir.filter(|d| d.is_dir() && !r.pick) {

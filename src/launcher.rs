@@ -75,29 +75,6 @@ pub fn remember(account: &str, cwd: &Path) {
     }
 }
 
-fn scratch_account_path() -> PathBuf {
-    state_dir().join("scratch-account")
-}
-
-/// A scratch chat was started on `account`: the next one starts there too. (Only the account's
-/// name is kept: scratch chats themselves leave no trace.)
-pub fn remember_scratch(account: &str) {
-    let path = scratch_account_path();
-    if let Some(d) = path.parent() {
-        let _ = std::fs::create_dir_all(d);
-    }
-    let tmp = path.with_extension("tmp");
-    if std::fs::write(&tmp, account).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
-    }
-}
-
-/// The account the last scratch chat started on, if it's still one of `cfg`'s.
-pub fn last_scratch(cfg: &Config) -> Option<Account> {
-    let name = std::fs::read_to_string(scratch_account_path()).ok()?;
-    cfg.account(name.trim()).cloned()
-}
-
 #[derive(Clone, Debug)]
 struct Entry {
     path: PathBuf,
@@ -302,8 +279,6 @@ pub struct Launcher {
     follow: bool,
     /// Tab picked an account: it overrides the folder's own.
     manual: Option<usize>,
-    /// The account the last scratch chat started on (the scratch row's, until one's picked).
-    scratch_last: Option<usize>,
     /// Last frame: where things are, for the mouse.
     hits: Vec<(Rect, Hit)>,
     hover: Option<Hit>,
@@ -360,7 +335,6 @@ impl Launcher {
             scroll: 0.0,
             follow: true,
             manual: None,
-            scratch_last: last_scratch(cfg).and_then(|a| cfg.accounts.iter().position(|x| x.name == a.name)),
             hits: Vec::new(),
             hover: None,
             list_view: Rect::default(),
@@ -626,19 +600,18 @@ impl Launcher {
         self.follow = true;
     }
 
-    /// Ctrl+N: a scratch chat, on the account picked with Tab, else the last scratch chat's, else
-    /// the default one.
+    /// Ctrl+N: a scratch chat, on the account picked with Tab, else the default one.
     fn scratch(&self) -> LaunchFx {
-        let i = self.manual.or(self.scratch_last).unwrap_or_else(|| self.cfg.accounts.iter().position(|a| a.name == self.cfg.default_account).unwrap_or(0));
+        let i = self.manual.unwrap_or_else(|| self.cfg.accounts.iter().position(|a| a.name == self.cfg.default_account).unwrap_or(0));
         LaunchFx { scratch: self.cfg.accounts.get(i).cloned(), ..LaunchFx::default() }
     }
 
     /// The account a row would open with: Tab's pick, else the folder mapping, else the account
-    /// last used there (for the scratch row: the last scratch chat's), else the default.
+    /// last used there, else the default. (A scratch chat: the pick, else the default.)
     fn account_for_row(&self, r: &Row) -> usize {
         let pos = |name: &str| self.cfg.accounts.iter().position(|a| a.name == name).unwrap_or(0);
         if r.scratch {
-            return self.manual.or(self.scratch_last).unwrap_or_else(|| pos(&self.cfg.default_account));
+            return self.manual.unwrap_or_else(|| pos(&self.cfg.default_account));
         }
         // A kept scratch chat is on its own account, whatever's picked.
         if r.name.is_some()
@@ -690,7 +663,6 @@ impl Launcher {
         match (self.manual, self.rows.get(self.sel)) {
             (_, Some(r)) if r.name.is_some() => "the chat's own account",
             (Some(_), _) => "you picked it",
-            (None, Some(r)) if r.scratch && self.scratch_last.is_some() => "last used for a scratch chat",
             (None, Some(r)) if r.scratch => "the default account",
             (None, Some(r)) if self.cfg.folders.iter().any(|(f, _)| r.path.starts_with(f)) => "this folder is mapped to it",
             (None, Some(r)) if r.last.is_some() => "last used in this folder",
@@ -1426,35 +1398,6 @@ mod tests {
         l.key(Key::Tab, ctrl);
         l.key(Key::Tab, ctrl);
         assert_eq!((l.view, l.query.as_str()), (View::Folders, ""));
-    }
-
-    #[test]
-    fn a_scratch_chat_starts_on_the_account_the_last_one_did() {
-        let cfg = Config {
-            claude_bin: None,
-            accounts: vec![Account { name: "personal".into(), config_dir: None, work: false }, Account { name: "work".into(), config_dir: Some("/w".into()), work: true }],
-            default_account: "work".into(),
-            folders: Vec::new(),
-            handoff: Default::default(),
-            sandbox: Default::default(),
-            theme: None,
-            font_size: None,
-            opacity: None,
-            reverse_scroll: false,
-            notifications: true,
-            window_size: None,
-        };
-        let mut l = Launcher::new(&cfg, None, true, std::sync::Arc::new(|| {}), "/nonexistent/claude", Vec::new(), crate::running::Running::shared());
-        let scratch = Row { path: PathBuf::new(), last: None, at: None, scratch: true, name: None };
-        // Never used: the default account.
-        l.scratch_last = None;
-        assert_eq!((l.account_for_row(&scratch), l.scratch().scratch.map(|a| a.name)), (1, Some("work".to_string())));
-        // The last one started on personal: so does the next, by the row or Ctrl+N.
-        l.scratch_last = Some(0);
-        assert_eq!((l.account_for_row(&scratch), l.scratch().scratch.map(|a| a.name)), (0, Some("personal".to_string())));
-        // Picking one on the page still wins.
-        l.manual = Some(1);
-        assert_eq!(l.account_for_row(&scratch), 1);
     }
 
     #[test]
