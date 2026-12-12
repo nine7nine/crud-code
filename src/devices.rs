@@ -34,6 +34,13 @@ pub struct Remote {
     pub cloud: bool,
 }
 
+impl Remote {
+    /// Its device isn't connected: nothing can reach it until it is.
+    pub fn offline(&self) -> bool {
+        matches!(self.status.as_str(), "offline" | "disconnected")
+    }
+}
+
 /// How long Remote Control gets to connect.
 const CONNECT: Duration = Duration::from_secs(30);
 

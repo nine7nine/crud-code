@@ -67,7 +67,9 @@ enum Mark {
 
 enum Entry {
     Title(String),
-    Row { act: Act, mark: Mark, name: String, sub: String, badge: String, hot: bool, current: bool, path: bool },
+    /// `off`: there, but nothing to do with it (another device's session while that device is
+    /// offline): dimmed, and a click does nothing.
+    Row { act: Act, mark: Mark, name: String, sub: String, badge: String, hot: bool, current: bool, path: bool, off: bool },
     Note(String),
 }
 
@@ -170,7 +172,7 @@ impl Sidebar {
                     Entry::Note(t) => {
                         d.text(x0 + d.u(8.0), y + note_h / 2.0, t, SMALL, false, l.faint);
                     }
-                    Entry::Row { act, mark, name, sub, badge, hot, current, path } => {
+                    Entry::Row { act, mark, name, sub, badge, hot, current, path, off } => {
                         let rr = Rect::new(x0, y + d.u(1.0), x1 - x0, row_h - d.u(2.0));
                         if *current {
                             d.fill(rr, d.u(8.0), l.sel);
@@ -183,11 +185,13 @@ impl Sidebar {
                         let right = rr.r() - d.u(10.0);
                         let bx = if badge.is_empty() { right } else { d.text_right(right, cy - d.u(8.0), badge, SMALL, *hot, if *hot { l.accent } else { l.faint }) };
                         let name = d.fit(name, BODY, *current, bx - tx - d.u(8.0));
-                        d.text(tx, cy - d.u(8.0), &name, BODY, *current, l.fg);
+                        d.text(tx, cy - d.u(8.0), &name, BODY, *current, if *off { l.dim } else { l.fg });
                         // A folder keeps its end; anything else, its start.
                         let sub = if *path { d.fit_start(sub, SMALL, false, right - tx) } else { d.fit(sub, SMALL, false, right - tx) };
                         d.text(tx, cy + d.u(10.0), &sub, SMALL, false, if *current { l.fg } else { l.dim });
-                        self.hits.push((rr.and(&view), *act));
+                        if !*off {
+                            self.hits.push((rr.and(&view), *act));
+                        }
                     }
                 }
             }
@@ -208,15 +212,21 @@ impl Sidebar {
         };
         let mut v = Vec::new();
         let looking = run.remote_loading();
-        // What the lookup found, on other devices or in the cloud.
+        // What the lookup found, on other devices or in the cloud: the ones that can be reached
+        // first; the offline ones after, dimmed, with no click.
         let found = |v: &mut Vec<Entry>, cloud: bool| -> usize {
             let mut n = 0;
             if run.remote_looked {
-                for (i, r) in run.remote.iter().enumerate().filter(|(_, r)| r.cloud == cloud) {
+                let mut rows: Vec<(usize, &crate::devices::Remote)> = run.remote.iter().enumerate().filter(|(_, r)| r.cloud == cloud).collect();
+                rows.sort_by_key(|(_, r)| r.offline());
+                for (i, r) in rows {
                     n += 1;
+                    let off = r.offline();
                     let work = cfg.accounts.get(r.account).is_some_and(|a| a.is_work());
-                    let sub = format!("{} · {} account", if cloud { "Cloud" } else { "Remote Control" }, cfg.accounts.get(r.account).map_or("?", |a| a.name.as_str()));
-                    v.push(Entry::Row { act: Act::Other(i), mark: Mark::Ring(colour(work)), name: if r.name.is_empty() { r.reference.clone() } else { r.name.clone() }, sub, badge: status(&r.status), hot: false, current: false, path: false });
+                    let account = cfg.accounts.get(r.account).map_or("?", |a| a.name.as_str());
+                    let sub = if off { format!("Can't be reached · {account} account") } else { format!("{} · {account} account", if cloud { "Cloud" } else { "Remote Control" }) };
+                    let mark = Mark::Ring(if off { l.faint } else { colour(work) });
+                    v.push(Entry::Row { act: Act::Other(i), mark, name: if r.name.is_empty() { r.reference.clone() } else { r.name.clone() }, sub, badge: status(&r.status), hot: false, current: false, path: false, off });
                 }
             }
             n
@@ -226,7 +236,7 @@ impl Sidebar {
             let n = found(v, false);
             if !run.remote_looked || looking {
                 let name = if looking { format!("Looking on {}…", crate::running::accounts(cfg, &run.remote_pending)) } else { "Find sessions".into() };
-                v.push(Entry::Row { act: Act::Find, mark: Mark::Plus, name, sub: "Turns Remote Control on for a moment".into(), badge: String::new(), hot: false, current: false, path: false });
+                v.push(Entry::Row { act: Act::Find, mark: Mark::Plus, name, sub: "Turns Remote Control on for a moment".into(), badge: String::new(), hot: false, current: false, path: false, off: false });
             } else if n == 0 {
                 v.push(Entry::Note(format!("None found on {}.", crate::running::accounts(cfg, &run.remote_ok))));
             }
@@ -244,9 +254,9 @@ impl Sidebar {
                 for (i, t) in tabs.iter().enumerate() {
                     let c = colour(t.work);
                     let sub = if t.scratch { format!("{} · scratch chat", t.account) } else { format!("{} · {}", t.account, tilde(&t.cwd)) };
-                    v.push(Entry::Row { act: Act::Tab(i), mark: if t.scratch { Mark::Ring(c) } else { Mark::Dot(c) }, name: t.title.clone(), sub, badge: t.state.into(), hot: t.state == "needs you", current: i == current, path: !t.scratch });
+                    v.push(Entry::Row { act: Act::Tab(i), mark: if t.scratch { Mark::Ring(c) } else { Mark::Dot(c) }, name: t.title.clone(), sub, badge: t.state.into(), hot: t.state == "needs you", current: i == current, path: !t.scratch, off: false });
                 }
-                v.push(Entry::Row { act: Act::New, mark: Mark::Plus, name: "New session…".into(), sub: "A folder, or a scratch chat".into(), badge: String::new(), hot: false, current: false, path: false });
+                v.push(Entry::Row { act: Act::New, mark: Mark::Plus, name: "New session…".into(), sub: "A folder, or a scratch chat".into(), badge: String::new(), hot: false, current: false, path: false, off: false });
             }
             Group::Devices => {
                 v.push(Entry::Title(match host {
@@ -265,7 +275,7 @@ impl Sidebar {
                     if !s.kind.is_empty() && s.kind != "interactive" {
                         sub = format!("{} · {sub}", s.kind);
                     }
-                    v.push(Entry::Row { act: Act::Here(i), mark: Mark::Ring(colour(work)), name, sub, badge: status(&s.status), hot: false, current: false, path: true });
+                    v.push(Entry::Row { act: Act::Here(i), mark: Mark::Ring(colour(work)), name, sub, badge: status(&s.status), hot: false, current: false, path: true, off: false });
                 }
                 if here == 0 {
                     v.push(Entry::Note(if run.live_loading() { "Looking…" } else { "Nothing else is running here." }.into()));

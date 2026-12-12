@@ -445,7 +445,10 @@ impl Launcher {
             if !run.remote_looked {
                 return Vec::new();
             }
-            run.remote.iter().enumerate().filter(|(_, r)| r.cloud == cloud && fuzzy(&q, &r.name.to_lowercase(), &r.name.to_lowercase()).is_some()).map(|(i, _)| Item::Other(i)).collect()
+            // The ones that can be reached first; the offline ones after.
+            let mut v: Vec<(usize, &crate::devices::Remote)> = run.remote.iter().enumerate().filter(|(_, r)| r.cloud == cloud && fuzzy(&q, &r.name.to_lowercase(), &r.name.to_lowercase()).is_some()).collect();
+            v.sort_by_key(|(_, r)| r.offline());
+            v.into_iter().map(|(i, _)| Item::Other(i)).collect()
         };
         rows.extend(found(false));
         // Until every account has answered, the Find row stays (saying it's looking).
@@ -454,8 +457,12 @@ impl Launcher {
         }
         rows.extend(found(true));
         self.live_rows = rows;
-        // The lookup done: its first find is lit.
-        let found = || self.live_rows.iter().position(|it| matches!(it, Item::Other(_)));
+        // The lookup done: its first find (that can be reached) is lit.
+        let found = || {
+            let other = |it: &Item| matches!(it, Item::Other(_));
+            let reachable = |it: &Item| matches!(it, Item::Other(i) if run.remote.get(*i).is_some_and(|r| !r.offline()));
+            self.live_rows.iter().position(reachable).or_else(|| self.live_rows.iter().position(other))
+        };
         self.live_sel = match keep {
             Some(k) => self.live_rows.iter().position(|&it| self.item_key(it) == k).or_else(|| if k == "find" { found() } else { None }),
             None => None,
@@ -491,6 +498,10 @@ impl Launcher {
             }
             Some(Item::Other(i)) => {
                 let r = &self.remote(i);
+                // Offline: a message couldn't reach it.
+                if r.offline() {
+                    return LaunchFx::default();
+                }
                 let Some(a) = self.cfg.accounts.get(r.account) else { return LaunchFx::default() };
                 LaunchFx { message: Some((a.clone(), r.name.clone(), r.reference.clone(), r.cloud)), ..LaunchFx::default() }
             }
@@ -960,6 +971,7 @@ impl Launcher {
         let enter = match self.live_rows.get(self.live_sel).copied() {
             Some(Item::Here(i)) if self.tab_of(&self.live(i)).is_some() => "go to its tab",
             Some(Item::Here(_)) => "open a copy here",
+            Some(Item::Other(i)) if self.remote(i).offline() => "nothing: it's offline",
             Some(Item::Other(_)) => "send it a message",
             Some(Item::Find) => "look",
             None => "open",
@@ -1022,10 +1034,15 @@ impl Launcher {
             }
             Item::Other(i) => {
                 let r = self.remote(i);
-                let c = self.colour(r.account, d);
+                let c = if r.offline() { l.faint } else { self.colour(r.account, d) };
                 dot(d, c, true);
                 let bc = if matches!(r.status.as_str(), "offline" | "idle") { l.faint } else { l.fg };
-                let sub = format!("{} · {} account", if r.cloud { "Cloud" } else { "Remote Control" }, self.cfg.accounts[r.account].name);
+                let account = &self.cfg.accounts[r.account].name;
+                let sub = if r.offline() {
+                    format!("Its device isn't connected, so a message can't reach it till it's back · {account} account")
+                } else {
+                    format!("{} · {account} account", if r.cloud { "Cloud" } else { "Remote Control" })
+                };
                 (if r.name.is_empty() { r.reference.clone() } else { r.name.clone() }, sub, status(&r.status), bc, String::new())
             }
             Item::Find => {
@@ -1347,20 +1364,27 @@ mod tests {
         assert_eq!(l.live_rows, vec![Item::Here(1), Item::Find]);
         // Looked up: other devices' sessions in place of the Find row; Enter starts a message.
         let remote = |account, name: &str, reference: &str, cloud| crate::devices::Remote { account, name: name.into(), reference: reference.into(), status: "idle".into(), cloud };
-        run.borrow_mut().remote = vec![remote(0, "CEF build", "5be30b", false), remote(1, "Fix the upload test", "c10ud1", true)];
+        let mut gone = remote(0, "Old laptop chat", "0ff11e", false);
+        gone.status = "offline".into();
+        run.borrow_mut().remote = vec![gone, remote(0, "CEF build", "5be30b", false), remote(1, "Fix the upload test", "c10ud1", true)];
         run.borrow_mut().remote_looked = true;
         l.query.clear();
         l.refilter_live();
-        assert_eq!(l.live_rows, vec![Item::Here(0), Item::Here(1), Item::Other(0), Item::Other(1)]);
+        // The offline one after the one that can be reached.
+        assert_eq!(l.live_rows, vec![Item::Here(0), Item::Here(1), Item::Other(1), Item::Other(0), Item::Other(2)]);
         l.live_sel = 2;
         assert_eq!(l.key(Key::Enter, Mods::default()).message, Some((cfg.accounts[0].clone(), "CEF build".to_string(), "5be30b".to_string(), false)));
-        // A cloud session the lookup found: last, under its own heading; Enter starts a message.
+        // Offline: Enter does nothing (no message, no scratch chat for it).
         l.live_sel = 3;
+        let fx = l.key(Key::Enter, Mods::default());
+        assert!(fx.message.is_none() && fx.scratch.is_none() && !fx.close);
+        // A cloud session the lookup found: last, under its own heading; Enter starts a message.
+        l.live_sel = 4;
         assert_eq!(l.key(Key::Enter, Mods::default()).message, Some((cfg.accounts[1].clone(), "Fix the upload test".to_string(), "c10ud1".to_string(), true)));
         // Still looking: the Find row stays, between other devices' and the cloud's.
         run.borrow_mut().remote_loading_for_test();
         l.refilter_live();
-        assert_eq!(l.live_rows, vec![Item::Here(0), Item::Here(1), Item::Other(0), Item::Find, Item::Other(1)]);
+        assert_eq!(l.live_rows, vec![Item::Here(0), Item::Here(1), Item::Other(1), Item::Other(0), Item::Find, Item::Other(2)]);
         // Ctrl+Tab: back to the folders, the filter empty.
         l.text("cef");
         l.key(Key::Tab, Mods { ctrl: true, ..Mods::default() });

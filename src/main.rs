@@ -1107,6 +1107,10 @@ impl App {
             }
             Act::Other(i) => {
                 let Some(r) = self.running.borrow().remote.get(i).cloned() else { return };
+                // Offline: a message couldn't reach it (its row takes no click anyway).
+                if r.offline() {
+                    return;
+                }
                 if let Some(a) = self.cfg.accounts.get(r.account).cloned() {
                     self.page = None;
                     self.message_remote(a, &r.name, &r.reference, r.cloud);
@@ -1497,7 +1501,11 @@ impl App {
     /// Start a message to a session on another device or in the cloud: Claude sends it, from a tab on that
     /// account with Remote Control on (the current one if it is, else the last such tab, else a
     /// new scratch tab with it turned on). The input gets the start of the request; you finish it.
+    /// Only a Claude session with Remote Control on can reach another device's (with its
+    /// SendMessage tool): a tab on that account that has it on, else a new scratch chat with it
+    /// on, which says why it's there.
     fn message_remote(&mut self, account: config::Account, name: &str, reference: &str, cloud: bool) {
+        let place = if cloud { "in the cloud" } else { "on another device" };
         let on = |p: &Pane| p.s.account.name == account.name && p.s.remote.on;
         let at = if self.panes.get(self.current).is_some_and(on) { Some(self.current) } else { self.panes.iter().rposition(on) };
         match at {
@@ -1508,11 +1516,11 @@ impl App {
                 if let Some(p) = self.panes.last_mut() {
                     p.s.remote.on = true;
                     p.s.remote.state = "connecting".into();
+                    p.s.note(session::Kind::Sys, format!("\u{2197} For your message to \u{201c}{name}\u{201d} {place}. Only a Claude session with Remote Control on can reach it, so this scratch chat has it on: send the message below and Claude passes it on (with SendMessage). Close the tab when you're done."));
                 }
             }
         }
         if let Some(p) = self.panes.get_mut(self.current) {
-            let place = if cloud { "in the cloud" } else { "on another device" };
             p.ed.set(&format!("Use SendMessage to send this to my session \u{201c}{name}\u{201d} [{reference}] {place}: "));
         }
         self.dirty = true;

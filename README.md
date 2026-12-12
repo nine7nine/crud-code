@@ -75,8 +75,11 @@ elsewhere (Ctrl+R looks again):
   the work sandbox.
 - Claude Code doesn't say which device each session is on, so they're listed together.
 
-Enter on one starts a message to it. You land in a tab on that account with Remote Control on
-(or a new scratch tab with it turned on), with the request started for you to finish.
+Enter on one starts a message to it. Only a Claude session with Remote Control on can reach
+another device's, so you land in a tab on that account that has it on, or else a new scratch tab
+with it turned on (it says why it's there), with the request started for you to finish. A
+session whose device is offline can't be reached: it's listed last, dimmed, and Enter or a click
+does nothing.
 
 If the lookup finds any of your cloud sessions (Claude Code on the web), they show under "Cloud",
 and Enter starts a message to one the same way. (claude.ai chats aren't Claude Code sessions:
