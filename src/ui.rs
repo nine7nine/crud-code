@@ -1190,6 +1190,9 @@ impl Pane {
         }
         self.laid_w = w;
 
+        // A selection's ends are view lines; they stay on the lines they were on as the view is
+        // rebuilt (the catch-up lays out blocks above, or at a new width, adding lines above).
+        let kept = self.sel.on.then(|| (self.view_place(self.sel.a.0), self.view_place(self.sel.c.0)));
         self.view.clear();
         self.starts.clear();
         self.starts.resize(n, usize::MAX);
@@ -1234,6 +1237,35 @@ impl Pane {
             self.view.extend((0..lines.len()).map(|k| ViewRef::Waiting(m, k)));
             prev_visible = true;
         }
+        if let Some((a, c)) = kept {
+            self.sel.a.0 = self.view_index(a, self.sel.a.0);
+            self.sel.c.0 = self.view_index(c, self.sel.c.0);
+        }
+    }
+
+    /// What view line `at` shows, to find it again once the view is rebuilt: the first line from
+    /// it that isn't a gap between blocks, and how far before that it is.
+    fn view_place(&self, at: usize) -> Option<(ViewRef, usize)> {
+        self.view.get(at..)?.iter().position(|r| *r != ViewRef::Sep).map(|d| (self.view[at + d], d))
+    }
+
+    /// Where a line found by `view_place` is in the view now (`was`: where it was, if it's gone).
+    fn view_index(&self, place: Option<(ViewRef, usize)>, was: usize) -> usize {
+        let last = self.view.len().saturating_sub(1);
+        let Some((r, d)) = place else { return was.min(last) };
+        let at = match r {
+            // Its block laid out again may have fewer lines now: its last, then.
+            ViewRef::Line(i, k) => match self.starts.get(i) {
+                Some(&s) if s != usize::MAX => s + k.min(self.cache[i].as_ref().map_or(1, |c| c.lines.len()).saturating_sub(1)),
+                _ => return was.min(last),
+            },
+            ViewRef::Waiting(..) => match self.view.iter().rposition(|v| *v == r) {
+                Some(i) => i,
+                None => return was.min(last),
+            },
+            ViewRef::Sep => return was.min(last),
+        };
+        at.saturating_sub(d).min(last)
     }
 
     /// Find's matches in the laid-out view, and the scroll that shows the current one.
@@ -4763,6 +4795,36 @@ mod tests {
         let shown = (row..row + 3).filter_map(|r| id(&top(&g, r, 50))).next();
         assert_eq!(shown.as_deref(), Some(before.as_str()), "after catching up ({frames} frames)");
         assert!(first_frame < std::time::Duration::from_millis(200), "first frame took {first_frame:?}");
+    }
+
+    #[test]
+    fn a_selection_stays_on_its_lines_while_the_blocks_above_are_laid_out() {
+        // A long conversation: the end is laid out first; the rest a few milliseconds a frame.
+        let account = crate::config::Account { name: "personal".into(), config_dir: Some("/nonexistent".into()), work: false };
+        let mut s = Session::new(account, std::env::temp_dir(), "true".into(), std::sync::Arc::new(|| {}));
+        for i in 0..3_000 {
+            s.blocks.push(Block::new(Kind::Assistant, format!("message {i}: some words to lay out, and **more** of them, `code` too, enough to wrap at this width")));
+        }
+        s.blocks.push(Block::new(Kind::Assistant, "the last one, to select"));
+        let mut p = Pane::bare(s, std::sync::Arc::new(|| {}));
+        let (rows, cols) = (20, 60);
+        let mut g = Grid::new(rows, cols);
+        p.draw(&mut g, Instant::now());
+        assert!(p.stale, "not all laid out in one frame");
+        let row = screen(&g, rows, cols).iter().position(|l| l.contains("the last one")).unwrap() as i32;
+        let line = &screen(&g, rows, cols)[row as usize];
+        let col = line.find("last").unwrap() as i32;
+        p.mouse(Mouse::Press { clicks: 1 }, row, col);
+        p.mouse(Mouse::Drag, row, col + 7);
+        // Frames go by: blocks above are laid out, adding lines above the selection.
+        while p.stale {
+            p.draw(&mut g, Instant::now());
+        }
+        p.mouse(Mouse::Drag, row, col + 8);
+        let fx = p.mouse(Mouse::Release, row, col + 8);
+        // Still on that line (not lines above that took its place in the view).
+        let got = fx.primary.unwrap_or_default();
+        assert!(!got.is_empty() && "the last one, to select".contains(got.as_str()), "selected {got:?}");
     }
 
     #[test]
