@@ -38,6 +38,8 @@ pub enum Src {
     File(Arc<Path>),
     /// The `n`th picture on the transcript line at byte `at` of `path`.
     InFile { path: Arc<Path>, at: u64, n: u32 },
+    /// A preview of this file (thumbs.rs): a PDF read, an SVG written.
+    Thumb(Arc<Path>),
 }
 
 /// A picture, and what it's known by (the same picture read twice is known the same).
@@ -53,6 +55,7 @@ impl std::fmt::Debug for Pic {
             Src::Bytes(b) => write!(f, "Pic({} bytes)", b.len()),
             Src::File(p) => write!(f, "Pic({})", p.display()),
             Src::InFile { at, n, .. } => write!(f, "Pic(line at {at}, #{n})"),
+            Src::Thumb(p) => write!(f, "Pic(preview of {})", p.display()),
         }
     }
 }
@@ -355,15 +358,33 @@ pub struct Pics {
     failed: HashMap<u64, String>,
     /// Pictures' own sizes, once known.
     sizes: HashMap<u64, (u32, u32)>,
+    /// What a file's card says (looked up once).
+    pub cards: HashMap<u64, (String, String)>,
 }
 
-const WORKERS: usize = 2;
+/// Workers making pictures: half the computer's cores, 2 to 4 (a thumbnailer mostly waits on its
+/// sandbox; a photo is a moment's decoding). Started as they're needed.
+fn workers() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(2, 4)))
+}
 const MOST_WAITING: usize = 24;
 
 impl Pics {
     pub fn new(wake: Waker) -> Pics {
         let (tx, rx) = mpsc::channel();
-        Pics { queue: Arc::new((Mutex::new(Vec::new()), Condvar::new())), tx, rx, wake, workers: 0, asked: HashSet::new(), ready: HashMap::new(), failed: HashMap::new(), sizes: HashMap::new() }
+        Pics {
+            queue: Arc::new((Mutex::new(Vec::new()), Condvar::new())),
+            tx,
+            rx,
+            wake,
+            workers: 0,
+            asked: HashSet::new(),
+            ready: HashMap::new(),
+            failed: HashMap::new(),
+            sizes: HashMap::new(),
+            cards: HashMap::new(),
+        }
     }
 
     /// The picture fitted into `max`: here, being made, or why it can't be.
@@ -384,7 +405,7 @@ impl Pics {
             q.push(Want { key: pic.key, src: pic.src.clone(), max });
             cv.notify_one();
             drop(q);
-            if self.workers < WORKERS {
+            if self.workers < workers() {
                 self.workers += 1;
                 let (queue, tx, wake) = (self.queue.clone(), self.tx.clone(), self.wake.clone());
                 let _ = std::thread::Builder::new().name("pictures".into()).spawn(move || work(queue, tx, wake));
@@ -440,8 +461,9 @@ fn work(queue: Queue, tx: mpsc::Sender<Done>, wake: Waker) {
         };
         let out = match &w.src {
             Src::Bytes(b) => decode(b, w.max),
-            Src::File(p) => std::fs::read(p).map_err(|e| e.to_string()).and_then(|b| decode(&b, w.max)),
+            Src::File(p) => crate::thumbs::read_picture(p).and_then(|b| decode(&b, w.max)),
             Src::InFile { path, at, n } => crate::history::picture(path, *at, *n).and_then(|b| decode(&b, w.max)),
+            Src::Thumb(p) => crate::thumbs::thumbnail(p, w.max.0.max(w.max.1)).and_then(|b| decode(&b, w.max)),
         };
         if tx.send(Done { key: w.key, max: w.max, out }).is_err() {
             return;
@@ -464,7 +486,13 @@ pub fn tex_key(key: u64, max: (u32, u32)) -> u64 {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Band {
     pub block: usize,
+    /// The block's pictures it shows: from the `first`, `count` of them.
+    pub first: usize,
+    pub count: usize,
     pub row: i32,
+    pub rows: i32,
+    /// Files shown to browse (browse.rs draws it), not pictures.
+    pub browse: bool,
     pub col: i32,
     pub cols: i32,
     pub open: Vec<(i32, i32)>,
@@ -476,6 +504,8 @@ pub struct Hit {
     pub r: Rect,
     pub block: usize,
     pub n: usize,
+    /// The "+N" over the last one: `n` is the first that didn't fit.
+    pub more: bool,
 }
 
 /// Where a band's pictures go: each fitted to the band's height (its own size if known, else a
@@ -504,7 +534,7 @@ pub fn place(sizes: &[Option<(u32, u32)>], x: f32, y: f32, w: f32, h: f32, gap: 
 
 /// The picture fitted into `max`, uploaded as `tex_key(key, max)`: its size there, or None
 /// while it's being made (Some(why) if it can't be).
-fn ready(r: &mut Renderer, pics: &mut Pics, p: &Pic, max: (u32, u32)) -> Result<(u32, u32), Option<String>> {
+pub fn ready(r: &mut Renderer, pics: &mut Pics, p: &Pic, max: (u32, u32)) -> Result<(u32, u32), Option<String>> {
     let tk = tex_key(p.key, max);
     if let Some(s) = r.pic_size(tk) {
         return Ok(s);
@@ -532,34 +562,112 @@ fn placeholder(d: &mut Desk, q: Rect, rad: f32, why: &Option<String>) {
     d.text(q.x + (q.w - tw) / 2.0, q.cy(), &s, desk::SMALL, false, l.dim);
 }
 
+/// A file with no preview: a page, tinted in its kind's colour, with a label of that colour
+/// saying what it is (its extension), as file managers draw them.
+pub fn file_icon(d: &mut Desk, q: Rect, rad: f32, path: &Path) {
+    let l = d.look;
+    let w = (q.h * 0.82).min(q.w).round();
+    let page = Rect::new((q.x + (q.w - w) / 2.0).round(), q.y, w, q.h);
+    let ext = path.extension().and_then(|e| e.to_str()).filter(|e| e.len() <= 5).map(str::to_uppercase).unwrap_or_default();
+    let Some(c) = tint(path) else {
+        d.frame(page, rad, l.card, l.card_line);
+        return;
+    };
+    d.frame(page, rad, desk::mix(l.card, c, if l.light { 0.12 } else { 0.18 }), desk::mix(l.card_line, c, 0.45));
+    // The label: across the page's lower part.
+    let band = Rect::new(page.x, (page.y + page.h * 0.52).round(), page.w, (page.h * 0.3).round());
+    d.fill(band, 0.0, c);
+    let s = d.fit(&ext, desk::SMALL, true, page.w - d.u(4.0));
+    let tw = d.width(&s, desk::SMALL, true);
+    d.text(page.x + (page.w - tw) / 2.0, band.cy(), &s, desk::SMALL, true, 0xffffff);
+}
+
+/// A kind of file's colour, as icon themes give them (None: no extension, plain); kinds not
+/// here get one of a few from their extension, so each looks the same every time.
+fn tint(path: &Path) -> Option<u32> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "pdf" | "epub" | "mobi" | "djvu" | "xps" => 0xd2453d,
+        "doc" | "docx" | "odt" | "rtf" | "pages" | "wpd" => 0x3e6fd0,
+        "xls" | "xlsx" | "ods" | "csv" | "tsv" | "numbers" => 0x2e8f4e,
+        "ppt" | "pptx" | "odp" | "key" => 0xd8652c,
+        "txt" | "md" | "log" | "nfo" | "rst" => 0x6f7787,
+        "eml" | "msg" | "mbox" | "ics" | "vcf" => 0xc18a12,
+        "html" | "htm" | "xhtml" | "mht" | "url" | "webloc" | "css" => 0x2d84c8,
+        "json" | "yaml" | "yml" | "toml" | "xml" | "ini" | "conf" | "cfg" | "reg" | "rdp" | "ovpn" | "desktop" => 0x1f9488,
+        "sh" | "bash" | "zsh" | "fish" | "ps1" | "psm1" | "bat" | "cmd" | "vbs" | "py" | "rb" | "pl" | "lua" | "js" | "ts" | "rs" | "go" | "c" | "h" | "cpp" | "java" | "php" => 0x3a9a5b,
+        "zip" | "7z" | "rar" | "tar" | "gz" | "tgz" | "xz" | "zst" | "bz2" | "lz" | "cab" | "iso" | "img" => 0xb7791f,
+        "exe" | "msi" | "deb" | "rpm" | "appimage" | "apk" | "dmg" | "pkg" | "flatpak" | "run" | "bin" | "dll" | "so" => 0x5d6b88,
+        "mp3" | "flac" | "ogg" | "opus" | "wav" | "m4a" | "aac" | "wma" | "mid" => 0x9b4fc2,
+        "mp4" | "mkv" | "webm" | "mov" | "avi" | "wmv" | "m4v" | "mpg" | "mpeg" => 0xc93d6a,
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "tif" | "tiff" | "heic" | "ico" | "psd" | "xcf" | "raw" => 0x1d93a8,
+        "ttf" | "otf" | "woff" | "woff2" => 0x7b5fd1,
+        "pem" | "crt" | "cer" | "p12" | "pfx" | "asc" | "gpg" | "sig" | "kdbx" | "pub" => 0xa8871c,
+        "db" | "sqlite" | "sqlite3" | "sql" | "mdb" | "accdb" => 0x4f7fa0,
+        _ => {
+            const OTHERS: [u32; 6] = [0x7a6aa8, 0x5f8a6e, 0xa86a5f, 0x5f7fa8, 0x8a7a4f, 0x8a5f86];
+            OTHERS[ext.bytes().fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(b as usize)) % OTHERS.len()]
+        }
+    })
+}
+
+/// A file with no preview: a card saying what it is, its name and size (a click opens it).
+fn file_card(d: &mut Desk, q: Rect, rad: f32, path: &Path, what: &str, size: &str) {
+    let l = d.look;
+    d.frame(q, rad, l.card, l.card_line);
+    let name = path.file_name().map_or_else(|| path.to_string_lossy(), |n| n.to_string_lossy());
+    let (x, w) = (q.x + d.u(12.0), q.w - d.u(24.0));
+    let line = d.u(20.0);
+    let top = q.cy() - line;
+    let s = d.fit(what, desk::SMALL, true, w);
+    d.text(x, top, &s, desk::SMALL, true, l.accent);
+    let s = d.fit(&name, desk::BODY, false, w);
+    d.text(x, top + line, &s, desk::BODY, false, l.fg);
+    let s = d.fit(size, desk::SMALL, false, w);
+    d.text(x, top + 2.0 * line, &s, desk::SMALL, false, l.dim);
+}
+
 /// A tab's pictures over the rows kept for them (`at`: the grid's corner, `cell`: a cell's size),
 /// drawn now; cards and counts go in `d`, to play after. Where each went, to click (the last
 /// first: a "+N" over a picture is clicked before it).
 pub fn draw_bands(r: &mut Renderer, d: &mut Desk, pics: &mut Pics, bands: &[Band], blocks: &[Block], at: (f32, f32), cell: (f32, f32)) -> Vec<Hit> {
     let (cw, ch) = cell;
     let mut hits = Vec::new();
-    for b in bands {
+    for b in bands.iter().filter(|b| !b.browse) {
         let Some(block) = blocks.get(b.block) else { continue };
         let pad = (ch * 0.35).round();
         let (x, top) = (at.0 + b.col as f32 * cw, at.1 + b.row as f32 * ch + pad);
-        let (w, h) = (b.cols as f32 * cw, (ROWS as f32 * ch - 2.0 * pad).max(8.0).round());
+        let (w, h) = (b.cols as f32 * cw, (b.rows as f32 * ch - 2.0 * pad).max(8.0).round());
         let max = ((h * 3.0) as u32, h as u32);
-        let got: Vec<_> = block.pics.iter().map(|p| ready(r, pics, p, max)).collect();
-        let sizes: Vec<_> = got.iter().zip(&block.pics).map(|(g, p)| g.as_ref().ok().copied().or_else(|| pics.size(p.key))).collect();
-        let (rects, more) = place(&sizes, x, top, w, h, cw.round());
+        // This band's pictures; only those that fit are asked for (the rest come into view later,
+        // or never).
+        let list = block.pics.get(b.first..(b.first.saturating_add(b.count)).min(block.pics.len())).unwrap_or_default();
+        let known: Vec<_> = list.iter().map(|p| r.pic_size(tex_key(p.key, max)).or_else(|| pics.size(p.key))).collect();
+        let (rects, more) = place(&known, x, top, w, h, cw.round());
+        let got: Vec<_> = list[..rects.len()].iter().map(|p| ready(r, pics, p, max)).collect();
         let rad = (ch * 0.3).round();
         for &(y0, y1) in &b.open {
             let clip = Rect::new(x - 1.0, at.1 + y0 as f32 * ch, w + 2.0, (y1 - y0) as f32 * ch);
             r.clip(Some([clip.x, clip.y, clip.r(), clip.b()]));
             d.clip(Some(clip));
-            for (n, (q, (g, p))) in rects.iter().zip(got.iter().zip(&block.pics)).enumerate() {
-                match g {
-                    Ok(_) => r.pic(tex_key(p.key, max), q.x, q.y, q.r(), q.b(), rad),
-                    Err(why) => placeholder(d, *q, rad, why),
+            for (n, (q, (g, p))) in rects.iter().zip(got.iter().zip(list)).enumerate() {
+                match (g, &p.src) {
+                    // A file's preview on a light tile, as file managers show them (a font's
+                    // letters, an SVG's shapes are drawn on nothing).
+                    (Ok(_), Src::Thumb(_)) => {
+                        r.rounded(q.x, q.y, q.r(), q.b(), rad, [0.94, 0.94, 0.94, 1.0]);
+                        r.pic(tex_key(p.key, max), q.x, q.y, q.r(), q.b(), rad);
+                    }
+                    (Ok(_), _) => r.pic(tex_key(p.key, max), q.x, q.y, q.r(), q.b(), rad),
+                    (Err(Some(_)), Src::Thumb(path)) => {
+                        let (what, size) = pics.cards.entry(p.key).or_insert_with(|| crate::thumbs::card(path)).clone();
+                        file_card(d, *q, rad, path, &what, &size);
+                    }
+                    (Err(why), _) => placeholder(d, *q, rad, why),
                 }
                 let hit = q.and(&clip);
                 if hit.w > 0.0 && hit.h > 0.0 {
-                    hits.push(Hit { r: hit, block: b.block, n });
+                    hits.push(Hit { r: hit, block: b.block, n: b.first + n, more: false });
                 }
             }
             // More than fit: how many, over the last one (a click shows the first of them).
@@ -573,7 +681,7 @@ pub fn draw_bands(r: &mut Renderer, d: &mut Desk, pics: &mut Pics, bands: &[Band
                 d.text(pill.x + d.u(7.0), pill.cy(), &s, desk::BODY, true, 0xffffff);
                 let hit = pill.and(&clip);
                 if hit.w > 0.0 && hit.h > 0.0 {
-                    hits.push(Hit { r: hit, block: b.block, n: rects.len() });
+                    hits.push(Hit { r: hit, block: b.block, n: b.first + rects.len(), more: true });
                 }
             }
         }

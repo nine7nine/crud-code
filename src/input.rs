@@ -128,8 +128,9 @@ pub fn translate(ev: &Event, density: f32, held_mods: Mod) -> Option<Input> {
             // As the system delivers it: with natural scrolling on, SDL says "flipped" and the values
             // are already inverted, which is what the user chose. (config.json reverse_scroll flips it.)
             let _ = direction;
-            let lines = *y;
-            Some(Input::Wheel { lines, across: *across, x: mouse_x * density, y: mouse_y * density })
+            // With Shift held, a wheel goes sideways (down: to the right), as elsewhere.
+            let (lines, across) = if mods_of(held_mods).shift && *across == 0.0 { (0.0, -*y) } else { (*y, *across) };
+            Some(Input::Wheel { lines, across, x: mouse_x * density, y: mouse_y * density })
         }
         _ => None,
     }

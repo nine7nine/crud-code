@@ -46,13 +46,16 @@ pub struct Block {
     /// A prompt's message id (ours when typed here; the transcript's when resumed): what a rewind
     /// names.
     pub uuid: Option<String>,
-    /// Pictures: a tool's (a Read of an image, a screenshot) or those attached to a prompt.
+    /// Pictures: a tool's (a Read of an image, a screenshot) or those attached to a prompt; for
+    /// files shown (show_files), the files'.
     pub pics: Vec<crate::pics::Pic>,
+    /// Files shown, as browsed: the folder, its folders, how far along.
+    pub browse: Option<Box<crate::browse::Browse>>,
 }
 
 impl Block {
     pub fn new(kind: Kind, text: impl Into<String>) -> Block {
-        Block { kind, text: text.into(), tool_use_id: None, tool: None, input: None, parent: None, is_error: false, queued: false, line: None, uuid: None, pics: Vec::new() }
+        Block { kind, text: text.into(), tool_use_id: None, tool: None, input: None, parent: None, is_error: false, queued: false, line: None, uuid: None, pics: Vec::new(), browse: None }
     }
 }
 
@@ -122,6 +125,20 @@ pub struct McpCall {
     pub rpc_id: Value,
     pub task: String,
     pub folder: Option<String>,
+}
+
+fn show_files_tool() -> Value {
+    serde_json::json!({
+        "name": "show_files",
+        "description": "Show files or folders to the user. Crud-Code, the app this conversation runs in, shows them in the conversation as a small file browser: a thumbnail for pictures, PDFs, office documents, videos, fonts and SVGs, an icon with the name and size for anything else, and a path bar and the folders so the user can browse from there. Use it whenever the user wants to see files, a folder, or thumbnails of them, instead of making thumbnails or images yourself. Their contents are not sent to you, so it costs almost nothing. To show what's in a folder, give the folder's path: there's no need to list it first.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "paths": {"type": "array", "items": {"type": "string"}, "description": "Absolute paths of the files or folders to show, in the order to show them (up to 200). One folder: what's in it."}
+            },
+            "required": ["paths"]
+        }
+    })
 }
 
 fn ask_work_tool() -> Value {
@@ -838,14 +855,11 @@ impl Session {
         // What the engine this replaces was asked, it can't answer now.
         self.pending.clear();
         self.end_tagged("the work session's engine restarted before it answered");
-        if self.handoff_tool {
-            self.opts.mcp_config = Some(serde_json::json!({"mcpServers": {HANDOFF_SERVER: {"type": "sdk", "name": HANDOFF_SERVER}}}).to_string());
-            // A handoff waits on a whole work turn: don't let the tool call time out under it.
-            if !self.opts.env.iter().any(|(k, _)| k == "MCP_TOOL_TIMEOUT") {
-                self.opts.env.push(("MCP_TOOL_TIMEOUT".into(), "21600000".into()));
-            }
-        } else {
-            self.opts.mcp_config = None;
+        // Crud-Code's own tools: show_files in every tab; ask_work in personal ones, with handoffs on.
+        self.opts.mcp_config = Some(serde_json::json!({"mcpServers": {HANDOFF_SERVER: {"type": "sdk", "name": HANDOFF_SERVER}}}).to_string());
+        // A handoff waits on a whole work turn: don't let the tool call time out under it.
+        if self.handoff_tool && !self.opts.env.iter().any(|(k, _)| k == "MCP_TOOL_TIMEOUT") {
+            self.opts.env.push(("MCP_TOOL_TIMEOUT".into(), "21600000".into()));
         }
         if let Some(why) = self.blocked.clone() {
             self.alive = false;
@@ -885,8 +899,7 @@ impl Session {
                 self.alive = true;
                 self.status = "starting".into();
                 let id = self.id("init");
-                let servers: &[&str] = if self.handoff_tool { &[HANDOFF_SERVER] } else { &[] };
-                self.send(&protocol::initialize_with(&id, servers));
+                self.send(&protocol::initialize_with(&id, &[HANDOFF_SERVER]));
                 // Usage and context before the first message, not after it.
                 self.request(Req::Usage { show: false });
                 self.request(Req::Context { show: false, memory: false });
@@ -1028,7 +1041,7 @@ impl Session {
         let id = m.get("id").cloned();
         let reply = |result: Value| serde_json::json!({"jsonrpc": "2.0", "id": id.clone().unwrap_or(Value::Null), "result": result});
         let rpc = match (method.as_str(), &id) {
-            _ if server != HANDOFF_SERVER || !self.handoff_tool => {
+            _ if server != HANDOFF_SERVER => {
                 serde_json::json!({"jsonrpc": "2.0", "id": id.clone().unwrap_or(Value::Null), "error": {"code": -32601, "message": "unknown server"}})
             }
             ("initialize", _) => reply(serde_json::json!({
@@ -1036,13 +1049,41 @@ impl Session {
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "crud-code", "version": env!("CARGO_PKG_VERSION")}
             })),
-            ("tools/list", _) => reply(serde_json::json!({"tools": [ask_work_tool()]})),
+            ("tools/list", _) => {
+                let mut tools = vec![show_files_tool()];
+                if self.handoff_tool {
+                    tools.push(ask_work_tool());
+                }
+                reply(serde_json::json!({ "tools": tools }))
+            }
+            // Shown as its result comes in (the previews go with it): what's there, said back.
+            ("tools/call", Some(_)) if m["params"]["name"] == "show_files" => {
+                let args = &m["params"]["arguments"];
+                let paths = crate::thumbs::shown(args);
+                let missing: Vec<String> = paths.iter().filter(|p| !p.exists()).map(|p| p.display().to_string()).collect();
+                let given = args.get("paths").and_then(Value::as_array).map_or(0, Vec::len);
+                let folders = paths.iter().filter(|p| p.is_dir()).count();
+                let files = paths.len() - missing.len() - folders;
+                let n = |k: usize, one: &str| format!("{k} {one}{}", if k == 1 { "" } else { "s" });
+                let mut text = match paths.as_slice() {
+                    [one] if one.is_dir() => format!("Shown to the user: the folder {}, which they can browse from there.", one.display()),
+                    _ if folders > 0 => format!("Shown to the user: {} and {}.", n(files, "file"), n(folders, "folder")),
+                    _ => format!("Shown to the user: {}.", n(files, "file")),
+                };
+                if !missing.is_empty() {
+                    text.push_str(&format!(" Not found: {}.", missing.join(", ")));
+                }
+                if given > paths.len() {
+                    text.push_str(&format!(" {} skipped (relative paths, or past {}).", given - paths.len(), crate::thumbs::MOST_SHOWN));
+                }
+                reply(serde_json::json!({"content": [{"type": "text", "text": text}], "isError": paths.len() == missing.len()}))
+            }
             ("tools/call", Some(rpc_id)) => {
                 let args = &m["params"]["arguments"];
                 let name = m["params"]["name"].as_str().unwrap_or("");
                 let task = args.get("task").and_then(Value::as_str).unwrap_or("").trim().to_string();
-                if name != "ask_work" || task.is_empty() {
-                    let why = if name != "ask_work" { format!("no tool {name}") } else { "`task` is empty".into() };
+                if name != "ask_work" || task.is_empty() || !self.handoff_tool {
+                    let why = if name != "ask_work" || !self.handoff_tool { format!("no tool {name}") } else { "`task` is empty".into() };
                     reply(serde_json::json!({"content": [{"type": "text", "text": why}], "isError": true}))
                 } else {
                     let folder = args.get("folder").and_then(Value::as_str).map(str::trim).filter(|f| !f.is_empty()).map(String::from);
@@ -1267,6 +1308,20 @@ impl Session {
                     let mut b = Block::new(Kind::Result, r.text);
                     b.pics = r.pics;
                     b.is_error = r.is_error;
+                    // A file read or written that the conversation can't show as text: its preview.
+                    // Files shown with show_files: to browse.
+                    if b.pics.is_empty() && !b.is_error && matches!(tool.as_deref(), Some("Read" | "Write" | crate::thumbs::SHOW_TOOL)) {
+                        let call = self.blocks.iter().rev().find(|t| t.kind == Kind::Tool && t.tool_use_id.as_deref() == Some(r.tool_use_id.as_str()));
+                        match (tool.as_deref(), call.and_then(|t| t.input.as_ref())) {
+                            (Some(crate::thumbs::SHOW_TOOL), Some(input)) => {
+                                let (br, pics) = crate::browse::open(input);
+                                b.pics = pics;
+                                b.browse = Some(Box::new(br));
+                            }
+                            (Some(t), input) => b.pics = crate::thumbs::pics_for(t, input),
+                            _ => {}
+                        }
+                    }
                     // A Read's or Bash's result keeps the call's input: its path (or command) picks
                     // the highlighting. Answers to Claude's questions find their chips in it.
                     if matches!(tool.as_deref(), Some("Read" | "Bash" | "AskUserQuestion")) {
@@ -1280,7 +1335,8 @@ impl Session {
             }
             Msg::Mcp { request_id, server, message } => self.mcp(request_id, server, message),
             // Crud-Code's own tools are gated by Crud-Code (the handoff prompt), whatever the mode.
-            Msg::Permission(p) if self.handoff_tool && p.tool.starts_with("mcp__crud__") => {
+            // (show_files only shows the user files: nothing to ask.)
+            Msg::Permission(p) if p.tool == crate::thumbs::SHOW_TOOL || (self.handoff_tool && p.tool.starts_with("mcp__crud__")) => {
                 self.send(&protocol::allow(&p.request_id, &p.input, &[]));
             }
             Msg::Permission(p) => {

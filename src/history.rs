@@ -697,6 +697,8 @@ struct Loader {
     blocks: Vec<Block>,
     /// tool_use id → tool name, for results.
     tools: HashMap<String, String>,
+    /// Previews of files read or written (thumbs.rs), for their results, by call.
+    previews: HashMap<String, (Vec<Pic>, Option<Box<crate::browse::Browse>>)>,
     seen: HashSet<String>,
     /// Prompts recorded as queued (typed mid-turn): the same text as a later user entry is the
     /// same message.
@@ -771,6 +773,13 @@ impl Loader {
             let mut b = Block::new(Kind::Result, tool_result_text(p.get("content")));
             b.pics = p.get("content").and_then(Value::as_array).into_iter().flatten().filter(|x| part_type(x) == "image").filter_map(|x| self.pic(x)).collect();
             b.is_error = flag(p, "is_error");
+            if let Some((pv, br)) = self.previews.remove(&id)
+                && b.pics.is_empty()
+                && !b.is_error
+            {
+                b.pics = pv;
+                b.browse = br;
+            }
             b.tool = self.tools.get(&id).cloned();
             b.tool_use_id = Some(id);
             self.push(b);
@@ -896,6 +905,19 @@ impl Loader {
                     self.tools.insert(id.clone(), name.clone());
                     let mut b = Block::new(Kind::Tool, name.clone());
                     b.input = p.get("input").cloned();
+                    // Files shown: to browse; a file read or written: its preview.
+                    match (name.as_str(), b.input.as_ref()) {
+                        (crate::thumbs::SHOW_TOOL, Some(input)) => {
+                            let (br, pv) = crate::browse::open(input);
+                            self.previews.insert(id.clone(), (pv, Some(Box::new(br))));
+                        }
+                        _ => {
+                            let pv = crate::thumbs::pics_for(&name, b.input.as_ref());
+                            if !pv.is_empty() {
+                                self.previews.insert(id.clone(), (pv, None));
+                            }
+                        }
+                    }
                     if name == "Edit" {
                         b.line = b.input.as_ref().and_then(crate::markup::edit_start_line);
                     }

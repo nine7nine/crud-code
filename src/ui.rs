@@ -139,7 +139,7 @@ impl Selection {
     }
 }
 
-type CacheKey = (usize, bool, bool, i32, bool, bool);
+type CacheKey = (usize, bool, bool, i32, bool, bool, usize);
 
 /// Ctrl+F: find in the conversation (what's shown: Ctrl+O shows more).
 #[derive(Default)]
@@ -1123,7 +1123,9 @@ impl Pane {
     fn block_key(&self, i: usize, w: i32) -> (CacheKey, bool) {
         let b = &self.s.blocks[i];
         let ex = self.expand || self.expanded.contains(&i);
-        ((b.text.len(), b.queued, b.is_error, w, ex, b.input.is_some()), ex)
+        // (Files shown to browse: how many, which a folder gone to changes.)
+        let shown = b.browse.as_ref().map_or(0, |x| x.len(b.pics.len()) + 1);
+        ((b.text.len(), b.queued, b.is_error, w, ex, b.input.is_some(), shown), ex)
     }
 
     fn fresh(&self, i: usize, w: i32) -> bool {
@@ -1353,7 +1355,16 @@ impl Pane {
                 _ => continue,
             };
             for (n, p) in b.pics.iter().enumerate() {
-                out.push((p.clone(), what.clone(), bi, n));
+                match &p.src {
+                    // A file's preview: the picture whole, if it's one Crud-Code shows (others
+                    // open in their apps).
+                    crate::pics::Src::Thumb(path) => {
+                        if let Some(whole) = crate::thumbs::whole(p) {
+                            out.push((whole, crate::config::tilde(path), bi, n));
+                        }
+                    }
+                    _ => out.push((p.clone(), what.clone(), bi, n)),
+                }
             }
         }
         out
@@ -1505,10 +1516,21 @@ impl Pane {
             let y = hdr + r;
             let Some(line) = self.view_line(self.view[li]) else { continue };
             if let (Some(pr), ViewRef::Line(bi, _)) = (line.pic, self.view[li])
-                && bands.last().is_none_or(|b| b.block != bi)
+                && bands.last().is_none_or(|b| b.block != bi || b.first != pr.first as usize)
             {
                 // Short of the scrollbar.
-                bands.push(crate::pics::Band { block: bi, row: y - pr.row as i32, col: pr.col, cols: (w - 2 - pr.col).max(0), open: Vec::new() });
+                let count = if pr.count == u16::MAX { usize::MAX } else { pr.count as usize };
+                bands.push(crate::pics::Band {
+                    block: bi,
+                    first: pr.first as usize,
+                    count,
+                    row: y - pr.row as i32,
+                    rows: pr.rows as i32,
+                    col: pr.col,
+                    cols: (w - 2 - pr.col).max(0),
+                    browse: pr.browse,
+                    open: Vec::new(),
+                });
             }
             if let Some(bg) = line.row_bg {
                 fill(g, y, 0, w, bg);
@@ -1876,7 +1898,7 @@ impl Pane {
             let (x0, x1) = (b.col, b.col + b.cols);
             let bare = |y: i32| (x0..x1).all(|x| g.cell(y, x).ch == ' ') && !g.panels().iter().any(|p| p.y0 < (y + 1) as f32 && p.y1 > y as f32 && p.x0 < x1 as f32 && p.x1 > x0 as f32);
             let mut run: Option<(i32, i32)> = None;
-            for y in b.row.max(hdr)..(b.row + crate::pics::ROWS as i32).min(hdr + body) {
+            for y in b.row.max(hdr)..(b.row + b.rows).min(hdr + body) {
                 match (bare(y), &mut run) {
                     (true, Some(r)) => r.1 = y + 1,
                     (true, None) => run = Some((y, y + 1)),
@@ -4066,7 +4088,7 @@ impl Pane {
                 };
                 let tools = s.get("tools").and_then(Value::as_array).map(|t| format!(" · {} tool{}", t.len(), if t.len() == 1 { "" } else { "s" })).unwrap_or_default();
                 let scope = match s.get("scope").and_then(Value::as_str).unwrap_or("") {
-                    _ if name == crate::session::HANDOFF_SERVER => " · Crud-Code's own (handoffs to work)",
+                    _ if name == crate::session::HANDOFF_SERVER => " · Crud-Code's own (showing files, handoffs to work)",
                     "project" => " · this folder's .mcp.json",
                     "local" => " · yours, this folder",
                     "user" => " · every folder",
@@ -4795,6 +4817,35 @@ mod tests {
         let shown = (row..row + 3).filter_map(|r| id(&top(&g, r, 50))).next();
         assert_eq!(shown.as_deref(), Some(before.as_str()), "after catching up ({frames} frames)");
         assert!(first_frame < std::time::Duration::from_millis(200), "first frame took {first_frame:?}");
+    }
+
+    #[test]
+    fn files_shown_get_rows_to_browse_in_and_more_when_a_folder_has_more() {
+        let account = crate::config::Account { name: "personal".into(), config_dir: Some("/nonexistent".into()), work: false };
+        let mut s = Session::new(account, "/tmp".into(), "true".into(), std::sync::Arc::new(|| {}));
+        let mut b = Block::new(Kind::Result, "Shown to the user: 2 files.");
+        b.tool = Some(crate::thumbs::SHOW_TOOL.into());
+        let (br, pics) = crate::browse::open(&serde_json::json!({ "paths": ["/nonexistent/a.pdf", "/nonexistent/b.zip"] }));
+        (b.pics, b.browse) = (pics, Some(Box::new(br)));
+        s.blocks.push(b);
+        let mut p = Pane::bare(s, std::sync::Arc::new(|| {}));
+        let mut g = Grid::new(60, 130);
+        p.draw(&mut g, Instant::now());
+        let bands = p.bands().to_vec();
+        assert_eq!(bands.len(), 1);
+        assert!(bands[0].browse);
+        let short = bands[0].rows;
+        assert!(!g.cell(bands[0].row, 0).ch.is_alphanumeric(), "the reply's text isn't shown");
+        // Gone to a folder with many more: the block is laid out again, taller.
+        let dir = std::env::temp_dir().join(format!("crud-browse-rows-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for k in 0..40 {
+            std::fs::write(dir.join(format!("f{k}.txt")), b"x").unwrap();
+        }
+        crate::browse::go(&mut p.s.blocks[0], &dir);
+        p.draw(&mut g, Instant::now());
+        assert!(p.bands()[0].rows > short, "{} rows, then {}", short, p.bands()[0].rows);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

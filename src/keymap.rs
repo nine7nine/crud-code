@@ -127,6 +127,8 @@ static MOUSE: Section = Section {
         (&["Click"], "a link: open it · \"+N lines\": all of it · a tool's name: fold it"),
         (&["Click copy"], "on a code block: copy it"),
         (&["Click a picture"], "see it whole (a Read of an image, a screenshot, one you attached)"),
+        (&["Click a file shown"], "a folder: go in · a picture: see it whole · any other: open it in its usual app"),
+        (&["Click the path bar", "‹ ›", "Shift+wheel"], "files shown: another folder · along the files"),
         (&["Double-click"], "a row of a list: open it"),
         (&["Drop files"], "on a tab: into the message · a folder on Sessions: open it"),
     ],

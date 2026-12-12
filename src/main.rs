@@ -13,6 +13,7 @@
 //!   CRUD_SHADOW=0: no KWin window shadow.  Accounts: ~/.config/crud-code/config.json (config.rs).
 
 mod ask;
+mod browse;
 mod browser;
 mod chrome;
 mod config;
@@ -49,6 +50,7 @@ mod sprites;
 mod statusline;
 mod textarea;
 mod theme;
+mod thumbs;
 mod ui;
 mod usage;
 mod worktree;
@@ -465,6 +467,9 @@ fn main() {
         pics: pics::Pics::new(pic_waker),
         pic_hits: Vec::new(),
         viewer: None,
+        browse_hits: Vec::new(),
+        strips: Vec::new(),
+        mouse: (-1.0, -1.0),
         clicked: Arc::new(Mutex::new(Vec::new())),
         awake: platform::Awake::default(),
         instance_rx,
@@ -651,12 +656,31 @@ fn main() {
                 app.dirty = false;
                 continue;
             }
+            // CRUD_BROWSE=<folder>: the last files shown go there; CRUD_BROWSE_SCROLL=<px>: along;
+            // CRUD_MOUSE=<x,y>: the pointer there.
+            if let Some(p) = app.panes.get_mut(app.current)
+                && let Some(b) = p.s.blocks.iter_mut().rev().find(|b| b.browse.is_some())
+            {
+                if let Some(dir) = std::env::var_os("CRUD_BROWSE").map(PathBuf::from)
+                    && b.browse.as_ref().is_some_and(|x| !x.whole || x.dir.as_deref() != Some(dir.as_path()))
+                {
+                    browse::go(b, &dir);
+                }
+                if let Some(px) = std::env::var("CRUD_BROWSE_SCROLL").ok().and_then(|v| v.parse::<f32>().ok())
+                    && let Some(br) = b.browse.as_mut()
+                {
+                    br.scroll = px;
+                }
+            }
+            if let Some((x, y)) = std::env::var("CRUD_MOUSE").ok().and_then(|v| v.split_once(',').and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?)))) {
+                app.mouse = (x, y);
+            }
             // CRUD_PICTURE=<n>: the tab's nth picture from its end shown whole (1: the last).
             if let Some(k) = std::env::var("CRUD_PICTURE").ok().and_then(|v| v.parse::<usize>().ok()).filter(|k| *k > 0)
                 && app.viewer.is_none()
                 && let Some((b, n)) = app.panes.get(app.current).and_then(|p| p.pictures().iter().rev().nth(k - 1).map(|q| (q.2, q.3)))
             {
-                app.show_picture(app.current, b, n);
+                app.show_picture(app.current, b, n, false);
             }
             // CRUD_SELECT=<n>: the last n rows of the conversation selected, as a drag would.
             if let Some(n) = std::env::var("CRUD_SELECT").ok().and_then(|v| v.parse().ok())
@@ -767,6 +791,8 @@ fn main() {
             desk::play(&ops, &mut r, &mut app.fonts);
             // Pictures: the one shown whole, or the tab's over the rows kept for them.
             app.pic_hits.clear();
+            app.browse_hits.clear();
+            app.strips.clear();
             if app.keys.is_none() {
                 let cell = (app.fonts.m.cw as f32, app.fonts.m.ch as f32);
                 let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), app.scale);
@@ -776,6 +802,7 @@ fn main() {
                     && let Some(p) = app.panes.get(app.current)
                 {
                     app.pic_hits = pics::draw_bands(&mut r, &mut d, &mut app.pics, p.bands(), &p.s.blocks, (gx, gy), cell);
+                    (app.browse_hits, app.strips) = browse::draw(&mut r, &mut d, &mut app.pics, p.bands(), &p.s.blocks, (gx, gy), cell, app.mouse);
                 }
                 let ops = d.ops;
                 desk::play(&ops, &mut r, &mut app.fonts);
@@ -897,6 +924,11 @@ struct App {
     pics: pics::Pics,
     pic_hits: Vec<pics::Hit>,
     viewer: Option<pics::Viewer>,
+    /// Files shown to browse: what's to click in them, where their strips are; where the
+    /// pointer is (to light what's under it).
+    browse_hits: Vec<browse::Hit>,
+    strips: Vec<browse::Strip>,
+    mouse: (f32, f32),
 }
 
 /// The sidebar: ☰ puts the tabs away, then it shows, the window grown by its width so the
@@ -1236,14 +1268,27 @@ impl App {
             Input::Key(k, m) => self.panes[cur].key(k, m),
             Input::Text(t) => self.panes[cur].text(&t),
             Input::Motion { x, y, held } => {
+                self.mouse = (x, y);
                 let (row, col) = self.cell_at(x, y);
-                let shape = if self.pic_at(x, y).is_some() { ui::Pointer::Hand } else { self.panes[cur].pointer(row, col) };
+                let shape = if self.pic_at(x, y).is_some() || self.browse_at(x, y).is_some() { ui::Pointer::Hand } else { self.panes[cur].pointer(row, col) };
                 self.set_pointer(shape);
                 if !held { self.panes[cur].mouse(Mouse::Hover, row, col) } else { self.panes[cur].mouse(Mouse::Drag, row, col) }
             }
+            Input::Press { x, y, button: 1, .. } if self.browse_at(x, y).is_some() => {
+                if let Some(h) = self.browse_at(x, y) {
+                    self.browse_act(cur, h);
+                }
+                return;
+            }
+            Input::Wheel { across, x, y, .. } if across != 0.0 && self.strips.iter().any(|s| s.r.contains(x, y)) => {
+                if let Some(s) = self.strips.iter().find(|s| s.r.contains(x, y)).copied() {
+                    browse::scroll(&mut self.panes[cur].s.blocks, &self.strips, s.block, across * 3.0 * self.fonts.m.cw as f32);
+                }
+                return;
+            }
             Input::Press { x, y, button: 1, .. } if self.pic_at(x, y).is_some() => {
                 if let Some(h) = self.pic_at(x, y) {
-                    self.show_picture(cur, h.block, h.n);
+                    self.show_picture(cur, h.block, h.n, h.more);
                 }
                 return;
             }
@@ -1291,14 +1336,52 @@ impl App {
         }
     }
 
+    /// What's to click in files shown to browse at (x, y), if anything is.
+    fn browse_at(&self, x: f32, y: f32) -> Option<browse::Hit> {
+        self.browse_hits.iter().find(|h| h.r.contains(x, y)).cloned()
+    }
+
+    /// A click in files shown: a folder goes there; a file shows (a picture here, others in
+    /// their usual apps); ‹ › scroll.
+    fn browse_act(&mut self, tab: usize, h: browse::Hit) {
+        let Some(b) = self.panes.get_mut(tab).and_then(|p| p.s.blocks.get_mut(h.block)) else { return };
+        let folders = b.browse.as_ref().map_or(0, |x| x.folders.len());
+        match h.act {
+            browse::Act::Go(dir) => browse::go(b, &dir),
+            browse::Act::Open(k) if k < folders => {
+                if let Some(dir) = b.browse.as_ref().map(|x| x.folders[k].clone()) {
+                    browse::go(b, &dir);
+                }
+            }
+            browse::Act::Open(k) => self.show_picture(tab, h.block, k - folders, false),
+            browse::Act::Page(way) => {
+                if let Some(s) = self.strips.iter().find(|s| s.block == h.block).copied() {
+                    browse::scroll(&mut self.panes[tab].s.blocks, &self.strips, h.block, way as f32 * browse::page(&s));
+                }
+            }
+        }
+    }
+
     /// The picture drawn at (x, y) in the tab, if one is.
     fn pic_at(&self, x: f32, y: f32) -> Option<pics::Hit> {
         self.pic_hits.iter().find(|h| h.r.contains(x, y)).copied()
     }
 
     /// Tab `tab`'s `n`th picture of block `block` shown whole (← → its others).
-    fn show_picture(&mut self, tab: usize, block: usize, n: usize) {
+    fn show_picture(&mut self, tab: usize, block: usize, n: usize, more: bool) {
         let Some(p) = self.panes.get(tab) else { return };
+        // A file's preview: a picture Crud-Code shows itself here, others in their usual apps
+        // ("+N" over files: their folder).
+        if let Some(q) = p.s.blocks.get(block).and_then(|b| b.pics.get(n))
+            && let pics::Src::Thumb(path) = &q.src
+            && (more || crate::thumbs::whole(q).is_none())
+        {
+            match path.parent().filter(|_| more) {
+                Some(dir) => platform::open(dir.as_os_str()),
+                None => platform::open(path.as_os_str()),
+            }
+            return;
+        }
         let all = p.pictures();
         let at = all.iter().position(|q| q.2 == block && q.3 == n).or_else(|| all.iter().position(|q| q.2 == block)).unwrap_or(0);
         if all.is_empty() {

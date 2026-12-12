@@ -164,6 +164,26 @@ and each account's settings.json, CLAUDE.md and settings.local.json. Edit opens 
   back. A resumed transcript's pictures stay in the transcript, and those that arrive while it
   runs wait on disk: each is read when it comes into view, and let go once it hasn't been drawn
   for a minute.
+- **Files and folders to look through:** ask Claude to show you a folder or some files ("show
+  me my Downloads") and it uses Crud-Code's own `show_files` tool: a small file browser in the
+  conversation. A path bar (a click on a folder in it goes there), then the folders and files,
+  each with a preview or an icon in its kind's colour, its name, what it is and its size, in a
+  strip that scrolls sideways (‹ ›, a trackpad, Shift+wheel). A click on a folder goes in; on a
+  picture, shows it whole in Crud-Code (← → go through the others); on any other file, opens it
+  in its usual app. It's only for looking: nothing in it changes a file. Browsing happens in
+  Crud-Code and nothing of it, nor the files' contents, goes to Claude, so it costs next to
+  nothing. A photo's
+  preview is the camera's own small copy when it has one; one shrunk is kept in the shared
+  thumbnail cache, so it's quick the next time. A file Claude reads or writes that the conversation can't
+  show as text (a PDF, an Office or LibreOffice document, an e-book, an SVG, a video, a font, a
+  web page it wrote) gets one too. Previews come from
+  the desktop's own thumbnailers, the ones GNOME's Files uses, so Crud-Code carries no renderers
+  for them: the shared thumbnail cache first (KDE's Dolphin fills it too), else the thumbnailer
+  for the file's type, run in a bubblewrap sandbox (no network, nothing of home but that file),
+  its result kept in the cache for the file manager too. A file with no thumbnailer gets a card
+  with what it is, its name and size. Pictures Crud-Code decodes itself (PNG, JPEG, GIF, WebP)
+  are read straight from the file. On Linux for now; elsewhere, files other than those pictures
+  get the card.
 - **Tabs:** Ctrl+Tab and Alt+1…9 switch tabs, and Ctrl+Shift+W closes one. Drag tabs, or use
   Ctrl+Shift+PgUp/PgDn, to reorder them. When they don't all fit, they scroll along the bar (the
   wheel, or ‹ › at its ends, which count the tabs out of sight and light up when one of them

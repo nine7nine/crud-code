@@ -42,7 +42,20 @@ pub struct Line {
 pub struct PicRow {
     pub row: u8,
     pub col: i32,
+    /// The block's pictures this band shows: from the `first`, `count` of them (the last band
+    /// takes the rest, its "+N" any that don't fit).
+    pub first: u16,
+    pub count: u16,
+    /// How many rows tall it is.
+    pub rows: u8,
+    /// Files shown to browse (browse.rs draws them), not pictures.
+    pub browse: bool,
 }
+
+/// A band holds about this many cells across per picture (a 4:3 one, cells being about twice as
+/// tall as wide), and a block's pictures take this many bands at most.
+const PIC_COLS: usize = 22;
+const MOST_BANDS: usize = 8;
 
 /// The part of a row that's text, for copying: the block's lead, hanging indents, code padding,
 /// quote bars and line-number gutters are left out, and a row wrapped from the one above joins
@@ -406,6 +419,21 @@ impl Out {
     /// The rows a block's pictures are drawn over (the lead on the first, if nothing took it). A
     /// copy takes one empty line for them.
     fn pics(&mut self, row_bg: Option<u32>) {
+        self.pic_band(row_bg, 0, u16::MAX);
+    }
+
+    /// `n` pictures `width` cells across (the block's): as many bands as they need (up to
+    /// MOST_BANDS).
+    fn pic_bands(&mut self, width: usize, n: usize) {
+        let per = (width.saturating_sub(self.indent as usize + 2) / PIC_COLS).max(1);
+        let bands = n.div_ceil(per).clamp(1, MOST_BANDS);
+        for k in 0..bands {
+            let count = if k + 1 == bands { u16::MAX } else { per as u16 };
+            self.pic_band(None, (k * per) as u16, count);
+        }
+    }
+
+    fn pic_band(&mut self, row_bg: Option<u32>, first: u16, count: u16) {
         for row in 0..crate::pics::ROWS {
             let cells = match self.lead.take() {
                 Some(l) => l,
@@ -413,7 +441,23 @@ impl Out {
             };
             let mut line = to_line(&cells, row_bg);
             line.copy = Some(CopySpan { skip: cells.len(), len: 0, join: row > 0, gap: 0 });
-            line.pic = Some(PicRow { row, col: self.indent });
+            line.pic = Some(PicRow { row, col: self.indent, first, count, rows: crate::pics::ROWS, browse: false });
+            self.lines.push(line);
+        }
+    }
+
+    /// Rows kept for files shown to browse (`n` of them): browse.rs draws its path bar and its
+    /// strip of files over them. Nothing in them is copied.
+    fn browser(&mut self, n: usize) {
+        let rows = crate::browse::rows(n, self.w - self.indent - 2);
+        for row in 0..rows {
+            let cells = match self.lead.take() {
+                Some(l) => l,
+                None => vec![(' ', Sty::new(FG_ARG)); self.indent as usize],
+            };
+            let mut line = to_line(&cells, None);
+            line.copy = Some(CopySpan { skip: cells.len(), len: 0, join: row > 0, gap: 0 });
+            line.pic = Some(PicRow { row, col: self.indent, first: 0, count: u16::MAX, rows, browse: true });
             self.lines.push(line);
         }
     }
@@ -491,7 +535,8 @@ pub fn result_hidden(b: &Block) -> bool {
     }
     match b.tool.as_deref() {
         Some("TodoWrite") => true,
-        Some("Edit" | "MultiEdit" | "Write" | "NotebookEdit") => !b.is_error,
+        // (A file written that has a preview shows it.)
+        Some("Edit" | "MultiEdit" | "Write" | "NotebookEdit") => !b.is_error && b.pics.is_empty(),
         _ => false,
     }
 }
@@ -509,8 +554,17 @@ fn result(o: &mut Out, b: &Block, expand: bool) {
         text.push_str("\n… (truncated)");
     }
     o.lead("  ⎿  ", Sty::new(COL_DIM));
+    // Files shown (show_files): to browse, not the reply's text.
+    if b.tool.as_deref() == Some(crate::thumbs::SHOW_TOOL)
+        && let Some(br) = &b.browse
+    {
+        o.browser(br.len(b.pics.len()));
+        return;
+    }
     // Pictures (a Read of an image, a screenshot): any text with them, then them, not "[image]".
     if !b.pics.is_empty() {
+        // (A Write's "File created successfully at …": its call names the file already.)
+        let text = if b.tool.as_deref() == Some("Write") { String::new() } else { text };
         let rest: Vec<&str> = text.split('\n').filter(|l| l.trim() != "[image]").collect();
         let rest = rest.join("\n");
         if !rest.trim().is_empty() {
@@ -524,7 +578,8 @@ fn result(o: &mut Out, b: &Block, expand: bool) {
                 o.text(l, Sty::new(if b.is_error { DEL_GUT } else { FG_OUTPUT }));
             }
         }
-        o.pics(None);
+        let (w, n) = (o.w as usize, b.pics.len());
+        o.pic_bands(w, n);
         return;
     }
     // Claude's questions: each answer, under the question's chip.
@@ -731,6 +786,7 @@ fn tool(o: &mut Out, b: &Block, expand: bool) {
         "ExitPlanMode" => named(&mut head, "Exit plan mode", ""),
         "AskUserQuestion" => named(&mut head, "Asked", &crate::ask::summary(&input)),
         "Skill" => named(&mut head, "Skill", &s("skill")),
+        crate::thumbs::SHOW_TOOL => named(&mut head, "Show files", &sanitize(&crate::thumbs::summary(&input))),
         _ => {
             let j = sanitize(&input.to_string()).replace('\n', " ");
             let j = if input.is_null() {
