@@ -38,6 +38,7 @@ mod panel;
 mod pics;
 mod platform;
 mod procs;
+mod profile;
 mod protocol;
 mod render;
 mod robot;

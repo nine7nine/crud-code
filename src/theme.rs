@@ -459,7 +459,7 @@ fn to_hsl(c: u32) -> (f64, f64, f64) {
     (h / 6.0, s, l)
 }
 
-fn from_hsl(h: f64, s: f64, l: f64) -> u32 {
+pub(crate) fn from_hsl(h: f64, s: f64, l: f64) -> u32 {
     if s < 1e-9 {
         return pack(l, l, l);
     }

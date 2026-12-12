@@ -590,6 +590,10 @@ fn result(o: &mut Out, b: &Block, expand: bool) {
             o.panel(live.height());
             return;
         }
+        Some(crate::panel::Panel::Profile(_)) => {
+            o.panel(crate::profile::ROWS);
+            return;
+        }
         None => {}
     }
     // A report (show_report): the card, from what Claude sent.
@@ -828,6 +832,7 @@ fn tool(o: &mut Out, b: &Block, expand: bool) {
         crate::thumbs::SHOW_TOOL => named(&mut head, "Show files", &sanitize(&crate::thumbs::summary(&input))),
         report::TOOL => named(&mut head, "Report", &report::title(&input)),
         crate::sanitizer::TOOL => named(&mut head, "Sanitizer log", &sanitize(&crate::config::tilde(std::path::Path::new(&s("path"))))),
+        crate::profile::TOOL => named(&mut head, "Profile", &sanitize(&crate::config::tilde(std::path::Path::new(&s("path"))))),
         crate::procs::TOOL => {
             let list =
                 |k: &str| input.get(k).and_then(Value::as_array).map(|a| a.iter().map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string)).collect::<Vec<_>>().join(", ")).unwrap_or_default();

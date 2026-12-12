@@ -212,6 +212,15 @@ it too.
   second while the panel is on screen and not at all when it isn't; **Stop** freezes it,
   **Resume** carries on. The pointer over a process shows its command line. Claude hears the
   figures once, short. A work tab sees only the processes in its own sandbox.
+- **Profiles:** after profiling something with `perf`, Claude hands the `perf.data` (or folded
+  stacks from another profiler, or `perf script`'s saved output) to Crud-Code's `show_profile`
+  tool rather than reading `perf report`. A flame graph in the conversation (each thread, then
+  each function as wide as its time; the program's own frames red to orange, libraries amber, the
+  kernel blue): a click on a frame zooms in, the path above it zooms back out, and the pointer
+  over one shows its share. **Top functions** lists the hottest by their own time, with the time
+  including what they call; a click on one shows it in the graph. Crud-Code runs `perf script`
+  itself, inside a work tab's sandbox; Claude hears the hottest functions, short, not thousands of
+  lines.
 - **Sanitizer and Valgrind logs:** when a run under AddressSanitizer, LeakSanitizer,
   ThreadSanitizer, MemorySanitizer, UndefinedBehaviorSanitizer or Valgrind's Memcheck leaves a log,
   Claude hands its path to Crud-Code's `show_sanitizer` tool rather than reading it. The same problem

@@ -146,7 +146,7 @@ fn keeps_input(tool: Option<&str>) -> bool {
 
 /// Crud-Code's tools that only show the user something, asking nothing of them.
 pub fn only_shows(tool: &str) -> bool {
-    matches!(tool, crate::thumbs::SHOW_TOOL | crate::gitview::GIT_TOOL | crate::markup::report::TOOL | crate::sanitizer::TOOL | crate::procs::TOOL)
+    matches!(tool, crate::thumbs::SHOW_TOOL | crate::gitview::GIT_TOOL | crate::markup::report::TOOL | crate::sanitizer::TOOL | crate::procs::TOOL | crate::profile::TOOL)
 }
 
 fn show_files_tool() -> Value {
@@ -1135,7 +1135,7 @@ impl Session {
                 "serverInfo": {"name": "crud-code", "version": env!("CARGO_PKG_VERSION")}
             })),
             ("tools/list", _) => {
-                let mut tools = vec![show_files_tool(), show_git_tool(), crate::markup::report::definition(), crate::sanitizer::definition(), crate::procs::definition()];
+                let mut tools = vec![show_files_tool(), show_git_tool(), crate::markup::report::definition(), crate::sanitizer::definition(), crate::procs::definition(), crate::profile::definition()];
                 if self.handoff_tool {
                     tools.push(ask_work_tool());
                 }
@@ -1190,6 +1190,17 @@ impl Session {
                 self.start_job(request_id, rpc_id.clone(), "show_processes", &args, move || {
                     let live = crate::procs::Live::new(spec, wake);
                     crate::panel::Done { text: live.reply(), is_error: false, panel: Some(crate::panel::Panel::Processes(std::sync::Arc::new(live))) }
+                });
+                return;
+            }
+            // perf script run (or the folded stacks read) off the window's thread, inside the tab's
+            // sandbox if any.
+            ("tools/call", Some(rpc_id)) if m["params"]["name"] == "show_profile" => {
+                let args = m["params"]["arguments"].clone();
+                let (sandbox, input) = (self.opts.sandbox.clone(), args.clone());
+                self.start_job(request_id, rpc_id.clone(), "show_profile", &args, move || {
+                    let (text, is_error, p) = crate::profile::run(&input, sandbox.as_deref());
+                    crate::panel::Done { text, is_error, panel: p.map(crate::panel::Panel::Profile) }
                 });
                 return;
             }

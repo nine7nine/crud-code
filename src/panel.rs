@@ -10,6 +10,8 @@ pub enum Panel {
     Sanitizer(crate::sanitizer::Log),
     /// show_processes: processes, live.
     Processes(std::sync::Arc<crate::procs::Live>),
+    /// show_profile: a flame graph and the hottest functions.
+    Profile(crate::profile::Profile),
 }
 
 /// What a click on a panel does.
@@ -18,6 +20,10 @@ pub enum Act {
     /// A live panel stops updating, or starts again.
     Stop,
     Resume,
+    /// A profile's view: 0 the flame graph, 1 the list.
+    Tab(u8),
+    /// A profile's flame graph zoomed to this node.
+    Zoom(u32),
 }
 
 /// Something in a panel to click: where, in which block.
@@ -43,6 +49,7 @@ pub fn draw(
     for band in bands.iter().filter(|b| b.panel) {
         match blocks.get(band.block).and_then(|b| b.panel.as_deref()) {
             Some(Panel::Processes(live)) => crate::procs::draw(r, d, band, live, at, cell, mouse, &mut hits),
+            Some(Panel::Profile(p)) => crate::profile::draw(r, d, band, p, at, cell, mouse, &mut hits),
             Some(Panel::Sanitizer(_)) | None => {}
         }
     }
@@ -51,8 +58,10 @@ pub fn draw(
 
 /// A click on a panel in `blocks`.
 pub fn act(blocks: &[crate::session::Block], h: &Hit) {
-    if let Some(Panel::Processes(live)) = blocks.get(h.block).and_then(|b| b.panel.as_deref()) {
-        live.stop(h.act == Act::Stop);
+    match blocks.get(h.block).and_then(|b| b.panel.as_deref()) {
+        Some(Panel::Processes(live)) => live.stop(h.act == Act::Stop),
+        Some(Panel::Profile(p)) => crate::profile::act(p, h.act),
+        _ => {}
     }
 }
 
