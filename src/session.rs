@@ -856,7 +856,9 @@ impl Session {
         self.pending.clear();
         self.end_tagged("the work session's engine restarted before it answered");
         // Crud-Code's own tools: show_files in every tab; ask_work in personal ones, with handoffs on.
-        self.opts.mcp_config = Some(serde_json::json!({"mcpServers": {HANDOFF_SERVER: {"type": "sdk", "name": HANDOFF_SERVER}}}).to_string());
+        // Its tools always in Claude's list, not behind tool search: asked to show files in any
+        // words, Claude knows it can.
+        self.opts.mcp_config = Some(serde_json::json!({"mcpServers": {HANDOFF_SERVER: {"type": "sdk", "name": HANDOFF_SERVER, "alwaysLoad": true}}}).to_string());
         // A handoff waits on a whole work turn: don't let the tool call time out under it.
         if self.handoff_tool && !self.opts.env.iter().any(|(k, _)| k == "MCP_TOOL_TIMEOUT") {
             self.opts.env.push(("MCP_TOOL_TIMEOUT".into(), "21600000".into()));

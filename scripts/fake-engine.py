@@ -8,6 +8,7 @@ picks a scene by its first word:
   tasks  a background shell task that keeps running, then a hook's output
   edit   an edit to a file (so /rewind has code to put back)
   code   a reply with a long one-line command and a PowerShell script in code blocks
+  show P Claude showing folder P with Crud-Code's show_files (to browse)
   remote messages from elsewhere, as with Remote Control on: one typed in the Claude app, one
          from another session, and a permission request answered in the app
   fill N a reply that leaves N tokens in context (e.g. fill 105000), for the context meter
@@ -381,6 +382,14 @@ def main():
                      "duration_ms": 300, "total_cost_usd": 0, "usage": {}})
             elif word == "slow":
                 slow_turn()
+            elif word == "show":
+                # Claude showing a folder (the rest of the message) with Crud-Code's show_files.
+                tid = "toolu_show" + str(len(prompts))
+                out({"type": "stream_event", "session_id": SESSION, "event": {"type": "message_start", "message": {}}, "parent_tool_use_id": None})
+                assistant([{"type": "tool_use", "id": tid, "name": "mcp__crud__show_files", "input": {"paths": [text.split(None, 1)[1] if " " in text else "/"]}}])
+                out({"type": "user", "session_id": SESSION, "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tid, "content": [{"type": "text", "text": "Shown to the user."}]}]}})
+                assistant([{"type": "text", "text": "It's open above."}])
+                result("done")
             elif word == "remote":
                 remote()
             elif word == "code":

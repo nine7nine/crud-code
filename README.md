@@ -172,7 +172,10 @@ and each account's settings.json, CLAUDE.md and settings.local.json. Edit opens 
   picture, shows it whole in Crud-Code (← → go through the others); on any other file, opens it
   in its usual app. It's only for looking: nothing in it changes a file. Browsing happens in
   Crud-Code and nothing of it, nor the files' contents, goes to Claude, so it costs next to
-  nothing. A photo's
+  nothing (Claude always has the tool at hand: it isn't left for it to search for). `/files`
+  opens one without asking Claude: this tab's folder, or one named as a path or just by name
+  (`/files downloads`, `/files dow`: found in this tab's folder or home, any case). Anything
+  else (`/files the invoices from March`) is for Claude to find, and it shows them. A photo's
   preview is the camera's own small copy when it has one; one shrunk is kept in the shared
   thumbnail cache, so it's quick the next time. A file Claude reads or writes that the conversation can't
   show as text (a PDF, an Office or LibreOffice document, an e-book, an SVG, a video, a font, a

@@ -18,9 +18,11 @@ use crate::session::Block;
 /// Rows: the path bar's, and each file's in the strip; at most this many files down it.
 const BAR_ROWS: u8 = 2;
 const ENTRY_ROWS: u8 = 3;
-const MOST_DOWN: usize = 4;
-/// A column of files, in cells across; of that, the preview's.
+const MOST_DOWN: usize = 8;
+/// A column of files is as wide as its widest name, between these (in cells, past the preview's).
 const COL_CELLS: i32 = 40;
+const LEAST_CELLS: f32 = 10.0;
+const MOST_CELLS: f32 = 44.0;
 const ICON_CELLS: i32 = 6;
 /// Most a folder lists (hidden files aren't).
 const MOST_LISTED: usize = 5000;
@@ -36,6 +38,10 @@ pub struct Browse {
     pub folders: Vec<Arc<Path>>,
     /// How far along the strip is, in pixels.
     pub scroll: f32,
+    /// Where each column of the strip ends, from its start (pixels), and what for: how many files
+    /// down, a cell's width, the scale (measured once for those).
+    pub ends: Vec<f32>,
+    pub ends_for: (usize, u32, u32),
 }
 
 impl Browse {
@@ -53,11 +59,11 @@ pub fn open(input: &Value) -> (Browse, Vec<Pic>) {
         && one.is_dir()
     {
         let (folders, files) = list(one);
-        return (Browse { dir: Some(Arc::from(*one)), whole: true, folders, scroll: 0.0 }, files);
+        return (Browse { dir: Some(Arc::from(*one)), whole: true, folders, ..Browse::default() }, files);
     }
     let parent = paths.first().and_then(|p| p.parent()).filter(|d| paths.iter().all(|p| p.parent() == Some(*d)));
     let (folders, files): (Vec<&Path>, Vec<&Path>) = paths.iter().partition(|p| p.is_dir());
-    let b = Browse { dir: parent.map(Arc::from), whole: false, folders: folders.into_iter().map(Arc::from).collect(), scroll: 0.0 };
+    let b = Browse { dir: parent.map(Arc::from), whole: false, folders: folders.into_iter().map(Arc::from).collect(), ..Browse::default() };
     (b, files.into_iter().map(crate::thumbs::pic).collect())
 }
 
@@ -65,7 +71,80 @@ pub fn open(input: &Value) -> (Browse, Vec<Pic>) {
 pub fn go(b: &mut Block, dir: &Path) {
     let (folders, files) = list(dir);
     b.pics = files;
-    b.browse = Some(Box::new(Browse { dir: Some(Arc::from(dir)), whole: true, folders, scroll: 0.0 }));
+    b.browse = Some(Box::new(Browse { dir: Some(Arc::from(dir)), whole: true, folders, ..Browse::default() }));
+}
+
+/// What `/files <arg>` names, found without asking Claude: a path (from this tab's folder `cwd`,
+/// or home; ~ for home), or a name in this tab's folder or home in any case, or the start of
+/// one ("dow": Downloads) if only one starts so. None: Claude's to find.
+pub fn find(arg: &str, cwd: &Path) -> Option<PathBuf> {
+    let home = crate::config::home();
+    let path = match arg {
+        "" => return Some(cwd.to_path_buf()),
+        "~" => return Some(home),
+        a => match a.strip_prefix("~/") {
+            Some(rest) => home.join(rest),
+            None => PathBuf::from(a),
+        },
+    };
+    if path.is_absolute() {
+        return path.exists().then_some(path);
+    }
+    for base in [cwd, home.as_path()] {
+        let p = base.join(&path);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    if path.components().count() != 1 {
+        return None;
+    }
+    let want = arg.to_lowercase();
+    for base in [cwd, home.as_path()] {
+        let Ok(rd) = std::fs::read_dir(base) else { continue };
+        let names: Vec<PathBuf> = rd.flatten().filter(|e| !e.file_name().as_encoded_bytes().starts_with(b".")).map(|e| e.path()).collect();
+        if let Some(p) = names.iter().find(|p| name(p).to_lowercase() == want) {
+            return Some(p.clone());
+        }
+        if let [one] = names.iter().filter(|p| name(p).to_lowercase().starts_with(&want)).collect::<Vec<_>>().as_slice() {
+            return Some((*one).clone());
+        }
+    }
+    None
+}
+
+/// The `k`th of a browser's folders and files (`files`): its name, and what it is and its size.
+fn label(pics: &mut Pics, br: &Browse, files: &[Pic], k: usize) -> (String, String) {
+    match k.checked_sub(br.folders.len()) {
+        None => (crate::markup::sanitize(&name(&br.folders[k])), "Folder".to_string()),
+        Some(i) => match files.get(i).map(|p| (p.key, &p.src)) {
+            Some((key, crate::pics::Src::Thumb(path))) => {
+                let (what, size) = pics.cards.entry(key).or_insert_with(|| crate::thumbs::card(path)).clone();
+                (crate::markup::sanitize(&name(path)), format!("{what} · {size}"))
+            }
+            _ => Default::default(),
+        },
+    }
+}
+
+/// Where each column ends, `down` files to one: as wide as its widest name or line under it (a
+/// preview before them), between a narrow column and a wide one.
+fn measure(d: &mut Desk, pics: &mut Pics, br: &Browse, files: &[Pic], down: usize, cw: f32) -> Vec<f32> {
+    let n = br.len(files.len());
+    let lead = (ICON_CELLS + 1) as f32 * cw;
+    let (least, most) = (lead + LEAST_CELLS * cw, lead + MOST_CELLS * cw);
+    let mut at = 0.0;
+    (0..n.div_ceil(down))
+        .map(|c| {
+            let mut widest: f32 = 0.0;
+            for k in c * down..((c + 1) * down).min(n) {
+                let (name, sub) = label(pics, br, files, k);
+                widest = widest.max(d.width(&name, desk::BODY, false)).max(d.width(&sub, desk::SMALL, false));
+            }
+            at += (lead + widest + d.u(26.0)).clamp(least, most).round();
+            at
+        })
+        .collect()
 }
 
 /// A folder's folders and files (their previews), as a file manager lists them: hidden ones
@@ -133,7 +212,7 @@ fn natural(a: &str, b: &str) -> Ordering {
 }
 
 /// How many rows `n` files take, `avail` cells across: the path bar's, then enough files down
-/// that they fit without scrolling, up to MOST_DOWN.
+/// that they fit without scrolling, up to MOST_DOWN (then they scroll sideways).
 pub fn rows(n: usize, avail: i32) -> u8 {
     let across = (avail / COL_CELLS).max(1) as usize;
     BAR_ROWS + ENTRY_ROWS * n.div_ceil(across).clamp(1, MOST_DOWN) as u8
@@ -198,18 +277,25 @@ pub fn page(s: &Strip) -> f32 {
 /// size; `mouse`: where the pointer is, to light what's under it). Backgrounds and previews are
 /// drawn now; text and icons go in `d`, to play after. What to click, and where the strips are.
 #[allow(clippy::too_many_arguments)]
-pub fn draw(r: &mut Renderer, d: &mut Desk, pics: &mut Pics, bands: &[Band], blocks: &[Block], at: (f32, f32), cell: (f32, f32), mouse: (f32, f32)) -> (Vec<Hit>, Vec<Strip>) {
+pub fn draw(r: &mut Renderer, d: &mut Desk, pics: &mut Pics, bands: &[Band], blocks: &mut [Block], at: (f32, f32), cell: (f32, f32), mouse: (f32, f32)) -> (Vec<Hit>, Vec<Strip>) {
     let (cw, ch) = cell;
     let l = d.look;
     let (mut hits, mut strips) = (Vec::new(), Vec::new());
     for band in bands.iter().filter(|b| b.browse) {
+        let down = ((band.rows - BAR_ROWS as i32) / ENTRY_ROWS as i32).max(1) as usize;
+        // Its columns' widths: measured once for the folder, how many down, the cells and scale.
+        if let Some(Block { pics: files, browse: Some(br), .. }) = blocks.get_mut(band.block) {
+            let key = (down, cw.to_bits(), d.u(100.0).to_bits());
+            if br.ends_for != key || br.ends.len() != br.len(files.len()).div_ceil(down) {
+                br.ends = measure(d, pics, br, files, down, cw);
+                br.ends_for = key;
+            }
+        }
         let Some(block) = blocks.get(band.block) else { continue };
         let Some(br) = block.browse.as_deref() else { continue };
         let (x, top, w) = (at.0 + band.col as f32 * cw, at.1 + band.row as f32 * ch, band.cols as f32 * cw);
-        let down = ((band.rows - BAR_ROWS as i32) / ENTRY_ROWS as i32).max(1) as usize;
         let n = br.len(block.pics.len());
-        let colw = (COL_CELLS as f32 * cw).round();
-        let max = (n.div_ceil(down) as f32 * colw - w).max(0.0);
+        let max = (br.ends.last().copied().unwrap_or(0.0) - w).max(0.0);
         let scroll = br.scroll.clamp(0.0, max).round();
         let strip = Rect::new(x, top + BAR_ROWS as f32 * ch, w, (down * ENTRY_ROWS as usize) as f32 * ch);
         strips.push(Strip { r: strip, block: band.block, max });
@@ -296,24 +382,21 @@ pub fn draw(r: &mut Renderer, d: &mut Desk, pics: &mut Pics, bands: &[Band], blo
                 d.text(strip.x + d.u(12.0), strip.y + ch * 1.5, "Nothing here", desk::BODY, false, l.dim);
             }
             let ipad = (ch * 0.15).round();
-            let first = (scroll / colw) as usize * down;
-            let end = ((((scroll + w) / colw).ceil() as usize) * down).min(n);
-            for k in first..end {
+            let c0 = br.ends.partition_point(|&e| e <= scroll);
+            let in_view = (c0..br.ends.len()).take_while(|&c| c == 0 || br.ends[c - 1] < scroll + w);
+            for k in in_view.flat_map(|c| c * down..((c + 1) * down).min(n)) {
                 let (col, row) = (k / down, k % down);
-                let ex = x + col as f32 * colw - scroll;
+                let start = if col == 0 { 0.0 } else { br.ends[col - 1] };
+                let ex = x + start - scroll;
                 let ey = strip.y + (row * ENTRY_ROWS as usize) as f32 * ch;
-                let q = Rect::new(ex, ey, colw - d.u(8.0), ENTRY_ROWS as f32 * ch);
+                let q = Rect::new(ex, ey, br.ends[col] - start - d.u(8.0), ENTRY_ROWS as f32 * ch);
                 if under(&q) {
                     r.rounded(q.x, q.y + 1.0, q.r(), q.b() - 1.0, d.u(8.0), rgba(l.hover, 1.0));
                 }
                 let icon = Rect::new(ex + d.u(4.0), ey + ipad, ICON_CELLS as f32 * cw, ENTRY_ROWS as f32 * ch - 2.0 * ipad);
                 let rad = (icon.h * 0.12).round();
-                let (name, sub) = match k.checked_sub(br.folders.len()) {
-                    None => {
-                        let f = &br.folders[k];
-                        folder_icon(d, icon);
-                        (name(f).into_owned(), "Folder".to_string())
-                    }
+                match k.checked_sub(br.folders.len()) {
+                    None => folder_icon(d, icon),
                     Some(i) => {
                         let p = &block.pics[i];
                         let crate::pics::Src::Thumb(path) = &p.src else { continue };
@@ -329,13 +412,12 @@ pub fn draw(r: &mut Renderer, d: &mut Desk, pics: &mut Pics, bands: &[Band], blo
                             }
                             Err(_) => crate::pics::file_icon(d, icon, rad, path),
                         }
-                        let (what, size) = pics.cards.entry(p.key).or_insert_with(|| crate::thumbs::card(path)).clone();
-                        (name(path).into_owned(), format!("{what} · {size}"))
                     }
-                };
+                }
+                let (name, sub) = label(pics, br, &block.pics, k);
                 let tx = ex + (ICON_CELLS + 1) as f32 * cw;
                 let tw = q.r() - tx - d.u(6.0);
-                let s = d.fit(&crate::markup::sanitize(&name), desk::BODY, false, tw);
+                let s = d.fit(&name, desk::BODY, false, tw);
                 d.text(tx, ey + ch * 1.05, &s, desk::BODY, false, l.fg);
                 let s = d.fit(&sub, desk::SMALL, false, tw);
                 d.text(tx, ey + ch * 2.05, &s, desk::SMALL, false, l.dim);
@@ -433,12 +515,29 @@ mod tests {
     }
 
     #[test]
-    fn the_strip_is_as_tall_as_its_files_need_up_to_four() {
+    fn a_name_is_found_in_this_folder_or_home_in_any_case() {
+        let dir = std::env::temp_dir().join(format!("crud-find-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Downloads/old")).unwrap();
+        std::fs::create_dir_all(dir.join("Documents")).unwrap();
+        std::fs::create_dir_all(dir.join("Zzcrud-one")).unwrap();
+        std::fs::create_dir_all(dir.join("Zzcrud-two")).unwrap();
+        assert_eq!(find("", &dir), Some(dir.clone()));
+        assert_eq!(find("Downloads/old", &dir), Some(dir.join("Downloads/old")));
+        assert_eq!(find("downloads", &dir), Some(dir.join("Downloads")), "any case");
+        assert_eq!(find("dow", &dir), Some(dir.join("Downloads")), "the start of one");
+        assert_eq!(find("zzcrud", &dir), None, "two start so: Claude's to find");
+        assert_eq!(find("the invoices from march", &dir), None);
+        assert_eq!(find(dir.join("Documents").to_str().unwrap(), Path::new("/")), Some(dir.join("Documents")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_strip_is_as_tall_as_its_files_need_up_to_eight() {
         // 120 cells: 3 columns in view.
         assert_eq!(rows(0, 120), BAR_ROWS + ENTRY_ROWS);
         assert_eq!(rows(3, 120), BAR_ROWS + ENTRY_ROWS);
         assert_eq!(rows(7, 120), BAR_ROWS + 3 * ENTRY_ROWS);
-        assert_eq!(rows(500, 120), BAR_ROWS + 4 * ENTRY_ROWS);
+        assert_eq!(rows(500, 120), BAR_ROWS + 8 * ENTRY_ROWS);
         assert_eq!(rows(2, 20), BAR_ROWS + 2 * ENTRY_ROWS, "narrow: one column");
     }
 }

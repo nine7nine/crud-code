@@ -799,10 +799,11 @@ fn main() {
                 if let Some(v) = &app.viewer {
                     v.draw_pic(&mut r, &mut d, &mut app.pics);
                 } else if app.page.is_none()
-                    && let Some(p) = app.panes.get(app.current)
+                    && let Some(p) = app.panes.get_mut(app.current)
                 {
-                    app.pic_hits = pics::draw_bands(&mut r, &mut d, &mut app.pics, p.bands(), &p.s.blocks, (gx, gy), cell);
-                    (app.browse_hits, app.strips) = browse::draw(&mut r, &mut d, &mut app.pics, p.bands(), &p.s.blocks, (gx, gy), cell, app.mouse);
+                    let bands = p.bands().to_vec();
+                    app.pic_hits = pics::draw_bands(&mut r, &mut d, &mut app.pics, &bands, &p.s.blocks, (gx, gy), cell);
+                    (app.browse_hits, app.strips) = browse::draw(&mut r, &mut d, &mut app.pics, &bands, &mut p.s.blocks, (gx, gy), cell, app.mouse);
                 }
                 let ops = d.ops;
                 desk::play(&ops, &mut r, &mut app.fonts);

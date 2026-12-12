@@ -62,6 +62,7 @@ const CLIENT_COMMANDS: &[(&str, &str)] = &[
     ("vim", "Toggle vim editing mode"),
     ("btw", "Ask a quick side question; the answer doesn't join the conversation"),
     ("keep", "Keep this scratch chat (it's deleted when the tab closes otherwise)"),
+    ("files", "Look through a folder here (this tab's, or one named): no Claude, nothing of the plan"),
     ("add-dir", "Let Claude work in another folder too, for this tab"),
     ("remote-control", "Use this tab from the Claude app or claude.ai, and let Claude reach your other devices (on/off)"),
     ("tasks", "Background tasks: see their output or stop them"),
@@ -3545,6 +3546,32 @@ impl Pane {
         }
     }
 
+    /// `/files [what]`: files to look through, as show_files shows them. A folder or file found
+    /// here (this tab's folder with nothing named) is shown at once, without asking Claude;
+    /// anything else ("the invoices from March") is Claude's to find and show.
+    fn show_files(&mut self, arg: &str) {
+        let arg = arg.trim().trim_matches(|c| c == '"' || c == '\'');
+        let Some(path) = crate::browse::find(arg, &self.s.cwd) else {
+            self.s.submit(&format!("Find {arg} and show it to me with the show_files tool. No need to describe what's there."), Vec::new());
+            return;
+        };
+        let input = json!({ "paths": [path.to_string_lossy()] });
+        let id = format!("crud-files-{}", self.s.blocks.len());
+        let mut tool = Block::new(Kind::Tool, crate::thumbs::SHOW_TOOL);
+        tool.tool = Some(crate::thumbs::SHOW_TOOL.into());
+        tool.input = Some(input.clone());
+        tool.tool_use_id = Some(id.clone());
+        let mut shown = Block::new(Kind::Result, "");
+        shown.tool = Some(crate::thumbs::SHOW_TOOL.into());
+        shown.tool_use_id = Some(id);
+        let (br, pics) = crate::browse::open(&input);
+        (shown.pics, shown.browse) = (pics, Some(Box::new(br)));
+        self.s.blocks.push(tool);
+        self.s.blocks.push(shown);
+        self.s.version += 1;
+        self.scroll = 0;
+    }
+
     fn run_bang(&mut self, cmd: String) {
         let mut tool = Block::new(Kind::Tool, "Bash");
         tool.tool = Some("Bash".into());
@@ -3837,6 +3864,7 @@ impl Pane {
                     fx.add_dir = Some(arg.to_string());
                 }
             }
+            "/files" => self.show_files(arg),
             "/keep" => {
                 if !self.s.scratch {
                     self.note(Kind::Sys, "This conversation is already kept, like every one that isn't a scratch chat.");
