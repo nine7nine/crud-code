@@ -471,6 +471,8 @@ enum Hit {
     Close,
     Refresh,
     Back,
+    /// The message's rest shown or not.
+    Message,
 }
 
 /// What the page around wants done.
@@ -500,6 +502,8 @@ enum Row {
     Binary,
     Cut(usize),
     Gap,
+    /// "Show message" / "Hide message".
+    Toggle,
 }
 
 #[derive(Default)]
@@ -509,7 +513,7 @@ struct Laid {
     /// Each file's changes start here.
     heads: Vec<f32>,
     /// For: the shown's id, the width, the scale.
-    key: (u64, u32, u32),
+    key: (u64, u32, u32, bool),
 }
 
 pub struct GitPage {
@@ -544,6 +548,8 @@ pub struct GitPage {
     hits: Vec<(Rect, Hit)>,
     hover: Option<Hit>,
     status: Option<(String, Instant)>,
+    /// Commits' whole messages shown, not only their titles.
+    full_message: bool,
 }
 
 impl GitPage {
@@ -578,6 +584,7 @@ impl GitPage {
             hits: Vec::new(),
             hover: None,
             status: None,
+            full_message: false,
         };
         g.refresh();
         g
@@ -806,6 +813,7 @@ impl GitPage {
                 Some(Hit::Close) => return Out { close: true, ..Out::default() },
                 Some(Hit::Refresh) => self.refresh(),
                 Some(Hit::Back) => self.narrow_view = false,
+                Some(Hit::Message) => self.full_message = !self.full_message,
                 None => {}
             },
             Mouse::Release => {}
@@ -1020,7 +1028,7 @@ impl GitPage {
     fn draw_shown(&mut self, d: &mut Desk, r: Rect, s: &Shown, map: &ColourMap) {
         let l = d.look;
         let inner = r.w - d.u(14.0);
-        let key = (self.asked, inner.to_bits(), d.u(100.0).to_bits());
+        let key = (self.asked, inner.to_bits(), d.u(100.0).to_bits(), self.full_message);
         if self.laid.key != key {
             self.laid = lay_out(d, inner, s, key);
         }
@@ -1041,6 +1049,15 @@ impl GitPage {
             match row {
                 Row::Title(t) => {
                     d.text(x, top + h / 2.0, t, BIG, true, l.fg);
+                }
+                Row::Toggle => {
+                    let label = if self.full_message { "Hide message" } else { "Show message" };
+                    let w = d.width(label, SMALL, true) + d.u(18.0);
+                    let b = Rect::new(x, top + d.u(4.0), w, d.u(22.0));
+                    let hot = self.hover == Some(Hit::Message);
+                    d.frame(b, d.u(6.0), if hot { l.hover } else { card }, l.card_line);
+                    d.text(b.x + d.u(9.0), b.cy(), label, SMALL, true, l.dim);
+                    self.hits.push((b.and(&r), Hit::Message));
                 }
                 Row::Body(t) => {
                     d.text(x, top + h / 2.0, t, BODY, false, mix(l.fg, l.dim, 0.3));
@@ -1192,7 +1209,7 @@ impl GitPage {
 const GUTTER_CELLS: usize = 14;
 
 /// The right side for `s`, `w` wide: rows (text wrapped, long lines going on over rows).
-fn lay_out(d: &mut Desk, w: f32, s: &Shown, key: (u64, u32, u32)) -> Laid {
+fn lay_out(d: &mut Desk, w: f32, s: &Shown, key: (u64, u32, u32, bool)) -> Laid {
     let mut laid = Laid { key, ..Laid::default() };
     let (cw, ch) = d.cell();
     let mut y = 0.0;
@@ -1209,9 +1226,13 @@ fn lay_out(d: &mut Desk, w: f32, s: &Shown, key: (u64, u32, u32)) -> Laid {
     for t in d.wrap(title.trim(), BIG, true, w) {
         push(&mut laid, big_h, Row::Title(t));
     }
+    // The rest of the message only when asked for (it can be long): its title is enough to go by.
     let body = body.trim();
     if !body.is_empty() {
-        push(&mut laid, d.u(6.0), Row::Gap);
+        push(&mut laid, d.u(30.0), Row::Toggle);
+    }
+    if !body.is_empty() && key.3 {
+        push(&mut laid, d.u(4.0), Row::Gap);
         for para in body.lines() {
             let lines = if para.trim().is_empty() { vec![String::new()] } else { d.wrap(para, BODY, false, w) };
             for t in lines {
