@@ -460,6 +460,7 @@ fn main() {
         side: Side::Closed,
         side_w: 0.0,
         side_drag: false,
+        pointer_unsure: false,
         keys: None,
         pics: pics::Pics::new(pic_waker),
         pic_hits: Vec::new(),
@@ -879,6 +880,10 @@ struct App {
     side: Side,
     side_w: f32,
     side_drag: bool,
+    /// Crud-Code resized its window and the pointer hasn't moved since: where it is in the window
+    /// isn't known (the desktop may have moved the window under it, and Wayland says nothing
+    /// until it moves), so a click then could land on what used to be there.
+    pointer_unsure: bool,
     /// The sheet of every key (F1), over whatever is open.
     keys: Option<keymap::Keys>,
     /// Pictures being read and decoded; where the tab's were drawn (to click); one shown whole.
@@ -984,6 +989,12 @@ impl App {
     /// first; then a page if one is open; then the tab.
     fn input(&mut self, inp: Input, window: &mut sdl3::video::Window) {
         self.dirty = true;
+        // After resizing the window: until the pointer moves, a click isn't trusted.
+        match inp {
+            Input::Motion { .. } => self.pointer_unsure = false,
+            Input::Press { .. } | Input::Release { .. } if self.pointer_unsure => return,
+            _ => {}
+        }
         // F1 or Ctrl+/: the sheet of every key, from anywhere.
         if let Input::Key(k, m) = &inp
             && keymap::Keys::is_toggle(*k, *m)
@@ -1902,7 +1913,7 @@ impl App {
             }
             Side::Open { content: Some(c), .. } if !self.maximized => {
                 let (_, hp) = window.size();
-                let _ = window.set_size((c / self.density).round().max(config::MIN_WINDOW.0 as f32) as u32, hp);
+                self.resize_window(window, (c / self.density).round().max(config::MIN_WINDOW.0 as f32) as u32, hp);
                 self.side = Side::Shrinking { asked: Instant::now(), content: c };
             }
             Side::Open { .. } => {
@@ -1913,6 +1924,16 @@ impl App {
             Side::Growing { .. } | Side::Shrinking { .. } => {}
         }
         self.dirty = true;
+    }
+
+    /// Resize the window to `w`×`h` points. The desktop may move it to keep it on the screen, and
+    /// the pointer's place in it is then unknown until it moves: what's under it is forgotten.
+    fn resize_window(&mut self, window: &mut sdl3::video::Window, w: u32, h: u32) {
+        let _ = window.set_size(w, h);
+        self.pointer_unsure = true;
+        self.chrome.hover = None;
+        self.sidebar.hover = None;
+        self.set_pointer(ui::Pointer::Arrow);
     }
 
     /// The sidebar's next step, in a window `pw` pixels wide now.
@@ -1927,7 +1948,7 @@ impl App {
                 if self.maximized || !self.record || want <= wp {
                     self.side = Side::Open { content: None, asked: None };
                 } else {
-                    let _ = window.set_size(want, hp);
+                    self.resize_window(window, want, hp);
                     self.side = Side::Growing { asked: Instant::now(), want: pw + (want - wp) as f32 * self.density };
                 }
             }
@@ -1988,7 +2009,8 @@ impl App {
                     && !self.maximized
                 {
                     let (_, hp) = window.size();
-                    let _ = window.set_size(((c + self.sidebar.width(self.scale)) / self.density).round() as u32, hp);
+                    let w = ((c + self.sidebar.width(self.scale)) / self.density).round() as u32;
+                    self.resize_window(window, w, hp);
                     self.side = Side::Open { content: Some(c), asked: Some(Instant::now()) };
                 }
                 true
