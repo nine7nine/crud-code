@@ -271,12 +271,14 @@ fn main() {
     }
     let (mut palette, mut grid_theme) = themed(&a.theme, cfg.opacity);
 
-    // From the desktop (no folder, started in $HOME) or with --pick: the launcher, no tab yet.
-    // (Started from the binary's own folder, as a file manager does, counts as the desktop too.)
+    // From the desktop (no folder, started in $HOME; or from the binary's own folder, as a file
+    // manager does): the first window opens on a scratch chat on the default account, a window
+    // already open on the launcher. --pick: the launcher.
     let cwd = a.dir.clone().map(|d| std::fs::canonicalize(&d).unwrap_or(d)).or_else(|| std::env::current_dir().ok()).unwrap_or_else(config::home);
     let exe_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(PathBuf::from));
     let plain = a.dir.is_none() && a.account.is_none() && !a.cont && a.resume.is_none();
-    let pick = !a.scratch && (a.pick || (plain && (cwd == config::home() || exe_dir.as_deref() == Some(cwd.as_path()))));
+    let desktop = plain && (cwd == config::home() || exe_dir.as_deref() == Some(cwd.as_path()));
+    let pick = !a.scratch && (a.pick || desktop);
     // Crud-Code already running: it opens this, and this start ends (snapshots and scripted runs
     // are always their own).
     let solo = a.snapshot.is_none() && a.type_.is_none() && a.send.is_none() && !a.new_window;
@@ -383,9 +385,12 @@ fn main() {
         None => cfg.account_for(&cwd).clone(),
     };
     let bin = a.claude_bin.clone().or_else(|| std::env::var("CRUD_CLAUDE_BIN").ok()).or_else(|| cfg.claude_bin.clone()).unwrap_or_else(|| "claude".into());
+    // This is the first window: from the desktop, it starts on a scratch chat.
+    let scratch = a.scratch || (desktop && !a.pick);
+    let pick = pick && !scratch;
     // --scratch: a scratch chat on --account, else the default account.
-    let account = if a.scratch && a.account.is_none() { cfg.account(&cfg.default_account).cloned().unwrap_or(account) } else { account };
-    let cwd = if a.scratch {
+    let account = if scratch && a.account.is_none() { cfg.account(&cfg.default_account).cloned().unwrap_or(account) } else { account };
+    let cwd = if scratch {
         scratch::open(&account).unwrap_or_else(|e| {
             eprintln!("crud-code: couldn't make a scratch folder: {e}");
             std::process::exit(1);
@@ -395,7 +400,7 @@ fn main() {
     };
     let first_tab = (!pick).then(|| {
         let mut first = Session::new(account, cwd, bin.clone(), waker.clone());
-        first.scratch = a.scratch;
+        first.scratch = scratch;
         apply_start(&mut first, &cfg, a.model.clone(), &a.start);
         prepare(&mut first, &cfg);
         first.start(None, false);
@@ -405,7 +410,7 @@ fn main() {
         if a.cont || a.resume.is_some() {
             first.resume_at_start(a.resume.as_deref());
         }
-        if a.scratch {
+        if scratch {
             first.s.note(session::Kind::Sys, SCRATCH_NOTE);
         }
         first

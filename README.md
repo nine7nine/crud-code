@@ -44,9 +44,10 @@ crud-code [dir] [message…] [options]
 | `--claude-bin <path>` | the `claude` to run (else `$CRUD_CLAUDE_BIN`, else `claude`) |
 | `--new-window` | a window of its own, even with Crud-Code already running |
 
-With Crud-Code already running, a start opens what it asked for in that window. Started with no
-folder (from `packaging/crud-code.desktop`, or with `--pick`), the window opens on the new-tab
-launcher.
+Started with no folder (from the menu entry, `packaging/crud-code.desktop`), the window opens on a
+scratch chat on the default account, ready to type into; with `--pick`, on the new-tab launcher.
+With Crud-Code already running, a start opens what it asked for in that window (with no folder:
+the launcher, for another tab).
 
 ### Install on Arch Linux
 
