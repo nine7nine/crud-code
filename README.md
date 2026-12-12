@@ -65,6 +65,11 @@ elsewhere (Ctrl+R looks again):
 Enter on one starts a message to it. You land in a tab on that account with Remote Control on
 (or a new scratch tab with it turned on), with the request started for you to finish.
 
+**Cloud sessions.** The launcher's "Cloud" tab lists your cloud sessions (Claude Code on the web),
+from the same lookup, so one look fills both tabs. Enter on one starts a message to it, the same
+way. Its last row, "Claude Code on the web", opens claude.ai/code in your browser: that's where a
+new cloud session starts, since Claude Code starts them only from an interactive terminal.
+
 Ctrl+R refreshes the list.
 
 **Scratch chats.** For quick questions you don't want kept. "New scratch chat" sits at the top

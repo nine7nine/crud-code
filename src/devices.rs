@@ -1,7 +1,8 @@
-//! Sessions on your other devices (Remote Control), found by asking Claude Code.
+//! Sessions on your other devices (Remote Control) and in the cloud, found by asking Claude Code.
 //!
 //! Claude Code lists them only from inside a session that has Remote Control on, through its
-//! ListAgents tool, and it doesn't say which device each one is on. So a lookup starts a small
+//! ListAgents tool ("Remote Control sessions on other machines and cloud sessions, each row
+//! labeled by kind"), and it doesn't say which device each one is on. So a lookup starts a small
 //! engine on the account:
 //! - unsaved (`--no-session-persistence`), with ListAgents its only tool and a one-line system
 //!   prompt, on Haiku;
@@ -19,7 +20,7 @@ use serde_json::{Value, json};
 use crate::config::Config;
 use crate::engine::{Engine, Ev, SpawnOpts};
 
-/// A Remote Control session on another device.
+/// A Remote Control session on another device, or a cloud session.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Remote {
     /// Which of Crud-Code's accounts found it.
@@ -29,13 +30,15 @@ pub struct Remote {
     pub reference: String,
     /// "idle", "busy", "offline", …
     pub status: String,
+    /// In the cloud (Claude Code on the web), not on a device.
+    pub cloud: bool,
 }
 
 const PROMPT: &str = "You list Claude Code sessions. Call the ListAgents tool once, then reply with just: done";
 
-/// The Remote Control sessions in a ListAgents result (`tool_use_result`): (name, ref, status).
+/// The sessions on other devices and in the cloud, in a ListAgents result (`tool_use_result`).
 /// This computer's own sessions are listed there as other kinds, and left out.
-pub fn remote_rows(v: &Value) -> Vec<(String, String, String)> {
+pub fn remote_rows(v: &Value) -> Vec<Row> {
     let s = |r: &Value, k: &str| r.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     v.get("sections")
         .and_then(Value::as_array)
@@ -43,13 +46,27 @@ pub fn remote_rows(v: &Value) -> Vec<(String, String, String)> {
         .flatten()
         .filter(|sec| sec.get("kind").and_then(Value::as_str) == Some("sessions"))
         .flat_map(|sec| sec.get("rows").and_then(Value::as_array).cloned().unwrap_or_default())
-        .filter(|r| r.get("type").and_then(Value::as_str) == Some("remote_control"))
-        .map(|r| (s(&r, "name"), s(&r, "ref"), s(&r, "status")))
-        .filter(|(n, r, _)| !n.is_empty() || !r.is_empty())
+        .filter_map(|r| {
+            // Remote Control sessions are on other devices (this computer's are "interactive",
+            // and come from `claude agents`); a cloud session's kind says so.
+            let ty = s(&r, "type").to_lowercase();
+            let cloud = ty.contains("cloud");
+            (ty == "remote_control" || cloud).then(|| Row { name: s(&r, "name"), reference: s(&r, "ref"), status: s(&r, "status"), cloud })
+        })
+        .filter(|r| !r.name.is_empty() || !r.reference.is_empty())
         .collect()
 }
 
-/// Look up account `i`'s Remote Control sessions on other devices. `dir`: an empty folder for
+/// A row of ListAgents' listing that's on another device or in the cloud.
+#[derive(Debug, PartialEq)]
+pub struct Row {
+    pub name: String,
+    pub reference: String,
+    pub status: String,
+    pub cloud: bool,
+}
+
+/// Look up account `i`'s sessions on other devices and in the cloud. `dir`: an empty folder for
 /// the engine to run in. Blocks (up to a couple of minutes): run it on a thread.
 pub fn lookup(cfg: &Config, bin: &str, i: usize, dir: &Path) -> Result<Vec<Remote>, String> {
     let a = cfg.accounts.get(i).ok_or("no such account")?;
@@ -68,7 +85,7 @@ pub fn lookup(cfg: &Config, bin: &str, i: usize, dir: &Path) -> Result<Vec<Remot
         opts.sandbox = Some(crate::sandbox::bwrap_args(&p, &crate::config::home(), crate::sandbox::uid()));
     }
     let mut e = Engine::spawn(&opts, std::sync::Arc::new(|| {})).map_err(|err| format!("couldn't start {bin} ({err})"))?;
-    let mut rows: Option<Vec<(String, String, String)>> = None;
+    let mut rows: Option<Vec<Row>> = None;
     let mut asked = false;
     let started = Instant::now();
     e.send(&crate::protocol::initialize("init"));
@@ -137,8 +154,9 @@ pub fn lookup(cfg: &Config, bin: &str, i: usize, dir: &Path) -> Result<Vec<Remot
                     }
                 }
                 "user" => {
+                    // A long listing comes in pages: each adds its rows.
                     if let Some(t) = v.get("tool_use_result").filter(|t| t.get("sections").is_some()) {
-                        rows = Some(remote_rows(t));
+                        rows.get_or_insert_with(Vec::new).extend(remote_rows(t));
                     }
                 }
                 "result" => {
@@ -153,8 +171,14 @@ pub fn lookup(cfg: &Config, bin: &str, i: usize, dir: &Path) -> Result<Vec<Remot
     }
 }
 
-fn to_remote(account: usize, rows: Vec<(String, String, String)>) -> Vec<Remote> {
-    rows.into_iter().map(|(name, reference, status)| Remote { account, name, reference, status }).collect()
+fn to_remote(account: usize, rows: Vec<Row>) -> Vec<Remote> {
+    let mut out: Vec<Remote> = Vec::new();
+    for r in rows {
+        if !out.iter().any(|o| o.reference == r.reference && o.name == r.name) {
+            out.push(Remote { account, name: r.name, reference: r.reference, status: r.status, cloud: r.cloud });
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -162,15 +186,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_remote_control_sessions_are_other_devices() {
-        // As ListAgents reported it (Claude Code 2.1.345).
-        let v = json!({"listing": "…", "sections": [{"kind": "sessions", "total": 3, "rows": [
+    fn remote_control_sessions_are_other_devices_and_cloud_ones_the_cloud() {
+        // As ListAgents reported it (Claude Code 2.1.345), and a cloud session.
+        let v = json!({"listing": "…", "sections": [{"kind": "sessions", "total": 4, "rows": [
             {"name": "crud-cli multi-account Claude frontend", "ref": "e42dff", "type": "interactive", "status": "busy"},
             {"name": "CEF build for Teams-SDL-CEF", "ref": "5be30b", "type": "remote_control", "status": "idle"},
-            {"name": "Per-instrument effects architecture", "ref": "9079a1", "type": "remote_control", "status": "offline"}]}], "notes": []});
+            {"name": "Per-instrument effects architecture", "ref": "9079a1", "type": "remote_control", "status": "offline"},
+            {"name": "Fix the flaky upload test", "ref": "c10ud1", "type": "cloud", "status": "busy"}]}], "notes": []});
+        let row = |n: &str, r: &str, st: &str, cloud| Row { name: n.into(), reference: r.into(), status: st.into(), cloud };
         assert_eq!(
             remote_rows(&v),
-            vec![("CEF build for Teams-SDL-CEF".into(), "5be30b".into(), "idle".into()), ("Per-instrument effects architecture".into(), "9079a1".into(), "offline".into())]
+            vec![
+                row("CEF build for Teams-SDL-CEF", "5be30b", "idle", false),
+                row("Per-instrument effects architecture", "9079a1", "offline", false),
+                row("Fix the flaky upload test", "c10ud1", "busy", true)
+            ]
         );
         assert!(remote_rows(&json!({"listing": "No peers"})).is_empty());
         assert!(remote_rows(&json!({"sections": [{"kind": "teams", "rows": [{"name": "x", "ref": "y", "type": "remote_control"}]}]})).is_empty());

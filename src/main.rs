@@ -938,9 +938,11 @@ impl App {
                 } else if let Some((account, cwd, id)) = fx.copy {
                     self.page = None;
                     self.open_copy(account, cwd, &id);
-                } else if let Some((account, name, reference)) = fx.message {
+                } else if let Some((account, name, reference, cloud)) = fx.message {
                     self.page = None;
-                    self.message_remote(account, &name, &reference);
+                    self.message_remote(account, &name, &reference, cloud);
+                } else if fx.web {
+                    platform::open(std::ffi::OsStr::new("https://claude.ai/code"));
                 } else if fx.close {
                     self.page = None;
                 }
@@ -1331,10 +1333,10 @@ impl App {
         self.dirty = true;
     }
 
-    /// Start a message to a session on another device: Claude sends it, from a tab on that
+    /// Start a message to a session on another device or in the cloud: Claude sends it, from a tab on that
     /// account with Remote Control on (the current one if it is, else the last such tab, else a
     /// new scratch tab with it turned on). The input gets the start of the request; you finish it.
-    fn message_remote(&mut self, account: config::Account, name: &str, reference: &str) {
+    fn message_remote(&mut self, account: config::Account, name: &str, reference: &str, cloud: bool) {
         let on = |p: &Pane| p.s.account.name == account.name && p.s.remote.on;
         let at = if self.panes.get(self.current).is_some_and(on) { Some(self.current) } else { self.panes.iter().rposition(on) };
         match at {
@@ -1349,7 +1351,8 @@ impl App {
             }
         }
         if let Some(p) = self.panes.get_mut(self.current) {
-            p.ed.set(&format!("Use SendMessage to send this to my session \u{201c}{name}\u{201d} [{reference}] on another device: "));
+            let place = if cloud { "in the cloud" } else { "on another device" };
+            p.ed.set(&format!("Use SendMessage to send this to my session \u{201c}{name}\u{201d} [{reference}] {place}: "));
         }
         self.dirty = true;
     }

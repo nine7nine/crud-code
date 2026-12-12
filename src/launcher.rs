@@ -11,6 +11,10 @@
 //!   that's a Crud-Code tab, or opens a copy of another (a fork: the original keeps running).
 //! - Other devices' (their Remote Control sessions) come from a lookup you start (devices.rs).
 //!   Enter starts a message to one, from a tab on that account with Remote Control on.
+//!
+//! Its "Cloud" tab lists your cloud sessions (Claude Code on the web), from the same lookup, and
+//! Enter starts a message to one the same way. New cloud sessions start on claude.ai/code (Claude
+//! Code starts them only from an interactive terminal), which the tab's last row opens.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -183,8 +187,11 @@ pub struct LaunchFx {
     pub switch_to: Option<usize>,
     /// Open a copy of a running session: (its account, its folder, its session id).
     pub copy: Option<(Account, PathBuf, String)>,
-    /// Start a message to a session on another device: (the account, its name, its ref).
-    pub message: Option<(Account, String, String)>,
+    /// Start a message to a session on another device or in the cloud: (the account, its name,
+    /// its ref, in the cloud).
+    pub message: Option<(Account, String, String, bool)>,
+    /// Open Claude Code on the web (claude.ai/code) in the browser.
+    pub web: bool,
 }
 
 /// A row on the Devices tab.
@@ -194,16 +201,36 @@ enum Item {
     Here(usize),
     /// A session on another device (an index into `remote`).
     Other(usize),
-    /// "Find sessions on your other devices".
+    /// "Find sessions on your other devices" (or "…your cloud sessions": the same lookup).
     Find,
+    /// "Claude Code on the web": claude.ai/code in the browser.
+    Web,
 }
 
-/// The Sessions page's tabs: folders to open a session in, or the sessions running on your
-/// devices. (The cloud would be a tab here too.)
+/// The Sessions page's tabs: folders to open a session in, the sessions running on your devices,
+/// or your cloud sessions.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum View {
     Folders,
     Devices,
+    Cloud,
+}
+
+impl View {
+    /// The next tab along (Ctrl+Tab), or the one before.
+    fn next(self, back: bool) -> View {
+        const ALL: [View; 3] = [View::Folders, View::Devices, View::Cloud];
+        let i = ALL.iter().position(|&v| v == self).unwrap_or(0);
+        ALL[if back { (i + ALL.len() - 1) % ALL.len() } else { (i + 1) % ALL.len() }]
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            View::Folders => "folders",
+            View::Devices => "devices",
+            View::Cloud => "cloud",
+        }
+    }
 }
 
 /// A Claude session running on this computer, as `claude agents --json` lists it.
@@ -521,13 +548,13 @@ impl Launcher {
         self.query.clear();
         self.scroll = 0.0;
         self.follow = true;
-        if v == View::Devices {
-            if !self.live_loaded {
+        if v == View::Folders {
+            self.refilter();
+        } else {
+            if v == View::Devices && !self.live_loaded {
                 self.load_live();
             }
             self.refilter_live();
-        } else {
-            self.refilter();
         }
     }
 
@@ -539,8 +566,7 @@ impl Launcher {
     fn refilter_live(&mut self) {
         let q = self.query.trim().to_lowercase();
         let keep = self.live_rows.get(self.live_sel).copied().map(|it| self.item_key(it));
-        let mut scored: Vec<(i64, usize)> = self
-            .live
+        let mut scored: Vec<(i64, usize)> = if self.view == View::Cloud { &[][..] } else { &self.live[..] }
             .iter()
             .enumerate()
             .filter_map(|(i, l)| {
@@ -552,10 +578,14 @@ impl Launcher {
             scored.sort_by_key(|&(s, i)| (std::cmp::Reverse(s), std::cmp::Reverse(self.live[i].started)));
         }
         let mut rows: Vec<Item> = scored.into_iter().map(|(_, i)| Item::Here(i)).collect();
+        let cloud = self.view == View::Cloud;
         if self.remote_looked && self.remote_loading.is_none() {
-            rows.extend(self.remote.iter().enumerate().filter(|(_, r)| fuzzy(&q, &r.name.to_lowercase(), &r.name.to_lowercase()).is_some()).map(|(i, _)| Item::Other(i)));
+            rows.extend(self.remote.iter().enumerate().filter(|(_, r)| r.cloud == cloud && fuzzy(&q, &r.name.to_lowercase(), &r.name.to_lowercase()).is_some()).map(|(i, _)| Item::Other(i)));
         } else {
             rows.push(Item::Find);
+        }
+        if cloud {
+            rows.push(Item::Web);
         }
         self.live_rows = rows;
         // The lookup done: its first find is lit.
@@ -575,6 +605,7 @@ impl Launcher {
             Item::Here(i) => format!("here {}", self.live[i].session),
             Item::Other(i) => format!("other {} {}", self.remote[i].account, self.remote[i].reference),
             Item::Find => "find".into(),
+            Item::Web => "web".into(),
         }
     }
 
@@ -593,12 +624,13 @@ impl Launcher {
             Some(Item::Other(i)) => {
                 let r = &self.remote[i];
                 let Some(a) = self.cfg.accounts.get(r.account) else { return LaunchFx::default() };
-                LaunchFx { message: Some((a.clone(), r.name.clone(), r.reference.clone())), ..LaunchFx::default() }
+                LaunchFx { message: Some((a.clone(), r.name.clone(), r.reference.clone(), r.cloud)), ..LaunchFx::default() }
             }
             Some(Item::Find) => {
                 self.load_remote();
                 LaunchFx::default()
             }
+            Some(Item::Web) => LaunchFx { web: true, ..LaunchFx::default() },
             None => LaunchFx::default(),
         }
     }
@@ -795,12 +827,13 @@ impl Launcher {
         let sub = match self.view {
             View::Folders => "Pick a folder to work in, or a scratch chat. The account follows the folder.",
             View::Devices => "Claude sessions running on your devices, on each account.",
+            View::Cloud => "Claude Code sessions running in the cloud, on each account.",
         };
         d.text(x0, sub_y, sub, BODY, false, l.dim);
         let bh = d.u(36.0);
         let mut bx = x1;
         for (label, hit, kind) in [("Browse…", Hit::Browse, Btn::Normal), ("Back", Hit::Back, Btn::Flat)] {
-            if hit == Hit::Back && !self.closable || hit == Hit::Browse && self.view == View::Devices {
+            if hit == Hit::Back && !self.closable || hit == Hit::Browse && self.view != View::Folders {
                 continue;
             }
             let bw = d.button_w(label);
@@ -814,7 +847,7 @@ impl Launcher {
         // The page's tabs: what's listed.
         let mut tx = x0;
         let ty = y + d.u(10.0);
-        for (label, v) in [("Folders", View::Folders), ("Devices", View::Devices)] {
+        for (label, v) in [("Folders", View::Folders), ("Devices", View::Devices), ("Cloud", View::Cloud)] {
             let on = self.view == v;
             let tw = d.width(label, BODY, on);
             let hot = self.hover == Some(Hit::View(v));
@@ -827,7 +860,7 @@ impl Launcher {
         }
         d.row_line(x0, x1, ty + d.u(19.0));
         y = ty + d.u(19.0) + d.u(18.0);
-        if self.view == View::Devices {
+        if self.view != View::Folders {
             self.draw_running(d, area, x0, x1, y);
             return;
         }
@@ -957,13 +990,15 @@ impl Launcher {
         }
     }
 
-    /// The "Devices" tab: the running sessions, by device, from `y` down. One scrolled column:
-    /// each device's title, then its sessions in a card.
+    /// The "Devices" and "Cloud" tabs, from `y` down: one scrolled column of titled groups,
+    /// each a card of rows (Devices: this computer's sessions, then other devices'; Cloud: your
+    /// cloud sessions, then the web).
     fn draw_running(&mut self, d: &mut Desk, area: Rect, x0: f32, x1: f32, mut y: f32) {
         let l = d.look;
         let w = x1 - x0;
         let fr = Rect::new(x0, y, w, d.u(42.0));
-        d.field(fr, &self.query, "Type to filter by name or folder", true, Some(self.query.chars().count()));
+        let hint = if self.view == View::Cloud { "Type to filter by name" } else { "Type to filter by name or folder" };
+        d.field(fr, &self.query, hint, true, Some(self.query.chars().count()));
         y = fr.b() + d.u(14.0);
         let hint_h = d.u(40.0);
         let view = Rect::new(x0, y, w, (area.b() - hint_h - d.u(10.0) - y).max(d.u(60.0)));
@@ -972,23 +1007,52 @@ impl Launcher {
         self.row_h = row_h;
         let (title_h, gap, edge) = (d.u(30.0), d.u(18.0), d.u(1.0));
         let n = self.live_rows.len();
-        let here: Vec<usize> = (0..n).filter(|&k| matches!(self.live_rows[k], Item::Here(_))).collect();
-        let other: Vec<usize> = (0..n).filter(|&k| !matches!(self.live_rows[k], Item::Here(_))).collect();
-        // Where things are, from the top of the column.
-        let card1 = (title_h, here.len().max(1) as f32 * row_h + 2.0 * edge);
-        let t2 = card1.0 + card1.1 + gap;
-        let card2 = (t2 + title_h, other.len().max(1) as f32 * row_h + 2.0 * edge);
+        let pick = |f: &dyn Fn(Item) -> bool| -> Vec<usize> { (0..n).filter(|&k| f(self.live_rows[k])).collect() };
+        let nothing = !self.query.is_empty();
+        // (title, its rows, what an empty card says)
+        let groups: Vec<(String, Vec<usize>, &str)> = if self.view == View::Cloud {
+            vec![
+                ("Cloud sessions".to_string(), pick(&|it| matches!(it, Item::Other(_) | Item::Find)), if nothing { "Nothing matches." } else { "No cloud sessions on your accounts." }),
+                ("On the web".to_string(), pick(&|it| it == Item::Web), ""),
+            ]
+        } else {
+            let here = if self.live_loading.is_some() {
+                "Looking for running sessions…"
+            } else if nothing {
+                "Nothing matches."
+            } else {
+                "No Claude sessions are running on this computer."
+            };
+            let title = match &self.host {
+                Some(h) => format!("This computer · {h}"),
+                None => "This computer".to_string(),
+            };
+            vec![
+                (title, pick(&|it| matches!(it, Item::Here(_))), here),
+                ("Other devices".to_string(), pick(&|it| !matches!(it, Item::Here(_))), if nothing { "Nothing matches." } else { "No sessions on your other devices." }),
+            ]
+        };
+        // Each group's card: (its top, its height), from the top of the column.
+        let mut cards = Vec::new();
+        let mut at = 0.0;
+        for (_, rows, _) in &groups {
+            let h = rows.len().max(1) as f32 * row_h + 2.0 * edge;
+            cards.push((at + title_h, h));
+            at += title_h + h + gap;
+        }
         let errs = self.remote_errors.clone();
-        let total = card2.0 + card2.1 + if errs.is_empty() { 0.0 } else { d.u(12.0) + errs.len() as f32 * d.u(20.0) };
+        let total = at - gap + if errs.is_empty() { 0.0 } else { d.u(12.0) + errs.len() as f32 * d.u(20.0) };
         let row_top = |k: usize| -> f32 {
-            match here.iter().position(|&h| h == k) {
-                Some(p) => card1.0 + edge + p as f32 * row_h,
-                None => card2.0 + edge + other.iter().position(|&o| o == k).unwrap_or(0) as f32 * row_h,
+            for ((_, rows, _), (top, _)) in groups.iter().zip(&cards) {
+                if let Some(p) = rows.iter().position(|&r| r == k) {
+                    return top + edge + p as f32 * row_h;
+                }
             }
+            0.0
         };
         if self.follow && n > 0 {
             // A group's first row brings its title into view too.
-            let first = here.first() == Some(&self.live_sel) || other.first() == Some(&self.live_sel);
+            let first = groups.iter().any(|g| g.1.first() == Some(&self.live_sel));
             let top = row_top(self.live_sel) - if first { title_h + edge } else { 0.0 };
             let bottom = row_top(self.live_sel) + row_h + edge;
             if top < self.scroll {
@@ -1001,40 +1065,24 @@ impl Launcher {
         self.scroll = self.scroll.clamp(0.0, (total - view.h).max(0.0));
         let oy = view.y - self.scroll;
         d.clip(Some(view));
-        let title = match &self.host {
-            Some(h) => format!("This computer · {h}"),
-            None => "This computer".to_string(),
-        };
-        d.text(x0 + d.u(2.0), oy + d.u(12.0), &title, BODY, true, l.accent);
-        d.text(x0 + d.u(2.0), oy + t2 + d.u(12.0), "Other devices", BODY, true, l.accent);
-        let c1 = Rect::new(x0, oy + card1.0, w, card1.1);
-        let c2 = Rect::new(x0, oy + card2.0, w, card2.1);
-        d.card(c1);
-        d.card(c2);
-        if here.is_empty() {
-            let msg = if self.live_loading.is_some() {
-                "Looking for running sessions…"
-            } else if !self.query.is_empty() {
-                "Nothing matches."
-            } else {
-                "No Claude sessions are running on this computer."
-            };
-            d.text(c1.x + d.u(18.0), c1.y + edge + row_h / 2.0, msg, BODY, false, l.dim);
-        }
-        if other.is_empty() {
-            let msg = if self.query.is_empty() { "No sessions on your other devices." } else { "Nothing matches." };
-            d.text(c2.x + d.u(18.0), c2.y + edge + row_h / 2.0, msg, BODY, false, l.dim);
-        }
-        for (group, card) in [(&here, c1), (&other, c2)] {
-            for (p, &k) in group.iter().enumerate() {
+        let mut last = Rect::new(x0, oy, w, 0.0);
+        for ((title, rows, empty), &(top, h)) in groups.iter().zip(&cards) {
+            d.text(x0 + d.u(2.0), oy + top - title_h + d.u(12.0), title, BODY, true, l.accent);
+            let card = Rect::new(x0, oy + top, w, h);
+            d.card(card);
+            if rows.is_empty() {
+                d.text(card.x + d.u(18.0), card.y + edge + row_h / 2.0, empty, BODY, false, l.dim);
+            }
+            for (p, &k) in rows.iter().enumerate() {
                 let rr = Rect::new(card.x + edge, card.y + edge + p as f32 * row_h, card.w - 2.0 * edge, row_h);
                 if rr.b() < view.y || rr.y > view.b() {
                     continue;
                 }
-                self.draw_item(d, rr, view, k, p == 0, p + 1 == group.len());
+                self.draw_item(d, rr, view, k, p == 0, p + 1 == rows.len());
             }
+            last = card;
         }
-        let mut ey = c2.b() + d.u(12.0) + d.u(10.0);
+        let mut ey = last.b() + d.u(12.0) + d.u(10.0);
         for e in &errs {
             let e = d.fit(e, SMALL, false, w - d.u(4.0));
             d.text(x0 + d.u(2.0), ey, &e, SMALL, false, l.faint);
@@ -1049,14 +1097,15 @@ impl Launcher {
             Some(Item::Here(_)) => "open a copy here",
             Some(Item::Other(_)) => "send it a message",
             Some(Item::Find) => "look",
+            Some(Item::Web) => "open in your browser",
             None => "open",
         };
-        let mut hints = vec![("Enter", enter), ("↑ ↓", "move"), ("Ctrl+R", "refresh"), ("Ctrl+Tab", "folders")];
+        let mut hints = vec![("Enter", enter), ("↑ ↓", "move"), ("Ctrl+R", "refresh"), ("Ctrl+Tab", self.view.next(false).label())];
         hints.push(if self.closable { ("Esc", "back") } else { ("Ctrl+Q", "quit") });
         d.key_hints(x0, hy, &hints, x1);
     }
 
-    /// One row of the Devices tab, in `rr`.
+    /// One row of the Devices or Cloud tab, in `rr`.
     fn draw_item(&mut self, d: &mut Desk, rr: Rect, view: Rect, k: usize, first: bool, last: bool) {
         let l = d.look;
         let sel = k == self.live_sel;
@@ -1112,16 +1161,32 @@ impl Launcher {
                 let c = self.colour(r.account, d);
                 dot(d, c, true);
                 let bc = if matches!(r.status.as_str(), "offline" | "idle") { l.faint } else { l.fg };
-                let sub = format!("Remote Control · {} account", self.cfg.accounts[r.account].name);
+                let sub = format!("{} · {} account", if r.cloud { "Cloud" } else { "Remote Control" }, self.cfg.accounts[r.account].name);
                 (if r.name.is_empty() { r.reference.clone() } else { r.name.clone() }, sub, status(&r.status), bc, String::new())
             }
             Item::Find => {
                 let (arm, t) = (d.u(6.0), d.u(2.0));
                 d.fill(Rect::new(cx - arm, cy - t / 2.0, arm * 2.0, t), t / 2.0, l.accent);
                 d.fill(Rect::new(cx - t / 2.0, cy - arm, t, arm * 2.0), t / 2.0, l.accent);
-                let name = if self.remote_loading.is_some() { "Looking for sessions on your other devices…" } else { "Find sessions on your other devices" };
+                let name = match (self.view == View::Cloud, self.remote_loading.is_some()) {
+                    (false, false) => "Find sessions on your other devices",
+                    (false, true) => "Looking for sessions on your other devices…",
+                    (true, false) => "Find your cloud sessions",
+                    (true, true) => "Looking for your cloud sessions…",
+                };
                 let sub = "Claude Code on each account lists them, with Remote Control on for a moment. Nothing is kept.";
                 (name.to_string(), sub.to_string(), String::new(), l.faint, String::new())
+            }
+            Item::Web => {
+                // A globe: a ring, its equator and a meridian.
+                let (r, t) = (d.u(7.0), d.u(1.5));
+                d.fill(Rect::new(cx - r, cy - r, r * 2.0, r * 2.0), r, l.accent);
+                let i = r - t;
+                d.fill(Rect::new(cx - i, cy - i, i * 2.0, i * 2.0), i, if sel { l.sel } else { l.card });
+                d.fill(Rect::new(cx - r, cy - t / 2.0, r * 2.0, t), 0.0, l.accent);
+                d.fill(Rect::new(cx - t / 2.0, cy - r, t, r * 2.0), 0.0, l.accent);
+                let sub = "Start a cloud session, or see what yours have done, at claude.ai/code in your browser.";
+                ("Claude Code on the web".to_string(), sub.to_string(), String::new(), l.faint, String::new())
             }
         };
         let bx = if badge.is_empty() { right } else { d.text_right(right, if when.is_empty() { rr.cy() } else { rr.cy() - d.u(9.0) }, &badge, SMALL, true, bc) };
@@ -1142,7 +1207,7 @@ impl Launcher {
         }
     }
 
-    /// Keys on the "Devices" tab.
+    /// Keys on the "Devices" and "Cloud" tabs.
     fn key_running(&mut self, k: Key, m: Mods) -> LaunchFx {
         let n = self.live_rows.len();
         match k {
@@ -1155,7 +1220,7 @@ impl Launcher {
                     return LaunchFx { close: true, ..LaunchFx::default() };
                 }
             }
-            Key::Tab if m.ctrl => self.show(View::Folders),
+            Key::Tab if m.ctrl => self.show(self.view.next(m.shift)),
             Key::Up => self.live_sel = self.live_sel.saturating_sub(1),
             Key::Down => self.live_sel = (self.live_sel + 1).min(n.saturating_sub(1)),
             Key::PgUp => self.live_sel = self.live_sel.saturating_sub(self.page()),
@@ -1194,11 +1259,11 @@ impl Launcher {
             let fx = self.browser.as_mut().map_or(crate::browser::BrowseFx::None, |b| b.key(k, m));
             return self.browse_fx(fx);
         }
-        if self.view == View::Devices {
+        if self.view != View::Folders {
             return self.key_running(k, m);
         }
         match k {
-            Key::Tab if m.ctrl => self.show(View::Devices),
+            Key::Tab if m.ctrl => self.show(self.view.next(m.shift)),
             Key::Enter => return self.open_selected(),
             Key::Esc => {
                 if !self.query.is_empty() {
@@ -1328,7 +1393,7 @@ impl Launcher {
         }
         // "~" alone starts a path; so does "/".
         self.query.push_str(&t);
-        if self.view == View::Devices {
+        if self.view != View::Folders {
             self.refilter_live();
         } else {
             self.refilter();
@@ -1443,14 +1508,32 @@ mod tests {
         l.text("site");
         assert_eq!(l.live_rows, vec![Item::Here(1), Item::Find]);
         // Looked up: other devices' sessions in place of the Find row; Enter starts a message.
-        l.remote = vec![crate::devices::Remote { account: 0, name: "CEF build".into(), reference: "5be30b".into(), status: "idle".into() }];
+        let remote = |account, name: &str, reference: &str, cloud| crate::devices::Remote { account, name: name.into(), reference: reference.into(), status: "idle".into(), cloud };
+        l.remote = vec![remote(0, "CEF build", "5be30b", false), remote(1, "Fix the upload test", "c10ud1", true)];
         l.remote_looked = true;
         l.query.clear();
         l.refilter_live();
         assert_eq!(l.live_rows, vec![Item::Here(0), Item::Here(1), Item::Other(0)]);
         l.live_sel = 2;
-        assert_eq!(l.key(Key::Enter, Mods::default()).message, Some((cfg.accounts[0].clone(), "CEF build".to_string(), "5be30b".to_string())));
-        l.key(Key::Tab, Mods { ctrl: true, ..Mods::default() });
+        assert_eq!(l.key(Key::Enter, Mods::default()).message, Some((cfg.accounts[0].clone(), "CEF build".to_string(), "5be30b".to_string(), false)));
+        // Ctrl+Tab: the cloud's sessions (from the same lookup), then the web.
+        let ctrl = Mods { ctrl: true, ..Mods::default() };
+        l.text("cef");
+        l.key(Key::Tab, ctrl);
+        assert_eq!((l.view, l.query.as_str()), (View::Cloud, ""));
+        assert_eq!(l.live_rows, vec![Item::Other(1), Item::Web]);
+        assert_eq!(l.key(Key::Enter, Mods::default()).message, Some((cfg.accounts[1].clone(), "Fix the upload test".to_string(), "c10ud1".to_string(), true)));
+        l.key(Key::Down, Mods::default());
+        assert!(l.key(Key::Enter, Mods::default()).web);
+        // Not looked up yet: the Find row, then the web.
+        l.remote_looked = false;
+        l.refilter_live();
+        assert_eq!(l.live_rows, vec![Item::Find, Item::Web]);
+        // Ctrl+Shift+Tab back to the devices; Ctrl+Tab on round to the folders.
+        l.key(Key::Tab, Mods { shift: true, ..ctrl });
+        assert_eq!(l.view, View::Devices);
+        l.key(Key::Tab, ctrl);
+        l.key(Key::Tab, ctrl);
         assert_eq!((l.view, l.query.as_str()), (View::Folders, ""));
     }
 

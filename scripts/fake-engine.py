@@ -50,6 +50,7 @@ def list_agents():
         {"name": "this computer's own", "ref": "aaaaaa", "type": "interactive", "status": "idle"},
         {"name": "CEF build for Teams-SDL-CEF", "ref": "5be30b", "type": "remote_control", "status": "idle"},
         {"name": "Per-instrument effects architecture", "ref": "9079a1", "type": "remote_control", "status": "offline"},
+        {"name": "Fix the flaky upload test", "ref": "c10ud1", "type": "cloud", "status": "busy"},
     ]
     listing = "Peer sessions (%d):\n" % len(rows) + "\n".join("  %s [%s]" % (r["name"], r["ref"]) for r in rows)
     out({"type": "user", "session_id": SESSION, "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tid, "content": listing}]},
