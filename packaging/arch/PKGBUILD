@@ -10,7 +10,7 @@ pkgver=0.3.0
 pkgrel=1
 pkgdesc="Claude Code sessions for your personal and work accounts, in tabs (a desktop front-end for the claude CLI)"
 arch=('x86_64')
-url="https://github.com/nine7nine/crud-cli"
+url="https://github.com/nine7nine/crud-code"
 license=('MIT')
 # SDL is built in, static (Wayland only); these are what it and Crud-Code use from the system.
 depends=('gcc-libs' 'glibc' 'wayland' 'libxkbcommon' 'libglvnd' 'fontconfig' 'ttf-font'
