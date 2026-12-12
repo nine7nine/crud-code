@@ -756,4 +756,26 @@ Web Content 2 1023916     200000
         assert!(load(&dir.join("nothing.data"), None).unwrap_err().starts_with("Not found"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
+    #[test]
+    fn a_work_tab_reads_it_inside_its_sandbox() {
+        if crate::sandbox::which("bwrap").is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("crud-perf-box-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let folded = dir.join("stacks.folded");
+        std::fs::write(&folded, "main;work 3\nmain;idle 1\n").unwrap();
+        // The folder isn't in the sandbox: it's not found there, though it's on disk.
+        let without: Vec<String> = ["--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib", "/lib64", "--proc", "/proc", "--dev", "/dev"]
+            .map(String::from)
+            .to_vec();
+        let err = load(&folded, Some(&without)).unwrap_err();
+        assert!(err.starts_with("Not found"), "{err}");
+        let mut with = without.clone();
+        with.extend(["--ro-bind".into(), dir.display().to_string(), dir.display().to_string()]);
+        let p = load(&folded, Some(&with)).expect("read in the sandbox");
+        assert_eq!((p.samples, p.name(p.funcs[0].name)), (2, "work"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
