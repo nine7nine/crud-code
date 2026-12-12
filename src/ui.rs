@@ -2965,7 +2965,10 @@ impl Pane {
                     self.note(Kind::Sys, "usage: /rename <name>");
                 } else {
                     match history::set_name(&self.s.account, &self.s.cwd, &self.s.session_id.clone(), arg) {
-                        Ok(()) => self.note(Kind::Sys, format!("✦ renamed this session to “{arg}”")),
+                        Ok(()) => {
+                            self.s.renamed(arg);
+                            self.note(Kind::Sys, format!("✦ renamed this session to “{arg}”"));
+                        }
                         Err(e) => self.note(Kind::Error, format!("couldn't rename: {e}")),
                     }
                 }
@@ -3099,14 +3102,17 @@ impl Pane {
                 if !self.s.scratch {
                     self.note(Kind::Sys, "This conversation is already kept, like every one that isn't a scratch chat.");
                 } else {
-                    // Its name: as given, else the first thing asked.
+                    // Its name: as given, else the session's own (/rename), else the first thing asked.
                     let first = self.s.blocks.iter().find(|b| b.kind == Kind::User).map(|b| b.text.lines().next().unwrap_or("").trim().to_string()).unwrap_or_default();
-                    let name: String = if arg.is_empty() { first } else { arg.to_string() };
+                    let name: String = if !arg.is_empty() { arg.to_string() } else { self.s.name.clone().unwrap_or(first) };
                     let name = if name.chars().count() > 60 { format!("{}…", name.chars().take(59).collect::<String>()) } else { name };
                     let name = if name.is_empty() { "Scratch chat".to_string() } else { name };
                     let was = self.s.kept;
                     self.s.kept = true;
                     self.s.scratch_name = Some(name.clone());
+                    if !arg.is_empty() {
+                        self.s.name = Some(name.clone());
+                    }
                     crate::scratch::keep(&self.s.cwd, &name);
                     if !self.s.session_id.is_empty() {
                         let _ = history::set_name(&self.s.account, &self.s.cwd, &self.s.session_id.clone(), &name);
@@ -3299,6 +3305,10 @@ impl Pane {
         self.sel = Selection::default();
         // The engine resumes now; the view fills in when the transcript has been read.
         self.s.resume(st.id.clone(), fork, Vec::new());
+        // Its saved name (a kept scratch chat's launcher entry follows it too).
+        if !fork && let Some(n) = &st.name {
+            self.s.renamed(n);
+        }
         let what = st.name.clone().unwrap_or_else(|| st.label.clone());
         self.status_line = Some("Reading the transcript".into());
         self.spawn_job(move || Job::Loaded { blocks: history::load(&st.path), what, fork });

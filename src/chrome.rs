@@ -250,9 +250,12 @@ impl Chrome {
         }
         let fg_a = if i == current { 1.0 } else if t.attention { 0.95 } else { 0.62 };
         let fg = if t.attention && i != current { p.accent } else { p.bars_fg };
-        r.text(fonts, tx + dot + 8.0 * scale, baseline, &label, i == current, rgba(fg, fg_a));
         // The × shows on the current tab and under the mouse; it's always there to click.
         let ccx = rect.x1 - TAB_PAD * scale - 4.0 * scale;
+        // The title stops short of the ×: a long one is cut, with "…".
+        let text_x = tx + dot + 8.0 * scale;
+        let label = elide(fonts, &label, i == current, ccx - 12.0 * scale - text_x);
+        r.text(fonts, text_x, baseline, &label, i == current, rgba(fg, fg_a));
         let cr = Rect { x0: ccx - 8.0 * scale, y0: cy - 8.0 * scale, x1: ccx + 8.0 * scale, y1: cy + 8.0 * scale };
         let over_x = self.hover == Some(Hit::CloseTab(i)) && self.drag.is_none();
         if i == current || hovered || over_x {
@@ -431,4 +434,23 @@ mod tests {
         // A tab that wasn't drawn (the bar ran out of room) stays.
         assert_eq!(drop_slot(&slots, 5, 20.0), 5);
     }
+}
+
+/// `text` cut to fit `max` pixels wide, ending in "…" when it had to be cut.
+fn elide(fonts: &mut Fonts, text: &str, bold: bool, max: f32) -> String {
+    if fonts.ui_width(text, bold) <= max {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.trim_end_matches('…').chars().collect();
+    let cut = |n: usize| format!("{}…", chars[..n].iter().collect::<String>().trim_end());
+    let (mut lo, mut hi) = (0, chars.len());
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if fonts.ui_width(&cut(mid), bold) <= max {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    cut(lo)
 }

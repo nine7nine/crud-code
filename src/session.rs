@@ -254,6 +254,8 @@ pub struct Session {
     pub scratch_ids: Vec<String>,
     /// A kept scratch chat's name (its tab's title).
     pub scratch_name: Option<String>,
+    /// The session's own name (/rename, or the one it had when resumed): the tab shows it.
+    pub name: Option<String>,
     /// The engine's context breakdown (get_context_usage), for /context and the memory panel.
     pub context_detail: Option<Value>,
     /// The engine's settings (get_settings: `effective`, `sources`, `applied`), for the settings page.
@@ -328,6 +330,7 @@ impl Session {
             kept: false,
             scratch_ids: Vec::new(),
             scratch_name: None,
+            name: None,
             context_detail: None,
             settings_detail: None,
             version: 0,
@@ -606,7 +609,17 @@ impl Session {
     }
 
     /// Continue (or, `fork`, branch from) stored session `id`, showing its transcript `blocks`.
+    /// The session has a new name: the tab shows it, and a kept scratch chat is listed under it.
+    pub fn renamed(&mut self, name: &str) {
+        self.name = Some(name.to_string());
+        if self.scratch && self.kept {
+            self.scratch_name = Some(name.to_string());
+            crate::scratch::keep(&self.cwd, name);
+        }
+    }
+
     pub fn resume(&mut self, id: String, fork: bool, blocks: Vec<Block>) {
+        self.name = None;
         self.blocks = blocks;
         self.reindex();
         self.context_tokens = 0;
@@ -631,6 +644,7 @@ impl Session {
 
     /// A fresh conversation (/clear): transcript and counters gone, a new engine.
     pub fn clear(&mut self) {
+        self.name = None;
         self.blocks.clear();
         self.seen_tools.clear();
         self.tool_names.clear();
@@ -792,6 +806,10 @@ impl Session {
             }
             Msg::ControlReply { request_id, body } => self.reply(&request_id, body),
             Msg::LocalOutput(t) => {
+                // The engine's own /rename: the tab takes the name too.
+                if let Some(n) = t.strip_prefix("Session renamed to:").map(str::trim).filter(|n| !n.is_empty()) {
+                    self.renamed(n);
+                }
                 if !t.is_empty() {
                     self.note(Kind::Sys, t);
                 }
@@ -1229,6 +1247,9 @@ impl Session {
 
     /// A short title for the tab: the folder's name.
     pub fn title(&self) -> String {
+        if let Some(n) = &self.name {
+            return n.clone();
+        }
         if self.scratch {
             return self.scratch_name.clone().unwrap_or_else(|| "scratch".into());
         }
@@ -1318,6 +1339,21 @@ mod tests {
 
     fn feed(s: &mut Session, v: Value) {
         s.apply(protocol::parse(v));
+    }
+
+    #[test]
+    fn the_engines_rename_names_the_tab() {
+        let mut s = session();
+        assert_eq!(s.title(), "tmp");
+        feed(&mut s, json!({"type": "user", "message": {"role": "user", "content": "<local-command-stdout>Session renamed to: lero-scan</local-command-stdout>"}}));
+        assert_eq!(s.name.as_deref(), Some("lero-scan"));
+        assert_eq!(s.title(), "lero-scan");
+        // A scratch chat's name gives way to it too; a fresh session has none.
+        s.scratch = true;
+        s.scratch_name = Some("Hello, my name is…".into());
+        assert_eq!(s.title(), "lero-scan");
+        s.clear();
+        assert_eq!(s.title(), "Hello, my name is…");
     }
 
     #[test]
