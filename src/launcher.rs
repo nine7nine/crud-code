@@ -470,6 +470,8 @@ impl Launcher {
             .live
             .iter()
             .enumerate()
+            // This window's own engines show only as their tabs.
+            .filter(|(_, l)| !run.is_ours(l) || self.tab_of(l).is_some())
             .filter_map(|(i, l)| {
                 let base = if l.name.is_empty() { l.cwd.file_name().map(|b| b.to_string_lossy().to_lowercase()).unwrap_or_default() } else { l.name.to_lowercase() };
                 fuzzy(&q, &format!("{} {}", base, tilde(&l.cwd).to_lowercase()), &base).map(|s| (s, i))
@@ -497,6 +499,11 @@ impl Launcher {
 
     pub fn animating(&self) -> bool {
         false
+    }
+
+    /// The Running view is shown.
+    pub fn showing_running(&self) -> bool {
+        self.view == View::Running
     }
 
     /// The folder browser is open.
@@ -1599,8 +1606,8 @@ mod tests {
         let run = crate::running::Running::shared();
         let mut l = Launcher::new(&cfg, None, true, std::sync::Arc::new(|| {}), "/nonexistent/claude", vec![("s2".into(), 3)], run.clone());
         run.borrow_mut().live = vec![
-            Live { account: 1, session: "s1".into(), name: "hunt".into(), cwd: "/w/app".into(), kind: String::new(), status: "idle".into(), started: 9 },
-            Live { account: 0, session: "s2".into(), name: String::new(), cwd: "/p/site".into(), kind: String::new(), status: "idle".into(), started: 1 },
+            Live { account: 1, pid: 0, session: "s1".into(), name: "hunt".into(), cwd: "/w/app".into(), kind: String::new(), status: "idle".into(), started: 9 },
+            Live { account: 0, pid: 0, session: "s2".into(), name: String::new(), cwd: "/p/site".into(), kind: String::new(), status: "idle".into(), started: 1 },
         ];
         run.borrow_mut().live_loaded = true;
         l.show(View::Running);
@@ -1658,7 +1665,7 @@ mod tests {
             let mut r = run.borrow_mut();
             r.found = vec![f(1, "past"), f(0, "open"), f(1, "live")];
             r.found_for = "cache".into();
-            r.live = vec![Live { account: 1, session: "live".into(), name: String::new(), cwd: "/w/app".into(), kind: String::new(), status: "idle".into(), started: 1 }];
+            r.live = vec![Live { account: 1, pid: 0, session: "live".into(), name: String::new(), cwd: "/w/app".into(), kind: String::new(), status: "idle".into(), started: 1 }];
         }
         let enter = |l: &mut Launcher| l.key(Key::Enter, Mods::default());
         assert_eq!(enter(&mut l).resume, Some((cfg.accounts[1].clone(), PathBuf::from("/w/app"), "past".to_string())), "reopened, on its account");

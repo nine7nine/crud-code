@@ -567,7 +567,7 @@ fn main() {
             let wait = if busy { 100 } else { 500 };
             if let Some(ev) = pump.wait_event_timeout(Duration::from_millis(wait)) {
                 app.handle(ev, &mut window, keyboard.mod_state(), &pending);
-            } else if busy || app.panes.iter().any(|p| p.s.continue_at.is_some()) {
+            } else if busy || app.live_shown() || app.panes.iter().any(|p| p.s.continue_at.is_some()) {
                 // Timers (the file editor's check, auto-continue) run on this tick, not on a wake
                 // from a thread (whose sleep would stop while the computer does).
                 app.pump_engines(&mut window);
@@ -1675,9 +1675,23 @@ impl App {
     /// Take in what every engine said; flash the window when a tab wants the user and they're
     /// elsewhere.
     fn pump_engines(&mut self, window: &mut sdl3::video::Window) {
-        // The running sessions first: the launcher rebuilds its rows from them.
-        if self.running.borrow_mut().pump() {
-            self.dirty = true;
+        // The running sessions first: the launcher rebuilds its rows from them. Its own engines,
+        // as they are now; while the list shows, it's kept current.
+        {
+            let mut run = self.running.borrow_mut();
+            for p in &self.panes {
+                if !p.s.session_id.is_empty() && !run.own.contains(&p.s.session_id) {
+                    run.own.insert(p.s.session_id.clone());
+                }
+            }
+            run.own_pids.clear();
+            run.own_pids.extend(self.panes.iter().filter_map(|p| p.s.engine_pid()));
+            if self.live_shown() && self.record && run.live_at.is_some() {
+                run.keep_current(&self.bin, &self.cfg.accounts, self.waker.clone());
+            }
+            if run.pump() {
+                self.dirty = true;
+            }
         }
         let changed = match self.page.as_mut() {
             Some(Page::Settings(st)) => st.pump(),
@@ -1956,6 +1970,11 @@ impl App {
         self.dirty = true;
     }
 
+    /// The running sessions are on screen (the sidebar, or the Sessions page's Running view).
+    fn live_shown(&self) -> bool {
+        !matches!(self.side, Side::Closed) || matches!(&self.page, Some(Page::Launcher(l)) if l.showing_running())
+    }
+
     /// Ctrl+Shift+B: show the sidebar and go to it; shown, go to it; in it, hide it.
     fn sidebar_key(&mut self, window: &mut sdl3::video::Window) {
         match self.side {
@@ -1984,8 +2003,8 @@ impl App {
                 self.switch(i);
             }
             sidebar::Act::New => self.open_launcher(),
-            sidebar::Act::Here(i) => {
-                let live = self.running.borrow().live.get(i).map(|s| (s.account, s.cwd.clone(), s.session.clone()));
+            sidebar::Act::Here(k) => {
+                let live = self.running.borrow().find(k).map(|s| (s.account, s.cwd.clone(), s.session.clone()));
                 if let Some((a, cwd, id)) = live
                     && let Some(account) = self.cfg.accounts.get(a).cloned()
                 {

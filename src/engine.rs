@@ -218,6 +218,11 @@ impl Engine {
         Ok(Engine { child, stdin, rx, stderr })
     }
 
+    /// Its process (for a sandboxed engine, the sandbox's).
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
     /// Write one message (a JSON line). False once the engine's stdin is gone.
     pub fn send(&mut self, v: &Value) -> bool {
         let Some(w) = self.stdin.as_mut() else { return false };

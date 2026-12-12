@@ -89,8 +89,8 @@ pub enum Act {
     Close(usize),
     /// The new-tab launcher.
     New,
-    /// A session running on this computer (an index into `Running::live`): a copy in a new tab.
-    Here(usize),
+    /// A session running on this computer (its `running::key`): a copy in a new tab.
+    Here(u64),
 }
 
 enum Mark {
@@ -324,9 +324,9 @@ impl Sidebar {
 
         v.push(Entry::Title("Running on this computer".into()));
         let mut here = 0;
-        for (i, s) in run.live.iter().enumerate() {
-            // Those in a tab are listed above.
-            if tabs.iter().any(|t| !t.session.is_empty() && t.session == s.session) {
+        for s in &run.live {
+            // This window's own are its tabs, listed above.
+            if run.is_ours(s) || tabs.iter().any(|t| !t.session.is_empty() && t.session == s.session) {
                 continue;
             }
             here += 1;
@@ -341,7 +341,7 @@ impl Sidebar {
                 "idle" | "" => String::new(),
                 o => o.to_string(),
             };
-            v.push(Entry::Row { act: Act::Here(i), mark: Mark::Ring(colour(work)), name, sub, badge, hot: false, current: false, path: true });
+            v.push(Entry::Row { act: Act::Here(crate::running::key(&s.session)), mark: Mark::Ring(colour(work)), name, sub, badge, hot: false, current: false, path: true });
         }
         if here == 0 {
             v.push(Entry::Note(if run.live_loading() && !run.live_loaded { "Looking…" } else { "Nothing else is running here." }.into()));

@@ -1,12 +1,24 @@
 //! The Claude sessions running on this computer outside Crud-Code's tabs: Claude Code's own
 //! `claude agents --json`, on each account. Shared by the window and the Sessions page, so the
-//! page shows the last list straight away while it asks again.
+//! page shows the last list straight away while it asks again. While either shows it, it's kept
+//! current cheaply: Claude Code keeps a file per running session in each account's `sessions`
+//! folder, rewritten as it starts, stops or goes between working and idle. Those folders are
+//! looked at (names, sizes and times; nothing read) once a second, and the list is asked for
+//! again only when they've changed, or a session listed has died without tidying up (a minute
+//! at most otherwise).
+//!
+//! This window's own engines aren't "running elsewhere": it knows them by every session id its
+//! tabs have had (closed ones too: an engine can outlast its tab for a moment, and a copy's id
+//! changes when it starts) and by the processes running them now (a new chat's engine, before it
+//! says its id). Another Crud-Code's sessions are listed like any other.
 
 use std::cell::RefCell;
+use std::collections::HashSet;
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, channel};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -37,6 +49,48 @@ pub struct Running {
     search_next: Option<(String, Vec<crate::config::Account>, Waker)>,
     /// Counts changes: whatever keeps indexes into the list rebuilds them when it moves.
     pub version: u64,
+    /// This window's own engines: their session ids (any its tabs have had) and processes.
+    pub own: HashSet<String>,
+    pub own_pids: Vec<u32>,
+    /// When the list was last asked for, how the session folders looked then, and when they
+    /// were last looked at.
+    pub live_at: Option<Instant>,
+    live_stamp: u64,
+    checked: Option<Instant>,
+}
+
+/// How often the session folders are looked at while the list shows; it's asked for again at
+/// least this often anyway.
+const CHECK_EVERY: Duration = Duration::from_secs(1);
+const ANYWAY: Duration = Duration::from_secs(60);
+
+/// How the accounts' session folders look: each running session's file, its size and time (in
+/// any order). Nothing is read.
+fn stamp(accounts: &[Account]) -> u64 {
+    let mut sum = 0u64;
+    for a in accounts {
+        let Ok(rd) = std::fs::read_dir(a.dir().join("sessions")) else { continue };
+        for e in rd.flatten() {
+            let name = e.file_name();
+            if !name.as_encoded_bytes().ends_with(b".json") {
+                continue;
+            }
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            name.hash(&mut h);
+            if let Ok(m) = e.metadata() {
+                (m.len(), m.modified().ok()).hash(&mut h);
+            }
+            sum = sum.wrapping_add(h.finish());
+        }
+    }
+    sum
+}
+
+/// What a running session is known by (a row's, across the list being asked again).
+pub fn key(session: &str) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    session.hash(&mut h);
+    h.finish()
 }
 
 impl Running {
@@ -48,11 +102,36 @@ impl Running {
         self.live_loading.is_some()
     }
 
+    /// While the list shows: ask for it again if the session folders changed, or a session
+    /// listed (on an account not sandboxed, whose process numbers are this computer's) is gone.
+    pub fn keep_current(&mut self, bin: &str, accounts: &[Account], wake: Waker) {
+        let now = Instant::now();
+        if self.live_loading.is_some() || self.checked.is_some_and(|t| now - t < CHECK_EVERY) {
+            return;
+        }
+        self.checked = Some(now);
+        let died = |l: &Live| cfg!(unix) && l.pid != 0 && accounts.get(l.account).is_some_and(|a| !a.is_work()) && !crate::scratch::alive(l.pid);
+        if stamp(accounts) != self.live_stamp || self.live_at.is_none_or(|t| now - t >= ANYWAY) || self.live.iter().any(died) {
+            self.load_live(bin, accounts, wake);
+        }
+    }
+
+    /// One of this window's own engines (its tabs are listed as tabs).
+    pub fn is_ours(&self, l: &Live) -> bool {
+        self.own.contains(&l.session) || (l.pid != 0 && self.own_pids.contains(&l.pid))
+    }
+
+    /// The running session known by `k`.
+    pub fn find(&self, k: u64) -> Option<&Live> {
+        self.live.iter().find(|l| key(&l.session) == k)
+    }
+
     /// Ask each account which sessions are running on this computer (again).
     pub fn load_live(&mut self, bin: &str, accounts: &[Account], wake: Waker) {
         if self.live_loading.is_some() {
             return;
         }
+        self.live_stamp = stamp(accounts);
         let (tx, rx) = channel();
         let (bin, accounts) = (bin.to_string(), accounts.to_vec());
         std::thread::spawn(move || {
@@ -60,6 +139,7 @@ impl Running {
             wake();
         });
         self.live_loading = Some(rx);
+        self.live_at = Some(Instant::now());
         self.version += 1;
     }
 
@@ -154,6 +234,8 @@ impl Running {
 pub struct Live {
     /// Which of Crud-Code's accounts listed it.
     pub account: usize,
+    /// Its process, as Claude Code saw it (inside a sandbox, the sandbox's own numbering).
+    pub pid: u32,
     pub session: String,
     pub name: String,
     pub cwd: PathBuf,
@@ -172,6 +254,7 @@ pub fn parse_live(account: usize, json: &str) -> Vec<Live> {
         .filter(|v| !s(v, "sessionId").is_empty())
         .map(|v| Live {
             account,
+            pid: v.get("pid").and_then(Value::as_u64).and_then(|p| u32::try_from(p).ok()).unwrap_or(0),
             session: s(v, "sessionId"),
             name: s(v, "name"),
             cwd: PathBuf::from(s(v, "cwd")),
@@ -250,6 +333,35 @@ pub fn list_running(bin: &str, accounts: &[Account]) -> (Vec<Live>, Vec<String>)
 mod tests {
     use super::*;
 
+    /// The session folders of this computer's accounts, looked at as the list does each second.
+    #[test]
+    #[ignore]
+    fn looking_at_the_session_folders_is_cheap() {
+        let home = crate::config::home();
+        let accounts: Vec<Account> = [None, Some(home.join(".claude-work"))].into_iter().map(|d| Account { name: "a".into(), config_dir: d, work: false }).collect();
+        let t0 = Instant::now();
+        let n = 1000;
+        for _ in 0..n {
+            std::hint::black_box(stamp(&accounts));
+        }
+        println!("one look: {:?}", t0.elapsed() / n);
+    }
+
+    #[test]
+    fn this_windows_own_engines_arent_running_elsewhere() {
+        let l = |s: &str, pid| Live { account: 0, pid, session: s.into(), name: String::new(), cwd: "/p".into(), kind: String::new(), status: String::new(), started: 0 };
+        // A closed tab's (or a copy's first) id; a new chat's engine, before it says its id; another's.
+        let mut r = Running { live: vec![l("closed-tab", 0), l("new-chat", 42), l("elsewhere", 7)], own_pids: vec![42], ..Running::default() };
+        r.own.insert("closed-tab".into());
+        let shown: Vec<&str> = r.live.iter().filter(|x| !r.is_ours(x)).map(|x| x.session.as_str()).collect();
+        assert_eq!(shown, ["elsewhere"]);
+        // Rows are known by their session, wherever the list puts them next time.
+        assert_eq!(r.find(key("elsewhere")).map(|x| x.pid), Some(7));
+        r.live.reverse();
+        assert_eq!(r.find(key("elsewhere")).map(|x| x.pid), Some(7));
+        assert!(r.find(key("gone")).is_none());
+    }
+
     #[test]
     fn running_sessions_parse_and_skip_what_isnt_one() {
         let json = r#"[{"pid":1,"cwd":"/w/app","kind":"background","startedAt":5,"sessionId":"s1","name":"hunt","status":"busy"},
@@ -257,7 +369,7 @@ mod tests {
                        {"pid":3,"cwd":"/w/notes","sessionId":"s3"}]"#;
         let v = parse_live(1, json);
         assert_eq!(v.len(), 2);
-        assert_eq!(v[0], Live { account: 1, session: "s1".into(), name: "hunt".into(), cwd: "/w/app".into(), kind: "background".into(), status: "busy".into(), started: 5 });
+        assert_eq!(v[0], Live { account: 1, pid: 1, session: "s1".into(), name: "hunt".into(), cwd: "/w/app".into(), kind: "background".into(), status: "busy".into(), started: 5 });
         assert_eq!((v[1].session.as_str(), v[1].name.as_str(), v[1].started), ("s3", "", 0));
         assert!(parse_live(0, "Not logged in").is_empty());
         assert!(parse_live(0, "").is_empty());

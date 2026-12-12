@@ -396,6 +396,11 @@ pub struct Session {
 }
 
 impl Session {
+    /// Its engine's process, while it has one.
+    pub fn engine_pid(&self) -> Option<u32> {
+        self.engine.as_ref().map(Engine::pid)
+    }
+
     pub fn new(account: Account, cwd: PathBuf, bin: String, wake: Waker) -> Session {
         // No mode: the engine starts in the account's default and says which in its init reply.
         let opts = SpawnOpts { bin, config_dir: account.config_dir.clone(), cwd: cwd.clone(), permission_mode: String::new(), ..Default::default() };
