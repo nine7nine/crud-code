@@ -46,6 +46,9 @@ pub struct SpawnOpts {
     pub sandbox: Option<Vec<String>>,
     /// More arguments, last.
     pub extra_args: Vec<String>,
+    /// `--worktree <name>`: Claude Code makes a git worktree of the folder's repository and works
+    /// there (only for the engine that makes it: later ones start in the worktree's folder).
+    pub worktree: Option<String>,
 }
 
 impl SpawnOpts {
@@ -104,6 +107,10 @@ impl SpawnOpts {
                 a.push(flag.into());
                 a.push(v.into());
             }
+        }
+        if let Some(w) = self.worktree.as_deref().filter(|w| !w.is_empty()) {
+            a.push("--worktree".into());
+            a.push(w.into());
         }
         if let Some(c) = &self.mcp_config {
             a.push("--mcp-config".into());
@@ -270,6 +277,8 @@ mod tests {
         assert!(a.contains("--resume abc --fork-session"));
         assert!(!a.contains("--resume-session-at"));
         assert!(a.contains("--model opus --effort high --autocompact 150000"));
+        assert!(!a.contains("--worktree"));
+        assert!(SpawnOpts { worktree: Some("feat".into()), ..o.clone() }.args().join(" ").contains("--worktree feat"));
         let at = SpawnOpts { resume_at: Some("m7".into()), ..o.clone() }.args().join(" ");
         assert!(at.contains("--resume abc --fork-session --resume-session-at m7"));
         assert!(a.ends_with("--add-dir /a --add-dir /b"));

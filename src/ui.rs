@@ -51,6 +51,7 @@ const CLIENT_COMMANDS: &[(&str, &str)] = &[
     ("rename", "Rename the current conversation"),
     ("rewind", "Go back to before an earlier prompt (the conversation, the code, or both), or branch from there in a new tab"),
     ("retry", "Try Claude's last reply again, from the same prompt"),
+    ("worktree", "A new tab working in a git worktree of this repository (list · remove <name>)"),
     ("branch", "Fork the conversation into a new session"),
     ("copy", "Copy Claude's last response to the clipboard"),
     ("terminal", "Copy the command that continues this conversation in a terminal"),
@@ -240,6 +241,10 @@ pub struct Fx {
     pub settings_at: Option<&'static str>,
     /// A new tab branched from before this prompt: (its message id, its text).
     pub branch: Option<(String, String)>,
+    /// /worktree <name>: a new tab in that worktree of this repository ("": a fresh name).
+    pub worktree: Option<String>,
+    /// /worktree remove <name> [--force].
+    pub worktree_remove: Option<(String, bool)>,
 }
 
 /// Mouse events in cell coordinates.
@@ -270,6 +275,10 @@ enum Job {
     /// `claude mcp …` finished: the subcommand, did it change the servers, did it work, and what
     /// it said.
     Mcp(String, bool, bool, String),
+    /// This tab's worktree, as it stands (for the header).
+    Worktree(String),
+    /// /worktree's list of this repository's worktrees.
+    Worktrees(String),
 }
 
 /// Which way a handoff prompt is asking about.
@@ -365,6 +374,10 @@ pub struct Pane {
     ask: Option<ask::Ask>,
     /// /rewind's target: the prompt's message id and its text.
     rewind_to: Option<(String, String)>,
+    /// A worktree tab's header line (how it stands), asked for once, and again after each turn.
+    wt_line: Option<String>,
+    wt_asked: bool,
+    wt_was_busy: bool,
     /// A branch asked for in a choice, for the window to open.
     branch_req: Option<(String, String)>,
     /// "Send" mode (`/send` alone): the next message goes to another tab.
@@ -673,6 +686,9 @@ impl Pane {
             handoff: None,
             ask: None,
             rewind_to: None,
+            wt_line: None,
+            wt_asked: false,
+            wt_was_busy: false,
             branch_req: None,
             sending: None,
             peers: Vec::new(),
@@ -751,6 +767,12 @@ impl Pane {
         let mut changed = self.s.pump();
         // Auto-continue, once the plan's limit has reset.
         changed |= self.s.tick();
+        // A worktree tab's header: how it stands, at the start and after each turn.
+        if self.s.worktree.is_some() && (self.wt_line.is_none() && !self.wt_asked || self.wt_was_busy && !self.s.busy) {
+            self.wt_asked = true;
+            self.refresh_worktree();
+        }
+        self.wt_was_busy = self.s.busy;
         // Withdrawn messages (Esc, ↑, a restart) come back to the input box.
         let back = std::mem::take(&mut self.s.put_back);
         if !back.is_empty() {
@@ -913,6 +935,8 @@ impl Pane {
                     self.note(Kind::Sys, if out.is_empty() { format!("claude mcp {sub}: done.") } else { out.to_string() });
                 }
             }
+            Job::Worktree(line) => self.wt_line = Some(line),
+            Job::Worktrees(text) => self.note(Kind::Sys, text),
             Job::Prompts(p) => {
                 // Anything typed since the tab opened stays newest.
                 let mut all = p;
@@ -1934,6 +1958,13 @@ impl Pane {
                 g.put_cols_yx(hy + 2, tx, room, &ell("✎ scratch · deleted when closed · /keep saves it"))
             } else if s.scratch {
                 g.put_cols_yx(hy + 2, tx, room, &ell("✎ scratch chat · kept"))
+            } else if let Some(w) = &s.worktree {
+                // A worktree: the repository's folder, then which worktree and how it stands.
+                let top = tilde(&w.top);
+                let n = g.put_cols_yx(hy + 2, tx, room, &ell(&top));
+                g.set_fg(0x5fd7d7);
+                let line = self.wt_line.clone().unwrap_or_else(|| format!("⑂ {}", w.name));
+                n + if room > n + 2 { g.put_cols_yx(hy + 2, tx + n + 2, room - n - 2, &ell(&line)) + 2 } else { 0 }
             } else {
                 g.put_cols_yx(hy + 2, tx, room, &ell(&tilde(&s.cwd)))
             };
@@ -3464,6 +3495,18 @@ impl Pane {
                     self.overlay = Some(Overlay::Choice { kind: ChoiceKind::Effort, title: "effort".into(), items, sel });
                 }
             }
+            "/worktree" | "/worktrees" => {
+                let words: Vec<&str> = arg.split_whitespace().collect();
+                match words.as_slice() {
+                    [] if cmd == "/worktrees" => self.list_worktrees(),
+                    ["list"] | ["ls"] => self.list_worktrees(),
+                    ["remove" | "rm", name] => fx.worktree_remove = Some((name.to_string(), false)),
+                    ["remove" | "rm", name, "--force"] | ["remove" | "rm", "--force", name] => fx.worktree_remove = Some((name.to_string(), true)),
+                    [] => fx.worktree = Some(String::new()),
+                    [name] => fx.worktree = Some(name.to_string()),
+                    _ => self.note(Kind::Sys, "/worktree [name] opens a tab in a worktree · /worktree list · /worktree remove <name> [--force]"),
+                }
+            }
             "/retry" => {
                 let last = self.s.blocks.iter().rev().find(|b| b.kind == Kind::User && !b.queued);
                 match last.map(|b| (b.uuid.clone(), b.text.clone())) {
@@ -3751,6 +3794,40 @@ impl Pane {
     }
 
     /// /memory's list, from the engine's own count: what loads, from where, and its cost.
+    /// Ask git how this tab's worktree stands (for the header).
+    fn refresh_worktree(&mut self) {
+        let Some(w) = self.s.worktree.clone() else { return };
+        self.spawn_job(move || {
+            // A new tab's engine is still making it: give it a few seconds.
+            for _ in 0..40 {
+                if w.path.join(".git").exists() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+            Job::Worktree(crate::worktree::describe(&w, crate::worktree::state(&w)))
+        });
+    }
+
+    /// /worktree: this repository's worktrees (Claude Code's), and how each stands.
+    fn list_worktrees(&mut self) {
+        let cwd = self.s.cwd.clone();
+        self.spawn_job(move || {
+            let Some(top) = crate::worktree::main_top(&cwd) else { return Job::Worktrees("This folder isn't in a git repository.".into()) };
+            let all = crate::worktree::list(&top);
+            let mut m = format!("Worktrees of {} (in .claude/worktrees)", tilde(&top));
+            if all.is_empty() {
+                m.push_str("\n  none yet");
+            }
+            for w in &all {
+                let d = crate::worktree::describe(w, crate::worktree::state(w));
+                m.push_str(&format!("\n  {}  ({})", d, w.branch));
+            }
+            m.push_str("\n/worktree <name> opens a new tab in one (making it if it isn't there); /worktree remove <name> removes one and its branch.");
+            Job::Worktrees(m)
+        });
+    }
+
     /// An MCP server's status, as the engine last said ("connected", "failed", "disabled", …).
     fn mcp_status(&self, name: &str) -> String {
         let list = self.s.mcp_servers.as_array().cloned().unwrap_or_default();
@@ -4092,6 +4169,7 @@ const HELP: &str = "Crud-Code — keys & modes
   /            commands   ·   @   files   ·   !cmd   run a shell command   ·   #note   add to ./CLAUDE.md
   /resume [name]  reopen a session   ·   /rename name   ·   /branch   ·   /clear
   /retry          Claude's last reply again   ·   /rewind (esc esc)   back to an earlier prompt, or a new tab from there
+  /worktree [name]  a new tab in a git worktree, so this folder is left alone   ·   /worktree list   ·   /worktree remove <name>
   /terminal       copy the command that continues this conversation in a terminal (claude --resume)
   /send [@who]    send a message to another tab, any account (@work, @personal, @2); the reply
                   comes back here; you're asked before it goes and before Claude gets the reply
@@ -4205,7 +4283,7 @@ mod tests {
     /// Every command Crud-Code runs itself is in the / menu (or is another name for one).
     #[test]
     fn every_command_handled_here_is_in_the_menu() {
-        const OTHER_NAMES: &[&str] = &["sessions", "continue", "fork", "settings", "exit", "stats", "rc", "bashes"];
+        const OTHER_NAMES: &[&str] = &["sessions", "continue", "fork", "settings", "exit", "stats", "rc", "bashes", "worktrees"];
         let src = include_str!("ui.rs");
         let body = &src[src.find("fn command(&mut self").unwrap()..];
         let body = &body[..body.find("\n    fn ").unwrap_or(body.len())];

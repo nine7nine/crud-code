@@ -333,6 +333,8 @@ pub struct Session {
     limited: Option<i64>,
     /// When this tab sends "continue" (epoch seconds), the limit having reset.
     pub continue_at: Option<i64>,
+    /// The git worktree this tab works in, if it's one of Claude Code's.
+    pub worktree: Option<crate::worktree::Worktree>,
     /// A sign-in page to open in the browser (asked for in /mcp).
     pub open_url: Option<String>,
     pub cost: f64,
@@ -441,6 +443,7 @@ impl Session {
             auto_continue: false,
             limited: None,
             continue_at: None,
+            worktree: None,
             open_url: None,
             cost: 0.0,
             duration_ms: 0.0,

@@ -178,6 +178,13 @@ and each account's settings.json, CLAUDE.md and settings.local.json. Edit opens 
   or on for the folder, which Claude Code remembers. `/mcp add …`, `/mcp remove …` and the other
   `claude mcp` subcommands run Claude Code's own, as this tab's engine runs (its account and
   sandbox), and the tab's engine restarts to pick up a change.
+- **Worktree tabs:** `/worktree [name]` opens a new tab whose Claude works in a git worktree of
+  the repository (Claude Code's own `--worktree`: `.claude/worktrees/<name>`, on branch
+  `worktree-<name>`), so the folder itself is left alone. Its header shows how far it has gone
+  (ahead of and behind the branch it came from, uncommitted changes). Closing the tab removes the
+  worktree and its branch if nothing was done in it; otherwise it's kept, and the tab you're on
+  says so. `/worktree list` shows them; `/worktree remove <name>` removes one (`--force` even with
+  work in it).
 - **Again, or another way:** `/retry` has Claude answer the last prompt again (asking first
   whether to undo what the last reply changed in the files). In `/rewind` (Esc Esc), "A new tab
   from before it" branches: a new tab with the conversation as it was before that prompt, the

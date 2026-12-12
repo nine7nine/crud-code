@@ -48,6 +48,7 @@ mod textarea;
 mod theme;
 mod ui;
 mod usage;
+mod worktree;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -680,6 +681,10 @@ fn main() {
 
 /// What the config says about a tab's engine: the handoff tool, and its sandbox.
 fn prepare(s: &mut Session, cfg: &config::Config) {
+    // A tab opened in one of Claude Code's worktrees knows it (its header says how it stands).
+    if s.worktree.is_none() && s.cwd.to_string_lossy().contains("/.claude/worktrees/") {
+        s.worktree = worktree::detect(&s.cwd);
+    }
     s.handoff_tool = !s.account.is_work() && handoff::available(cfg);
     s.sandbox = sandbox::policy(cfg, &s.account, &s.cwd, &s.opts.add_dirs);
     // Work engines use their own GitHub CLI login (and so git's gh credential helper does too),
@@ -1264,6 +1269,12 @@ impl App {
         if let Some((prompt, text)) = fx.branch.clone() {
             self.open_branch(tab, &prompt, &text);
         }
+        if let Some(name) = fx.worktree.clone() {
+            self.open_worktree(tab, &name);
+        }
+        if let Some((name, force)) = fx.worktree_remove.clone() {
+            self.remove_worktree(tab, &name, force);
+        }
         if let Some(p) = &fx.edit {
             self.edit_file(p);
             if let (Some(key), Some(Page::Settings(st))) = (fx.edit_at, &mut self.page) {
@@ -1578,6 +1589,76 @@ impl App {
         self.dirty = true;
     }
 
+    /// /worktree <name> in tab `from`: a new tab working in a git worktree of its repository,
+    /// made by Claude Code (`--worktree`), or the one there already.
+    fn open_worktree(&mut self, from: usize, name: &str) {
+        let Some(src) = self.panes.get_mut(from) else { return };
+        let Some(top) = worktree::main_top(&src.s.cwd) else {
+            src.s.note(session::Kind::Error, "This folder isn't in a git repository, so there's no worktree to make.");
+            return;
+        };
+        let name = if name.is_empty() { worktree::fresh_name(&top) } else { name.to_string() };
+        if !worktree::valid_name(&name) {
+            src.s.note(session::Kind::Error, format!("“{name}” can't name a worktree: letters, digits, . _ and - only."));
+            return;
+        }
+        let account = src.s.account.clone();
+        let path = worktree::path_for(&top, &name);
+        let mut s = Session::new(account, top.clone(), self.bin.clone(), self.waker.clone());
+        if path.is_dir() {
+            // There already: a tab in it, as in any folder.
+            s.cwd = path.clone();
+            s.opts.cwd = path;
+            prepare(&mut s, &self.cfg);
+            s.start(None, false);
+        } else {
+            let base = worktree::branch(&top).unwrap_or_else(|| "HEAD".into());
+            prepare(&mut s, &self.cfg);
+            // This engine makes it (Claude Code's worktree hooks and .worktreeinclude apply);
+            // the tab works there from now on, restarts and resumes included.
+            s.opts.worktree = Some(name.clone());
+            s.start(None, false);
+            s.opts.worktree = None;
+            s.cwd = path.clone();
+            s.opts.cwd = path.clone();
+            s.worktree = Some(worktree::Worktree { top: top.clone(), name: name.clone(), path: path.clone(), branch: format!("worktree-{name}"), base: base.clone(), created: true });
+            s.note(
+                session::Kind::Sys,
+                format!(
+                    "⑂ A worktree of {}: {}, on branch worktree-{name} from {base}. Claude works there, and the folder itself is left alone. Closing the tab removes the worktree if nothing was done in it; otherwise it's kept (/worktree lists them).",
+                    config::tilde(&top),
+                    config::tilde(&path)
+                ),
+            );
+        }
+        let p = Pane::new(s, self.waker.clone());
+        self.panes.push(p);
+        self.switch(self.panes.len() - 1);
+        self.dirty = true;
+    }
+
+    /// /worktree remove <name> [--force] in tab `from`.
+    fn remove_worktree(&mut self, from: usize, name: &str, force: bool) {
+        let Some(top) = self.panes.get(from).and_then(|p| worktree::main_top(&p.s.cwd)) else { return };
+        let say = match worktree::list(&top).into_iter().find(|w| w.name == name) {
+            None => format!("There's no worktree “{name}” in {} (/worktree lists them).", config::tilde(&top)),
+            Some(w) if self.panes.iter().any(|p| p.s.cwd == w.path) => format!("A tab is working in “{name}”: close it first."),
+            Some(w) => match worktree::state(&w) {
+                Some(st) if !force && !worktree::empty(&st) => format!(
+                    "“{name}” has work in it ({}). /worktree remove {name} --force removes it anyway, and that work with it.",
+                    worktree::describe(&w, Some(st)).trim_start_matches(&format!("⑂ {name} · "))
+                ),
+                _ => match worktree::remove(&w, force) {
+                    Ok(()) => format!("⑂ Removed the worktree “{name}” and its branch {}.", w.branch),
+                    Err(e) => format!("“{name}” couldn't be removed: {e}"),
+                },
+            },
+        };
+        if let Some(p) = self.panes.get_mut(from) {
+            p.s.note(session::Kind::Sys, say);
+        }
+    }
+
     /// A past session (found by searching), reopened in a new tab in its folder.
     fn open_resumed(&mut self, account: config::Account, cwd: PathBuf, id: &str) {
         if !cwd.is_dir() {
@@ -1731,7 +1812,31 @@ impl App {
         }
         let p = self.panes.remove(i);
         let gone = p.id;
+        let wt = p.s.worktree.clone().filter(|w| w.created && w.path.is_dir() && !self.panes.iter().any(|q| q.s.cwd == w.path));
         forget_scratch(p);
+        // A worktree this tab made goes with it if nothing was done in it; otherwise it's kept,
+        // and the tab you're on says so.
+        if let Some(w) = wt {
+            let kept = match worktree::state(&w) {
+                Some(st) if worktree::empty(&st) => match worktree::remove(&w, false) {
+                    Ok(()) => None,
+                    Err(e) => Some(format!("⑂ The worktree “{}” couldn't be removed: {e}", w.name)),
+                },
+                st => Some(format!(
+                    "⑂ Kept the worktree “{}” ({}): /worktree {} opens it again; /worktree remove {} removes it.",
+                    w.name,
+                    worktree::describe(&w, st).trim_start_matches(&format!("⑂ {} · ", w.name)),
+                    w.name,
+                    w.name
+                )),
+            };
+            if let Some(m) = kept {
+                let at = if i < self.panes.len() { i } else { self.panes.len().saturating_sub(1) };
+                if let Some(q) = self.panes.get_mut(at) {
+                    q.s.note(session::Kind::Sys, m);
+                }
+            }
+        }
         self.mru.retain(|t| *t != gone);
         // The last one: back to picking a session (Ctrl+Q or the window's × quits).
         if self.panes.is_empty() {
