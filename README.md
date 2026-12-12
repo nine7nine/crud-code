@@ -18,7 +18,8 @@ Crud-Code started as **crud-cli**, a notcurses terminal front-end in C. Everythi
 scripts/sdl.sh fetch      # once: the pinned, patched SDL3 source
 cargo build --release     # → target/release/crud-code
 scripts/check.sh          # rustfmt, clippy (warnings fail), the tests, then the tests under
-                          # AddressSanitizer + LeakSanitizer (nightly; SKIP_ASAN=1 skips it)
+                          # AddressSanitizer + LeakSanitizer and ThreadSanitizer (nightly;
+                          # SKIP_ASAN=1, SKIP_TSAN=1 skip them)
 ```
 
 ```sh
