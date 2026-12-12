@@ -52,6 +52,7 @@ const CLIENT_COMMANDS: &[(&str, &str)] = &[
     ("rewind", "Go back to before an earlier prompt: the conversation, the code, or both"),
     ("branch", "Fork the conversation into a new session"),
     ("copy", "Copy Claude's last response to the clipboard"),
+    ("terminal", "Copy the command that continues this conversation in a terminal"),
     ("export", "Export the conversation to Markdown"),
     ("model", "Switch the model for this session"),
     ("effort", "Adjust how much reasoning to spend"),
@@ -3288,6 +3289,19 @@ impl Pane {
                 }
                 _ => self.note(Kind::Sys, "no response to copy yet"),
             },
+            "/terminal" => match terminal_command(&self.s) {
+                None => self.note(Kind::Sys, "There's no conversation to continue yet: send a message first."),
+                Some(cmd) => {
+                    let mut m = format!(
+                        "Copied. Paste it in a terminal to continue this conversation there:\n  {cmd}\nClose this tab first, so the two don't both write to the conversation. (Claude Code's own `claude --resume` list leaves out conversations that apps like this one started, but resuming one by its id works.)"
+                    );
+                    if self.s.scratch && !self.s.kept {
+                        m.push_str("\nThis is a scratch chat: /keep it first, or closing the tab deletes it.");
+                    }
+                    fx.copy = Some(cmd);
+                    self.note(Kind::Sys, m);
+                }
+            },
             "/branch" | "/fork" => {
                 let id = self.s.session_id.clone();
                 if self.s.branch() {
@@ -3820,6 +3834,7 @@ const HELP: &str = "Crud-Code — keys & modes
   ctrl+b       while a command runs: move it to the background (/tasks lists them)
   /            commands   ·   @   files   ·   !cmd   run a shell command   ·   #note   add to ./CLAUDE.md
   /resume [name]  reopen a session   ·   /rename name   ·   /branch   ·   /clear
+  /terminal       copy the command that continues this conversation in a terminal (claude --resume)
   /send [@who]    send a message to another tab, any account (@work, @personal, @2); the reply
                   comes back here; you're asked before it goes and before Claude gets the reply
   /remote-control [off]  use this tab from the Claude app or claude.ai; Claude here reaches your other devices
@@ -3831,6 +3846,17 @@ const HELP: &str = "Crud-Code — keys & modes
   /hooks · /permissions  edit them, checked as you type   ·   /theme · /keybindings · /release-notes
   /model · /effort · /plan · /vim · /usage · /cost · /status · /export · /diff
   start: crud-code [dir] [--account work] [-c | -r <name|id>]";
+
+/// The shell command that continues `s`'s conversation in the terminal app: its folder, its
+/// account's config dir (when not Claude Code's default), and `--resume <id>`.
+fn terminal_command(s: &Session) -> Option<String> {
+    if s.session_id.is_empty() {
+        return None;
+    }
+    let q = |p: &Path| crate::platform::sh_quote(&p.to_string_lossy());
+    let env = s.account.config_dir.as_deref().map(|d| format!("CLAUDE_CONFIG_DIR={} ", q(d))).unwrap_or_default();
+    Some(format!("cd {} && {env}claude --resume {}", q(&s.cwd), s.session_id))
+}
 
 /// The notes for `running` (else the newest), and the versions out since.
 fn release_notes_for(text: &str, running: &str) -> String {
@@ -3876,6 +3902,17 @@ mod tests {
             }
         }
         assert!(missing.is_empty(), "not in CLIENT_COMMANDS: {missing:?}");
+    }
+
+    #[test]
+    fn terminal_command_resumes_by_id_in_the_folder_and_account() {
+        use crate::config::Account;
+        let mut s = Session::new(Account { name: "w".into(), config_dir: Some("/tmp/a b/.claude-work".into()), work: true }, PathBuf::from("/srv/it's"), "true".into(), Arc::new(|| {}));
+        assert_eq!(terminal_command(&s), None);
+        s.session_id = "1234-abcd".into();
+        assert_eq!(terminal_command(&s).unwrap(), "cd '/srv/it'\\''s' && CLAUDE_CONFIG_DIR='/tmp/a b/.claude-work' claude --resume 1234-abcd");
+        s.account.config_dir = None;
+        assert_eq!(terminal_command(&s).unwrap(), "cd '/srv/it'\\''s' && claude --resume 1234-abcd");
     }
 
     #[test]

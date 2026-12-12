@@ -167,6 +167,10 @@ and each account's settings.json, CLAUDE.md and settings.local.json. Edit opens 
 - **Claude Code's own screens:** `/hooks` and `/permissions` open settings.json in the file editor,
   `/theme` opens Appearance, `/release-notes` shows what's new in the version a tab runs, and
   `/logout` logs the tab's account out (after asking).
+- **Continuing in a terminal:** Claude Code's own `claude --resume` list leaves out
+  conversations that apps started, Crud-Code's included. `/terminal` copies the command that
+  continues this tab's conversation there (`cd <folder> && claude --resume <id>`, with the
+  account's config folder when it isn't `~/.claude`). Close the tab before running it.
 - **Everything else:** `/help` lists the rest.
 
 ## License

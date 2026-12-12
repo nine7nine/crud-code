@@ -384,7 +384,8 @@ pub fn run_in_terminal(term: &[String], script: &str, scrub: &[&str], stop: &std
     res
 }
 
-fn sh_quote(s: &str) -> String {
+/// `s` in single quotes, for a POSIX shell.
+pub fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
