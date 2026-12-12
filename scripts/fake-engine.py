@@ -21,6 +21,11 @@ reads and writes nothing but stdin and stdout.
 FAKE_AGENTS, else made-up ones (one if CLAUDE_CONFIG_DIR's last part starts with "w", as for a
 work account; else two). FAKE_SESSION fixes this engine's session id (so a listed session can be
 one of the tabs).
+
+Started with `--tools ListAgents` (Crud-Code's lookup of your other devices' sessions), it answers
+any prompt with a ListAgents call: the rows in FAKE_REMOTE (JSON), else two made-up ones. With
+FAKE_NO_RC=w, an account whose CLAUDE_CONFIG_DIR's last part starts with "w" doesn't have Remote
+Control.
 """
 import json
 import os
@@ -29,6 +34,27 @@ import time
 import uuid
 
 SESSION = os.environ.get("FAKE_SESSION") or str(uuid.uuid4())
+LOOKUP = "ListAgents" in sys.argv[sys.argv.index("--tools") + 1:sys.argv.index("--tools") + 2] if "--tools" in sys.argv else False
+
+
+def rc_available():
+    pre = os.environ.get("FAKE_NO_RC")
+    return not (pre and os.path.basename(os.environ.get("CLAUDE_CONFIG_DIR", "").rstrip("/")).startswith(pre))
+
+
+def list_agents():
+    tid = "toolu_fake_" + uuid.uuid4().hex[:8]
+    assistant([{"type": "tool_use", "id": tid, "name": "ListAgents", "input": {}}])
+    rows = json.loads(os.environ["FAKE_REMOTE"]) if os.environ.get("FAKE_REMOTE") else [
+        {"name": "this computer's own", "ref": "aaaaaa", "type": "interactive", "status": "idle"},
+        {"name": "CEF build for Teams-SDL-CEF", "ref": "5be30b", "type": "remote_control", "status": "idle"},
+        {"name": "Per-instrument effects architecture", "ref": "9079a1", "type": "remote_control", "status": "offline"},
+    ]
+    listing = "Peer sessions (%d):\n" % len(rows) + "\n".join("  %s [%s]" % (r["name"], r["ref"]) for r in rows)
+    out({"type": "user", "session_id": SESSION, "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tid, "content": listing}]},
+         "tool_use_result": {"listing": listing, "sections": [{"kind": "sessions", "total": len(rows), "rows": rows}], "notes": []}})
+    assistant([{"type": "text", "text": "done"}])
+    result("done")
 
 
 def agents():
@@ -189,7 +215,7 @@ def main():
             if sub == "initialize":
                 import os
                 ok(m["request_id"], {"commands": [], "models": [], "account": {}, "claude_code_version": "fake",
-                                     "remote_control_available": True, "remote_control_auto_enable": os.environ.get("FAKE_RC_AUTO") == "1"})
+                                     "remote_control_available": rc_available(), "remote_control_auto_enable": os.environ.get("FAKE_RC_AUTO") == "1"})
             elif sub == "remote_control":
                 if m["request"].get("enabled"):
                     system("bridge_state", state="ready")
@@ -225,7 +251,9 @@ def main():
             if m.get("uuid"):
                 prompts[m["uuid"]] = text
             word = (text.split() or [""])[0].lower()
-            if word == "ask":
+            if LOOKUP:
+                list_agents()
+            elif word == "ask":
                 ask(QUESTIONS, pending)
             elif word == "ask1":
                 ask(QUESTIONS[:1], pending)

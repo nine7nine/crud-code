@@ -50,6 +50,17 @@ background. Claude Code's own `claude agents --json` supplies the list. Enter on
 - Otherwise, a new tab opens with a copy of its conversation, to carry on here. The original
   keeps running where it is. (A session that hasn't said anything yet has nothing to copy.)
 
+Under "Other devices", "Find sessions on your other devices" lists your Remote Control sessions
+elsewhere (Ctrl+R looks again):
+- Claude Code lists them only from a session with Remote Control on. So the lookup starts a
+  small one on each account for a moment: unsaved, its only tool the session list, on Haiku.
+- It signs in with your subscription, as tabs do, never an API key. A work account's runs in
+  the work sandbox.
+- Claude Code doesn't say which device each session is on, so they're listed together.
+
+Enter on one starts a message to it. You land in a tab on that account with Remote Control on
+(or a new scratch tab with it turned on), with the request started for you to finish.
+
 Ctrl+R refreshes the list.
 
 **Scratch chats.** For quick questions you don't want kept. "New scratch chat" sits at the top

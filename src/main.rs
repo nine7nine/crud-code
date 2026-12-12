@@ -17,6 +17,7 @@ mod browser;
 mod chrome;
 mod desk;
 mod config;
+mod devices;
 mod links;
 mod platform;
 mod scratch;
@@ -905,6 +906,9 @@ impl App {
                 } else if let Some((account, cwd, id)) = fx.copy {
                     self.page = None;
                     self.open_copy(account, cwd, &id);
+                } else if let Some((account, name, reference)) = fx.message {
+                    self.page = None;
+                    self.message_remote(account, &name, &reference);
                 } else if fx.close {
                     self.page = None;
                 }
@@ -1240,6 +1244,29 @@ impl App {
         p.copy_at_start(id);
         self.panes.push(p);
         self.switch(self.panes.len() - 1);
+        self.dirty = true;
+    }
+
+    /// Start a message to a session on another device: Claude sends it, from a tab on that
+    /// account with Remote Control on (the current one if it is, else the last such tab, else a
+    /// new scratch tab with it turned on). The input gets the start of the request; you finish it.
+    fn message_remote(&mut self, account: config::Account, name: &str, reference: &str) {
+        let on = |p: &Pane| p.s.account.name == account.name && p.s.remote.on;
+        let at = if self.panes.get(self.current).is_some_and(on) { Some(self.current) } else { self.panes.iter().rposition(on) };
+        match at {
+            Some(i) => self.switch(i),
+            None => {
+                self.new_scratch(account);
+                // On as the engine starts (its handshake turns it on).
+                if let Some(p) = self.panes.last_mut() {
+                    p.s.remote.on = true;
+                    p.s.remote.state = "connecting".into();
+                }
+            }
+        }
+        if let Some(p) = self.panes.get_mut(self.current) {
+            p.ed.set(&format!("Use SendMessage to send this to my session \u{201c}{name}\u{201d} [{reference}] on another device: "));
+        }
         self.dirty = true;
     }
 

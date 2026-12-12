@@ -6,9 +6,11 @@
 //! lists that directory, Ctrl+O opens the desktop's folder picker. The account follows the folder
 //! mapping (then the account last used there) until Tab picks one.
 //!
-//! Its "Devices" tab lists the Claude sessions already running, by device. This computer's come
-//! from `claude agents --json` on each account: Enter goes to the one that's a Crud-Code tab, or
-//! opens a copy of another (a fork: the original keeps running where it is).
+//! Its "Devices" tab lists the Claude sessions already running, by device:
+//! - This computer's come from `claude agents --json` on each account. Enter goes to the one
+//!   that's a Crud-Code tab, or opens a copy of another (a fork: the original keeps running).
+//! - Other devices' (their Remote Control sessions) come from a lookup you start (devices.rs).
+//!   Enter starts a message to one, from a tab on that account with Remote Control on.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -181,6 +183,19 @@ pub struct LaunchFx {
     pub switch_to: Option<usize>,
     /// Open a copy of a running session: (its account, its folder, its session id).
     pub copy: Option<(Account, PathBuf, String)>,
+    /// Start a message to a session on another device: (the account, its name, its ref).
+    pub message: Option<(Account, String, String)>,
+}
+
+/// A row on the Devices tab.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Item {
+    /// A session on this computer (an index into `live`).
+    Here(usize),
+    /// A session on another device (an index into `remote`).
+    Other(usize),
+    /// "Find sessions on your other devices".
+    Find,
 }
 
 /// The Sessions page's tabs: folders to open a session in, or the sessions running on your
@@ -309,9 +324,14 @@ pub struct Launcher {
     live_errors: Vec<String>,
     live_loading: Option<Receiver<(Vec<Live>, Vec<String>)>>,
     live_loaded: bool,
-    /// The running sessions the filter keeps (indices into `live`), and the lit one.
-    live_rows: Vec<usize>,
+    /// The rows the filter keeps, and the lit one.
+    live_rows: Vec<Item>,
     live_sel: usize,
+    /// Other devices' sessions, once looked up (and what went wrong, per account).
+    remote: Vec<crate::devices::Remote>,
+    remote_errors: Vec<String>,
+    remote_loading: Option<Receiver<(Vec<crate::devices::Remote>, Vec<String>)>>,
+    remote_looked: bool,
     /// This computer's name, for its group's title.
     host: Option<String>,
     cfg: Config,
@@ -369,6 +389,10 @@ impl Launcher {
             live_loaded: false,
             live_rows: Vec::new(),
             live_sel: 0,
+            remote: Vec::new(),
+            remote_errors: Vec::new(),
+            remote_loading: None,
+            remote_looked: false,
             host: crate::platform::hostname(),
             cfg: cfg.clone(),
             here,
@@ -419,6 +443,21 @@ impl Launcher {
             self.live_errors = errors;
             self.live_loading = None;
             self.live_loaded = true;
+            // The Find row was lit only because nothing had loaded yet.
+            let first_load = self.live_rows.len() == 1 && self.remote_loading.is_none();
+            self.refilter_live();
+            if first_load {
+                self.live_sel = 0;
+            }
+            changed = true;
+        }
+        if let Some(rx) = &self.remote_loading
+            && let Ok((v, errors)) = rx.try_recv()
+        {
+            self.remote = v;
+            self.remote_errors = errors;
+            self.remote_loading = None;
+            self.remote_looked = true;
             self.refilter_live();
             changed = true;
         }
@@ -440,6 +479,37 @@ impl Launcher {
             w();
         });
         self.live_loading = Some(rx);
+    }
+
+    /// Look up the sessions on your other devices, on every account at once (devices.rs).
+    fn load_remote(&mut self) {
+        if self.remote_loading.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        let (bin, cfg, w) = (self.bin.clone(), self.cfg.clone(), self.wake.clone());
+        std::thread::spawn(move || {
+            let dir = state_dir().join("lookup");
+            let _ = std::fs::create_dir_all(&dir);
+            let jobs: Vec<_> = (0..cfg.accounts.len())
+                .map(|i| {
+                    let (bin, cfg, dir) = (bin.clone(), cfg.clone(), dir.clone());
+                    std::thread::spawn(move || crate::devices::lookup(&cfg, &bin, i, &dir))
+                })
+                .collect();
+            let (mut all, mut errors) = (Vec::new(), Vec::new());
+            for (i, j) in jobs.into_iter().enumerate() {
+                match j.join() {
+                    Ok(Ok(v)) => all.extend(v),
+                    Ok(Err(e)) => errors.push(format!("{}: {e}", cfg.accounts[i].name)),
+                    Err(_) => errors.push(format!("{}: the lookup failed", cfg.accounts[i].name)),
+                }
+            }
+            let _ = tx.send((all, errors));
+            w();
+        });
+        self.remote_loading = Some(rx);
+        self.refilter_live();
     }
 
     /// Show the folders or the running sessions (the filter starts empty on each).
@@ -468,7 +538,7 @@ impl Launcher {
 
     fn refilter_live(&mut self) {
         let q = self.query.trim().to_lowercase();
-        let keep = self.live_rows.get(self.live_sel).map(|&i| self.live[i].session.clone());
+        let keep = self.live_rows.get(self.live_sel).copied().map(|it| self.item_key(it));
         let mut scored: Vec<(i64, usize)> = self
             .live
             .iter()
@@ -481,29 +551,65 @@ impl Launcher {
         if !q.is_empty() {
             scored.sort_by_key(|&(s, i)| (std::cmp::Reverse(s), std::cmp::Reverse(self.live[i].started)));
         }
-        self.live_rows = scored.into_iter().map(|(_, i)| i).collect();
-        self.live_sel = keep.and_then(|k| self.live_rows.iter().position(|&i| self.live[i].session == k)).unwrap_or(0);
+        let mut rows: Vec<Item> = scored.into_iter().map(|(_, i)| Item::Here(i)).collect();
+        if self.remote_looked && self.remote_loading.is_none() {
+            rows.extend(self.remote.iter().enumerate().filter(|(_, r)| fuzzy(&q, &r.name.to_lowercase(), &r.name.to_lowercase()).is_some()).map(|(i, _)| Item::Other(i)));
+        } else {
+            rows.push(Item::Find);
+        }
+        self.live_rows = rows;
+        // The lookup done: its first find is lit.
+        let found = || self.live_rows.iter().position(|it| matches!(it, Item::Other(_)));
+        self.live_sel = match keep {
+            Some(k) => self.live_rows.iter().position(|&it| self.item_key(it) == k).or_else(|| if k == "find" { found() } else { None }),
+            None => None,
+        }
+        .unwrap_or(0);
         self.scroll = 0.0;
         self.follow = true;
     }
 
-    /// Enter on a running session: its tab, or a copy of it here.
-    fn open_live(&self) -> LaunchFx {
-        let Some(l) = self.live_rows.get(self.live_sel).map(|&i| &self.live[i]) else { return LaunchFx::default() };
-        if let Some(t) = self.tab_of(l) {
-            return LaunchFx { switch_to: Some(t), ..LaunchFx::default() };
+    /// What a row is, to keep it lit when the list changes.
+    fn item_key(&self, it: Item) -> String {
+        match it {
+            Item::Here(i) => format!("here {}", self.live[i].session),
+            Item::Other(i) => format!("other {} {}", self.remote[i].account, self.remote[i].reference),
+            Item::Find => "find".into(),
         }
-        let Some(a) = self.cfg.accounts.get(l.account) else { return LaunchFx::default() };
-        LaunchFx { copy: Some((a.clone(), l.cwd.clone(), l.session.clone())), ..LaunchFx::default() }
+    }
+
+    /// Enter on a row: a session's tab, a copy of it here, a message to one on another device,
+    /// or the lookup.
+    fn open_live(&mut self) -> LaunchFx {
+        match self.live_rows.get(self.live_sel).copied() {
+            Some(Item::Here(i)) => {
+                let l = &self.live[i];
+                if let Some(t) = self.tab_of(l) {
+                    return LaunchFx { switch_to: Some(t), ..LaunchFx::default() };
+                }
+                let Some(a) = self.cfg.accounts.get(l.account) else { return LaunchFx::default() };
+                LaunchFx { copy: Some((a.clone(), l.cwd.clone(), l.session.clone())), ..LaunchFx::default() }
+            }
+            Some(Item::Other(i)) => {
+                let r = &self.remote[i];
+                let Some(a) = self.cfg.accounts.get(r.account) else { return LaunchFx::default() };
+                LaunchFx { message: Some((a.clone(), r.name.clone(), r.reference.clone())), ..LaunchFx::default() }
+            }
+            Some(Item::Find) => {
+                self.load_remote();
+                LaunchFx::default()
+            }
+            None => LaunchFx::default(),
+        }
     }
 
     pub fn animating(&self) -> bool {
         false
     }
 
-    /// The folder scan is done.
+    /// Nothing is still loading (the folders, the running sessions, a lookup).
     pub fn settled(&self) -> bool {
-        self.loading.is_none() && !self.browser.as_ref().is_some_and(|b| b.loading())
+        self.loading.is_none() && self.live_loading.is_none() && self.remote_loading.is_none() && !self.browser.as_ref().is_some_and(|b| b.loading())
     }
 
     /// The folder a typed path names (`~/x`, `/x`), if the query is one.
@@ -708,15 +814,11 @@ impl Launcher {
         // The page's tabs: what's listed.
         let mut tx = x0;
         let ty = y + d.u(10.0);
-        let running = match (self.live_loaded, self.live.len()) {
-            (true, n) => format!("Devices · {n}"),
-            (false, _) => "Devices".to_string(),
-        };
-        for (label, v) in [("Folders".to_string(), View::Folders), (running, View::Devices)] {
+        for (label, v) in [("Folders", View::Folders), ("Devices", View::Devices)] {
             let on = self.view == v;
-            let tw = d.width(&label, BODY, on);
+            let tw = d.width(label, BODY, on);
             let hot = self.hover == Some(Hit::View(v));
-            d.text(tx, ty, &label, BODY, on, if on || hot { l.fg } else { l.dim });
+            d.text(tx, ty, label, BODY, on, if on || hot { l.fg } else { l.dim });
             if on {
                 d.fill(Rect::new(tx, ty + d.u(14.0), tw, d.u(3.0)), d.u(1.5), l.accent);
             }
@@ -855,41 +957,61 @@ impl Launcher {
         }
     }
 
-    /// The "Devices" tab: the running sessions, by device, from `y` down.
+    /// The "Devices" tab: the running sessions, by device, from `y` down. One scrolled column:
+    /// each device's title, then its sessions in a card.
     fn draw_running(&mut self, d: &mut Desk, area: Rect, x0: f32, x1: f32, mut y: f32) {
         let l = d.look;
         let w = x1 - x0;
         let fr = Rect::new(x0, y, w, d.u(42.0));
         d.field(fr, &self.query, "Type to filter by name or folder", true, Some(self.query.chars().count()));
-        y = fr.b() + d.u(18.0);
-        // This computer's sessions (other devices' would follow, each under its own title).
-        let title = match &self.host {
-            Some(h) => format!("This computer · {h}"),
-            None => "This computer".to_string(),
-        };
-        d.text(x0 + d.u(2.0), y + d.u(12.0), &title, BODY, true, l.accent);
-        y += d.u(30.0);
+        y = fr.b() + d.u(14.0);
         let hint_h = d.u(40.0);
-        let errs = self.live_errors.len() as f32 * d.u(20.0);
-        let card = Rect::new(x0, y, w, (area.b() - hint_h - d.u(10.0) - errs - y).max(d.u(60.0)));
-        d.card(card);
-        let view = card.inset(d.u(1.0), d.u(1.0));
+        let view = Rect::new(x0, y, w, (area.b() - hint_h - d.u(10.0) - y).max(d.u(60.0)));
         self.list_view = view;
         let row_h = d.u(54.0);
         self.row_h = row_h;
+        let (title_h, gap, edge) = (d.u(30.0), d.u(18.0), d.u(1.0));
         let n = self.live_rows.len();
-        let total = n as f32 * row_h;
-        if self.follow {
-            let top = self.live_sel as f32 * row_h;
+        let here: Vec<usize> = (0..n).filter(|&k| matches!(self.live_rows[k], Item::Here(_))).collect();
+        let other: Vec<usize> = (0..n).filter(|&k| !matches!(self.live_rows[k], Item::Here(_))).collect();
+        // Where things are, from the top of the column.
+        let card1 = (title_h, here.len().max(1) as f32 * row_h + 2.0 * edge);
+        let t2 = card1.0 + card1.1 + gap;
+        let card2 = (t2 + title_h, other.len().max(1) as f32 * row_h + 2.0 * edge);
+        let errs = self.remote_errors.clone();
+        let total = card2.0 + card2.1 + if errs.is_empty() { 0.0 } else { d.u(12.0) + errs.len() as f32 * d.u(20.0) };
+        let row_top = |k: usize| -> f32 {
+            match here.iter().position(|&h| h == k) {
+                Some(p) => card1.0 + edge + p as f32 * row_h,
+                None => card2.0 + edge + other.iter().position(|&o| o == k).unwrap_or(0) as f32 * row_h,
+            }
+        };
+        if self.follow && n > 0 {
+            // A group's first row brings its title into view too.
+            let first = here.first() == Some(&self.live_sel) || other.first() == Some(&self.live_sel);
+            let top = row_top(self.live_sel) - if first { title_h + edge } else { 0.0 };
+            let bottom = row_top(self.live_sel) + row_h + edge;
             if top < self.scroll {
                 self.scroll = top;
-            } else if top + row_h > self.scroll + view.h {
-                self.scroll = top + row_h - view.h;
+            } else if bottom > self.scroll + view.h {
+                self.scroll = bottom - view.h;
             }
             self.follow = false;
         }
         self.scroll = self.scroll.clamp(0.0, (total - view.h).max(0.0));
-        if n == 0 {
+        let oy = view.y - self.scroll;
+        d.clip(Some(view));
+        let title = match &self.host {
+            Some(h) => format!("This computer · {h}"),
+            None => "This computer".to_string(),
+        };
+        d.text(x0 + d.u(2.0), oy + d.u(12.0), &title, BODY, true, l.accent);
+        d.text(x0 + d.u(2.0), oy + t2 + d.u(12.0), "Other devices", BODY, true, l.accent);
+        let c1 = Rect::new(x0, oy + card1.0, w, card1.1);
+        let c2 = Rect::new(x0, oy + card2.0, w, card2.1);
+        d.card(c1);
+        d.card(c2);
+        if here.is_empty() {
             let msg = if self.live_loading.is_some() {
                 "Looking for running sessions…"
             } else if !self.query.is_empty() {
@@ -897,73 +1019,126 @@ impl Launcher {
             } else {
                 "No Claude sessions are running on this computer."
             };
-            d.text(view.x + d.u(18.0), view.y + row_h / 2.0, msg, BODY, false, l.dim);
+            d.text(c1.x + d.u(18.0), c1.y + edge + row_h / 2.0, msg, BODY, false, l.dim);
         }
-        d.clip(Some(view));
-        let first = (self.scroll / row_h).floor() as usize;
-        let count = (view.h / row_h).ceil() as usize + 1;
-        let rad = d.u(11.0);
-        for k in first..(first + count).min(n) {
-            let lv = self.live[self.live_rows[k]].clone();
-            let ry = view.y + k as f32 * row_h - self.scroll;
-            let rr = Rect::new(view.x, ry, view.w, row_h);
-            let sel = k == self.live_sel;
-            if sel {
-                d.fill(rr, if k == 0 || k + 1 == n { rad } else { 0.0 }, l.sel);
-            } else if k + 1 < n && k + 1 != self.live_sel {
-                d.row_line(rr.x + d.u(46.0), rr.r(), rr.b() - d.u(1.0));
+        if other.is_empty() {
+            let msg = if self.query.is_empty() { "No sessions on your other devices." } else { "Nothing matches." };
+            d.text(c2.x + d.u(18.0), c2.y + edge + row_h / 2.0, msg, BODY, false, l.dim);
+        }
+        for (group, card) in [(&here, c1), (&other, c2)] {
+            for (p, &k) in group.iter().enumerate() {
+                let rr = Rect::new(card.x + edge, card.y + edge + p as f32 * row_h, card.w - 2.0 * edge, row_h);
+                if rr.b() < view.y || rr.y > view.b() {
+                    continue;
+                }
+                self.draw_item(d, rr, view, k, p == 0, p + 1 == group.len());
             }
-            let pad = d.u(18.0);
-            let c = self.colour(lv.account, d);
-            let tab = self.tab_of(&lv);
-            // A Crud-Code tab: a filled dot, as on the tab bar; elsewhere: a ring.
-            let (cx, cy, rdot) = (rr.x + pad + d.u(5.0), rr.cy(), d.u(5.0));
-            d.fill(Rect::new(cx - rdot, cy - rdot, rdot * 2.0, rdot * 2.0), rdot, c);
-            if tab.is_none() {
-                let i = rdot - d.u(2.0);
-                d.fill(Rect::new(cx - i, cy - i, i * 2.0, i * 2.0), i, if sel { l.sel } else { l.card });
-            }
-            let tx = rr.x + pad + d.u(28.0);
-            let right = rr.r() - pad;
-            let when = if lv.started > 0 { format!("started {}", ago(lv.started)) } else { String::new() };
-            let (badge, bc) = match tab {
-                Some(t) => (format!("tab {}", t + 1), l.accent),
-                None => (if lv.status == "busy" { "working".to_string() } else { lv.status.clone() }, if lv.status == "idle" { l.faint } else { l.fg }),
-            };
-            let bx = d.text_right(right, rr.cy() - d.u(9.0), &badge, SMALL, true, bc);
-            let wx = d.text_right(right, rr.cy() + d.u(10.0), &when, SMALL, false, l.faint);
-            let ax = if self.cfg.colour_shared(&self.cfg.accounts[lv.account]) { d.text_right(bx.min(wx) - d.u(14.0), rr.cy(), &self.cfg.accounts[lv.account].name, SMALL, true, c) } else { bx.min(wx) };
-            let room = ax - tx - d.u(16.0);
-            let name = if lv.name.is_empty() { lv.cwd.file_name().map(|b| b.to_string_lossy().into_owned()).unwrap_or_else(|| "/".into()) } else { lv.name.clone() };
-            let name = d.fit(&name, BODY, true, room);
-            d.text(tx, rr.cy() - d.u(9.0), &name, BODY, true, l.fg);
-            let mut sub = tilde(&lv.cwd);
-            if !lv.kind.is_empty() && lv.kind != "interactive" {
-                sub = format!("{} · {sub}", lv.kind);
-            }
-            let sub = d.fit_start(&sub, SMALL, false, room);
-            d.text(tx, rr.cy() + d.u(10.0), &sub, SMALL, false, if sel { l.fg } else { l.dim });
-            self.hits.push((rr.and(&view), Hit::Live(k)));
+        }
+        let mut ey = c2.b() + d.u(12.0) + d.u(10.0);
+        for e in &errs {
+            let e = d.fit(e, SMALL, false, w - d.u(4.0));
+            d.text(x0 + d.u(2.0), ey, &e, SMALL, false, l.faint);
+            ey += d.u(20.0);
         }
         d.clip(None);
         d.scrollbar(view, total, view.h, self.scroll);
-        let mut ey = card.b() + d.u(14.0);
-        for e in &self.live_errors.clone() {
-            d.text(x0, ey, e, SMALL, false, l.faint);
-            ey += d.u(20.0);
-        }
+
         let hy = area.b() - hint_h / 2.0 - d.u(4.0);
-        let lit = self.live_rows.get(self.live_sel).map(|&i| self.live[i].clone());
-        let enter = match &lit {
-            Some(lv) if self.tab_of(lv).is_some() => "go to its tab",
-            Some(_) => "open a copy here",
+        let enter = match self.live_rows.get(self.live_sel).copied() {
+            Some(Item::Here(i)) if self.tab_of(&self.live[i]).is_some() => "go to its tab",
+            Some(Item::Here(_)) => "open a copy here",
+            Some(Item::Other(_)) => "send it a message",
+            Some(Item::Find) => "look",
             None => "open",
         };
         let mut hints = vec![("Enter", enter), ("↑ ↓", "move"), ("Ctrl+R", "refresh"), ("Ctrl+Tab", "folders")];
         hints.push(if self.closable { ("Esc", "back") } else { ("Ctrl+Q", "quit") });
-        d.key_hints(x0, hy, &hints, x1 - d.u(90.0));
-        if n > 0 {
-            d.text_right(x1, hy, &format!("{} of {}", self.live_sel + 1, n), SMALL, false, l.faint);
+        d.key_hints(x0, hy, &hints, x1);
+    }
+
+    /// One row of the Devices tab, in `rr`.
+    fn draw_item(&mut self, d: &mut Desk, rr: Rect, view: Rect, k: usize, first: bool, last: bool) {
+        let l = d.look;
+        let sel = k == self.live_sel;
+        let rad = d.u(11.0);
+        if sel {
+            d.fill(rr, if first || last { rad } else { 0.0 }, l.sel);
+            // Square the corners that aren't the card's.
+            if first && !last {
+                d.fill(Rect::new(rr.x, rr.y + rr.h / 2.0, rr.w, rr.h / 2.0), 0.0, l.sel);
+            }
+            if last && !first {
+                d.fill(Rect::new(rr.x, rr.y, rr.w, rr.h / 2.0), 0.0, l.sel);
+            }
+        } else if !last && k + 1 != self.live_sel {
+            d.row_line(rr.x + d.u(46.0), rr.r(), rr.b() - d.u(1.0));
+        }
+        let pad = d.u(18.0);
+        let tx = rr.x + pad + d.u(28.0);
+        let right = rr.r() - pad;
+        let (cx, cy, rdot) = (rr.x + pad + d.u(5.0), rr.cy(), d.u(5.0));
+        // A Crud-Code tab: a filled dot, as on the tab bar; any other session: a ring.
+        let dot = |d: &mut Desk, c: u32, ring: bool| {
+            d.fill(Rect::new(cx - rdot, cy - rdot, rdot * 2.0, rdot * 2.0), rdot, c);
+            if ring {
+                let i = rdot - d.u(2.0);
+                d.fill(Rect::new(cx - i, cy - i, i * 2.0, i * 2.0), i, if sel { l.sel } else { l.card });
+            }
+        };
+        let status = |s: &str| if s == "busy" { "working".to_string() } else { s.to_string() };
+        let (name, sub, badge, bc, when) = match self.live_rows[k] {
+            Item::Here(i) => {
+                let lv = self.live[i].clone();
+                let c = self.colour(lv.account, d);
+                let tab = self.tab_of(&lv);
+                dot(d, c, tab.is_none());
+                let (badge, bc) = match tab {
+                    Some(t) => (format!("tab {}", t + 1), l.accent),
+                    None => (status(&lv.status), if lv.status == "idle" { l.faint } else { l.fg }),
+                };
+                let name = if lv.name.is_empty() { lv.cwd.file_name().map(|b| b.to_string_lossy().into_owned()).unwrap_or_else(|| "/".into()) } else { lv.name.clone() };
+                let mut sub = tilde(&lv.cwd);
+                if !lv.kind.is_empty() && lv.kind != "interactive" {
+                    sub = format!("{} · {sub}", lv.kind);
+                }
+                if self.cfg.colour_shared(&self.cfg.accounts[lv.account]) {
+                    sub = format!("{} · {sub}", self.cfg.accounts[lv.account].name);
+                }
+                let when = if lv.started > 0 { format!("started {}", ago(lv.started)) } else { String::new() };
+                (name, sub, badge, bc, when)
+            }
+            Item::Other(i) => {
+                let r = self.remote[i].clone();
+                let c = self.colour(r.account, d);
+                dot(d, c, true);
+                let bc = if matches!(r.status.as_str(), "offline" | "idle") { l.faint } else { l.fg };
+                let sub = format!("Remote Control · {} account", self.cfg.accounts[r.account].name);
+                (if r.name.is_empty() { r.reference.clone() } else { r.name.clone() }, sub, status(&r.status), bc, String::new())
+            }
+            Item::Find => {
+                let (arm, t) = (d.u(6.0), d.u(2.0));
+                d.fill(Rect::new(cx - arm, cy - t / 2.0, arm * 2.0, t), t / 2.0, l.accent);
+                d.fill(Rect::new(cx - t / 2.0, cy - arm, t, arm * 2.0), t / 2.0, l.accent);
+                let name = if self.remote_loading.is_some() { "Looking for sessions on your other devices…" } else { "Find sessions on your other devices" };
+                let sub = "Claude Code on each account lists them, with Remote Control on for a moment. Nothing is kept.";
+                (name.to_string(), sub.to_string(), String::new(), l.faint, String::new())
+            }
+        };
+        let bx = if badge.is_empty() { right } else { d.text_right(right, if when.is_empty() { rr.cy() } else { rr.cy() - d.u(9.0) }, &badge, SMALL, true, bc) };
+        let wx = if when.is_empty() { right } else { d.text_right(right, rr.cy() + d.u(10.0), &when, SMALL, false, l.faint) };
+        let room = bx.min(wx) - tx - d.u(16.0);
+        let name = d.fit(&name, BODY, true, room);
+        d.text(tx, rr.cy() - d.u(9.0), &name, BODY, true, l.fg);
+        let sub = d.fit_start(&sub, SMALL, false, room);
+        d.text(tx, rr.cy() + d.u(10.0), &sub, SMALL, false, if sel { l.fg } else { l.dim });
+        self.hits.push((rr.and(&view), Hit::Live(k)));
+    }
+
+    /// Look again: this computer's sessions, and the other devices' if they were looked up.
+    fn refresh(&mut self) {
+        self.load_live();
+        if self.remote_looked {
+            self.load_remote();
         }
     }
 
@@ -987,8 +1162,8 @@ impl Launcher {
             Key::PgDown => self.live_sel = (self.live_sel + self.page()).min(n.saturating_sub(1)),
             Key::Home if m.ctrl => self.live_sel = 0,
             Key::End if m.ctrl => self.live_sel = n.saturating_sub(1),
-            Key::Char('r') if m.ctrl => self.load_live(),
-            Key::F(5) => self.load_live(),
+            Key::Char('r') if m.ctrl => self.refresh(),
+            Key::F(5) => self.refresh(),
             Key::Backspace => {
                 self.query.pop();
                 self.refilter_live();
@@ -1258,14 +1433,23 @@ mod tests {
         ];
         l.live_loaded = true;
         l.show(View::Devices);
-        assert_eq!(l.live_rows, vec![0, 1]);
+        // This computer's sessions, then the row that looks up the other devices'.
+        assert_eq!(l.live_rows, vec![Item::Here(0), Item::Here(1), Item::Find]);
         let fx = l.key(Key::Enter, Mods::default());
         assert_eq!(fx.copy, Some((cfg.accounts[1].clone(), PathBuf::from("/w/app"), "s1".to_string())));
         l.key(Key::Down, Mods::default());
         assert_eq!(l.key(Key::Enter, Mods::default()).switch_to, Some(3));
         // Typing filters by name or folder; Ctrl+Tab goes back to the folders, with the filter empty.
         l.text("site");
-        assert_eq!(l.live_rows, vec![1]);
+        assert_eq!(l.live_rows, vec![Item::Here(1), Item::Find]);
+        // Looked up: other devices' sessions in place of the Find row; Enter starts a message.
+        l.remote = vec![crate::devices::Remote { account: 0, name: "CEF build".into(), reference: "5be30b".into(), status: "idle".into() }];
+        l.remote_looked = true;
+        l.query.clear();
+        l.refilter_live();
+        assert_eq!(l.live_rows, vec![Item::Here(0), Item::Here(1), Item::Other(0)]);
+        l.live_sel = 2;
+        assert_eq!(l.key(Key::Enter, Mods::default()).message, Some((cfg.accounts[0].clone(), "CEF build".to_string(), "5be30b".to_string())));
         l.key(Key::Tab, Mods { ctrl: true, ..Mods::default() });
         assert_eq!((l.view, l.query.as_str()), (View::Folders, ""));
     }
