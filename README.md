@@ -39,11 +39,11 @@ Personal is `~/.claude`; work is `~/.claude-work` if it exists. Settings → Acc
 every session, to switch between them. Pills at its top pick what it lists:
 - Tabs: your tabs, then "New session…".
 - Devices: the Claude sessions running on this computer outside Crud-Code (a click opens a
-  copy), then other devices' (a click starts a message to one).
-- Cloud: your cloud sessions (a click starts a message), then "Claude Code on the web".
+  copy), then other devices' (a click starts a message to one), and any cloud ones found.
 
-Other devices' and cloud sessions come from the same lookup as the Sessions page. While it runs
-it names the accounts it's still waiting on, and afterwards the accounts it looked on.
+Other devices' sessions come from the same lookup as the Sessions page. While it runs it names
+the accounts it's still waiting on, and afterwards the accounts it looked on. The sidebar is as
+see-through as the window (Settings → Opacity).
 
 Drag its edge to make it wider or narrower. Settings → Window → "Sidebar width" keeps a width
 (type one, or take the one you dragged to). `--sidebar` starts with it open (`--sidebar devices` on Devices).
@@ -78,10 +78,9 @@ elsewhere (Ctrl+R looks again):
 Enter on one starts a message to it. You land in a tab on that account with Remote Control on
 (or a new scratch tab with it turned on), with the request started for you to finish.
 
-**Cloud sessions.** The launcher's "Cloud" tab lists your cloud sessions (Claude Code on the web),
-from the same lookup, so one look fills both tabs. Enter on one starts a message to it, the same
-way. Its last row, "Claude Code on the web", opens claude.ai/code in your browser: that's where a
-new cloud session starts, since Claude Code starts them only from an interactive terminal.
+If the lookup finds any of your cloud sessions (Claude Code on the web), they show under "Cloud",
+and Enter starts a message to one the same way. (claude.ai chats aren't Claude Code sessions:
+Claude Code can't list them.)
 
 Ctrl+R refreshes the list.
 

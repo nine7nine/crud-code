@@ -96,11 +96,11 @@ struct Args {
     size_given: bool,
     /// --new-window: a window of its own, even with Crud-Code already running.
     new_window: bool,
-    /// --sidebar [tabs|devices|cloud]: start with the sidebar open (on that).
+    /// --sidebar [tabs|devices]: start with the sidebar open (on that).
     sidebar: Option<sidebar::Group>,
 }
 
-const USAGE: &str = "usage: crud-code [dir] [--account <name>] [-c | -r <name|id>] [--model <m>] [--pick] [--scratch] [--settings] [--claude-bin <path>]\n                [--theme <preset>] [--font <family>] [--font-size <pt>] [--size WxH] [--new-window] [--sidebar [tabs|devices|cloud]] [--snapshot <out.png>]\n\nWith Crud-Code already running, it opens what was asked for in that window (--new-window: a window of its own).";
+const USAGE: &str = "usage: crud-code [dir] [--account <name>] [-c | -r <name|id>] [--model <m>] [--pick] [--scratch] [--settings] [--claude-bin <path>]\n                [--theme <preset>] [--font <family>] [--font-size <pt>] [--size WxH] [--new-window] [--sidebar [tabs|devices]] [--snapshot <out.png>]\n\nWith Crud-Code already running, it opens what was asked for in that window (--new-window: a window of its own).";
 
 fn args() -> Args {
     let mut a = Args { theme: String::new(), font: "Hack".into(), font_pt: 0.0, snapshot: None, size: config::DEFAULT_WINDOW, dir: None, account: None, resume: None, model: None, claude_bin: None, send: None, cont: false, type_: None, pick: false, browse: false, settings: false, scratch: false, size_given: false, new_window: false, sidebar: None };
@@ -135,7 +135,6 @@ fn args() -> Args {
             "--sidebar" => {
                 let g = match it.peek().map(String::as_str) {
                     Some("devices") => Some(sidebar::Group::Devices),
-                    Some("cloud") => Some(sidebar::Group::Cloud),
                     Some("tabs") => Some(sidebar::Group::Tabs),
                     _ => None,
                 };
@@ -515,6 +514,7 @@ fn main() {
         let side = app.sidebar.width(app.scale, pw as f32);
         app.side_w = side;
         app.chrome.menu_open = app.sidebar.open;
+        app.chrome.side_w = side;
         let tab_info: Vec<sidebar::TabInfo> = if app.sidebar.open { app.panes.iter().map(|p| p.sidebar_info()).collect() } else { Vec::new() };
         loop {
             r.begin(pw, ph);
@@ -546,9 +546,8 @@ fn main() {
             }
             if app.sidebar.open {
                 let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), app.scale);
-                let corner = if app.maximized { 0.0 } else { chrome::WINDOW_RADIUS * app.scale };
                 let current = if app.page.is_none() { app.current } else { usize::MAX };
-                app.sidebar.draw(&mut d, desk::Rect::new(0.0, bar_h, side, ph as f32 - bar_h), corner, &app.cfg, &app.running.borrow(), &tab_info, current, app.host.as_deref());
+                app.sidebar.draw(&mut d, desk::Rect::new(0.0, bar_h, side, ph as f32 - bar_h), &app.cfg, &app.running.borrow(), &tab_info, current, app.host.as_deref());
                 ops.extend(d.ops);
             }
             r.grid(&grid, &mut app.fonts, gx, gy, &grid_theme);
@@ -1042,8 +1041,6 @@ impl App {
                 } else if let Some((account, name, reference, cloud)) = fx.message {
                     self.page = None;
                     self.message_remote(account, &name, &reference, cloud);
-                } else if fx.web {
-                    platform::open(std::ffi::OsStr::new("https://claude.ai/code"));
                 } else if fx.close {
                     self.page = None;
                 }
@@ -1116,7 +1113,6 @@ impl App {
                 }
             }
             Act::Find => self.running.borrow_mut().load_remote(&self.cfg, &self.bin, self.waker.clone()),
-            Act::Web => platform::open(std::ffi::OsStr::new("https://claude.ai/code")),
         }
     }
 

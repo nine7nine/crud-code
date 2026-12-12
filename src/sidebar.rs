@@ -3,11 +3,14 @@
 //! it lists:
 //! - Tabs: Crud-Code's own; a click goes to one. "New session…" opens the Sessions page.
 //! - Devices: this computer's Claude sessions outside Crud-Code (`claude agents`, asked again
-//!   each time Devices is shown; a click opens a copy in a new tab), then other devices'.
-//! - Cloud: your cloud sessions, then "Claude Code on the web" (claude.ai/code in the browser).
+//!   each time Devices is shown; a click opens a copy in a new tab), then other devices' (and
+//!   any cloud session the lookup finds).
 //!
-//! Other devices' and the cloud's sessions come from the lookup the Sessions page uses too
-//! (running.rs), started by a click on "Find…"; a click on one starts a message to it.
+//! Other devices' sessions come from the lookup the Sessions page uses too (running.rs), started
+//! by a click on "Find sessions"; a click on one starts a message to it.
+//!
+//! Its background is the window's own glass in a tint of its own, as see-through as the window
+//! (Settings → Opacity): the title bar draws it (chrome.rs), with `panel` for the tint.
 
 use std::path::PathBuf;
 
@@ -37,7 +40,6 @@ pub struct TabInfo {
 pub enum Group {
     Tabs,
     Devices,
-    Cloud,
 }
 
 /// What a click on a row does.
@@ -53,17 +55,14 @@ pub enum Act {
     Here(usize),
     /// A session on another device or in the cloud (an index into `Running::remote`): a message.
     Other(usize),
-    /// Look up the other devices' and the cloud's sessions.
+    /// Look up the other devices' sessions.
     Find,
-    /// claude.ai/code in the browser.
-    Web,
 }
 
 enum Mark {
     Dot(u32),
     Ring(u32),
     Plus,
-    Globe,
 }
 
 enum Entry {
@@ -119,17 +118,11 @@ impl Sidebar {
         self.scroll = (self.scroll - lines as f32 * self.step.max(1.0)).max(0.0);
     }
 
-    /// Draw in `area` (the window's left edge, below the title bar). `corner`: the window's own
-    /// corner radius (its bottom-left corner is the sidebar's).
+    /// Draw in `area` (the window's left edge, below the title bar; its glass is already there).
     #[allow(clippy::too_many_arguments)]
-    pub fn draw(&mut self, d: &mut Desk, area: Rect, corner: f32, cfg: &Config, run: &Running, tabs: &[TabInfo], current: usize, host: Option<&str>) {
+    pub fn draw(&mut self, d: &mut Desk, area: Rect, cfg: &Config, run: &Running, tabs: &[TabInfo], current: usize, host: Option<&str>) {
         self.hits.clear();
         let l = d.look;
-        let panel = mix(l.bg, l.card, 0.7);
-        // Square but for the window's own corner, bottom left.
-        d.fill(area, corner, panel);
-        d.fill(Rect::new(area.x, area.y, area.w, (area.h - corner).max(0.0)), 0.0, panel);
-        d.fill(Rect::new(area.x + corner, area.y, (area.w - corner).max(0.0), area.h), 0.0, panel);
         let line = d.u(1.0).round().max(1.0);
         d.fill(Rect::new(area.r() - line, area.y, line, area.h), 0.0, l.sep);
 
@@ -138,8 +131,8 @@ impl Sidebar {
         // The pills: what it lists. They stay put; the list scrolls under them.
         let bar = Rect::new(area.x + pad, area.y + pad, area.w - line - 2.0 * pad, d.u(30.0));
         d.frame(bar, bar.h / 2.0, l.field, l.field_line);
-        let seg = bar.w / 3.0;
-        for (k, (label, g)) in [("Tabs", Group::Tabs), ("Devices", Group::Devices), ("Cloud", Group::Cloud)].into_iter().enumerate() {
+        let seg = bar.w / 2.0;
+        for (k, (label, g)) in [("Tabs", Group::Tabs), ("Devices", Group::Devices)].into_iter().enumerate() {
             let r = Rect::new(bar.x + k as f32 * seg, bar.y, seg, bar.h);
             let inner = r.inset(d.u(3.0), d.u(3.0));
             let on = self.group == g;
@@ -185,8 +178,7 @@ impl Sidebar {
                             d.fill(rr, d.u(8.0), l.hover);
                         }
                         let (cx, cy) = (rr.x + d.u(15.0), rr.cy());
-                        let bg = if *current { l.sel } else if self.hover == Some(*act) { l.hover } else { panel };
-                        draw_mark(d, mark, cx, cy, bg);
+                        draw_mark(d, mark, cx, cy);
                         let tx = rr.x + d.u(30.0);
                         let right = rr.r() - d.u(10.0);
                         let bx = if badge.is_empty() { right } else { d.text_right(right, cy - d.u(8.0), badge, SMALL, *hot, if *hot { l.accent } else { l.faint }) };
@@ -216,8 +208,8 @@ impl Sidebar {
         };
         let mut v = Vec::new();
         let looking = run.remote_loading();
-        // The other devices' sessions, or the cloud's: what the lookup found, or its Find row.
-        let found = |v: &mut Vec<Entry>, d: &mut Desk, cloud: bool| {
+        // What the lookup found, on other devices or in the cloud.
+        let found = |v: &mut Vec<Entry>, cloud: bool| -> usize {
             let mut n = 0;
             if run.remote_looked {
                 for (i, r) in run.remote.iter().enumerate().filter(|(_, r)| r.cloud == cloud) {
@@ -227,12 +219,16 @@ impl Sidebar {
                     v.push(Entry::Row { act: Act::Other(i), mark: Mark::Ring(colour(work)), name: if r.name.is_empty() { r.reference.clone() } else { r.name.clone() }, sub, badge: status(&r.status), hot: false, current: false, path: false });
                 }
             }
+            n
+        };
+        // Other devices': what the lookup found, or its Find row; then why an account couldn't.
+        let devices = |v: &mut Vec<Entry>, d: &mut Desk| {
+            let n = found(v, false);
             if !run.remote_looked || looking {
-                let name = if looking { format!("Looking on {}…", crate::running::accounts(cfg, &run.remote_pending)) } else if cloud { "Find cloud sessions".into() } else { "Find sessions".into() };
+                let name = if looking { format!("Looking on {}…", crate::running::accounts(cfg, &run.remote_pending)) } else { "Find sessions".into() };
                 v.push(Entry::Row { act: Act::Find, mark: Mark::Plus, name, sub: "Turns Remote Control on for a moment".into(), badge: String::new(), hot: false, current: false, path: false });
             } else if n == 0 {
-                let on = crate::running::accounts(cfg, &run.remote_ok);
-                v.push(Entry::Note(if cloud { format!("None on {on}.") } else { format!("None found on {on}.") }));
+                v.push(Entry::Note(format!("None found on {}.", crate::running::accounts(cfg, &run.remote_ok))));
             }
             // Why an account couldn't look, in a few lines.
             let w = self.width_pt.clamp(MIN, MAX) - 30.0;
@@ -275,42 +271,35 @@ impl Sidebar {
                     v.push(Entry::Note(if run.live_loading() { "Looking…" } else { "Nothing else is running here." }.into()));
                 }
                 v.push(Entry::Title("Other devices".into()));
-                found(&mut v, d, false);
-            }
-            Group::Cloud => {
-                v.push(Entry::Title("Cloud sessions".into()));
-                found(&mut v, d, true);
-                v.push(Entry::Title("On the web".into()));
-                v.push(Entry::Row { act: Act::Web, mark: Mark::Globe, name: "Claude Code on the web".into(), sub: "claude.ai/code, in your browser".into(), badge: String::new(), hot: false, current: false, path: false });
+                devices(&mut v, d);
+                // Only if the lookup found any.
+                let mut cloud = Vec::new();
+                if found(&mut cloud, true) > 0 {
+                    v.push(Entry::Title("Cloud".into()));
+                    v.extend(cloud);
+                }
             }
         }
         v
     }
 }
 
-/// A row's mark at (cx, cy), on `bg`.
-fn draw_mark(d: &mut Desk, m: &Mark, cx: f32, cy: f32, bg: u32) {
+/// The sidebar's tint: the window's background a little toward its cards.
+pub fn panel(l: &crate::desk::Look) -> u32 {
+    mix(l.bg, l.card, 0.7)
+}
+
+/// A row's mark at (cx, cy).
+fn draw_mark(d: &mut Desk, m: &Mark, cx: f32, cy: f32) {
     let l = d.look;
     let r = d.u(5.0);
     match m {
         Mark::Dot(c) => d.fill(Rect::new(cx - r, cy - r, r * 2.0, r * 2.0), r, *c),
-        Mark::Ring(c) => {
-            d.fill(Rect::new(cx - r, cy - r, r * 2.0, r * 2.0), r, *c);
-            let i = r - d.u(2.0);
-            d.fill(Rect::new(cx - i, cy - i, i * 2.0, i * 2.0), i, bg);
-        }
+        Mark::Ring(c) => d.ring(cx, cy, r, d.u(2.0), *c),
         Mark::Plus => {
             let (arm, t) = (d.u(6.0), d.u(2.0));
             d.fill(Rect::new(cx - arm, cy - t / 2.0, arm * 2.0, t), t / 2.0, l.accent);
             d.fill(Rect::new(cx - t / 2.0, cy - arm, t, arm * 2.0), t / 2.0, l.accent);
-        }
-        Mark::Globe => {
-            let (r, t) = (d.u(7.0), d.u(1.5));
-            d.fill(Rect::new(cx - r, cy - r, r * 2.0, r * 2.0), r, l.accent);
-            let i = r - t;
-            d.fill(Rect::new(cx - i, cy - i, i * 2.0, i * 2.0), i, bg);
-            d.fill(Rect::new(cx - r, cy - t / 2.0, r * 2.0, t), 0.0, l.accent);
-            d.fill(Rect::new(cx - t / 2.0, cy - r, t, r * 2.0), 0.0, l.accent);
         }
     }
 }

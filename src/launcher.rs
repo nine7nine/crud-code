@@ -11,10 +11,7 @@
 //!   that's a Crud-Code tab, or opens a copy of another (a fork: the original keeps running).
 //! - Other devices' (their Remote Control sessions) come from a lookup you start (devices.rs).
 //!   Enter starts a message to one, from a tab on that account with Remote Control on.
-//!
-//! Its "Cloud" tab lists your cloud sessions (Claude Code on the web), from the same lookup, and
-//! Enter starts a message to one the same way. New cloud sessions start on claude.ai/code (Claude
-//! Code starts them only from an interactive terminal), which the tab's last row opens.
+//!   A cloud session the lookup finds (Claude Code on the web) shows under "Cloud", the same way.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -192,8 +189,6 @@ pub struct LaunchFx {
     /// Start a message to a session on another device or in the cloud: (the account, its name,
     /// its ref, in the cloud).
     pub message: Option<(Account, String, String, bool)>,
-    /// Open Claude Code on the web (claude.ai/code) in the browser.
-    pub web: bool,
 }
 
 /// A row on the Devices tab.
@@ -203,34 +198,31 @@ enum Item {
     Here(usize),
     /// A session on another device (an index into `remote`).
     Other(usize),
-    /// "Find sessions on your other devices" (or "…your cloud sessions": the same lookup).
+    /// "Find sessions on your other devices".
     Find,
-    /// "Claude Code on the web": claude.ai/code in the browser.
-    Web,
 }
 
-/// The Sessions page's tabs: folders to open a session in, the sessions running on your devices,
-/// or your cloud sessions.
+/// The Sessions page's tabs: folders to open a session in, or the sessions running on your
+/// devices.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum View {
     Folders,
     Devices,
-    Cloud,
 }
 
 impl View {
-    /// The next tab along (Ctrl+Tab), or the one before.
-    fn next(self, back: bool) -> View {
-        const ALL: [View; 3] = [View::Folders, View::Devices, View::Cloud];
-        let i = ALL.iter().position(|&v| v == self).unwrap_or(0);
-        ALL[if back { (i + ALL.len() - 1) % ALL.len() } else { (i + 1) % ALL.len() }]
+    /// The other tab (Ctrl+Tab).
+    fn next(self) -> View {
+        match self {
+            View::Folders => View::Devices,
+            View::Devices => View::Folders,
+        }
     }
 
     fn label(self) -> &'static str {
         match self {
             View::Folders => "folders",
             View::Devices => "devices",
-            View::Cloud => "cloud",
         }
     }
 }
@@ -435,7 +427,8 @@ impl Launcher {
         let run = run.borrow();
         let q = self.query.trim().to_lowercase();
         let keep = self.live_rows.get(self.live_sel).copied().map(|it| self.item_key(it));
-        let mut scored: Vec<(i64, usize)> = if self.view == View::Cloud { &[][..] } else { &run.live[..] }
+        let mut scored: Vec<(i64, usize)> = run
+            .live
             .iter()
             .enumerate()
             .filter_map(|(i, l)| {
@@ -446,18 +439,20 @@ impl Launcher {
         if !q.is_empty() {
             scored.sort_by_key(|&(s, i)| (std::cmp::Reverse(s), std::cmp::Reverse(run.live[i].started)));
         }
+        // In the order they're drawn: this computer's, other devices' and the Find row, the cloud's.
         let mut rows: Vec<Item> = scored.into_iter().map(|(_, i)| Item::Here(i)).collect();
-        let cloud = self.view == View::Cloud;
-        if run.remote_looked {
-            rows.extend(run.remote.iter().enumerate().filter(|(_, r)| r.cloud == cloud && fuzzy(&q, &r.name.to_lowercase(), &r.name.to_lowercase()).is_some()).map(|(i, _)| Item::Other(i)));
-        }
+        let found = |cloud: bool| -> Vec<Item> {
+            if !run.remote_looked {
+                return Vec::new();
+            }
+            run.remote.iter().enumerate().filter(|(_, r)| r.cloud == cloud && fuzzy(&q, &r.name.to_lowercase(), &r.name.to_lowercase()).is_some()).map(|(i, _)| Item::Other(i)).collect()
+        };
+        rows.extend(found(false));
         // Until every account has answered, the Find row stays (saying it's looking).
         if !run.remote_looked || run.remote_loading() {
             rows.push(Item::Find);
         }
-        if cloud {
-            rows.push(Item::Web);
-        }
+        rows.extend(found(true));
         self.live_rows = rows;
         // The lookup done: its first find is lit.
         let found = || self.live_rows.iter().position(|it| matches!(it, Item::Other(_)));
@@ -479,7 +474,6 @@ impl Launcher {
                 format!("other {} {}", r.account, r.reference)
             }
             Item::Find => "find".into(),
-            Item::Web => "web".into(),
         }
     }
 
@@ -504,7 +498,6 @@ impl Launcher {
                 self.load_remote();
                 LaunchFx::default()
             }
-            Some(Item::Web) => LaunchFx { web: true, ..LaunchFx::default() },
             None => LaunchFx::default(),
         }
     }
@@ -701,7 +694,6 @@ impl Launcher {
         let sub = match self.view {
             View::Folders => "Pick a folder to work in, or a scratch chat. The account follows the folder.",
             View::Devices => "Claude sessions running on your devices, on each account.",
-            View::Cloud => "Claude Code sessions running in the cloud, on each account.",
         };
         d.text(x0, sub_y, sub, BODY, false, l.dim);
         let bh = d.u(36.0);
@@ -721,7 +713,7 @@ impl Launcher {
         // The page's tabs: what's listed.
         let mut tx = x0;
         let ty = y + d.u(10.0);
-        for (label, v) in [("Folders", View::Folders), ("Devices", View::Devices), ("Cloud", View::Cloud)] {
+        for (label, v) in [("Folders", View::Folders), ("Devices", View::Devices)] {
             let on = self.view == v;
             let tw = d.width(label, BODY, on);
             let hot = self.hover == Some(Hit::View(v));
@@ -864,15 +856,13 @@ impl Launcher {
         }
     }
 
-    /// The "Devices" and "Cloud" tabs, from `y` down: one scrolled column of titled groups,
-    /// each a card of rows (Devices: this computer's sessions, then other devices'; Cloud: your
-    /// cloud sessions, then the web).
+    /// The "Devices" tab, from `y` down: one scrolled column of titled groups, each a card of
+    /// rows: this computer's sessions, other devices', and any in the cloud.
     fn draw_running(&mut self, d: &mut Desk, area: Rect, x0: f32, x1: f32, mut y: f32) {
         let l = d.look;
         let w = x1 - x0;
         let fr = Rect::new(x0, y, w, d.u(42.0));
-        let hint = if self.view == View::Cloud { "Type to filter by name" } else { "Type to filter by name or folder" };
-        d.field(fr, &self.query, hint, true, Some(self.query.chars().count()));
+        d.field(fr, &self.query, "Type to filter by name or folder", true, Some(self.query.chars().count()));
         y = fr.b() + d.u(14.0);
         let hint_h = d.u(40.0);
         let view = Rect::new(x0, y, w, (area.b() - hint_h - d.u(10.0) - y).max(d.u(60.0)));
@@ -885,28 +875,27 @@ impl Launcher {
         let nothing = !self.query.is_empty();
         let ok = crate::running::accounts(&self.cfg, &self.run.borrow().remote_ok);
         // (title, its rows, what an empty card says)
-        let groups: Vec<(String, Vec<usize>, String)> = if self.view == View::Cloud {
-            vec![
-                ("Cloud sessions".to_string(), pick(&|it| matches!(it, Item::Other(_) | Item::Find)), if nothing { "Nothing matches.".into() } else { format!("No cloud sessions on {ok}. Sessions with Remote Control on are under Devices.") }),
-                ("On the web".to_string(), pick(&|it| it == Item::Web), String::new()),
-            ]
+        let here = if self.run.borrow().live_loading() {
+            "Looking for running sessions…"
+        } else if nothing {
+            "Nothing matches."
         } else {
-            let here = if self.run.borrow().live_loading() {
-                "Looking for running sessions…"
-            } else if nothing {
-                "Nothing matches."
-            } else {
-                "No Claude sessions are running on this computer."
-            };
-            let title = match &self.host {
-                Some(h) => format!("This computer · {h}"),
-                None => "This computer".to_string(),
-            };
-            vec![
-                (title, pick(&|it| matches!(it, Item::Here(_))), here.to_string()),
-                ("Other devices".to_string(), pick(&|it| !matches!(it, Item::Here(_))), if nothing { "Nothing matches.".into() } else { format!("No sessions on other devices, on {ok}.") }),
-            ]
+            "No Claude sessions are running on this computer."
         };
+        let title = match &self.host {
+            Some(h) => format!("This computer · {h}"),
+            None => "This computer".to_string(),
+        };
+        let cloud = |it: Item| matches!(it, Item::Other(i) if self.run.borrow().remote.get(i).is_some_and(|r| r.cloud));
+        let mut groups: Vec<(String, Vec<usize>, String)> = vec![
+            (title, pick(&|it| matches!(it, Item::Here(_))), here.to_string()),
+            ("Other devices".to_string(), pick(&|it| !matches!(it, Item::Here(_)) && !cloud(it)), if nothing { "Nothing matches.".into() } else { format!("No sessions on other devices, on {ok}.") }),
+        ];
+        // Only if the lookup found any.
+        let in_cloud = pick(&cloud);
+        if !in_cloud.is_empty() {
+            groups.push(("Cloud".to_string(), in_cloud, String::new()));
+        }
         // Each group's card: (its top, its height), from the top of the column.
         let mut cards = Vec::new();
         let mut at = 0.0;
@@ -973,15 +962,14 @@ impl Launcher {
             Some(Item::Here(_)) => "open a copy here",
             Some(Item::Other(_)) => "send it a message",
             Some(Item::Find) => "look",
-            Some(Item::Web) => "open in your browser",
             None => "open",
         };
-        let mut hints = vec![("Enter", enter), ("↑ ↓", "move"), ("Ctrl+R", "refresh"), ("Ctrl+Tab", self.view.next(false).label())];
+        let mut hints = vec![("Enter", enter), ("↑ ↓", "move"), ("Ctrl+R", "refresh"), ("Ctrl+Tab", self.view.next().label())];
         hints.push(if self.closable { ("Esc", "back") } else { ("Ctrl+Q", "quit") });
         d.key_hints(x0, hy, &hints, x1);
     }
 
-    /// One row of the Devices or Cloud tab, in `rr`.
+    /// One row of the Devices tab, in `rr`.
     fn draw_item(&mut self, d: &mut Desk, rr: Rect, view: Rect, k: usize, first: bool, last: bool) {
         let l = d.look;
         let sel = k == self.live_sel;
@@ -1045,24 +1033,9 @@ impl Launcher {
                 d.fill(Rect::new(cx - arm, cy - t / 2.0, arm * 2.0, t), t / 2.0, l.accent);
                 d.fill(Rect::new(cx - t / 2.0, cy - arm, t, arm * 2.0), t / 2.0, l.accent);
                 let waiting = crate::running::accounts(&self.cfg, &self.run.borrow().remote_pending);
-                let name = match (self.view == View::Cloud, self.run.borrow().remote_loading()) {
-                    (false, false) => "Find sessions on your other devices".to_string(),
-                    (true, false) => "Find your cloud sessions".to_string(),
-                    (_, true) => format!("Looking on {waiting}…"),
-                };
+                let name = if self.run.borrow().remote_loading() { format!("Looking on {waiting}…") } else { "Find sessions on your other devices".to_string() };
                 let sub = "Claude Code on each account lists them, with Remote Control on for a moment. Nothing is kept.";
                 (name.to_string(), sub.to_string(), String::new(), l.faint, String::new())
-            }
-            Item::Web => {
-                // A globe: a ring, its equator and a meridian.
-                let (r, t) = (d.u(7.0), d.u(1.5));
-                d.fill(Rect::new(cx - r, cy - r, r * 2.0, r * 2.0), r, l.accent);
-                let i = r - t;
-                d.fill(Rect::new(cx - i, cy - i, i * 2.0, i * 2.0), i, if sel { l.sel } else { l.card });
-                d.fill(Rect::new(cx - r, cy - t / 2.0, r * 2.0, t), 0.0, l.accent);
-                d.fill(Rect::new(cx - t / 2.0, cy - r, t, r * 2.0), 0.0, l.accent);
-                let sub = "Start a cloud session, or see what yours have done, at claude.ai/code in your browser.";
-                ("Claude Code on the web".to_string(), sub.to_string(), String::new(), l.faint, String::new())
             }
         };
         let bx = if badge.is_empty() { right } else { d.text_right(right, if when.is_empty() { rr.cy() } else { rr.cy() - d.u(9.0) }, &badge, SMALL, true, bc) };
@@ -1083,7 +1056,7 @@ impl Launcher {
         }
     }
 
-    /// Keys on the "Devices" and "Cloud" tabs.
+    /// Keys on the "Devices" tab.
     fn key_running(&mut self, k: Key, m: Mods) -> LaunchFx {
         let n = self.live_rows.len();
         match k {
@@ -1096,7 +1069,7 @@ impl Launcher {
                     return LaunchFx { close: true, ..LaunchFx::default() };
                 }
             }
-            Key::Tab if m.ctrl => self.show(self.view.next(m.shift)),
+            Key::Tab if m.ctrl => self.show(self.view.next()),
             Key::Up => self.live_sel = self.live_sel.saturating_sub(1),
             Key::Down => self.live_sel = (self.live_sel + 1).min(n.saturating_sub(1)),
             Key::PgUp => self.live_sel = self.live_sel.saturating_sub(self.page()),
@@ -1139,7 +1112,7 @@ impl Launcher {
             return self.key_running(k, m);
         }
         match k {
-            Key::Tab if m.ctrl => self.show(self.view.next(m.shift)),
+            Key::Tab if m.ctrl => self.show(self.view.next()),
             Key::Enter => return self.open_selected(),
             Key::Esc => {
                 if !self.query.is_empty() {
@@ -1378,27 +1351,19 @@ mod tests {
         run.borrow_mut().remote_looked = true;
         l.query.clear();
         l.refilter_live();
-        assert_eq!(l.live_rows, vec![Item::Here(0), Item::Here(1), Item::Other(0)]);
+        assert_eq!(l.live_rows, vec![Item::Here(0), Item::Here(1), Item::Other(0), Item::Other(1)]);
         l.live_sel = 2;
         assert_eq!(l.key(Key::Enter, Mods::default()).message, Some((cfg.accounts[0].clone(), "CEF build".to_string(), "5be30b".to_string(), false)));
-        // Ctrl+Tab: the cloud's sessions (from the same lookup), then the web.
-        let ctrl = Mods { ctrl: true, ..Mods::default() };
-        l.text("cef");
-        l.key(Key::Tab, ctrl);
-        assert_eq!((l.view, l.query.as_str()), (View::Cloud, ""));
-        assert_eq!(l.live_rows, vec![Item::Other(1), Item::Web]);
+        // A cloud session the lookup found: last, under its own heading; Enter starts a message.
+        l.live_sel = 3;
         assert_eq!(l.key(Key::Enter, Mods::default()).message, Some((cfg.accounts[1].clone(), "Fix the upload test".to_string(), "c10ud1".to_string(), true)));
-        l.key(Key::Down, Mods::default());
-        assert!(l.key(Key::Enter, Mods::default()).web);
-        // Not looked up yet: the Find row, then the web.
-        run.borrow_mut().remote_looked = false;
+        // Still looking: the Find row stays, between other devices' and the cloud's.
+        run.borrow_mut().remote_loading_for_test();
         l.refilter_live();
-        assert_eq!(l.live_rows, vec![Item::Find, Item::Web]);
-        // Ctrl+Shift+Tab back to the devices; Ctrl+Tab on round to the folders.
-        l.key(Key::Tab, Mods { shift: true, ..ctrl });
-        assert_eq!(l.view, View::Devices);
-        l.key(Key::Tab, ctrl);
-        l.key(Key::Tab, ctrl);
+        assert_eq!(l.live_rows, vec![Item::Here(0), Item::Here(1), Item::Other(0), Item::Find, Item::Other(1)]);
+        // Ctrl+Tab: back to the folders, the filter empty.
+        l.text("cef");
+        l.key(Key::Tab, Mods { ctrl: true, ..Mods::default() });
         assert_eq!((l.view, l.query.as_str()), (View::Folders, ""));
     }
 

@@ -100,6 +100,12 @@ impl Running {
         self.version += 1;
     }
 
+    /// As if a lookup were running (tests).
+    #[cfg(test)]
+    pub fn remote_loading_for_test(&mut self) {
+        self.remote_loading = Some((channel().1, 1));
+    }
+
     /// Take what has arrived. True if anything changed.
     pub fn pump(&mut self) -> bool {
         let mut changed = false;

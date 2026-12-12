@@ -111,8 +111,9 @@ pub struct Chrome {
     pub hover: Option<Hit>,
     /// A tab being dragged: its index and where its left edge is (it follows the pointer).
     pub drag: Option<(usize, f32)>,
-    /// The sidebar is open (☰ shows it).
+    /// The sidebar is open (☰ shows it), and its width: the glass under it is tinted.
     pub menu_open: bool,
+    pub side_w: f32,
     /// This frame's clickable rectangles.
     hits: Vec<(Rect, Hit)>,
 }
@@ -120,7 +121,7 @@ pub struct Chrome {
 impl Chrome {
     pub fn from_system() -> Chrome {
         let (left, buttons) = kde_layout().or_else(gnome_layout).unwrap_or((true, vec![Button::Close, Button::Minimize, Button::Maximize]));
-        Chrome { buttons, left, hover: None, drag: None, menu_open: false, hits: Vec::new() }
+        Chrome { buttons, left, hover: None, drag: None, menu_open: false, side_w: 0.0, hits: Vec::new() }
     }
 
     pub fn hit(&self, x: f32, y: f32) -> Option<Hit> {
@@ -140,7 +141,18 @@ impl Chrome {
         let bar_h = (BAR_H * scale).round();
         // The bar (a little more opaque) and the glass below it, side by side; then a divider.
         r.rounded_top(0.0, 0.0, w, bar_h, rad, rgba(p.bars, p.bars_alpha));
-        r.rounded_bottom(0.0, bar_h, w, h, rad, rgba(p.background, p.body_alpha));
+        // With the sidebar open, its strip of the glass takes the sidebar's tint, as see-through as
+        // the rest (each part drawn once, clipped, so neither is doubled).
+        if self.side_w > 0.0 {
+            let tint = crate::sidebar::panel(&crate::desk::Look::new(p));
+            r.clip(Some([0.0, bar_h, self.side_w, h]));
+            r.rounded_bottom(0.0, bar_h, w, h, rad, rgba(tint, p.body_alpha));
+            r.clip(Some([self.side_w, bar_h, w, h]));
+            r.rounded_bottom(0.0, bar_h, w, h, rad, rgba(p.background, p.body_alpha));
+            r.clip(None);
+        } else {
+            r.rounded_bottom(0.0, bar_h, w, h, rad, rgba(p.background, p.body_alpha));
+        }
         r.rect(0.0, bar_h, w, bar_h + scale.max(1.0).round(), rgba(p.divider, 0.9));
 
         // Window buttons.
