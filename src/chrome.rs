@@ -101,8 +101,6 @@ pub enum Hit {
     CloseTab(usize),
     NewTab,
     Settings,
-    /// ☰: the sidebar.
-    Menu,
 }
 
 pub struct Chrome {
@@ -111,9 +109,6 @@ pub struct Chrome {
     pub hover: Option<Hit>,
     /// A tab being dragged: its index and where its left edge is (it follows the pointer).
     pub drag: Option<(usize, f32)>,
-    /// The sidebar is open (☰ shows it), and its width: the glass under it is tinted.
-    pub menu_open: bool,
-    pub side_w: f32,
     /// This frame's clickable rectangles.
     hits: Vec<(Rect, Hit)>,
 }
@@ -121,7 +116,7 @@ pub struct Chrome {
 impl Chrome {
     pub fn from_system() -> Chrome {
         let (left, buttons) = kde_layout().or_else(gnome_layout).unwrap_or((true, vec![Button::Close, Button::Minimize, Button::Maximize]));
-        Chrome { buttons, left, hover: None, drag: None, menu_open: false, side_w: 0.0, hits: Vec::new() }
+        Chrome { buttons, left, hover: None, drag: None, hits: Vec::new() }
     }
 
     pub fn hit(&self, x: f32, y: f32) -> Option<Hit> {
@@ -141,18 +136,7 @@ impl Chrome {
         let bar_h = (BAR_H * scale).round();
         // The bar (a little more opaque) and the glass below it, side by side; then a divider.
         r.rounded_top(0.0, 0.0, w, bar_h, rad, rgba(p.bars, p.bars_alpha));
-        // With the sidebar open, its strip of the glass takes the sidebar's tint, as see-through as
-        // the rest (each part drawn once, clipped, so neither is doubled).
-        if self.side_w > 0.0 {
-            let tint = crate::sidebar::panel(&crate::desk::Look::new(p));
-            r.clip(Some([0.0, bar_h, self.side_w, h]));
-            r.rounded_bottom(0.0, bar_h, w, h, rad, rgba(tint, p.body_alpha));
-            r.clip(Some([self.side_w, bar_h, w, h]));
-            r.rounded_bottom(0.0, bar_h, w, h, rad, rgba(p.background, p.body_alpha));
-            r.clip(None);
-        } else {
-            r.rounded_bottom(0.0, bar_h, w, h, rad, rgba(p.background, p.body_alpha));
-        }
+        r.rounded_bottom(0.0, bar_h, w, h, rad, rgba(p.background, p.body_alpha));
         r.rect(0.0, bar_h, w, bar_h + scale.max(1.0).round(), rgba(p.divider, 0.9));
 
         // Window buttons.
@@ -201,21 +185,6 @@ impl Chrome {
         let limit = gear.x0 - 8.0 * scale;
         let pill_h = bar_h - 12.0 * scale;
         let (py0, py1) = (cy - pill_h / 2.0, cy + pill_h / 2.0);
-        // ☰, before the tabs: the sidebar.
-        let menu = Rect { x0: x, y0: py0, x1: x + pill_h, y1: py1 };
-        if self.menu_open || self.hover == Some(Hit::Menu) {
-            let a = if self.menu_open { 0.12 } else { 0.08 };
-            r.rounded(menu.x0, menu.y0, menu.x1, menu.y1, pill_h / 2.0, rgba(p.bars_fg, a));
-        }
-        {
-            let (mcx, half, t) = (x + pill_h / 2.0, 6.0 * scale, (1.5 * scale).max(1.0));
-            for k in [-1.0f32, 0.0, 1.0] {
-                let y = (cy + k * 4.5 * scale).round();
-                r.rect(mcx - half, y - t / 2.0, mcx + half, y + t / 2.0, rgba(p.bars_fg, if self.menu_open { 0.95 } else { 0.7 }));
-            }
-        }
-        self.hits.push((menu, Hit::Menu));
-        x = menu.x1 + 6.0 * scale;
         let first_x = x;
         let mut lifted: Option<(usize, f32)> = None;
         for (i, t) in tabs.iter().enumerate() {

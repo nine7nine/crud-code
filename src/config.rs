@@ -88,8 +88,6 @@ pub struct Config {
     pub notifications: bool,
     /// The window's size when it opens (--size wins), width × height.
     pub window_size: Option<(u32, u32)>,
-    /// The sidebar's width, in points (SIDEBAR_WIDTH; unset: SIDEBAR_DEFAULT).
-    pub sidebar_width: Option<u32>,
 }
 
 /// The window's size when nothing says otherwise.
@@ -97,10 +95,6 @@ pub const DEFAULT_WINDOW: (u32, u32) = (1180, 820);
 /// The smallest it can be (the window's own minimum), and a sane largest.
 pub const MIN_WINDOW: (u32, u32) = (480, 320);
 const MAX_WINDOW: u32 = 16384;
-
-/// The sidebar's width (points): its default, and what it may be.
-pub const SIDEBAR_DEFAULT: u32 = 280;
-pub const SIDEBAR_WIDTH: std::ops::RangeInclusive<u32> = 180..=600;
 
 /// A window size if it's a sane one.
 pub fn window_size_ok(w: u32, h: u32) -> bool {
@@ -186,7 +180,6 @@ struct Raw {
     reverse_scroll: Option<bool>,
     notifications: Option<bool>,
     window_size: Option<Vec<u32>>,
-    sidebar_width: Option<u32>,
 }
 
 pub fn home() -> PathBuf {
@@ -317,7 +310,7 @@ impl Config {
             personal_hides_work: sb.personal_hides_work.unwrap_or(false),
             sign_commits: sb.sign_commits.unwrap_or(true),
         };
-        Config { claude_bin: raw.claude_bin, accounts, default_account, folders, handoff, sandbox, theme: raw.theme, font_size: raw.font_size, opacity: raw.opacity.map(|o| o.clamp(crate::theme::MIN_OPACITY, 100)), reverse_scroll: raw.reverse_scroll.unwrap_or(false), notifications: raw.notifications.unwrap_or(true), window_size: raw.window_size.filter(|v| v.len() == 2 && window_size_ok(v[0], v[1])).map(|v| (v[0], v[1])), sidebar_width: raw.sidebar_width.filter(|w| SIDEBAR_WIDTH.contains(w)) }
+        Config { claude_bin: raw.claude_bin, accounts, default_account, folders, handoff, sandbox, theme: raw.theme, font_size: raw.font_size, opacity: raw.opacity.map(|o| o.clamp(crate::theme::MIN_OPACITY, 100)), reverse_scroll: raw.reverse_scroll.unwrap_or(false), notifications: raw.notifications.unwrap_or(true), window_size: raw.window_size.filter(|v| v.len() == 2 && window_size_ok(v[0], v[1])).map(|v| (v[0], v[1])) }
     }
 
     pub fn account(&self, name: &str) -> Option<&Account> {
@@ -355,7 +348,6 @@ mod tests {
             reverse_scroll: false,
             notifications: true,
             window_size: None,
-            sidebar_width: None,
         }
     }
 

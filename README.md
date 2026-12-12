@@ -35,19 +35,6 @@ Personal is `~/.claude`; work is `~/.claude-work` if it exists. Settings → Acc
 `src/config.rs`. If you used crud-cli, the first start copies `~/.config/crud-cli` and
 `~/.local/state/crud-cli` over and leaves the old folders as they were.
 
-**Sidebar.** Hidden until you want it: ☰ beside the tabs (or Ctrl+Shift+B) opens a list of
-every session, to switch between them. Pills at its top pick what it lists:
-- Tabs: your tabs, then "New session…".
-- Devices: the Claude sessions running on this computer outside Crud-Code (a click opens a
-  copy), then other devices' (listed only), and any cloud ones found.
-
-Other devices' sessions come from the same lookup as the Sessions page. While it runs it names
-the accounts it's still waiting on, and afterwards the accounts it looked on. The sidebar is as
-see-through as the window (Settings → Opacity).
-
-Drag its edge to make it wider or narrower. Settings → Window → "Sidebar width" keeps a width
-(type one, or take the one you dragged to). `--sidebar` starts with it open (`--sidebar devices` on Devices).
-
 **One window.** Starting Crud-Code again opens what you asked for (a folder, a scratch chat, the
 launcher) as a tab in the window you have, and brings it to the front. `--new-window` gives a
 window of its own.
@@ -60,27 +47,12 @@ window of its own.
 
 Ctrl+Shift+T opens the same folder on the other account.
 
-**Sessions already running.** The launcher's "Devices" tab (Ctrl+Tab there) lists, under "This
-computer", the Claude Code sessions running here on every account, in a terminal or in the
-background. Claude Code's own `claude agents --json` supplies the list. Enter on one:
+**Sessions already running.** The launcher's "Running" tab (Ctrl+Tab there) lists the Claude
+Code sessions running on this computer, on every account, in a terminal or in the background.
+Claude Code's own `claude agents --json` supplies the list. Enter on one:
 - If it's a Crud-Code tab, you go to that tab.
 - Otherwise, a new tab opens with a copy of its conversation, to carry on here. The original
   keeps running where it is. (A session that hasn't said anything yet has nothing to copy.)
-
-Under "Other devices", "Find sessions on your other devices" lists your Remote Control sessions
-elsewhere (Ctrl+R looks again):
-- Claude Code lists them only from a session with Remote Control on. So the lookup starts a
-  small one on each account for a moment: unsaved, its only tool the session list, on Haiku.
-- It signs in with your subscription, as tabs do, never an API key. A work account's runs in
-  the work sandbox.
-- Claude Code doesn't say which device each session is on, so they're listed together.
-
-They're listed only: Claude Code can't open, show or join a session on another device, so Enter
-or a click on one does nothing. Sessions whose device is offline are listed last, dimmed.
-
-If the lookup finds any of your cloud sessions (Claude Code on the web), they show under "Cloud",
-the same way. (claude.ai chats aren't Claude Code sessions:
-Claude Code can't list them.)
 
 Ctrl+R refreshes the list.
 
@@ -125,7 +97,7 @@ to the tab that sent it.
 ## Keys
 
 - **Tabs:** Ctrl+Tab and Alt+1…9 switch tabs, and Ctrl+Shift+W closes one. Drag tabs, or use
-  Ctrl+Shift+PgUp/PgDn, to reorder them. Ctrl+Shift+B opens or closes the sidebar.
+  Ctrl+Shift+PgUp/PgDn, to reorder them.
 - **Copying:** selecting copies the text's own lines, so wrapped rows join back up. The
   markers and indents around text aren't copied ("⏺ ", "> ", "$ ", line numbers). A long
   command pastes into a terminal as the one line it is. Every code block has a **copy** button
