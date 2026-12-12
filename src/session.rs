@@ -186,6 +186,14 @@ enum Req {
     },
 }
 
+/// /retry's prompt: sent again once its rewind is done (`code`: the files go back first).
+#[derive(Clone, Debug)]
+struct Retry {
+    uuid: String,
+    code: bool,
+    text: Option<String>,
+}
+
 /// A message typed during a turn and sent at once ("next": the engine takes it in at Claude's
 /// next step, or runs a turn for it if this one ends first), not yet taken in.
 #[derive(Clone, Debug)]
@@ -266,6 +274,12 @@ pub struct Session {
     pub put_back: Vec<(String, Vec<Image>)>,
     /// What the engine says it can do (from init).
     pub caps: Vec<String>,
+    /// The next start resumes only up to this message (a branch from an earlier point).
+    pub resume_at: Option<String>,
+    /// /retry under way: the prompt it sends again once the conversation (and the files) are back.
+    retry: Option<Retry>,
+    /// The last prompt's images (its message id), for /retry to send again.
+    last_images: Option<(String, Vec<Image>)>,
     /// Tests: what would have gone to the engine (when set, sending records it here).
     #[cfg(test)]
     sink: Option<Vec<Value>>,
@@ -378,6 +392,9 @@ impl Session {
             waiting: Vec::new(),
             put_back: Vec::new(),
             caps: Vec::new(),
+            resume_at: None,
+            retry: None,
+            last_images: None,
             #[cfg(test)]
             sink: None,
             busy: false,
@@ -633,19 +650,34 @@ impl Session {
                         },
                     );
                 }
+                if self.retry.as_ref().is_some_and(|r| r.uuid == uuid && r.text.is_some()) {
+                    self.send_retry();
+                }
             }
             Req::RewindConversation { uuid } => {
                 if body.get("rewound").and_then(Value::as_bool) != Some(true) {
                     self.note(Kind::Error, "The conversation couldn't be rewound.");
                     return;
                 }
+                let mut was = None;
                 if let Some(at) = self.blocks.iter().position(|b| b.kind == Kind::User && b.uuid.as_deref() == Some(uuid.as_str())) {
+                    was = Some(self.blocks[at].text.clone());
                     self.blocks.truncate(at);
                     self.cur_text = None;
                     self.cur_think = None;
                     self.reindex();
                 }
-                self.prefill = body.get("prefillText").and_then(Value::as_str).map(String::from);
+                let text = body.get("prefillText").and_then(Value::as_str).map(String::from);
+                if let Some(r) = self.retry.as_mut().filter(|r| r.uuid == uuid) {
+                    r.text = text.or(was);
+                    if r.code {
+                        self.request(Req::RewindFiles { uuid, dry: false });
+                    } else {
+                        self.send_retry();
+                    }
+                    return;
+                }
+                self.prefill = text;
                 self.note(Kind::Sys, "⎿ Rewound: Claude no longer sees that prompt or anything after it. It's back in the box to edit.");
             }
             Req::Usage { show } => {
@@ -755,6 +787,7 @@ impl Session {
         }
         self.opts.resume = resume;
         self.opts.fork = fork;
+        self.opts.resume_at = self.resume_at.take().filter(|_| self.opts.resume.is_some());
         self.opts.permission_mode = self.permission_mode.clone();
         self.busy = false;
         self.in_flight = 0;
@@ -994,8 +1027,17 @@ impl Session {
                     Some(Req::RewindFiles { uuid, dry: true }) => {
                         self.rewind_info = Some(RewindInfo { uuid, files: Some(Vec::new()), problem: Some(error), ..Default::default() });
                     }
-                    Some(Req::RewindFiles { .. }) => self.note(Kind::Error, format!("The files couldn't go back: {error}")),
-                    Some(Req::RewindConversation { .. }) => self.note(Kind::Error, format!("The conversation couldn't be rewound: {error}")),
+                    Some(Req::RewindFiles { .. }) => {
+                        self.note(Kind::Error, format!("The files couldn't go back: {error}"));
+                        // The conversation already went back: send the prompt anyway.
+                        if self.retry.as_ref().is_some_and(|r| r.text.is_some()) {
+                            self.send_retry();
+                        }
+                    }
+                    Some(Req::RewindConversation { .. }) => {
+                        self.retry = None;
+                        self.note(Kind::Error, format!("The conversation couldn't be rewound: {error}"));
+                    }
                     Some(Req::Background) => self.note(Kind::Sys, format!("Nothing could go to the background just then ({error}).")),
                     Some(Req::Side { .. }) => self.note(Kind::Error, format!("The side question failed: {error}")),
                     Some(Req::Remote { on }) => {
@@ -1346,6 +1388,7 @@ impl Session {
         b.uuid = Some(protocol::new_uuid());
         if !images.is_empty() {
             b.text.push_str(&image_note(text, images.len()));
+            self.last_images = b.uuid.clone().map(|u| (u, images.clone()));
         }
         // Typed during a turn: sent now, for Claude's next step. (Handoff tasks wait for the
         // turn's end, their answer being a turn's reply; so do commands.)
@@ -1522,6 +1565,28 @@ impl Session {
         }
     }
 
+    /// /retry: Claude's reply to prompt `uuid` (the last one), again. The conversation goes back to
+    /// before it (the files too, with `code`), then the prompt goes out again as it was.
+    pub fn retry(&mut self, uuid: &str, code: bool) {
+        self.retry = Some(Retry { uuid: uuid.to_string(), code, text: None });
+        self.request(Req::RewindConversation { uuid: uuid.to_string() });
+    }
+
+    fn send_retry(&mut self) {
+        let Some(r) = self.retry.take() else { return };
+        let images = self.last_images.take().filter(|(u, _)| *u == r.uuid).map(|(_, i)| i).unwrap_or_default();
+        // The block's text carries an "[N images]" note the engine's prefill doesn't.
+        let mut text = r.text.unwrap_or_default();
+        if !images.is_empty() {
+            let note = image_note("", images.len());
+            if let Some(t) = text.strip_suffix(&note) {
+                text = t.trim_end().to_string();
+            }
+        }
+        self.note(Kind::Sys, "⟳ Again, from the same prompt:");
+        self.submit(&text, images);
+    }
+
     /// Answer the pending request by running the tool on `input` (Claude's questions, answered).
     pub fn answer_input(&mut self, input: Value) {
         let Some(p) = self.perm.take() else { return };
@@ -1656,6 +1721,19 @@ fn image_note(text: &str, n: usize) -> String {
     format!("{}[{n} image{}]", if text.is_empty() { "" } else { "  " }, if n > 1 { "s" } else { "" })
 }
 
+/// A prompt block's text without the "[N images]" note it shows (the images don't come along).
+pub fn strip_image_note(text: &str) -> &str {
+    let t = text.trim_end();
+    if let Some(open) = t.rfind('[')
+        && t.ends_with(']')
+        && let Some(n) = t[open + 1..t.len() - 1].strip_suffix(" images").or_else(|| t[open + 1..t.len() - 1].strip_suffix(" image"))
+        && n.parse::<usize>().is_ok()
+    {
+        return t[..open].trim_end();
+    }
+    t
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1717,6 +1795,43 @@ mod tests {
         s.submit("/compact", vec![]);
         assert!(s.waiting.is_empty());
         assert!(s.blocks.last().unwrap().queued);
+    }
+
+    #[test]
+    fn retry_rewinds_then_sends_the_same_prompt() {
+        let mut s = sinking();
+        s.submit("write the docs", vec![Image { media_type: "image/png".into(), data: "AAAA".into() }]);
+        let uuid = s.blocks.last().unwrap().uuid.clone().unwrap();
+        feed(&mut s, json!({"type": "result", "subtype": "success", "is_error": false, "result": "", "session_id": "s"}));
+        let reply = |s: &mut Session, body: Value| {
+            let rid = s.sink.as_ref().unwrap().last().unwrap()["request_id"].as_str().unwrap().to_string();
+            feed(s, json!({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": body}}));
+        };
+        // Keeping the files: the conversation goes back, then the prompt (and its image) again.
+        s.retry(&uuid, false);
+        assert_eq!(s.sink.as_ref().unwrap().last().unwrap()["request"]["subtype"], "rewind_conversation");
+        reply(&mut s, json!({"rewound": true, "prefillText": "write the docs"}));
+        let sent = s.sink.as_ref().unwrap().last().unwrap().clone();
+        assert_eq!(sent["type"], "user");
+        assert_eq!(sent["message"]["content"][0]["text"], "write the docs");
+        assert_eq!(sent["message"]["content"][1]["type"], "image");
+        assert!(s.busy);
+        assert_eq!(s.blocks.iter().filter(|b| b.kind == Kind::User).count(), 1, "the old prompt went with the rewind");
+        let uuid = s.blocks.last().unwrap().uuid.clone().unwrap();
+        feed(&mut s, json!({"type": "result", "subtype": "success", "is_error": false, "result": "", "session_id": "s"}));
+
+        // Undoing the files too: they go back before the prompt goes out.
+        s.retry(&uuid, true);
+        reply(&mut s, json!({"rewound": true, "prefillText": "write the docs"}));
+        let sent = s.sink.as_ref().unwrap().last().unwrap().clone();
+        assert_eq!(sent["request"]["subtype"], "rewind_files");
+        assert!(!s.busy, "not before the files are back");
+        reply(&mut s, json!({"canRewind": true}));
+        assert_eq!(s.sink.as_ref().unwrap().last().unwrap()["type"], "user");
+        assert!(s.busy);
+        assert_eq!(strip_image_note("look  [2 images]"), "look");
+        assert_eq!(strip_image_note("[1 image]"), "");
+        assert_eq!(strip_image_note("see [link]"), "see [link]");
     }
 
     #[test]

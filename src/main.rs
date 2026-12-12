@@ -1255,6 +1255,9 @@ impl App {
         {
             self.panes[tab].paste_text(&t);
         }
+        if let Some((prompt, text)) = fx.branch.clone() {
+            self.open_branch(tab, &prompt, &text);
+        }
         if let Some(p) = &fx.edit {
             self.edit_file(p);
             if let (Some(key), Some(Page::Settings(st))) = (fx.edit_at, &mut self.page) {
@@ -1554,6 +1557,49 @@ impl App {
         s.start(None, false);
         let mut p = Pane::new(s, self.waker.clone());
         p.copy_at_start(id);
+        self.panes.push(p);
+        self.switch(self.panes.len() - 1);
+        self.dirty = true;
+    }
+
+    /// A new tab on tab `from`'s conversation as it was before prompt `prompt` (a fork, from the
+    /// message before it), with the prompt's text in its input box. Tab `from` stays as it is.
+    fn open_branch(&mut self, from: usize, prompt: &str, text: &str) {
+        let Some(src) = self.panes.get_mut(from) else { return };
+        if src.s.scratch && !src.s.kept {
+            src.s.note(session::Kind::Sys, "A scratch chat's folder goes when its tab closes: /keep it first, then branch it.");
+            return;
+        }
+        let (account, cwd, id) = (src.s.account.clone(), src.s.cwd.clone(), src.s.session_id.clone());
+        let path = account.projects_dir(&cwd).join(format!("{id}.jsonl"));
+        let Some(before) = history::message_before(&path, prompt) else {
+            src.s.note(session::Kind::Error, "That prompt isn't in the saved conversation, so there's nothing to branch from.");
+            return;
+        };
+        let (model, effort, add_dirs, mode, title) = (src.s.opts.model.clone(), src.s.opts.effort.clone(), src.s.opts.add_dirs.clone(), src.s.permission_mode.clone(), src.s.title());
+        let mut blocks = history::load(&path);
+        if let Some(at) = blocks.iter().position(|b| b.kind == session::Kind::User && b.uuid.as_deref() == Some(prompt)) {
+            blocks.truncate(at);
+        }
+        let mut s = Session::new(account, cwd, self.bin.clone(), self.waker.clone());
+        s.opts.model = model;
+        s.opts.effort = effort;
+        s.opts.add_dirs = add_dirs;
+        s.permission_mode = mode;
+        prepare(&mut s, &self.cfg);
+        match before {
+            Some(at) => {
+                s.blocks = blocks;
+                s.reindex();
+                s.resume_at = Some(at);
+                s.start(Some(id), true);
+            }
+            None => s.start(None, false),
+        }
+        let one: String = text.lines().next().unwrap_or("").chars().take(60).collect();
+        s.note(session::Kind::Sys, format!("✦ A branch of “{title}” from before “{one}”. That prompt is in the box to change and send; the other tab is as it was."));
+        let mut p = Pane::new(s, self.waker.clone());
+        p.paste_text(session::strip_image_note(text));
         self.panes.push(p);
         self.switch(self.panes.len() - 1);
         self.dirty = true;

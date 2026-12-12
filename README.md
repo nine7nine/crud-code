@@ -160,6 +160,10 @@ and each account's settings.json, CLAUDE.md and settings.local.json. Edit opens 
   until then. ↑ takes back the last one to edit it, and Esc puts back whatever Claude hasn't
   read. If the turn ends first, Claude answers it in a turn of its own. Commands and handoff tasks
   still wait for the turn's end.
+- **Again, or another way:** `/retry` has Claude answer the last prompt again (asking first
+  whether to undo what the last reply changed in the files). In `/rewind` (Esc Esc), "A new tab
+  from before it" branches: a new tab with the conversation as it was before that prompt, the
+  prompt in its input box to change, and this tab left as it is.
 - **Dropping files:** drag a file or folder from your file manager onto a tab. Images (PNG, JPEG,
   GIF, WebP) are attached as a pasted image is; anything else goes in as an `@` mention. A tab
   kept to its own folders says when it can't see what you dropped (`/add-dir` lets it in).

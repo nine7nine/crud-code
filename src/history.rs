@@ -585,6 +585,30 @@ fn read_names(dir: &Path) -> HashMap<String, String> {
 /// Give session `id` a custom name (shown in the picker); an empty name removes it.
 /// The prompts typed in this folder on this account (the official CLI's `history.jsonl`, which
 /// is only read), oldest first, at most `max`: Up-arrow and Ctrl+R history for a new tab.
+/// Where a branch from before prompt `uuid` resumes in transcript `path`: the message just before
+/// it (past attachments and system lines). `Some(None)`: it's the first, so a branch starts
+/// fresh; None: the prompt isn't in the transcript.
+pub fn message_before(path: &Path, uuid: &str) -> Option<Option<String>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut parent: HashMap<String, (Option<String>, bool)> = HashMap::new();
+    for line in text.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        let Some(id) = v.get("uuid").and_then(|u| u.as_str()) else { continue };
+        let up = v.get("parentUuid").and_then(|u| u.as_str()).map(String::from);
+        let message = matches!(v.get("type").and_then(|t| t.as_str()), Some("user" | "assistant"));
+        parent.insert(id.to_string(), (up, message));
+    }
+    let mut at = parent.get(uuid)?.0.clone();
+    // Past whatever isn't a message (a loop can't be: each step is a line seen once).
+    for _ in 0..parent.len() {
+        match at.as_deref().and_then(|a| parent.get(a)) {
+            Some((up, false)) => at = up.clone(),
+            _ => break,
+        }
+    }
+    Some(at)
+}
+
 pub fn prompt_history(account: &Account, cwd: &Path, max: usize) -> Vec<String> {
     let Ok(text) = std::fs::read_to_string(account.dir().join("history.jsonl")) else { return Vec::new() };
     let project = cwd.to_string_lossy();
@@ -840,6 +864,24 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::time::Duration;
+
+    #[test]
+    fn a_branch_resumes_from_the_message_before_the_prompt() {
+        let t = Tmp::new("before");
+        let path = t.0.join("s.jsonl");
+        let lines = [
+            r#"{"type":"queue-operation","operation":"enqueue","sessionId":"s"}"#,
+            r#"{"type":"user","uuid":"u1","parentUuid":null,"message":{"role":"user","content":"first"}}"#,
+            r#"{"type":"assistant","uuid":"a1","parentUuid":"u1","message":{"role":"assistant","content":[{"type":"text","text":"one"}]}}"#,
+            r#"{"type":"attachment","uuid":"x1","parentUuid":"a1","attachment":{"type":"file"}}"#,
+            r#"{"type":"system","uuid":"y1","parentUuid":"x1","subtype":"turn_duration"}"#,
+            r#"{"type":"user","uuid":"u2","parentUuid":"y1","message":{"role":"user","content":"second"}}"#,
+        ];
+        std::fs::write(&path, lines.join("\n")).unwrap();
+        assert_eq!(message_before(&path, "u2"), Some(Some("a1".into())), "past the attachment and the system line");
+        assert_eq!(message_before(&path, "u1"), Some(None), "the first prompt: a fresh start");
+        assert_eq!(message_before(&path, "nope"), None);
+    }
 
     #[test]
     fn exports_are_named_by_local_time() {

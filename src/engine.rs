@@ -30,6 +30,8 @@ pub struct SpawnOpts {
     pub permission_mode: String,
     pub resume: Option<String>,
     pub fork: bool,
+    /// With `resume`: only the conversation up to this message (`--resume-session-at`).
+    pub resume_at: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub agent: Option<String>,
@@ -63,6 +65,10 @@ impl SpawnOpts {
             a.push(id.into());
             if self.fork {
                 a.push("--fork-session".into());
+            }
+            if let Some(at) = self.resume_at.as_deref().filter(|s| !s.is_empty()) {
+                a.push("--resume-session-at".into());
+                a.push(at.into());
             }
         }
         for (flag, v) in [("--model", &self.model), ("--effort", &self.effort), ("--agent", &self.agent), ("--autocompact", &self.autocompact)] {
@@ -233,7 +239,10 @@ mod tests {
         assert!(a.starts_with("-p --verbose --input-format stream-json --output-format stream-json --include-partial-messages"));
         assert!(a.contains("--permission-mode plan --permission-prompt-tool stdio"));
         assert!(a.contains("--resume abc --fork-session"));
+        assert!(!a.contains("--resume-session-at"));
         assert!(a.contains("--model opus --effort high --autocompact 150000"));
+        let at = SpawnOpts { resume_at: Some("m7".into()), ..o.clone() }.args().join(" ");
+        assert!(at.contains("--resume abc --fork-session --resume-session-at m7"));
         assert!(a.ends_with("--add-dir /a --add-dir /b"));
     }
 

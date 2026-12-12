@@ -49,7 +49,8 @@ const CLIENT_COMMANDS: &[(&str, &str)] = &[
     ("clear", "Start a new session, keeping project memory"),
     ("resume", "Resume or fork an earlier conversation"),
     ("rename", "Rename the current conversation"),
-    ("rewind", "Go back to before an earlier prompt: the conversation, the code, or both"),
+    ("rewind", "Go back to before an earlier prompt (the conversation, the code, or both), or branch from there in a new tab"),
+    ("retry", "Try Claude's last reply again, from the same prompt"),
     ("branch", "Fork the conversation into a new session"),
     ("copy", "Copy Claude's last response to the clipboard"),
     ("terminal", "Copy the command that continues this conversation in a terminal"),
@@ -93,8 +94,10 @@ enum ChoiceKind {
     Model,
     Effort,
     Rewind,
-    /// Rewind's second step: the conversation, the code, or both.
+    /// Rewind's second step: the conversation, the code, or both; or a branch in a new tab.
     RewindHow,
+    /// /retry: undo the files the reply changed too, or not.
+    RetryHow,
     /// /tasks: Enter shows a task's output, Del stops it.
     Tasks,
     /// /memory: the memory files Claude reads; Enter opens one.
@@ -233,6 +236,8 @@ pub struct Fx {
     pub edit_at: Option<&'static str>,
     /// Open the settings page on this section (/theme: "appearance").
     pub settings_at: Option<&'static str>,
+    /// A new tab branched from before this prompt: (its message id, its text).
+    pub branch: Option<(String, String)>,
 }
 
 /// Mouse events in cell coordinates.
@@ -355,6 +360,8 @@ pub struct Pane {
     ask: Option<ask::Ask>,
     /// /rewind's target: the prompt's message id and its text.
     rewind_to: Option<(String, String)>,
+    /// A branch asked for in a choice, for the window to open.
+    branch_req: Option<(String, String)>,
     /// "Send" mode (`/send` alone): the next message goes to another tab.
     pub sending: Option<SendMode>,
     /// What `/send @…` can name, for its menu: (`@name`, what it is). Main keeps it current.
@@ -661,6 +668,7 @@ impl Pane {
             handoff: None,
             ask: None,
             rewind_to: None,
+            branch_req: None,
             sending: None,
             peers: Vec::new(),
             s,
@@ -2249,8 +2257,12 @@ impl Pane {
 
     fn draw_overlay(&mut self, g: &mut Grid, box_top: i32, hdr: i32, w: i32) {
         // Rewind's choices fill in what the files would do when the engine answers.
-        if matches!(&self.overlay, Some(Overlay::Choice { kind: ChoiceKind::RewindHow, .. })) {
-            let fresh = self.rewind_items();
+        let kind = match &self.overlay {
+            Some(Overlay::Choice { kind: k @ (ChoiceKind::RewindHow | ChoiceKind::RetryHow), .. }) => Some(*k),
+            _ => None,
+        };
+        if let Some(k) = kind {
+            let fresh = if k == ChoiceKind::RetryHow { self.retry_items() } else { self.rewind_items() };
             if let Some(Overlay::Choice { items, .. }) = &mut self.overlay {
                 *items = fresh;
             }
@@ -2466,7 +2478,7 @@ impl Pane {
                 Overlay::Choice { items, sel, .. } => {
                     if let Some(d) = digit.filter(|d| (1..=items.len()).contains(d)) {
                         *sel = d - 1;
-                        fx.edit = self.choice_apply();
+                        self.choice_into(&mut fx);
                     }
                 }
             }
@@ -2628,12 +2640,12 @@ impl Pane {
                         Key::Down | Key::Tab => *sel = (*sel + 1) % n,
                         Key::PgUp => *sel = sel.saturating_sub(5),
                         Key::PgDown => *sel = (*sel + 5).min(n - 1),
-                        Key::Enter => fx.edit = self.choice_apply(),
+                        Key::Enter => self.choice_into(&mut fx),
                         // 1-9 pick that one at once (logging out only selects: Enter does it).
                         Key::Char(d @ '1'..='9') if !m.ctrl && !m.alt && (d as usize - '1' as usize) < items.len() => {
                             *sel = d as usize - '1' as usize;
                             if *kind != ChoiceKind::Logout {
-                                fx.edit = self.choice_apply();
+                                self.choice_into(&mut fx);
                             }
                         }
                         Key::Esc => self.overlay = None,
@@ -3431,6 +3443,19 @@ impl Pane {
                     self.overlay = Some(Overlay::Choice { kind: ChoiceKind::Effort, title: "effort".into(), items, sel });
                 }
             }
+            "/retry" => {
+                let last = self.s.blocks.iter().rev().find(|b| b.kind == Kind::User && !b.queued);
+                match last.map(|b| (b.uuid.clone(), b.text.clone())) {
+                    None => self.note(Kind::Sys, "There's no reply to try again yet."),
+                    Some((None, _)) => self.note(Kind::Sys, "The last prompt can't be tried again here (it came from elsewhere, or from before that was possible)."),
+                    Some(_) if self.s.busy => self.note(Kind::Sys, "Stop the turn first (Esc), then /retry."),
+                    Some((Some(uuid), text)) => {
+                        self.s.rewind_preview(&uuid);
+                        self.rewind_to = Some((uuid, text));
+                        self.overlay = Some(Overlay::Choice { kind: ChoiceKind::RetryHow, title: "try Claude's last reply again".into(), items: self.retry_items(), sel: 0 });
+                    }
+                }
+            }
             "/rewind" => {
                 // Each earlier prompt; its value is its message id ("text:…" when it has none).
                 let h: Vec<(String, String)> =
@@ -3744,6 +3769,12 @@ impl Pane {
         r.models.iter().find(|m| m.value == want).or_else(|| r.models.iter().find(|m| m.resolved == self.s.model)).map(|m| m.efforts.clone()).unwrap_or_default()
     }
 
+    /// The choice made, and what it asks of the window (a file to open, a branch to start).
+    fn choice_into(&mut self, fx: &mut Fx) {
+        fx.edit = self.choice_apply();
+        fx.branch = self.branch_req.take();
+    }
+
     /// The choice made; a file to open in the editor, if that's what it was.
     fn choice_apply(&mut self) -> Option<std::path::PathBuf> {
         let Some(Overlay::Choice { kind, items, sel, .. }) = self.overlay.take() else { return None };
@@ -3772,11 +3803,21 @@ impl Pane {
             ChoiceKind::Logout if value == "yes" => self.logout(),
             ChoiceKind::Logout => {}
             ChoiceKind::RewindHow => {
-                if let Some((uuid, _)) = self.rewind_to.take() {
+                if let Some((uuid, label)) = self.rewind_to.take() {
                     match value.as_str() {
                         "both" => self.s.rewind(&uuid, true, true),
                         "conv" => self.s.rewind(&uuid, true, false),
                         "code" => self.s.rewind(&uuid, false, true),
+                        "branch" => self.branch_req = Some((uuid, label)),
+                        _ => {}
+                    }
+                }
+            }
+            ChoiceKind::RetryHow => {
+                if let Some((uuid, _)) = self.rewind_to.take() {
+                    match value.as_str() {
+                        "both" => self.s.retry(&uuid, true),
+                        "conv" => self.s.retry(&uuid, false),
                         _ => {}
                     }
                 }
@@ -3843,8 +3884,28 @@ impl Pane {
             (format!("The conversation and the code{files}"), "both".into()),
             ("The conversation only (the files stay as they are)".into(), "conv".into()),
             (format!("The code only{files}"), "code".into()),
+            ("A new tab from before it (this one stays as it is; the files aren't touched)".into(), "branch".into()),
             ("Never mind".into(), String::new()),
         ]
+    }
+
+    /// /retry's choices: with what the reply changed in the files, once the engine says.
+    fn retry_items(&self) -> Vec<(String, String)> {
+        let info = self.s.rewind_info.as_ref().filter(|i| self.rewind_to.as_ref().is_some_and(|(u, _)| *u == i.uuid));
+        match info.map(|i| (&i.files, &i.problem, i.insertions, i.deletions)) {
+            Some((Some(f), None, _, _)) if f.is_empty() => vec![("Try again (it didn't change any files)".into(), "conv".into()), ("Never mind".into(), String::new())],
+            Some((Some(f), None, ins, del)) => vec![
+                (format!("Undo what it changed in the files first · {} file{} (+{ins} −{del})", f.len(), if f.len() == 1 { "" } else { "s" }), "both".into()),
+                ("Keep the files as they are".into(), "conv".into()),
+                ("Never mind".into(), String::new()),
+            ],
+            Some((_, Some(p), _, _)) => vec![(format!("Try again (the files can't go back: {p})"), "conv".into()), ("Never mind".into(), String::new())],
+            _ => vec![
+                ("Undo what it changed in the files first · checking the files…".into(), "both".into()),
+                ("Keep the files as they are".into(), "conv".into()),
+                ("Never mind".into(), String::new()),
+            ],
+        }
     }
 
     fn resume_pick(&mut self, idx: usize, fork: bool) {
@@ -3921,6 +3982,7 @@ const HELP: &str = "Crud-Code — keys & modes
   ctrl+b       while a command runs: move it to the background (/tasks lists them)
   /            commands   ·   @   files   ·   !cmd   run a shell command   ·   #note   add to ./CLAUDE.md
   /resume [name]  reopen a session   ·   /rename name   ·   /branch   ·   /clear
+  /retry          Claude's last reply again   ·   /rewind (esc esc)   back to an earlier prompt, or a new tab from there
   /terminal       copy the command that continues this conversation in a terminal (claude --resume)
   /send [@who]    send a message to another tab, any account (@work, @personal, @2); the reply
                   comes back here; you're asked before it goes and before Claude gets the reply
