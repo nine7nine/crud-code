@@ -149,6 +149,10 @@ and each account's settings.json, CLAUDE.md and settings.local.json. Edit opens 
 
 ## Keys
 
+- **Every key:** F1 (or Ctrl+/) shows them all on a page of their own, from anywhere, with the
+  part for where you are first: the conversation, the Sessions page, Settings or the file editor.
+  Typing goes into the search box in the title bar and narrows the list (`tab`, `ctrl+shift`,
+  `paste`…). Esc, F1 again or Close goes back to where you were. `/keybindings` opens it too.
 - **Tabs:** Ctrl+Tab and Alt+1…9 switch tabs, and Ctrl+Shift+W closes one. Drag tabs, or use
   Ctrl+Shift+PgUp/PgDn, to reorder them.
 - **Copying:** selecting copies the text's own lines, so wrapped rows join back up. The

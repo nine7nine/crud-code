@@ -286,6 +286,13 @@ impl Chrome {
         }
     }
 
+    /// The bar's free stretch, between the new-tab button and the settings button (last drawn).
+    pub fn free_span(&self) -> Option<(f32, f32)> {
+        let plus = self.hits.iter().find(|h| h.1 == Hit::NewTab)?.0;
+        let gear = self.hits.iter().find(|h| h.1 == Hit::Settings)?.0;
+        (gear.x0 > plus.x1).then_some((plus.x1, gear.x0))
+    }
+
     /// The bar's clickable rectangles, for the hit-test.
     pub fn controls(&self) -> Vec<Rect> {
         self.hits.iter().map(|(r, _)| *r).collect()

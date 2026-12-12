@@ -223,6 +223,8 @@ pub struct Fx {
     pub paste_text: bool,
     /// Close this tab (the quit confirmation, Ctrl+D on an empty prompt).
     pub close: bool,
+    /// F1's sheet of every key (/keybindings).
+    pub keys: bool,
     /// Open the settings page (/config, /settings).
     pub settings: bool,
     /// A handoff prompt was answered: (handoff id, option, and switch to the work tab).
@@ -2037,7 +2039,7 @@ impl Pane {
     fn draw_footer(&self, g: &mut Grid, row: i32, w: i32, modecol: u32, now: Instant) {
         let s = &self.s;
         g.set_bg_default();
-        let norm: [(&str, u32); 12] = [
+        let norm: [(&str, u32); 15] = [
             ("▸▸ ", modecol),
             (mode_label(&s.permission_mode), modecol),
             ("  (shift+tab to cycle)", COL_HINT),
@@ -2050,6 +2052,9 @@ impl Pane {
             ("   ", 0),
             ("^c", COL_ERR),
             (" quit", COL_HINT),
+            ("   ", 0),
+            ("f1", COL_BRAND),
+            (" keys", COL_HINT),
         ];
         let permseg: [(&str, u32); 11] = [
             ("▸▸ ", COL_WARN),
@@ -3738,11 +3743,8 @@ impl Pane {
             "/memory" => self.s.show_memory(),
             "/help" => self.note(Kind::Sys, HELP),
             "/keybindings" => {
-                let keys = HELP.split("\n  /").next().unwrap_or(HELP);
-                self.note(
-                    Kind::Sys,
-                    format!("{keys}\n  ctrl+,       settings\nThese are Crud-Code's own keys. Claude Code's keybindings.json is for the claude terminal app; Crud-Code doesn't read it."),
-                );
+                fx.keys = true;
+                self.note(Kind::Sys, "These are Crud-Code's own keys (F1 or Ctrl+/ shows them anywhere). Claude Code's keybindings.json is for the claude terminal app; Crud-Code doesn't read it.");
             }
             "/theme" => fx.settings_at = Some("appearance"),
             "/hooks" | "/permissions" => {
@@ -4149,7 +4151,7 @@ fn parse_tokens(arg: &str) -> Result<Option<u64>, String> {
     Ok(Some(n.round() as u64))
 }
 
-const HELP: &str = "Crud-Code — keys & modes
+const HELP: &str = "Crud-Code — keys & modes   (f1 or ctrl+/ shows every key, on any page)
   enter        send (while Claude works too: it reads it at its next step; ↑ takes it back)
   shift+enter / \\+enter   newline
   esc          stop the turn / clear the draft   ·   esc esc   rewind

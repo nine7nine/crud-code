@@ -27,6 +27,7 @@ mod handoff;
 mod history;
 mod input;
 mod instance;
+mod keymap;
 mod keys;
 mod launcher;
 mod links;
@@ -442,6 +443,7 @@ fn main() {
         opacity_preview: None,
         mru: Vec::new(),
         tab_drag: None,
+        keys: None,
         clicked: Arc::new(Mutex::new(Vec::new())),
         awake: platform::Awake::default(),
         instance_rx,
@@ -549,7 +551,7 @@ fn main() {
                 };
                 typed_at = Some(Instant::now());
                 // As if typed: a newline is Enter; another control character is Ctrl+ its letter
-                // (\x07: Ctrl+G, \x14: Ctrl+T), but \t is Tab and \x1d Ctrl+Tab; \x1b then a
+                // (\x07: Ctrl+G, \x14: Ctrl+T), but \t is Tab, \x1d Ctrl+Tab and \x1f Ctrl+/; \x1b then a
                 // character is Alt+ it (\x1b1: Alt+1); all of it through the window, as real keys go.
                 let mut run = String::new();
                 let mut alt = false;
@@ -563,6 +565,7 @@ fn main() {
                         '\n' => Some((Key::Enter, keys::Mods::default())),
                         '\t' => Some((Key::Tab, keys::Mods::default())),
                         '\x1d' => Some((Key::Tab, keys::Mods { ctrl: true, ..keys::Mods::default() })),
+                        '\x1f' => Some((Key::Char('/'), keys::Mods { ctrl: true, ..keys::Mods::default() })),
                         '\x01'..='\x1a' => Some((Key::Char((b'a' + c as u8 - 1) as char), keys::Mods { ctrl: true, ..keys::Mods::default() })),
                         '\0' => None,
                         _ => {
@@ -638,7 +641,17 @@ fn main() {
             let bar_h = (chrome::BAR_H * app.scale).round() + app.scale.max(1.0).round();
             let area = desk::Rect::new(0.0, bar_h, pw as f32, ph as f32 - bar_h);
             let mut ops: Vec<desk::Op> = Vec::new();
+            // The keys sheet: a page of its own, over whatever is open (its search in the bar).
+            let keys_bar = app.chrome.free_span().map(|(a, b)| desk::Rect::new(a, 0.0, b - a, (chrome::BAR_H * app.scale).round()));
             match app.page.as_mut() {
+                _ if app.keys.is_some() => {
+                    grid.erase();
+                    let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), app.scale);
+                    if let Some(k) = app.keys.as_mut() {
+                        k.draw(&mut d, area, keys_bar);
+                    }
+                    ops = d.ops;
+                }
                 Some(Page::Settings(st)) => {
                     grid.erase();
                     let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), app.scale);
@@ -665,7 +678,12 @@ fn main() {
         }
         r.end(&mut app.fonts);
         if let Ok(mut g) = geom.lock() {
-            *g = HitGeom { w: pw as f32, h: ph as f32, bar_h: (chrome::BAR_H * app.scale).round(), controls: app.chrome.controls(), density: app.density, scale: app.scale, maximized: app.maximized };
+            // The bar's clickable things (and the keys sheet's search box there) don't move the window.
+            let mut controls = app.chrome.controls();
+            if let Some(f) = app.keys.as_ref().and_then(|k| k.bar_field()) {
+                controls.push(chrome::Rect { x0: f.x, y0: f.y, x1: f.r(), y1: f.b() });
+            }
+            *g = HitGeom { w: pw as f32, h: ph as f32, bar_h: (chrome::BAR_H * app.scale).round(), controls, density: app.density, scale: app.scale, maximized: app.maximized };
         }
         if let Some(path) = &a.snapshot {
             let (w, h, px) = r.read_pixels();
@@ -748,6 +766,8 @@ struct App {
     mru: Vec<u64>,
     /// A tab held by the mouse (dragging it reorders the tabs).
     tab_drag: Option<TabDrag>,
+    /// The sheet of every key (F1), over whatever is open.
+    keys: Option<keymap::Keys>,
 }
 
 struct TabDrag {
@@ -819,6 +839,26 @@ impl App {
     /// first; then a page if one is open; then the tab.
     fn input(&mut self, inp: Input, window: &mut sdl3::video::Window) {
         self.dirty = true;
+        // F1 or Ctrl+/: the sheet of every key, from anywhere.
+        if let Input::Key(k, m) = &inp
+            && keymap::Keys::is_toggle(*k, *m)
+        {
+            self.keys = match self.keys {
+                Some(_) => None,
+                None => Some(keymap::Keys::new(self.place())),
+            };
+            return;
+        }
+        // Settings, or a click on the title bar, put it away first.
+        if self.keys.is_some()
+            && match &inp {
+                Input::Key(Key::Char(','), m) => m.ctrl,
+                Input::Press { x, y, .. } => self.chrome.hit(*x, *y).is_some(),
+                _ => false,
+            }
+        {
+            self.keys = None;
+        }
         match &inp {
             Input::Key(Key::Char('q'), m) if m.ctrl => {
                 self.quit = true;
@@ -914,6 +954,10 @@ impl App {
                 }
             }
             _ => {}
+        }
+        if self.keys.is_some() {
+            self.keys_input(inp);
+            return;
         }
         if self.page.is_some() {
             self.page_input(inp);
@@ -1019,6 +1063,55 @@ impl App {
             _ => return,
         };
         self.effects(fx, cur);
+    }
+
+    /// Where the window is, for the keys sheet (its part comes first).
+    fn place(&self) -> keymap::Place {
+        match &self.page {
+            Some(Page::Settings(st)) if st.editing_file() => keymap::Place::File,
+            Some(Page::Settings(_)) => keymap::Place::Settings,
+            Some(Page::Launcher(l)) if l.browsing() => keymap::Place::Browse,
+            Some(Page::Launcher(_)) => keymap::Place::Sessions,
+            None => keymap::Place::Tab,
+        }
+    }
+
+    /// Input while the keys sheet is open: it has all of it.
+    fn keys_input(&mut self, inp: Input) {
+        let wheel = match inp {
+            Input::Wheel { lines, .. } => self.wheel_lines(lines),
+            _ => 0,
+        };
+        let paste = match &inp {
+            Input::Key(Key::Char('v'), m) if m.ctrl => self.clipboard.clipboard_text().ok(),
+            _ => None,
+        };
+        let Some(k) = self.keys.as_mut() else { return };
+        let mut pointer = None;
+        let out = match inp {
+            _ if paste.is_some() => {
+                k.text(paste.as_deref().unwrap_or(""));
+                keymap::Out::Stay
+            }
+            Input::Key(key, m) => k.key(key, m),
+            Input::Text(t) => {
+                k.text(&t);
+                keymap::Out::Stay
+            }
+            Input::Motion { x, y, held } => {
+                pointer = Some(k.pointer(x, y));
+                k.mouse(if held { Mouse::Drag } else { Mouse::Hover }, x, y)
+            }
+            Input::Press { x, y, button: 1, clicks, .. } => k.mouse(Mouse::Press { clicks }, x, y),
+            Input::Wheel { x, y, .. } if wheel != 0 => k.mouse(Mouse::Wheel(wheel), x, y),
+            _ => keymap::Out::Stay,
+        };
+        if out == keymap::Out::Close {
+            self.keys = None;
+        }
+        if let Some(p) = pointer {
+            self.set_pointer(p);
+        }
     }
 
     /// Input for the open page (settings or the launcher).
@@ -1311,6 +1404,9 @@ impl App {
                 let open = self.handoffs.user_task(&self.cfg, &mut self.panes, &self.mru, from, only.as_deref(), task);
                 self.open_for_handoffs(open);
             }
+        }
+        if fx.keys {
+            self.keys = Some(keymap::Keys::new(keymap::Place::Tab));
         }
         if fx.close {
             self.close_tab(tab);

@@ -844,6 +844,11 @@ impl Settings {
         changed
     }
 
+    /// A file is open in the editor.
+    pub fn editing_file(&self) -> bool {
+        self.fe.is_some()
+    }
+
     pub fn animating(&self) -> bool {
         self.auth.values().any(|s| *s == AuthState::Checking) || self.fe.as_ref().is_some_and(|f| f.animating())
     }
@@ -3257,7 +3262,7 @@ impl Settings {
             return vec![("Enter", "confirm"), ("Esc", "cancel")];
         }
         if self.nav {
-            return vec![("↑ ↓", "section"), ("Enter", "go in"), ("Esc", "close")];
+            return vec![("↑ ↓", "section"), ("Enter", "go in"), ("Esc", "close"), ("F1", "all keys")];
         }
         let mut v = match self.focused(rows) {
             Some(Widget::Toggle { .. }) => vec![("Enter", "switch")],
@@ -3270,6 +3275,7 @@ impl Settings {
         };
         v.push(("Tab", "next"));
         v.push(("Esc", "close"));
+        v.push(("F1", "all keys"));
         v
     }
 

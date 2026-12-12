@@ -499,6 +499,11 @@ impl Launcher {
         false
     }
 
+    /// The folder browser is open.
+    pub fn browsing(&self) -> bool {
+        self.browser.is_some()
+    }
+
     /// Nothing is still loading (the folders, the running sessions).
     pub fn settled(&self) -> bool {
         self.loading.is_none() && !self.run.borrow().live_loading() && !self.browser.as_ref().is_some_and(|b| b.loading())
@@ -846,6 +851,7 @@ impl Launcher {
         let hy = area.b() - hint_h / 2.0 - d.u(4.0);
         let mut hints = vec![("Enter", "open"), ("Tab", "account"), ("↑ ↓", "move"), ("Ctrl+O", "browse"), ("Ctrl+N", "scratch"), ("Ctrl+Tab", "running")];
         hints.push(if self.closable { ("Esc", "back") } else { ("Ctrl+Q", "quit") });
+        hints.push(("F1", "all keys"));
         d.key_hints(x0, hy, &hints, x1 - d.u(90.0));
         if !self.rows.is_empty() {
             d.text_right(x1, hy, &format!("{} of {}", self.sel + 1, self.rows.len()), SMALL, false, l.faint);
@@ -948,6 +954,7 @@ impl Launcher {
         };
         let mut hints = vec![("Enter", enter), ("↑ ↓", "move"), ("Ctrl+R", "refresh"), ("Ctrl+Tab", self.view.next().label())];
         hints.push(if self.closable { ("Esc", "back") } else { ("Ctrl+Q", "quit") });
+        hints.push(("F1", "all keys"));
         d.key_hints(x0, hy, &hints, x1);
     }
 
@@ -1057,6 +1064,7 @@ impl Launcher {
         let hy = area.b() - hint_h / 2.0 - d.u(4.0);
         let mut hints = vec![("Ctrl+R", "check again"), ("Ctrl+Tab", self.view.next().label())];
         hints.push(if self.closable { ("Esc", "back") } else { ("Ctrl+Q", "quit") });
+        hints.push(("F1", "all keys"));
         d.key_hints(x0, hy, &hints, x1);
     }
 
@@ -1124,6 +1132,7 @@ impl Launcher {
         };
         let mut hints = vec![("Enter", enter), ("↑ ↓", "move"), ("Ctrl+Tab", self.view.next().label())];
         hints.push(if self.closable { ("Esc", "back") } else { ("Ctrl+Q", "quit") });
+        hints.push(("F1", "all keys"));
         d.key_hints(x0, hy, &hints, x1);
     }
 
