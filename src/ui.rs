@@ -1,5 +1,5 @@
-//! One tab's UI: legacy/src/crud-cli.c's render(), overlays, keys, mouse and client commands,
-//! ported over the session (session.rs), the editor (editor.rs) and the block renderer
+//! One tab's UI: crud-cli's render(), overlays, keys, mouse and client commands, ported over the
+//! session (session.rs), the editor (editor.rs) and the block renderer
 //! (markup.rs). Same zones, colours and keys as the C version; the window around it is main.rs's.
 
 use std::path::{Path, PathBuf};

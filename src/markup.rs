@@ -1,7 +1,6 @@
-//! A transcript block → styled, wrapped rows. The C version's emitters (legacy/src/crud-cli.c:
-//! emit_markdown/emit_marked/emit_diff 58-398, render_tool 627-681, results 720-731, the collapse
-//! limits of block_layout/render 1625-1643, 1822), with markdown and code brought up to the
-//! official CLI's level: lists, quotes, rules, links, tables, and syntax colours per language
+//! A transcript block → styled, wrapped rows. crud-cli's emitters (markdown, diffs, tool headers,
+//! results and their collapse limits), with markdown and code brought up to the official CLI's
+//! level: lists, quotes, rules, links, tables, and syntax colours per language
 //! (from the file's extension or the fence's tag) on every diff row and code block.
 
 use serde_json::Value;

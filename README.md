@@ -6,8 +6,8 @@ with streaming markdown, diffs drawn like `git diff`, slash commands, `@`-file m
 editing. Everything around it (the new-tab launcher, the folder browser, settings) is drawn like a
 desktop app. Written in Rust on SDL3.
 
-Crud-Code started as **crud-cli**, a notcurses terminal front-end. That C version still lives in
-`legacy/`; see [Legacy: crud-cli](#legacy-crud-cli) below.
+Crud-Code started as **crud-cli**, a notcurses terminal front-end in C. Everything it did is here
+(its flags too); the C version is in the git history before it was removed.
 
 > Unofficial, third-party project — not affiliated with or endorsed by Anthropic. It uses your
 > existing Claude Code installation through the official `claude` CLI.
@@ -22,11 +22,31 @@ scripts/check.sh          # rustfmt, clippy (warnings fail), the tests, then the
 ```
 
 ```sh
-crud-code [dir] [--account <name>] [-c | -r <name|id>] [--model <m>] [--pick] [--settings]
+crud-code [dir] [message…] [options]
 ```
 
-Started with no folder (from `packaging/crud-code.desktop`, or with `--pick`), the window opens on
-the new-tab launcher.
+| Option | What it does |
+| --- | --- |
+| `dir` | the folder to work in (else the current one) |
+| `message…` | words after it are sent as the first message |
+| `--account <name>` | which account (else the folder's, else the default) |
+| `-c`, `--continue` | carry on the folder's most recent session |
+| `-r`, `--resume <name\|id>` | resume a session by name or id |
+| `-n`, `--name <name>` | name the session |
+| `--model <m>` | model alias (`opus`, `sonnet`, `haiku`, …); else `$CRUD_MODEL` |
+| `--effort <level>` | `low` · `medium` · `high` · `xhigh` · `max` |
+| `--permission-mode <m>` | `default` · `acceptEdits` · `plan` · … |
+| `--add-dir <dir>` | another folder Claude may work in (repeatable; the sandbox's rules apply) |
+| `--agent <agent>` | the session's agent |
+| `--scratch` | a scratch chat |
+| `--pick` | the new-tab launcher |
+| `--settings` | the settings |
+| `--claude-bin <path>` | the `claude` to run (else `$CRUD_CLAUDE_BIN`, else `claude`) |
+| `--new-window` | a window of its own, even with Crud-Code already running |
+
+With Crud-Code already running, a start opens what it asked for in that window. Started with no
+folder (from `packaging/crud-code.desktop`, or with `--pick`), the window opens on the new-tab
+launcher.
 
 ### Install on Arch Linux
 
@@ -148,31 +168,6 @@ and each account's settings.json, CLAUDE.md and settings.local.json. Edit opens 
   `/theme` opens Appearance, `/release-notes` shows what's new in the version a tab runs, and
   `/logout` logs the tab's account out (after asking).
 - **Everything else:** `/help` lists the rest.
-
-## Legacy: crud-cli
-
-The original notcurses terminal front-end, in `legacy/`. It needs:
-- the official `claude` CLI
-- notcurses (core) with headers
-- a C compiler, `make` and `pkg-config`
-
-```sh
-make -C legacy                                # → legacy/crud-cli
-sudo make -C legacy install PREFIX=/usr       # → /usr/bin/crud-cli
-crud-cli [options] [prompt]
-```
-
-| Flag | Description |
-| --- | --- |
-| `-c`, `--continue` | resume the most recent session in this directory |
-| `-r`, `--resume [name\|id]` | resume a session by name/id (no arg: pick from a list) |
-| `-n`, `--name <name>` | name this session (shown in the resume picker) |
-| `--model <m>` | model alias (`opus`, `sonnet`, `haiku`, …) |
-| `--effort <level>` | `low` · `medium` · `high` · `xhigh` · `max` |
-| `--permission-mode <m>` | `default` · `acceptEdits` · `plan` · `bypassPermissions` |
-| `--add-dir <dirs...>` | extra directories the engine may access |
-| `--agent <agent>` | session agent |
-| `--claude-bin <path>` | engine binary (else `$CRUD_CLAUDE_BIN`, else `claude`) |
 
 ## License
 

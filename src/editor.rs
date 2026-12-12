@@ -1,5 +1,4 @@
-//! The input editor: the C version's (legacy/src/crud-cli.c 830-927, 2263-2386 and the editing
-//! half of on_key) on a Rust string. Readline-style keys, undo with coalescing, a kill buffer,
+//! The input editor: crud-cli's (the C version, in the git history) on a Rust string. Readline-style keys, undo with coalescing, a kill buffer,
 //! prompt history with the draft kept aside while browsing, Ctrl+R reverse search, and vim mode
 //! (counts, d/c/y operators with motions, visual v/V, p/P, u, …).
 //!

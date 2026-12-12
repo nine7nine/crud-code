@@ -1,7 +1,7 @@
 //! Stored sessions: an account's transcripts for a folder (the resume picker), custom names,
 //! loading a transcript back into blocks, and exporting a conversation (/export).
-//! Ported from legacy/src/crud-cli.c (populate_sessions, load_transcript, session_name_*,
-//! export_conversation), per account: each account keeps its own `projects/` (config.rs).
+//! Ported from crud-cli's C version, per account: each account keeps its own `projects/`
+//! (config.rs).
 //!
 //! Transcripts are the engine's `<config>/projects/<slug>/<session-id>.jsonl`, one JSON object per
 //! line, append-only. As of Claude Code 2.1.345 a line is either a conversation entry
