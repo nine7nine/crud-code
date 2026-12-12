@@ -269,7 +269,8 @@ enum Job {
     /// Earlier prompts typed here, for ↑ and Ctrl+R.
     Prompts(Vec<String>),
     /// A stored transcript, read for the view while the engine resumes it.
-    Loaded { blocks: Vec<Block>, what: String, fork: bool },
+    /// A transcript read back (`more`: only its end; the whole of it follows).
+    Loaded { blocks: Vec<Block>, what: String, fork: bool, more: bool, ask: u64 },
     /// The prompt, back from the user's editor (Ctrl+G); None: it stopped waiting.
     Edited(Result<Option<String>, String>),
     /// `claude auth logout` finished: did it work, and what it said.
@@ -441,6 +442,10 @@ pub struct Pane {
     prompt_hover: Option<usize>,
     /// Opening a copy of a session that's running elsewhere (from the Sessions page).
     copying: bool,
+    /// A long transcript's end is shown, its first this many blocks; the whole is being read.
+    front: Option<usize>,
+    /// Counts transcripts asked for: what an earlier one still says is too late.
+    load_gen: u64,
     last_esc: Option<Instant>,
     /// What a pending permission would do (the diff, the file, the command), keyed by request
     /// and width.
@@ -728,6 +733,8 @@ impl Pane {
             drag_edge: (0, 0, Instant::now()),
             prompt_hover: None,
             copying: false,
+            front: None,
+            load_gen: 0,
             last_esc: None,
             perm_preview: None,
             geo: Geo::default(),
@@ -802,13 +809,15 @@ impl Pane {
             changed = true;
         }
         let mut finished = Vec::new();
-        self.jobs.retain(|rx| match rx.try_recv() {
-            Ok(j) => {
-                finished.push(j);
-                false
+        // A job may say several things (a transcript's end, then the whole); it's done once gone.
+        self.jobs.retain(|rx| {
+            loop {
+                match rx.try_recv() {
+                    Ok(j) => finished.push(j),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => return true,
+                    Err(_) => return false,
+                }
             }
-            Err(std::sync::mpsc::TryRecvError::Empty) => true,
-            Err(_) => false,
         });
         for j in finished {
             self.job_done(j);
@@ -902,11 +911,18 @@ impl Pane {
     }
 
     fn spawn_job(&mut self, f: impl FnOnce() -> Job + Send + 'static) {
+        self.spawn_stream(move |say| say(f()));
+    }
+
+    /// A job that says more than one thing as it goes (`say` hands each over).
+    fn spawn_stream(&mut self, f: impl FnOnce(&dyn Fn(Job)) + Send + 'static) {
         let (tx, rx) = channel();
         let wake = self.wake.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(f());
-            wake();
+            f(&|j| {
+                let _ = tx.send(j);
+                wake();
+            });
         });
         self.jobs.push(rx);
     }
@@ -998,14 +1014,16 @@ impl Pane {
                     Err(e) => self.note(Kind::Error, e),
                 }
             }
-            Job::Loaded { blocks, what, fork } => {
-                self.status_line = None;
-                // The transcript goes above anything said since (notes, a first reply).
-                let mut b = blocks;
-                b.append(&mut self.s.blocks);
-                self.s.blocks = b;
-                self.s.reindex();
-                self.cache.clear();
+            Job::Loaded { blocks, what, fork, more, ask } => {
+                if ask != self.load_gen {
+                    return;
+                }
+                let first = self.front.is_none();
+                self.took_transcript(blocks, more);
+                self.status_line = more.then(|| "Reading the earlier conversation".into());
+                if !first {
+                    return;
+                }
                 let msg = if std::mem::take(&mut self.copying) {
                     format!("✦ a copy of “{what}”, to carry on here. The original keeps running where it is.")
                 } else if fork {
@@ -1015,6 +1033,37 @@ impl Pane {
                 };
                 self.note(Kind::Sys, msg);
             }
+        }
+    }
+
+    /// A transcript read back goes above anything said since (notes, a first reply); the whole of
+    /// it takes the place of its end, shown first. What was on screen stays where it was: blocks
+    /// the end and the whole share keep their layout, and everything that pointed at a block (what
+    /// is open, where the view is anchored) moves with it.
+    fn took_transcript(&mut self, blocks: Vec<Block>, more: bool) {
+        let n = self.front.take().unwrap_or(0).min(self.s.blocks.len());
+        let same = |a: &Block, b: &Block| a.kind == b.kind && a.text == b.text && a.tool_use_id == b.tool_use_id;
+        let k = self.s.blocks[..n].iter().rev().zip(blocks.iter().rev()).take_while(|(a, b)| same(a, b)).count();
+        let total = self.s.blocks.len();
+        let by = self.s.splice_front(n, blocks);
+        let front_len = (n as isize + by) as usize;
+        // Block i (as it was) is now at i + by, if it's kept; the end's blocks the whole doesn't
+        // share are gone.
+        let moved = |i: usize| (i >= n - k).then(|| (i as isize + by) as usize);
+        let mut old = std::mem::take(&mut self.cache);
+        old.resize_with(total, || None);
+        let mut cache: Vec<Option<Cached>> = Vec::with_capacity(self.s.blocks.len());
+        cache.resize_with(front_len - k, || None);
+        cache.extend(old.drain(n - k..));
+        self.cache = cache;
+        self.expanded = self.expanded.iter().filter_map(|&i| moved(i)).collect();
+        self.anchor = self.anchor.and_then(|a| Some(Anchor { block: moved(a.block)?, ..a }));
+        self.sel = Selection::default();
+        if let Some(f) = &mut self.find {
+            f.found_for = None;
+        }
+        if more {
+            self.front = Some(front_len);
         }
     }
 
@@ -3406,6 +3455,10 @@ impl Pane {
         };
         match cmd {
             "/clear" => {
+                // A transcript still being read isn't wanted any more.
+                self.load_gen += 1;
+                self.front = None;
+                self.status_line = None;
                 self.cache.clear();
                 self.bash_ctx.clear();
                 self.images.clear();
@@ -3418,7 +3471,15 @@ impl Pane {
                 let pick = (!arg.is_empty()).then(|| arg.to_string());
                 let cont = cmd == "/continue";
                 self.status_line = Some("Reading sessions".into());
-                self.spawn_job(move || Job::Listed { list: history::list(&account, &cwd, 200), pick, cont, fork: false });
+                // A whole session id (a search's find, -r <id>): just that one, not the folder.
+                let one = pick.clone().filter(|a| history::is_session_id(a));
+                self.spawn_job(move || {
+                    let list = match one.and_then(|id| history::session(&account, &cwd, &id)) {
+                        Some(st) => vec![st],
+                        None => history::list(&account, &cwd, 200),
+                    };
+                    Job::Listed { list, pick, cont, fork: false }
+                });
             }
             "/rename" if self.engine_has("/rename") && !self.s.session_id.is_empty() => return false,
             "/rename" => {
@@ -4109,17 +4170,26 @@ impl Pane {
         }
         let what = st.name.clone().unwrap_or_else(|| st.label.clone());
         self.status_line = Some("Reading the transcript".into());
-        self.spawn_job(move || Job::Loaded { blocks: history::load(&st.path), what, fork });
+        self.front = None;
+        self.load_gen += 1;
+        let ask = self.load_gen;
+        // A long one: its end first, to read and carry on from while the rest comes.
+        self.spawn_stream(move |say| {
+            if let Some(end) = history::load_tail(&st.path, history::TAIL) {
+                say(Job::Loaded { blocks: end, what: what.clone(), fork, more: true, ask });
+            }
+            say(Job::Loaded { blocks: history::load(&st.path), what, fork, more: false, ask });
+        });
     }
 
     /// Resume a stored session at startup (`-r <name|id>`, `-c`).
     /// Start on a copy of session `id` in this folder: the conversation so far, carried on here
     /// as a new session (the original, still running elsewhere, is left alone).
     pub fn copy_at_start(&mut self, id: &str) {
-        let (account, cwd, pick) = (self.s.account.clone(), self.s.cwd.clone(), Some(id.to_string()));
+        let (account, cwd, id) = (self.s.account.clone(), self.s.cwd.clone(), id.to_string());
         self.copying = true;
-        self.status_line = Some("Reading sessions".into());
-        self.spawn_job(move || Job::Listed { list: history::list(&account, &cwd, 200), pick, cont: false, fork: true });
+        self.status_line = Some("Reading the transcript".into());
+        self.spawn_job(move || Job::Listed { list: history::session(&account, &cwd, &id).into_iter().collect(), pick: Some(id), cont: false, fork: true });
     }
 
     pub fn resume_at_start(&mut self, arg: Option<&str>) {
@@ -4299,6 +4369,36 @@ mod tests {
             }
         }
         assert!(missing.is_empty(), "not in CLIENT_COMMANDS: {missing:?}");
+    }
+
+    #[test]
+    fn a_long_transcripts_end_then_the_whole_keep_the_view_where_it_was() {
+        let account = crate::config::Account { name: "personal".into(), config_dir: Some("/nonexistent".into()), work: false };
+        let s = Session::new(account, "/tmp".into(), "true".into(), std::sync::Arc::new(|| {}));
+        let mut p = Pane::bare(s, std::sync::Arc::new(|| {}));
+        let blocks = |ts: &[&str]| ts.iter().map(|t| Block::new(Kind::Assistant, *t)).collect::<Vec<_>>();
+        let texts = |p: &Pane| p.s.blocks.iter().map(|b| b.text.clone()).collect::<Vec<_>>();
+        p.load_gen = 1;
+        let loaded = |b: &[&str], more: bool, ask: u64| Job::Loaded { blocks: blocks(b), what: "w".into(), fork: false, more, ask };
+        // The end first; then something said since, opened, laid out, and where the view is.
+        p.job_done(loaded(&["c", "d"], true, 1));
+        assert_eq!(p.status_line.as_deref(), Some("Reading the earlier conversation"));
+        p.note(Kind::Sys, "said since");
+        assert_eq!(texts(&p), ["c", "d", "✦ resumed “w”", "said since"]);
+        p.expanded.insert(1);
+        p.cache.resize_with(4, || None);
+        p.ensure(1, 80);
+        p.anchor = Some(Anchor { block: 3, line: 0, row: 2, lines: 1, width: 80 });
+        // What an earlier read says now is too late.
+        p.job_done(loaded(&["zzz"], false, 0));
+        assert_eq!(texts(&p).len(), 4);
+        // The whole takes the end's place, once; everything that pointed at a block moved with it.
+        p.job_done(loaded(&["a", "b", "c", "d"], false, 1));
+        assert_eq!(texts(&p), ["a", "b", "c", "d", "✦ resumed “w”", "said since"]);
+        assert_eq!(p.expanded.iter().copied().collect::<Vec<_>>(), [3]);
+        assert!(p.cache[3].is_some() && p.cache[..3].iter().all(Option::is_none), "d kept its layout");
+        assert_eq!(p.anchor.map(|a| a.block), Some(5));
+        assert_eq!((p.status_line.as_deref(), p.front), (None, None));
     }
 
     #[test]

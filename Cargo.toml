@@ -34,6 +34,8 @@ bytemuck = "1"
 # Local time for export names (no libc localtime/strftime).
 jiff = "0.2"
 serde = { version = "1", features = ["derive"] }
+# Already serde_json's; used directly for the byte searches over transcripts (fast in debug builds too).
+memchr = "2"
 serde_json = { version = "1", features = ["preserve_order"] }
 # Window shadows on KWin (shadow.rs): org_kde_kwin_shadow on SDL's own wl_display/wl_surface.
 wayland-client = { version = "0.31", features = ["system"] }
@@ -47,6 +49,11 @@ sdl3-src = { path = "third_party/sdl3-src" }
 
 [profile.dev]
 debug = "line-tables-only"
+
+# Debug builds still read long transcripts quickly: the libraries (serde_json above all) are
+# optimised; Crud-Code's own code isn't, so it debugs as before.
+[profile.dev.package."*"]
+opt-level = 3
 
 [profile.release]
 lto = "thin"

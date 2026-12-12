@@ -91,6 +91,7 @@ dependencies = [
  "glow",
  "jiff",
  "libc",
+ "memchr",
  "png",
  "rustix",
  "sdl3",

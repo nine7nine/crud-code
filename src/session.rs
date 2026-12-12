@@ -913,6 +913,23 @@ impl Session {
         self.start(Some(id), fork);
     }
 
+    /// Put `front` in place of the first `n` blocks (a transcript read back, or read further: its
+    /// end first, then the whole): what was said since stays as it is, after it. Returns how far
+    /// those later blocks moved.
+    pub fn splice_front(&mut self, n: usize, front: Vec<Block>) -> isize {
+        let n = n.min(self.blocks.len());
+        let by = front.len() as isize - n as isize;
+        let moved = |i: usize| if i >= n { (i as isize + by) as usize } else { i };
+        self.blocks.splice(0..n, front);
+        self.cur_text = self.cur_text.map(moved);
+        self.cur_think = self.cur_think.map(moved);
+        for q in &mut self.queue {
+            q.2 = moved(q.2);
+        }
+        self.reindex();
+        by
+    }
+
     /// Rebuild the tool indexes after the blocks were replaced wholesale.
     pub fn reindex(&mut self) {
         self.seen_tools = self.blocks.iter().filter_map(|b| b.tool_use_id.clone()).collect();
@@ -1936,6 +1953,22 @@ mod tests {
         s.alive = true;
         s.caps = vec!["interrupt_cancel_queued_v1".into()];
         s
+    }
+
+    #[test]
+    fn a_transcript_put_in_front_moves_what_streams_and_waits() {
+        let mut s = session();
+        s.blocks = vec![Block::new(Kind::Sys, "note"), Block::new(Kind::Assistant, "stream")];
+        s.cur_text = Some(1);
+        s.queue.push_back(("later".into(), vec![], 1, 0));
+        // The transcript's end, in front of what's here.
+        assert_eq!(s.splice_front(0, vec![Block::new(Kind::User, "c"), Block::new(Kind::Assistant, "d")]), 2);
+        assert_eq!((s.cur_text, s.queue[0].2), (Some(3), 3));
+        // Then the whole in its place.
+        let whole = ["a", "b", "c", "d"].map(|t| Block::new(Kind::User, t)).to_vec();
+        assert_eq!(s.splice_front(2, whole), 2);
+        assert_eq!((s.cur_text, s.queue[0].2), (Some(5), 5));
+        assert_eq!(s.blocks.iter().map(|b| b.text.as_str()).collect::<Vec<_>>(), ["a", "b", "c", "d", "note", "stream"]);
     }
 
     #[test]

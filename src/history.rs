@@ -10,6 +10,8 @@
 //! `ai-title`, `last-prompt`, `api-request`, `file-history-snapshot`, …). Metadata dominates the
 //! size (files reach hundreds of MB), so listing classifies lines by their first and last bytes and
 //! only parses what it needs, and remembers what it has read (appends are read incrementally).
+//! A long transcript is read in pieces on several threads at once, and loading skips what is never
+//! shown (image data, thinking signatures, the tool results' structured copies) without copying it.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -18,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::SystemTime;
 
+use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Value, json};
 
 use crate::config::Account;
@@ -64,13 +67,112 @@ pub fn list_dir(dir: &Path, max: usize) -> Vec<StoredSession> {
         if out.len() >= max {
             break;
         }
-        let s = scan(&path);
-        let Some(prompt) = s.first_prompt else { continue };
-        let name = s.custom_title.or_else(|| names.get(&id).cloned());
-        let label = one_line(name.as_deref().unwrap_or(&prompt), 200);
-        out.push(StoredSession { id, label, name, path, modified, messages: s.entries });
+        out.extend(stored(path, modified, id, &names));
     }
     out
+}
+
+/// One session by its id, without reading the rest of the folder (opening a session running
+/// elsewhere, or a search's find): None if it has no transcript, or nothing typed in it yet.
+pub fn session(account: &Account, cwd: &Path, id: &str) -> Option<StoredSession> {
+    if id.is_empty() || id.contains(['/', '\\']) {
+        return None;
+    }
+    let dir = account.projects_dir(cwd);
+    let path = dir.join(format!("{id}.jsonl"));
+    let modified = std::fs::metadata(&path).ok()?.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+    stored(path, modified, id.to_string(), &read_names(&dir))
+}
+
+/// A whole session id as the engine names transcripts (8-4-4-4-12 hex digits).
+pub fn is_session_id(s: &str) -> bool {
+    s.len() == 36 && s.char_indices().all(|(i, c)| if matches!(i, 8 | 13 | 18 | 23) { c == '-' } else { c.is_ascii_hexdigit() })
+}
+
+/// What the picker shows for one transcript (None until something was typed in it).
+fn stored(path: PathBuf, modified: SystemTime, id: String, names: &HashMap<String, String>) -> Option<StoredSession> {
+    let s = scan(&path);
+    let prompt = s.first_prompt?;
+    let name = s.custom_title.or_else(|| names.get(&id).cloned());
+    let label = one_line(name.as_deref().unwrap_or(&prompt), 200);
+    Some(StoredSession { id, label, name, path, modified, messages: s.entries })
+}
+
+// ---------------------------------------------------------------------- reading in pieces ---
+
+/// The least a piece of a transcript is worth a thread for.
+const PIECE_MIN: u64 = 8 << 20;
+
+/// Read the whole lines of `path` from byte `from` to its end as it is now: in pieces, on as many
+/// threads as are worth it, `each` building one piece's `T` from its lines in order. The pieces
+/// come back in file order, with where the last whole line ended (a line still being written is
+/// left for next time).
+fn in_pieces<T: Send + Default>(path: &Path, from: u64, each: impl Fn(&mut T, &[u8]) + Sync) -> (Vec<T>, u64) {
+    in_pieces_of(path, from, PIECE_MIN, 8, each)
+}
+
+/// in_pieces, with pieces of at least `min` bytes, at most `most` of them.
+fn in_pieces_of<T: Send + Default>(path: &Path, from: u64, min: u64, most: u64, each: impl Fn(&mut T, &[u8]) + Sync) -> (Vec<T>, u64) {
+    let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    if len <= from {
+        return (Vec::new(), from);
+    }
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as u64;
+    let n = ((len - from) / min.max(1)).clamp(1, cores.max(2).min(most));
+    let step = (len - from) / n;
+    let bounds: Vec<(u64, u64)> = (0..n).map(|i| (from + i * step, if i + 1 == n { len } else { from + (i + 1) * step })).collect();
+    let piece = |(s, e): (u64, u64)| {
+        let mut t = T::default();
+        let end = read_piece(path, s, e, from, &mut |line| each(&mut t, line));
+        (t, end)
+    };
+    let out: Vec<(T, u64)> = if n == 1 {
+        vec![piece(bounds[0])]
+    } else {
+        std::thread::scope(|sc| {
+            let piece = &piece;
+            let hs: Vec<_> = bounds.iter().map(|&b| sc.spawn(move || piece(b))).collect();
+            hs.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+        })
+    };
+    let end = out.iter().map(|p| p.1).max().unwrap_or(from).max(from);
+    (out.into_iter().map(|p| p.0).collect(), end)
+}
+
+/// The whole lines that start in [s, e) (`first`: where the reading as a whole began); where the
+/// last of them ends.
+fn read_piece(path: &Path, s: u64, e: u64, first: u64, each: &mut dyn FnMut(&[u8])) -> u64 {
+    let Ok(f) = File::open(path) else { return s };
+    let mut r = BufReader::with_capacity(1 << 20, f);
+    let mut line = Vec::new();
+    let mut pos = s;
+    if s > first {
+        // A line begun before s is the piece before's: skip from the byte before s to its end.
+        if r.seek(SeekFrom::Start(s - 1)).is_err() {
+            return s;
+        }
+        match r.read_until(b'\n', &mut line) {
+            Ok(n) if line.last() == Some(&b'\n') => pos = s - 1 + n as u64,
+            _ => return s,
+        }
+    } else if r.seek(SeekFrom::Start(s)).is_err() {
+        return s;
+    }
+    while pos < e {
+        line.clear();
+        match r.read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                // A line still being written: left for next time.
+                if line.last() != Some(&b'\n') {
+                    break;
+                }
+                pos += n as u64;
+                each(&line);
+            }
+        }
+    }
+    pos
 }
 
 // ------------------------------------------------------------------------- listing index ---
@@ -106,26 +208,18 @@ fn scan(path: &Path) -> Scan {
         _ => Scan::default(),
     };
     s.modified = modified;
-    if let Ok(f) = File::open(path) {
-        let mut r = BufReader::with_capacity(1 << 20, f);
-        if r.seek(SeekFrom::Start(s.read)).is_ok() {
-            let mut line = Vec::new();
-            loop {
-                line.clear();
-                match r.read_until(b'\n', &mut line) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        // A line still being written: leave it for next time.
-                        if line.last() != Some(&b'\n') {
-                            break;
-                        }
-                        s.read += n as u64;
-                        scan_line(&mut s, &line);
-                    }
-                }
-            }
+    // Each piece counts its own; the first prompt is the earliest piece's, the name the latest's.
+    let (pieces, end) = in_pieces(path, s.read, scan_line);
+    for p in pieces {
+        s.entries += p.entries;
+        if s.first_prompt.is_none() {
+            s.first_prompt = p.first_prompt;
+        }
+        if p.custom_title.is_some() {
+            s.custom_title = p.custom_title;
         }
     }
+    s.read = end;
     if let Ok(mut i) = INDEX.lock() {
         i.get_or_insert_with(HashMap::new).insert(path.to_path_buf(), s.clone());
     }
@@ -279,24 +373,27 @@ fn prompt_text(c: &Value) -> Option<String> {
 pub(crate) fn raw_field(line: &[u8], key: &str, last: bool) -> Option<String> {
     let pat = format!("\"{key}\":\"");
     let p = pat.as_bytes();
-    let at = if last { line.windows(p.len()).rposition(|w| w == p)? } else { find(line, p)? };
+    let at = if last { memchr::memmem::rfind(line, p)? } else { find(line, p)? };
     let start = at + p.len();
     let end = start + line[start..].iter().position(|&c| c == b'"')?;
     String::from_utf8(line[start..end].to_vec()).ok()
 }
 
 /// The messages on a rewound conversation's live branch: from its newest message back to the
-/// first. None when the chain doesn't hold together (then everything is shown, as before).
-fn live_branch(parents: &HashMap<String, Option<String>>, leaf: &str) -> Option<HashSet<String>> {
+/// first. None when the chain doesn't hold together (then everything is shown, as before);
+/// `part`: only part of the transcript was read, and the chain going out of it ends the branch.
+fn live_branch(parents: &HashMap<String, Option<String>>, leaf: &str, part: bool) -> Option<HashSet<String>> {
     let mut on = HashSet::new();
     let mut cur = leaf.to_string();
     loop {
         if !on.insert(cur.clone()) {
             return None; // a cycle
         }
-        match parents.get(&cur)? {
-            Some(p) => cur = p.clone(),
-            None => return Some(on),
+        match parents.get(&cur) {
+            Some(Some(p)) => cur = p.clone(),
+            Some(None) => return Some(on),
+            None if part => return Some(on),
+            None => return None,
         }
     }
 }
@@ -304,64 +401,192 @@ fn live_branch(parents: &HashMap<String, Option<String>>, leaf: &str) -> Option<
 /// A stored transcript as the blocks a live session would have produced. After a rewind the file
 /// keeps the dropped messages: only the conversation's live branch is shown.
 pub fn load(path: &Path) -> Vec<Block> {
-    let mut l = Loader::default();
-    let Ok(f) = File::open(path) else { return l.blocks };
-    let mut r = BufReader::with_capacity(1 << 20, f);
-    let mut line = Vec::new();
-    // Lines that become blocks, each with its message id; every message's parent; the newest
-    // message, or the one a rewind went back to.
-    let mut kept: Vec<Vec<u8>> = Vec::new();
+    load_from(path, 0)
+}
+
+/// How much of a long transcript's end is read first, and how long one has to be for that.
+pub const TAIL: u64 = 32 << 20;
+const TAIL_FROM: u64 = 96 << 20;
+
+/// A long transcript's end, to show while the rest is read: the blocks of its last `tail` bytes
+/// (from the first whole line in them). None when it isn't long: then it's read whole at once.
+pub fn load_tail(path: &Path, tail: u64) -> Option<Vec<Block>> {
+    tail_of(path, tail, TAIL_FROM)
+}
+
+/// load_tail, for a transcript at least `least` bytes long.
+fn tail_of(path: &Path, tail: u64, least: u64) -> Option<Vec<Block>> {
+    let len = std::fs::metadata(path).ok()?.len();
+    if len < least.max(tail * 2) {
+        return None;
+    }
+    let mut r = BufReader::new(File::open(path).ok()?);
+    let at = len - tail;
+    r.seek(SeekFrom::Start(at - 1)).ok()?;
+    let mut skip = Vec::new();
+    let n = r.read_until(b'\n', &mut skip).ok()?;
+    Some(load_from(path, at - 1 + n as u64))
+}
+
+/// The blocks of the transcript's lines from byte `from` (a line's start) on.
+fn load_from(path: &Path, from: u64) -> Vec<Block> {
+    // Read and parsed in pieces at once; then, in file order, the chain of messages and the blocks.
+    let (pieces, _) = in_pieces(path, from, read_entry);
+    let mut kept: Vec<Value> = Vec::new();
     let mut parents: HashMap<String, Option<String>> = HashMap::new();
     let mut leaf: Option<String> = None;
     let mut rewound = false;
-    loop {
-        line.clear();
-        match r.read_until(b'\n', &mut line) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
-        }
-        // Metadata (most of the bytes) never becomes blocks. A rewind's marker names where the
-        // conversation now ends.
-        if line.starts_with(b"{\"type\":\"") && !line.starts_with(b"{\"type\":\"user\"") && !line.starts_with(b"{\"type\":\"assistant\"") {
-            if line.starts_with(b"{\"type\":\"last-prompt\"")
-                && find(&line, b"\"rewound\":true").is_some()
-                && let Some(to) = raw_field(&line, "leafUuid", false)
-            {
+    for item in pieces.into_iter().flatten() {
+        match item {
+            Item::Rewound(to) => {
                 leaf = Some(to);
                 rewound = true;
             }
-            continue;
-        }
-        // Conversation entries lead with their parent; their own id comes after the message.
-        if let Some(id) = raw_field(&line, "uuid", true) {
-            let parent = if line.starts_with(b"{\"parentUuid\":null") { raw_field(&line, "logicalParentUuid", false) } else { raw_field(&line[..line.len().min(80)], "parentUuid", false) };
-            parents.insert(id.clone(), parent);
-            // A subagent's messages are their own chain, never the conversation's end.
-            if find(&line[..line.len().min(160)], b"\"isSidechain\":true").is_none() {
-                leaf = Some(id);
+            Item::Entry { link, v } => {
+                if let Some((id, parent, side)) = link {
+                    parents.insert(id.clone(), parent);
+                    // A subagent's messages are their own chain, never the conversation's end.
+                    if !side {
+                        leaf = Some(id);
+                    }
+                }
+                kept.extend(v);
             }
         }
-        // Attachments other than prompts typed mid-turn (file contents, reminders, listings)
-        // never become blocks.
-        let head = &line[..line.len().min(512)];
-        if find(head, b"\"attachment\":{\"type\":\"").is_some() && find(head, b"\"attachment\":{\"type\":\"queued_command\"").is_none() {
-            continue;
-        }
-        kept.push(std::mem::take(&mut line));
     }
-    let branch = if rewound { leaf.as_deref().and_then(|lf| live_branch(&parents, lf)) } else { None };
-    for line in kept {
-        if let Ok(v) = serde_json::from_slice::<Value>(&line) {
-            if let Some(on) = &branch
-                && let Some(id) = v.get("uuid").and_then(Value::as_str)
-                && !on.contains(id)
-            {
-                continue;
-            }
-            l.entry(&v);
+    // From part way in, the chain leaves what was read: what it reached is the branch there.
+    let branch = if rewound { leaf.as_deref().and_then(|lf| live_branch(&parents, lf, from > 0)) } else { None };
+    let mut l = Loader::default();
+    for v in kept {
+        if let Some(on) = &branch
+            && let Some(id) = v.get("uuid").and_then(Value::as_str)
+            && !on.contains(id)
+        {
+            continue;
         }
+        l.entry(&v);
     }
     l.blocks
+}
+
+/// A transcript line, as loading needs it.
+enum Item {
+    /// A rewind's marker: where the conversation now ends.
+    Rewound(String),
+    /// A conversation entry: its id, parent and whether it's a subagent's; what it says (None for
+    /// what never becomes blocks: attachments other than prompts typed mid-turn).
+    Entry { link: Option<(String, Option<String>, bool)>, v: Option<Value> },
+}
+
+fn read_entry(items: &mut Vec<Item>, line: &[u8]) {
+    // Metadata (most of the bytes) never becomes blocks. A rewind's marker names where the
+    // conversation now ends.
+    if line.starts_with(b"{\"type\":\"") && !line.starts_with(b"{\"type\":\"user\"") && !line.starts_with(b"{\"type\":\"assistant\"") {
+        if line.starts_with(b"{\"type\":\"last-prompt\"")
+            && find(line, b"\"rewound\":true").is_some()
+            && let Some(to) = raw_field(line, "leafUuid", false)
+        {
+            items.push(Item::Rewound(to));
+        }
+        return;
+    }
+    // Conversation entries lead with their parent; their own id comes after the message.
+    let link = raw_field(line, "uuid", true).map(|id| {
+        let parent = if line.starts_with(b"{\"parentUuid\":null") { raw_field(line, "logicalParentUuid", false) } else { raw_field(&line[..line.len().min(80)], "parentUuid", false) };
+        (id, parent, find(&line[..line.len().min(160)], b"\"isSidechain\":true").is_some())
+    });
+    // Attachments other than prompts typed mid-turn (file contents, reminders, listings)
+    // never become blocks.
+    let head = &line[..line.len().min(512)];
+    let shown = find(head, b"\"attachment\":{\"type\":\"").is_none() || find(head, b"\"attachment\":{\"type\":\"queued_command\"").is_some();
+    items.push(Item::Entry { link, v: if shown { lean(line) } else { None } });
+}
+
+/// A transcript line as JSON, without what the view never shows: images' data, thinking's
+/// signatures and the tool results' structured copies (`toolUseResult`). In a long transcript
+/// they're most of the bytes; skipped, they're never copied.
+fn lean(line: &[u8]) -> Option<Value> {
+    let mut de = serde_json::Deserializer::from_slice(line);
+    let v = Lean { top: true }.deserialize(&mut de).ok()?;
+    de.end().ok()?;
+    Some(v)
+}
+
+#[derive(Clone, Copy)]
+struct Lean {
+    /// The line's own object (where `toolUseResult` is).
+    top: bool,
+}
+
+impl<'de> DeserializeSeed<'de> for Lean {
+    type Value = Value;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Lean {
+    type Value = Value;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("JSON")
+    }
+    fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Value, E> {
+        Ok(Value::Bool(v))
+    }
+    fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Value, E> {
+        Ok(Value::from(v))
+    }
+    fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Value, E> {
+        Ok(Value::from(v))
+    }
+    fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Value, E> {
+        Ok(serde_json::Number::from_f64(v).map_or(Value::Null, Value::Number))
+    }
+    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Value, E> {
+        Ok(Value::String(v.to_owned()))
+    }
+    fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Value, E> {
+        Ok(Value::String(v))
+    }
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_none<E: serde::de::Error>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+    fn visit_some<D: serde::Deserializer<'de>>(self, d: D) -> Result<Value, D::Error> {
+        self.deserialize(d)
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let mut v = Vec::new();
+        while let Some(x) = seq.next_element_seed(Lean { top: false })? {
+            v.push(x);
+        }
+        Ok(Value::Array(v))
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let mut m = serde_json::Map::new();
+        // The object's "type" (it comes first in the engine's parts): what its heavy fields are.
+        let mut kind: Option<String> = None;
+        while let Some(k) = map.next_key::<String>()? {
+            let heavy = match k.as_str() {
+                "toolUseResult" => self.top,
+                "source" => matches!(kind.as_deref(), Some("image" | "document")),
+                "signature" | "data" => matches!(kind.as_deref(), Some("thinking" | "redacted_thinking")),
+                _ => false,
+            };
+            if heavy {
+                map.next_value::<IgnoredAny>()?;
+                continue;
+            }
+            let v = map.next_value_seed(Lean { top: false })?;
+            if k == "type" {
+                kind = v.as_str().map(str::to_owned);
+            }
+            m.insert(k, v);
+        }
+        Ok(Value::Object(m))
+    }
 }
 
 #[derive(Default)]
@@ -840,23 +1065,7 @@ pub(crate) fn one_line(s: &str, max: usize) -> String {
 
 /// Byte substring search.
 pub(crate) fn find(h: &[u8], n: &[u8]) -> Option<usize> {
-    if n.is_empty() {
-        return Some(0);
-    }
-    if h.len() < n.len() {
-        return None;
-    }
-    let last = h.len() - n.len();
-    let mut i = 0;
-    while i <= last {
-        let p = h[i..=last].iter().position(|&b| b == n[0])?;
-        i += p;
-        if &h[i..i + n.len()] == n {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
+    memchr::memmem::find(h, n)
 }
 
 #[cfg(test)]
@@ -1182,5 +1391,84 @@ mod tests {
         assert_eq!(find(b"aab", b"ab"), Some(1));
         assert_eq!(find(b"ab", b"abc"), None);
         assert!(is_injected("<system-reminder>x") && !is_injected("<div>x"));
+        assert!(is_session_id("af280d3a-d748-4fcf-9b25-7632d1bcd39e"));
+        assert!(!is_session_id("af280d3a") && !is_session_id("af280d3a-d748-4fcf-9b25-7632d1bcd39g") && !is_session_id("../../../../etc/passwd-0000000000000"));
+    }
+
+    #[test]
+    fn a_transcript_read_in_pieces_sees_each_whole_line_once_in_order() {
+        let t = Tmp::new("pieces");
+        let path = t.0.join("s.jsonl");
+        // Lines of every length (some longer than a piece), and one still being written.
+        let lines: Vec<String> = (0..400).map(|i| format!("{i}:{}", "x".repeat((i * 37) % 300))).collect();
+        let mut text = lines.join("\n");
+        text.push_str("\npartial");
+        std::fs::write(&path, &text).unwrap();
+        let whole = (text.len() - "partial".len()) as u64;
+        let seen = |from: u64, min: u64| {
+            let (pieces, end) = in_pieces_of(&path, from, min, 16, |v: &mut Vec<String>, l| v.push(String::from_utf8(l.to_vec()).unwrap()));
+            (pieces.len(), pieces.concat(), end)
+        };
+        for min in [1, 50, 333, 1 << 20] {
+            let (n, got, end) = seen(0, min);
+            assert!(min > 1000 || n > 1, "{min}: one piece");
+            assert_eq!(got.len(), lines.len(), "{min}");
+            assert!(got.iter().zip(&lines).all(|(g, l)| g.trim_end() == l), "{min}");
+            assert_eq!(end, whole, "{min}: the line being written is left");
+        }
+        // From where an earlier read stopped: only what follows.
+        let at = lines[..250].iter().map(|l| l.len() as u64 + 1).sum::<u64>();
+        let (_, got, _) = seen(at, 64);
+        assert_eq!(got.len(), 150);
+        assert_eq!(got[0].trim_end(), lines[250]);
+    }
+
+    #[test]
+    fn a_long_transcripts_end_is_the_end_of_the_whole() {
+        let t = Tmp::new("tail");
+        let path = t.0.join("s.jsonl");
+        let mut lines = Vec::new();
+        let mut parent = "null".to_string();
+        for i in 0..300 {
+            let (u, a) = (format!("u{i}"), format!("a{i}"));
+            lines.push(format!(r#"{{"parentUuid":{parent},"type":"user","uuid":"{u}","message":{{"role":"user","content":"prompt {i}"}}}}"#));
+            lines.push(format!(r#"{{"parentUuid":"{u}","type":"assistant","uuid":"{a}","message":{{"role":"assistant","content":[{{"type":"text","text":"reply {i}"}},{{"type":"tool_use","id":"t{i}","name":"Bash","input":{{"command":"ls"}}}}]}}}}"#));
+            lines.push(format!(r#"{{"type":"api-request","data":"{}"}}"#, "x".repeat(200)));
+            parent = format!("\"{a}\"");
+        }
+        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+        let whole = load(&path);
+        assert!(tail_of(&path, 10_000, u64::MAX).is_none(), "a short one is read whole");
+        let end = tail_of(&path, 10_000, 0).expect("the end");
+        assert!(end.len() > 20 && end.len() < whole.len(), "{} of {}", end.len(), whole.len());
+        let same = |a: &Block, b: &Block| a.kind == b.kind && a.text == b.text && a.tool_use_id == b.tool_use_id;
+        let shared = end.iter().rev().zip(whole.iter().rev()).take_while(|(a, b)| same(a, b)).count();
+        assert!(shared >= end.len() - 1, "all but a cut first line: {shared} of {}", end.len());
+    }
+
+    #[test]
+    fn part_of_a_rewound_transcript_still_shows_only_its_live_branch() {
+        // u2 was rewound away; u3 follows u1's reply. Read from u1's reply on, u1 isn't there.
+        let mut parents = HashMap::new();
+        parents.insert("a1".to_string(), Some("u1".to_string()));
+        parents.insert("u2".to_string(), Some("a1".to_string()));
+        parents.insert("u3".to_string(), Some("a1".to_string()));
+        assert_eq!(live_branch(&parents, "u3", false), None, "the whole was read: a broken chain shows everything");
+        let on = live_branch(&parents, "u3", true).unwrap();
+        assert!(on.contains("u3") && on.contains("a1") && !on.contains("u2"));
+    }
+
+    #[test]
+    fn loading_skips_image_data_signatures_and_tool_result_copies() {
+        let line = br#"{"type":"user","toolUseResult":{"file":{"content":"big"}},"message":{"content":[{"type":"tool_result","content":[{"type":"image","source":{"type":"base64","data":"QUJD"}},{"type":"text","text":"ok"}]},{"type":"thinking","thinking":"hm","signature":"sig"},{"type":"tool_use","input":{"source":"kept","signature":"kept"}}]}}"#;
+        let v = lean(line).unwrap();
+        let full: Value = serde_json::from_slice(line).unwrap();
+        assert!(v.get("toolUseResult").is_none() && full.get("toolUseResult").is_some());
+        let parts = &v["message"]["content"];
+        assert_eq!(parts[0]["content"][0], json!({"type": "image"}), "the image is still there, without its data");
+        assert_eq!(parts[0]["content"][1], full["message"]["content"][0]["content"][1]);
+        assert_eq!(parts[1], json!({"type": "thinking", "thinking": "hm"}));
+        assert_eq!(parts[2], full["message"]["content"][2], "a tool's own input keeps every field");
+        assert!(lean(b"{\"a\":1} trailing").is_none() && lean(b"not json").is_none());
     }
 }

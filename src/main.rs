@@ -1791,10 +1791,17 @@ impl App {
             return;
         };
         let (model, effort, add_dirs, mode, title) = (src.s.opts.model.clone(), src.s.opts.effort.clone(), src.s.opts.add_dirs.clone(), src.s.permission_mode.clone(), src.s.title());
-        let mut blocks = history::load(&path);
-        if let Some(at) = blocks.iter().position(|b| b.kind == session::Kind::User && b.uuid.as_deref() == Some(prompt)) {
-            blocks.truncate(at);
-        }
+        // What this tab shows up to the prompt (not read again: a long transcript takes a while).
+        let blocks = match src.s.blocks.iter().position(|b| b.kind == session::Kind::User && b.uuid.as_deref() == Some(prompt)) {
+            Some(at) => src.s.blocks[..at].to_vec(),
+            None => {
+                let mut b = history::load(&path);
+                if let Some(at) = b.iter().position(|b| b.kind == session::Kind::User && b.uuid.as_deref() == Some(prompt)) {
+                    b.truncate(at);
+                }
+                b
+            }
+        };
         let mut s = Session::new(account, cwd, self.bin.clone(), self.waker.clone());
         s.opts.model = model;
         s.opts.effort = effort;
