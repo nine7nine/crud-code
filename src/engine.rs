@@ -8,7 +8,6 @@
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{Receiver, channel};
@@ -84,8 +83,8 @@ impl SpawnOpts {
 
 pub enum Ev {
     Line(Value),
-    /// A line that wasn't JSON (kept for diagnostics).
-    Junk(String),
+    /// A line that wasn't JSON (skipped).
+    Junk,
     /// stdout closed: the engine exited (or is about to).
     Closed,
 }
@@ -95,7 +94,6 @@ pub struct Engine {
     stdin: Option<ChildStdin>,
     rx: Receiver<Ev>,
     stderr: Arc<Mutex<VecDeque<String>>>,
-    pub pid: u32,
 }
 
 impl Engine {
@@ -124,12 +122,7 @@ impl Engine {
             None => cmd.env_remove("CLAUDE_CONFIG_DIR"),
         };
         // The engine dies the moment Crud-Code does, however it goes.
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-                Ok(())
-            });
-        }
+        crate::platform::die_with_parent(&mut cmd);
         let mut child = cmd.spawn()?;
         let pid = child.id();
         let stdout = child.stdout.take().expect("piped stdout");
@@ -151,7 +144,7 @@ impl Engine {
                     }
                     let ev = match serde_json::from_str::<Value>(&line) {
                         Ok(v) => Ev::Line(v),
-                        Err(_) => Ev::Junk(line),
+                        Err(_) => Ev::Junk,
                     };
                     if tx.send(ev).is_err() {
                         return;
@@ -178,7 +171,7 @@ impl Engine {
             })?;
         }
         let stdin = child.stdin.take();
-        Ok(Engine { child, stdin, rx, stderr, pid })
+        Ok(Engine { child, stdin, rx, stderr })
     }
 
     /// Write one message (a JSON line). False once the engine's stdin is gone.

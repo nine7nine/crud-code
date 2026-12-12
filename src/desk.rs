@@ -455,12 +455,6 @@ impl<'a> Desk<'a> {
         }
         x
     }
-
-    /// The texts drawn (tests).
-    #[cfg(test)]
-    pub fn texts(&self) -> Vec<String> {
-        self.ops.iter().filter_map(|o| if let Op::Text { s, .. } = o { Some(s.clone()) } else { None }).collect()
-    }
 }
 
 /// Draw a page's ops.

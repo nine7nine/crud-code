@@ -90,10 +90,6 @@ impl ColourMap {
         ColourMap { content, memo: Default::default() }
     }
 
-    pub fn content(&self) -> Content {
-        self.content
-    }
-
     pub fn fg(&self, c: u32) -> u32 {
         self.map(c, false)
     }

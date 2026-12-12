@@ -18,7 +18,6 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -292,6 +291,9 @@ const CC_KEYS: &[CcKey] = &[
 ];
 
 // ------------------------------------------------------------------------ rows/widgets ---
+
+/// A slider drawn: (row, widget), its track's ends, its range.
+type Track = ((usize, usize), f32, f32, i32, i32);
 
 /// What a widget does.
 #[derive(Clone, Debug, PartialEq)]
@@ -658,7 +660,7 @@ pub struct Settings {
     /// The choices drawn as dropdowns last frame, (row, widget).
     dropdowns: Vec<(usize, usize)>,
     /// Sliders drawn last frame: (row, widget), their track's ends, their range.
-    tracks: Vec<((usize, usize), f32, f32, i32, i32)>,
+    tracks: Vec<Track>,
     /// A slider held by the mouse: (row, widget, value so far). Saved when it's let go.
     slide: Option<(usize, usize, i32)>,
     started: Instant,
@@ -2914,35 +2916,35 @@ impl Settings {
         d.scrollbar(Rect::new(view.x, view.y + d.u(4.0), view.w - d.u(2.0), view.h - d.u(8.0)), total + d.u(24.0), view.h, scroll);
 
         // ---- the dropdown's list, over everything ----
-        if let (Some(m), Some(anchor)) = (self.menu.as_ref(), self.menu_anchor) {
-            if let Some(Widget::Pills { opts, sel, .. }) = rows.get(m.row).and_then(|r| r.widgets.get(m.w)) {
-                let ih = d.u(36.0);
-                let pad = d.u(6.0);
-                let mut w = anchor.w.max(d.u(180.0));
-                for o in opts {
-                    w = w.max(d.width(o, BODY, false) + d.u(64.0));
+        if let (Some(m), Some(anchor)) = (self.menu.as_ref(), self.menu_anchor)
+            && let Some(Widget::Pills { opts, sel, .. }) = rows.get(m.row).and_then(|r| r.widgets.get(m.w))
+        {
+            let ih = d.u(36.0);
+            let pad = d.u(6.0);
+            let mut w = anchor.w.max(d.u(180.0));
+            for o in opts {
+                w = w.max(d.width(o, BODY, false) + d.u(64.0));
+            }
+            let h = ih * opts.len() as f32 + pad * 2.0;
+            let mut y = anchor.b() + d.u(4.0);
+            if y + h > area.b() - d.u(8.0) {
+                y = (anchor.y - d.u(4.0) - h).max(area.y + d.u(8.0));
+            }
+            let x = (anchor.r() - w).max(area.x + d.u(8.0));
+            let r = Rect::new(x, y, w, h);
+            self.hits.push((area, Target::MenuOutside));
+            d.shadow(r, d.u(12.0));
+            d.frame(r, d.u(12.0), if l.light { 0xffffff } else { mix(l.bg, l.fg, 0.08) }, l.card_line);
+            for (i, o) in opts.iter().enumerate() {
+                let ir = Rect::new(r.x + pad, r.y + pad + i as f32 * ih, r.w - pad * 2.0, ih);
+                if i == m.hi {
+                    d.fill(ir, d.u(8.0), l.sel);
                 }
-                let h = ih * opts.len() as f32 + pad * 2.0;
-                let mut y = anchor.b() + d.u(4.0);
-                if y + h > area.b() - d.u(8.0) {
-                    y = (anchor.y - d.u(4.0) - h).max(area.y + d.u(8.0));
+                d.text(ir.x + d.u(12.0), ir.cy(), o, BODY, *sel == Some(i), l.fg);
+                if *sel == Some(i) {
+                    d.text_right(ir.r() - d.u(12.0), ir.cy(), "✓", BODY, true, l.accent);
                 }
-                let x = (anchor.r() - w).max(area.x + d.u(8.0));
-                let r = Rect::new(x, y, w, h);
-                self.hits.push((area, Target::MenuOutside));
-                d.shadow(r, d.u(12.0));
-                d.frame(r, d.u(12.0), if l.light { 0xffffff } else { mix(l.bg, l.fg, 0.08) }, l.card_line);
-                for (i, o) in opts.iter().enumerate() {
-                    let ir = Rect::new(r.x + pad, r.y + pad + i as f32 * ih, r.w - pad * 2.0, ih);
-                    if i == m.hi {
-                        d.fill(ir, d.u(8.0), l.sel);
-                    }
-                    d.text(ir.x + d.u(12.0), ir.cy(), o, BODY, *sel == Some(i), l.fg);
-                    if *sel == Some(i) {
-                        d.text_right(ir.r() - d.u(12.0), ir.cy(), "✓", BODY, true, l.accent);
-                    }
-                    self.hits.push((ir, Target::MenuItem(i)));
-                }
+                self.hits.push((ir, Target::MenuItem(i)));
             }
         }
 
@@ -3861,12 +3863,7 @@ fn run_auth_status(bin: &str, dir: Option<&Path>) -> Result<Auth, String> {
         Some(d) => cmd.env("CLAUDE_CONFIG_DIR", d),
         None => cmd.env_remove("CLAUDE_CONFIG_DIR"),
     };
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-            Ok(())
-        });
-    }
+    crate::platform::die_with_parent(&mut cmd);
     let mut child = cmd.spawn().map_err(|e| format!("can't run {bin} ({e})"))?;
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {

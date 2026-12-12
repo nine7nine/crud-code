@@ -23,7 +23,7 @@ pub struct Note {
 pub fn notify(n: Note, clicked: impl FnOnce(Option<String>) + Send + 'static) {
     use std::collections::HashMap;
     use std::io::{BufRead, BufReader, Read};
-    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
     use std::sync::Mutex;
@@ -33,12 +33,8 @@ pub fn notify(n: Note, clicked: impl FnOnce(Option<String>) + Send + 'static) {
     std::thread::spawn(move || {
         let replace = IDS.lock().ok().and_then(|m| m.as_ref().and_then(|m| m.get(&n.key).copied()));
         // The activation token arrives on its own pipe (fd 3 in notify-send).
-        let mut fds = [0; 2];
-        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-            return;
-        }
-        let (rd, wr) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
-        let wr_raw = fds[1];
+        let Ok((rd, wr)) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC) else { return };
+        let wr_raw = wr.as_raw_fd();
         let mut cmd = Command::new("notify-send");
         cmd.args(["--app-name=Crud-Code", "--icon=utilities-terminal", "--print-id", "--action=default=Open", "--activation-token-fd=3"]);
         if let Some(id) = replace {
@@ -46,6 +42,7 @@ pub fn notify(n: Note, clicked: impl FnOnce(Option<String>) + Send + 'static) {
         }
         cmd.arg("--").arg(&n.title).arg(&n.body);
         cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+        // SAFETY: the hook runs in the child between fork and exec and only calls fcntl or dup2 (async-signal-safe); wr_raw stays open in the parent until spawn returns.
         unsafe {
             cmd.pre_exec(move || {
                 // dup2 onto itself keeps close-on-exec: clear it instead.
@@ -81,14 +78,53 @@ pub fn notify(n: Note, clicked: impl FnOnce(Option<String>) + Send + 'static) {
 #[cfg(not(target_os = "linux"))]
 pub fn notify(_: Note, _: impl FnOnce(Option<String>) + Send + 'static) {}
 
+/// The process `cmd` starts is killed the moment Crud-Code exits, however it goes (an engine, a
+/// login check).
+pub fn die_with_parent(cmd: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: pre_exec is unsafe because the hook runs in the child between fork and exec; this
+    // one makes a single system call (prctl) and touches no memory or locks.
+    unsafe {
+        cmd.pre_exec(|| {
+            let _ = rustix::process::set_parent_process_death_signal(Some(rustix::process::Signal::KILL));
+            Ok(())
+        });
+    }
+}
+
+/// A connection on SDL's own Wayland display, and the id of the window's surface on it; None when
+/// SDL isn't on Wayland. The connection mustn't outlive the window (SDL owns the display).
+#[cfg(target_os = "linux")]
+pub fn wayland(window: &sdl3::video::Window) -> Option<(wayland_client::Connection, wayland_client::backend::ObjectId)> {
+    use sdl3::sys::{properties::SDL_GetPointerProperty, video::*};
+    use wayland_client::{
+        Connection, Proxy,
+        backend::{Backend, ObjectId},
+        protocol::wl_surface::WlSurface,
+    };
+    // SAFETY: the window is alive (borrowed); these read pointer properties it owns, null when
+    // missing (checked below).
+    let (display, surface) = unsafe {
+        let props = SDL_GetWindowProperties(window.raw());
+        (SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER, std::ptr::null_mut()), SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER, std::ptr::null_mut()))
+    };
+    if display.is_null() || surface.is_null() {
+        return None;
+    }
+    // SAFETY: `display` is SDL's live wl_display; callers keep the connection no longer than the
+    // window (see above).
+    let conn = Connection::from_backend(unsafe { Backend::from_foreign_display(display.cast()) });
+    // SAFETY: `surface` is the window's live wl_surface, and the interface given is wl_surface's.
+    let sid = unsafe { ObjectId::from_ptr(WlSurface::interface(), surface.cast()) }.ok()?;
+    Some((conn, sid))
+}
+
 /// Bring the window forward with an activation token from a notification click (Wayland). False
 /// when it couldn't (not Wayland, no xdg_activation): raise it the ordinary way then.
 #[cfg(target_os = "linux")]
-pub fn activate(window: *mut sdl3::sys::video::SDL_Window, token: &str) -> bool {
-    use sdl3::sys::{properties::SDL_GetPointerProperty, video::*};
+pub fn activate(window: &sdl3::video::Window, token: &str) -> bool {
     use wayland_client::{
         Connection, Dispatch, Proxy, QueueHandle,
-        backend::{Backend, ObjectId},
         protocol::{wl_registry, wl_surface},
     };
     use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1;
@@ -110,14 +146,7 @@ pub fn activate(window: *mut sdl3::sys::video::SDL_Window, token: &str) -> bool 
         fn event(_: &mut Self, _: &xdg_activation_v1::XdgActivationV1, _: xdg_activation_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
     }
 
-    let (display, surface) = unsafe {
-        let props = SDL_GetWindowProperties(window);
-        (SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER, std::ptr::null_mut()), SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER, std::ptr::null_mut()))
-    };
-    if display.is_null() || surface.is_null() {
-        return false;
-    }
-    let conn = Connection::from_backend(unsafe { Backend::from_foreign_display(display.cast()) });
+    let Some((conn, sid)) = wayland(window) else { return false };
     let mut queue = conn.new_event_queue::<G>();
     let qh = queue.handle();
     let registry = conn.display().get_registry(&qh, ());
@@ -127,7 +156,6 @@ pub fn activate(window: *mut sdl3::sys::video::SDL_Window, token: &str) -> bool 
     }
     let Some((name, _)) = g.activation else { return false };
     let act: xdg_activation_v1::XdgActivationV1 = registry.bind(name, 1, &qh, ());
-    let Ok(sid) = (unsafe { ObjectId::from_ptr(wl_surface::WlSurface::interface(), surface.cast()) }) else { return false };
     let Ok(surface) = wl_surface::WlSurface::from_id(&conn, sid) else { return false };
     act.activate(token.to_string(), &surface);
     act.destroy();
@@ -135,7 +163,7 @@ pub fn activate(window: *mut sdl3::sys::video::SDL_Window, token: &str) -> bool 
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn activate(_: *mut sdl3::sys::video::SDL_Window, _: &str) -> bool {
+pub fn activate(_: &sdl3::video::Window, _: &str) -> bool {
     false
 }
 
@@ -162,12 +190,7 @@ const FAMILIES: &[&[&str]] = &[&["kgx", "chiguiro", "gnome-console"]];
 /// This computer's name, as the system knows it.
 #[cfg(unix)]
 pub fn hostname() -> Option<String> {
-    let mut buf = [0u8; 256];
-    if unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) } != 0 {
-        return None;
-    }
-    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    let name = String::from_utf8_lossy(&buf[..end]).trim().to_string();
+    let name = rustix::system::uname().nodename().to_string_lossy().trim().to_string();
     (!name.is_empty()).then_some(name)
 }
 
@@ -475,6 +498,12 @@ fn new_private(path: &Path) -> std::io::Result<std::fs::File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_host_name_is_the_kernels() {
+        let want = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap();
+        assert_eq!(hostname().as_deref(), Some(want.trim()));
+    }
 
     #[test]
     fn window_editors_wait_and_terminal_ones_get_a_terminal() {

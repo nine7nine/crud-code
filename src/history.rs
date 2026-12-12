@@ -38,8 +38,6 @@ pub struct StoredSession {
     pub modified: SystemTime,
     /// User + assistant messages in it.
     pub messages: usize,
-    /// The engine's generated title, if it made one (a fallback the picker may show).
-    pub ai_title: Option<String>,
 }
 
 /// `account`'s sessions in folder `cwd`, newest first (at most `max`).
@@ -70,7 +68,7 @@ pub fn list_dir(dir: &Path, max: usize) -> Vec<StoredSession> {
         let Some(prompt) = s.first_prompt else { continue };
         let name = s.custom_title.or_else(|| names.get(&id).cloned());
         let label = one_line(name.as_deref().unwrap_or(&prompt), 200);
-        out.push(StoredSession { id, label, name, path, modified, messages: s.entries, ai_title: s.ai_title });
+        out.push(StoredSession { id, label, name, path, modified, messages: s.entries });
     }
     out
 }
@@ -87,7 +85,6 @@ struct Scan {
     entries: usize,
     first_prompt: Option<String>,
     custom_title: Option<String>,
-    ai_title: Option<String>,
 }
 
 /// Transcripts already read, by path: a reopened picker only reads what was appended since.
@@ -195,17 +192,6 @@ fn scan_line(s: &mut Scan, line: &[u8]) {
         Line::Meta(b"custom-title") => {
             if let Some(t) = parse().and_then(|v| text(v, "customTitle")) {
                 s.custom_title = Some(t);
-            }
-        }
-        Line::Meta(b"ai-title") => {
-            if let Some(t) = parse().and_then(|v| text(v, "aiTitle")) {
-                s.ai_title = Some(t);
-            }
-        }
-        // Older engines wrote a summary line instead.
-        Line::Meta(b"summary") => {
-            if let Some(t) = parse().and_then(|v| text(v, "summary")) {
-                s.ai_title = Some(t);
             }
         }
         Line::Meta(_) | Line::Other => {}
@@ -654,12 +640,8 @@ pub fn set_name_in(dir: &Path, id: &str, name: &str) -> std::io::Result<()> {
 
 // -------------------------------------------------------------------------------- export ---
 
-/// The conversation as Markdown (/export).
-pub fn export_markdown(blocks: &[Block]) -> String {
-    export_markdown_with(blocks, "", "")
-}
-
-/// `export_markdown` with the model and session id in its header (either may be empty).
+/// The conversation as Markdown (/export), with the model and session id in its header (either
+/// may be empty).
 pub fn export_markdown_with(blocks: &[Block], model: &str, session_id: &str) -> String {
     let mut o = format!("# Conversation export\n\n- exported: {}\n", local_time("%Y-%m-%d %H:%M"));
     if !model.is_empty() {
@@ -725,17 +707,7 @@ fn longest_run(s: &str, c: char) -> usize {
 }
 
 fn local_time(fmt: &str) -> String {
-    let fmt = std::ffi::CString::new(fmt).unwrap_or_default();
-    let mut buf = [0u8; 64];
-    unsafe {
-        let t = libc::time(std::ptr::null_mut());
-        let mut tm: libc::tm = std::mem::zeroed();
-        if libc::localtime_r(&t, &mut tm).is_null() {
-            return String::new();
-        }
-        let n = libc::strftime(buf.as_mut_ptr().cast(), buf.len(), fmt.as_ptr(), &tm);
-        String::from_utf8_lossy(&buf[..n]).into_owned()
-    }
+    jiff::Zoned::now().strftime(fmt).to_string()
 }
 
 // ------------------------------------------------------------------------------- helpers ---
@@ -869,6 +841,15 @@ mod tests {
     use std::io::Write;
     use std::time::Duration;
 
+    #[test]
+    fn exports_are_named_by_local_time() {
+        let n = export_file_name();
+        let stamp = n.strip_prefix("crud-export-").and_then(|n| n.strip_suffix(".md")).unwrap();
+        assert!(stamp.len() == 15 && stamp.as_bytes()[8] == b'-' && stamp.replace('-', "").bytes().all(|b| b.is_ascii_digit()), "{n}");
+        let t = local_time("%Y-%m-%d %H:%M");
+        assert_eq!((t.len(), &t[4..5], &t[10..11]), (16, "-", " "), "{t}");
+    }
+
     /// A fresh temp folder per test (removed on drop).
     struct Tmp(PathBuf);
     impl Tmp {
@@ -987,7 +968,6 @@ mod tests {
         assert_eq!(ids, ["new", "titled", "old"], "newest first; no-prompt sessions skipped");
         assert_eq!(l[0].label, "the real one");
         assert_eq!(l[0].name, None);
-        assert_eq!(l[0].ai_title.as_deref(), Some("Generated"));
         assert_eq!(l[1].label, "Engine title", "the engine's own title wins, the last one");
         assert_eq!(l[2].label, "My name");
         assert_eq!(l[2].messages, 2);
@@ -1037,7 +1017,7 @@ mod tests {
         ];
         write(&t.0, "s", &lines, 0);
         let l = list_dir(&t.0, 5);
-        assert_eq!((l[0].label.as_str(), l[0].messages, l[0].ai_title.as_deref()), ("Named", 2, Some("Gen")));
+        assert_eq!((l[0].label.as_str(), l[0].messages), ("Named", 2));
     }
 
     #[test]

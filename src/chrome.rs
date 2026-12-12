@@ -422,6 +422,25 @@ fn gnome_layout() -> Option<(bool, Vec<Button>)> {
     }
 }
 
+/// `text` cut to fit `max` pixels wide, ending in "…" when it had to be cut.
+fn elide(fonts: &mut Fonts, text: &str, bold: bool, max: f32) -> String {
+    if fonts.ui_width(text, bold) <= max {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.trim_end_matches('…').chars().collect();
+    let cut = |n: usize| format!("{}…", chars[..n].iter().collect::<String>().trim_end());
+    let (mut lo, mut hi) = (0, chars.len());
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if fonts.ui_width(&cut(mid), bold) <= max {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    cut(lo)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -440,23 +459,4 @@ mod tests {
         // A tab that wasn't drawn (the bar ran out of room) stays.
         assert_eq!(drop_slot(&slots, 5, 20.0), 5);
     }
-}
-
-/// `text` cut to fit `max` pixels wide, ending in "…" when it had to be cut.
-fn elide(fonts: &mut Fonts, text: &str, bold: bool, max: f32) -> String {
-    if fonts.ui_width(text, bold) <= max {
-        return text.to_string();
-    }
-    let chars: Vec<char> = text.trim_end_matches('…').chars().collect();
-    let cut = |n: usize| format!("{}…", chars[..n].iter().collect::<String>().trim_end());
-    let (mut lo, mut hi) = (0, chars.len());
-    while lo < hi {
-        let mid = (lo + hi).div_ceil(2);
-        if fonts.ui_width(&cut(mid), bold) <= max {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    cut(lo)
 }

@@ -189,7 +189,7 @@ fn remove_chat(c: &Chat) {
         let _ = std::fs::remove_dir_all(c.account_dir.join("projects").join(&slug));
         #[cfg(unix)]
         {
-            let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("claude-{}", unsafe { libc::getuid() })).join(&slug));
+            let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("claude-{}", rustix::process::getuid().as_raw())).join(&slug));
         }
         let _ = std::fs::remove_dir_all(&c.folder);
     }
@@ -212,7 +212,9 @@ pub fn sweep() {
 fn alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
-        pid != 0 && pid != std::process::id() && (unsafe { libc::kill(pid as i32, 0) } == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
+        // Signal 0 only asks whether it exists ("not permitted" means it does, as someone else).
+        let p = i32::try_from(pid).ok().and_then(rustix::process::Pid::from_raw);
+        pid != std::process::id() && p.is_some_and(|p| matches!(rustix::process::test_kill_process(p), Ok(()) | Err(rustix::io::Errno::PERM)))
     }
     #[cfg(not(unix))]
     {
@@ -248,6 +250,19 @@ fn remove_session(account_dir: &Path, session: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alive_is_another_running_process() {
+        assert!(!alive(0));
+        assert!(!alive(std::process::id()), "we don't count");
+        // Someone else's (init): not ours to signal, but running.
+        assert!(alive(1));
+        let mut c = std::process::Command::new("true").spawn().unwrap();
+        let pid = c.id();
+        c.wait().unwrap();
+        assert!(!alive(pid), "reaped");
+        assert!(!alive(u32::MAX));
+    }
 
     #[test]
     fn removing_a_session_takes_only_its_files() {

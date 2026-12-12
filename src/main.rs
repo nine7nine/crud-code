@@ -160,6 +160,12 @@ fn args() -> Args {
     a
 }
 
+/// The event a worker thread posts to wake the main loop (an engine has output, a lookup finished).
+struct Wake;
+
+/// Notifications clicked: (the tab, the activation token to come forward with).
+type Clicked = Arc<Mutex<Vec<(u64, Option<String>)>>>;
+
 /// The grid's place in the window: (x, y, rows, cols) for a `w`×`h` pixel window.
 fn layout(w: f32, h: f32, scale: f32, m: &fonts::Metrics) -> (f32, f32, i32, i32) {
     let top = (chrome::BAR_H * scale).round() + (PAD_Y * scale).round();
@@ -259,13 +265,14 @@ fn main() {
     let gl_ctx = window.gl_create_context().expect("GL context");
     window.gl_make_current(&gl_ctx).expect("GL current");
     let _ = video.gl_set_swap_interval(sdl3::video::SwapInterval::VSync);
+    // SAFETY: the GL context is current on this thread, and SDL's loader hands out that context's functions.
     let gl = unsafe { glow::Context::from_loader_function(|s| video.gl_get_proc_address(s).map_or(std::ptr::null(), |f| f as *const std::ffi::c_void)) };
     let mut r = Renderer::new(gl);
 
     let scale = window.display_scale().max(0.5);
     let fonts = Fonts::new(&a.font, a.font_pt, 10.5, scale);
     // A shadow from KWin around the borderless window (CRUD_SHADOW=0: none; never on snapshots).
-    let _shadow = if a.snapshot.is_some() || matches!(std::env::var("CRUD_SHADOW").as_deref(), Ok("0")) { None } else { shadow::attach(window.raw(), chrome::WINDOW_RADIUS as i32) };
+    let _shadow = if a.snapshot.is_some() || matches!(std::env::var("CRUD_SHADOW").as_deref(), Ok("0")) { None } else { shadow::attach(&window, chrome::WINDOW_RADIUS as i32) };
     let geom: SharedGeom = Arc::new(Mutex::new(HitGeom::default()));
     {
         let g = geom.clone();
@@ -274,14 +281,14 @@ fn main() {
 
     // Engines wake the loop with one SDL event; `pending` keeps a burst of output to one event.
     let events = sdl.event().expect("SDL events");
-    let wake_type = unsafe { events.register_events(1) }.expect("SDL user event")[0];
+    events.register_custom_event::<Wake>().expect("SDL user event");
     let pending = Arc::new(AtomicBool::new(false));
     let waker: engine::Waker = {
         let sender = events.event_sender();
         let pending = pending.clone();
         Arc::new(move || {
             if !pending.swap(true, Ordering::AcqRel) {
-                let _ = sender.push_event(Event::User { timestamp: 0, window_id: 0, type_: wake_type, code: 0, data1: std::ptr::null_mut(), data2: std::ptr::null_mut() });
+                let _ = sender.push_custom_event(Wake);
             }
         })
     };
@@ -342,7 +349,6 @@ fn main() {
         cfg,
         bin,
         waker,
-        wake_type,
         grid_at: (0.0, 0.0),
         clipboard: video.clipboard(),
         pointer: None,
@@ -609,7 +615,6 @@ struct App {
     cfg: Config,
     bin: String,
     waker: engine::Waker,
-    wake_type: u32,
     /// Where the grid's top-left cell is, in window pixels (for the mouse).
     grid_at: (f32, f32),
     clipboard: sdl3::clipboard::ClipboardUtil,
@@ -621,7 +626,7 @@ struct App {
     /// Note opened folders in the launcher's recents (not for snapshot test runs).
     record: bool,
     /// Notifications clicked (on their threads): the tab, and the token to come forward with.
-    clicked: Arc<Mutex<Vec<(u64, Option<String>)>>>,
+    clicked: Clicked,
     /// The sessions running on this computer outside the tabs, shared with the Sessions page.
     running: running::Shared,
     /// What later starts of Crud-Code handed over (see instance.rs).
@@ -661,7 +666,7 @@ impl App {
     fn handle(&mut self, ev: Event, window: &mut sdl3::video::Window, mods: sdl3::keyboard::Mod, pending: &AtomicBool) {
         match &ev {
             Event::Quit { .. } => self.quit = true,
-            Event::User { type_, .. } if *type_ == self.wake_type => {
+            Event::User { .. } if ev.as_user_event_type::<Wake>().is_some() => {
                 pending.store(false, Ordering::Release);
                 self.pump_engines(window);
                 return;
@@ -1192,7 +1197,7 @@ impl App {
                 self.switch(i);
                 self.dirty = true;
             }
-            if !token.as_deref().is_some_and(|t| platform::activate(window.raw(), t)) {
+            if !token.as_deref().is_some_and(|t| platform::activate(window, t)) {
                 window.raise();
             }
         }
@@ -1345,7 +1350,7 @@ impl App {
         if window.is_minimized() {
             window.restore();
         }
-        if !r.token.as_deref().is_some_and(|t| platform::activate(window.raw(), t)) {
+        if !r.token.as_deref().is_some_and(|t| platform::activate(window, t)) {
             window.raise();
         }
         self.dirty = true;
@@ -1494,6 +1499,7 @@ fn forget_scratch(p: Pane) {
 fn clipboard_png() -> Option<Vec<u8>> {
     use sdl3::sys::clipboard::{SDL_GetClipboardData, SDL_HasClipboardData};
     let mime = c"image/png";
+    // SAFETY: SDL owns the data until SDL_free, and n bytes of it are copied out before that.
     unsafe {
         if !SDL_HasClipboardData(mime.as_ptr()) {
             return None;

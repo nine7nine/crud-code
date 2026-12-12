@@ -81,6 +81,7 @@ pub struct Renderer {
 
 impl Renderer {
     pub fn new(gl: glow::Context) -> Renderer {
+        // SAFETY: GL calls on the context that is current on this thread (the main thread); the objects are this renderer's own.
         unsafe {
             let prog = link(&gl, VS, FS);
             let vao = gl.create_vertex_array().expect("vao");
@@ -127,6 +128,7 @@ impl Renderer {
         self.clips.push((at, r));
     }
 
+    #[allow(clippy::too_many_arguments)] // the GPU's vertex, spelled out; a struct would only wrap it
     fn quad(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, uv: [f32; 4], c: [f32; 4], shape: Option<f32>) {
         let p = [c[0] * c[3], c[1] * c[3], c[2] * c[3], c[3]];
         let (hw, hh) = ((x1 - x0) / 2.0, (y1 - y0) / 2.0);
@@ -286,6 +288,7 @@ impl Renderer {
     /// Upload what changed in the atlas and draw the frame, cleared to transparent.
     pub fn end(&mut self, fonts: &mut Fonts) {
         let gl = &self.gl;
+        // SAFETY: GL calls on the context that is current on this thread (the main thread); the objects are this renderer's own.
         unsafe {
             gl.bind_texture(glow::TEXTURE_2D, Some(self.tex));
             if let Some((y0, y1)) = fonts.dirty.take() {
@@ -302,7 +305,7 @@ impl Renderer {
             gl.uniform_2_f32(self.u_screen.as_ref(), w as f32, h as f32);
             gl.bind_vertex_array(Some(self.vao));
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
-            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, as_bytes(&self.v), glow::STREAM_DRAW);
+            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytemuck::cast_slice(&self.v), glow::STREAM_DRAW);
             let quads = self.v.len() / (VF * 4);
             if quads > self.idx_quads {
                 let n = quads.next_power_of_two().max(1024);
@@ -312,7 +315,7 @@ impl Renderer {
                     idx.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
                 }
                 gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.ebo));
-                gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, as_bytes_u32(&idx), glow::STATIC_DRAW);
+                gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, bytemuck::cast_slice(&idx), glow::STATIC_DRAW);
                 self.idx_quads = n;
             }
             // In runs, each with its clip (a scissor box; GL's y runs up).
@@ -343,6 +346,7 @@ impl Renderer {
     pub fn read_pixels(&self) -> (u32, u32, Vec<u8>) {
         let (w, h) = self.size;
         let mut px = vec![0u8; (w * h * 4) as usize];
+        // SAFETY: GL calls on the context that is current on this thread (the main thread); the objects are this renderer's own. px holds w×h×4 bytes, as RGBA bytes need.
         unsafe {
             self.gl.read_pixels(0, 0, w as i32, h as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut px)));
         }
@@ -356,6 +360,7 @@ impl Renderer {
 
     /// Render into an offscreen framebuffer of `w`×`h` from now on (headless snapshots).
     pub fn offscreen(&mut self, w: u32, h: u32) {
+        // SAFETY: GL calls on the context that is current on this thread (the main thread); the objects are this renderer's own.
         unsafe {
             let gl = &self.gl;
             let fbo = gl.create_framebuffer().expect("fbo");
@@ -368,15 +373,8 @@ impl Renderer {
     }
 }
 
-fn as_bytes(v: &[f32]) -> &[u8] {
-    unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
-}
-
-fn as_bytes_u32(v: &[u32]) -> &[u8] {
-    unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
-}
-
 unsafe fn link(gl: &glow::Context, vs: &str, fs: &str) -> glow::Program {
+    // SAFETY: the caller's: GL is current on this thread.
     unsafe {
         let prog = gl.create_program().expect("program");
         let mut shaders = Vec::new();

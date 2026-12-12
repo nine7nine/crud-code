@@ -681,7 +681,7 @@ impl Pane {
 
     /// `/send`: the message goes to another tab (main and the handoffs ask where).
     fn send_to(&mut self, only: Option<String>, dest: &str, text: &str, fx: &mut Fx) {
-        let to = if !dest.is_empty() { dest.to_string() } else { only.as_deref().map_or("another tab".into(), |o| if o.parse::<usize>().is_ok() { format!("tab {o}") } else { format!("{o}") }) };
+        let to = if !dest.is_empty() { dest.to_string() } else { only.as_deref().map_or("another tab".into(), |o| if o.parse::<usize>().is_ok() { format!("tab {o}") } else { o.to_string() }) };
         self.s.push(Block::new(Kind::User, format!("⇄ to {to}: {text}")));
         fx.send = Some((only, text.to_string()));
     }
@@ -1050,7 +1050,7 @@ impl Pane {
         let perm_bot = spin_top - 1;
         let (mut perm_rows, mut perm_top) = (0, 0);
         let mut prev_n = 0;
-        if perm && perm_bot >= top_rsv + 1 {
+        if perm && perm_bot > top_rsv {
             // The preview gets what's left after the options, up to most of the screen for a plan.
             let avail = perm_bot - top_rsv;
             let n = self.perm_preview_lines(w - 6) as i32;
@@ -1898,13 +1898,10 @@ impl Pane {
                 g.put_cols_yx(y, x, tw, t);
             }
         }
-        match self.ed.vim_mode() {
-            Some(m @ ("VISUAL" | "VISUAL LINE")) => {
-                g.set_bg_default();
-                g.set_fg(0xc792ea);
-                g.put_str_yx(row, 1, &format!("-- {m} --"));
-            }
-            _ => {}
+        if let Some(m @ ("VISUAL" | "VISUAL LINE")) = self.ed.vim_mode() {
+            g.set_bg_default();
+            g.set_fg(0xc792ea);
+            g.put_str_yx(row, 1, &format!("-- {m} --"));
         }
         if !self.images.is_empty() {
             let note = format!("[{} image{}]", self.images.len(), if self.images.len() > 1 { "s" } else { "" });
@@ -2090,7 +2087,8 @@ impl Pane {
                         *c = Some(idx);
                     }
                     overlay_rowbg(g, row, mx, mw, s);
-                    let rel = ago(st.modified);
+                    // How long it is, and when it was last used (as the official picker shows).
+                    let rel = format!("{} message{} · {}", st.messages, if st.messages == 1 { "" } else { "s" }, ago(st.modified));
                     let relw = str_width(&rel);
                     g.set_fg(if s { 0xbcd0ff } else { COL_OV_BORDER });
                     g.put_cols_yx(row, mx + 2, 8, &st.id);
@@ -3710,7 +3708,7 @@ mod tests {
         let account = crate::config::Account { name: "personal".into(), config_dir: Some("/nonexistent".into()), work: false };
         let mut s = Session::new(account, "/tmp".into(), "true".into(), std::sync::Arc::new(|| {}));
         let cmd = "Get-ChildItem -Recurse -Filter *.log | Where-Object { $_.Length -gt 1MB } | Remove-Item -WhatIf";
-        s.blocks.push(Block::new(Kind::Assistant, &format!("Run this:\n\n```powershell\n{cmd}\n\tWrite-Host done\n```\n\nThat's all.")));
+        s.blocks.push(Block::new(Kind::Assistant, format!("Run this:\n\n```powershell\n{cmd}\n\tWrite-Host done\n```\n\nThat's all.")));
         let mut p = Pane::bare(s, std::sync::Arc::new(|| {}));
         let (rows, cols) = (24, 48);
         let mut g = Grid::new(rows, cols);

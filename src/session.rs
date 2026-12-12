@@ -743,7 +743,7 @@ impl Session {
         for ev in evs {
             match ev {
                 Ev::Line(v) => self.apply(protocol::parse(v)),
-                Ev::Junk(_) => {}
+                Ev::Junk => {}
                 Ev::Closed => self.engine_closed(),
             }
         }
@@ -1135,7 +1135,7 @@ impl Session {
                 }
                 _ => {}
             },
-            Msg::Other(_) => {}
+            Msg::Other => {}
         }
     }
 

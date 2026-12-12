@@ -107,10 +107,10 @@ pub fn translate(ev: &Event, density: f32, held_mods: Mod) -> Option<Input> {
             // A printable key: plain typing arrives as TextInput; with Ctrl or Alt it's a chord.
             if mods.ctrl || mods.alt {
                 let code = *kc as u32;
-                if code < 0x4000_0000 {
-                    if let Some(c) = char::from_u32(code).filter(|c| !c.is_control()) {
-                        return Some(Input::Key(Key::Char(c.to_ascii_lowercase()), mods));
-                    }
+                if code < 0x4000_0000
+                    && let Some(c) = char::from_u32(code).filter(|c| !c.is_control())
+                {
+                    return Some(Input::Key(Key::Char(c.to_ascii_lowercase()), mods));
                 }
             }
             None

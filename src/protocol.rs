@@ -13,10 +13,6 @@ pub fn control(id: &str, request: Value) -> Value {
     json!({"type": "control_request", "request_id": id, "request": request})
 }
 
-pub fn initialize(id: &str) -> Value {
-    initialize_with(id, &[])
-}
-
 /// The handshake, naming the MCP servers Crud-Code serves in-process (`--mcp-config` declares them
 /// as `{"type": "sdk"}`); their JSON-RPC arrives as `mcp_message` control requests.
 pub fn initialize_with(id: &str, sdk_servers: &[&str]) -> Value {
@@ -96,8 +92,8 @@ pub fn user_message(text: &str, images: &[Image], uuid: &str) -> Value {
 /// A random (version 4) UUID.
 pub fn new_uuid() -> String {
     let mut b = [0u8; 16];
-    let got = unsafe { libc::getrandom(b.as_mut_ptr().cast(), b.len(), 0) };
-    if got != 16 {
+    let got = rustix::rand::getrandom(&mut b, rustix::rand::GetRandomFlags::empty());
+    if got.ok() != Some(16) {
         // No getrandom: the time and a counter are unique enough for message ids.
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0) as u64;
@@ -181,8 +177,6 @@ pub struct InitReply {
     pub agents: Vec<(String, String)>,
     pub permission_mode: Option<String>,
     pub output_style: Option<String>,
-    pub fast_mode: Option<String>,
-    pub capabilities: Vec<String>,
     /// Remote Control can be turned on for this account (a claude.ai sign-in its org allows).
     pub remote_available: bool,
     /// The account's "Enable Remote Control for all sessions" is on: the host turns it on.
@@ -209,9 +203,7 @@ pub struct PermissionRequest {
     pub tool: String,
     pub input: Value,
     pub description: String,
-    pub reason: String,
     pub suggestions: Vec<Suggestion>,
-    pub tool_use_id: String,
 }
 
 #[derive(Clone, Debug)]
@@ -254,7 +246,6 @@ pub enum Msg {
     Init {
         session_id: String,
         model: String,
-        cwd: String,
         permission_mode: Option<String>,
         mcp_servers: Value,
     },
@@ -301,7 +292,8 @@ pub enum Msg {
         subtype: String,
         raw: Value,
     },
-    Other(Value),
+    /// Anything else (ignored).
+    Other,
 }
 
 /// A human label for one permission suggestion.
@@ -381,15 +373,15 @@ pub fn parse(v: Value) -> Msg {
                     match d.get("type").and_then(Value::as_str).unwrap_or("") {
                         "text_delta" => Msg::TextDelta { text: s(d, "text").unwrap_or_default(), parent: p },
                         "thinking_delta" => Msg::ThinkingDelta { text: s(d, "thinking").unwrap_or_default(), parent: p },
-                        _ => Msg::Other(v),
+                        _ => Msg::Other,
                     }
                 }
                 "message_delta" if p.is_none() => {
                     let u = &e["usage"];
                     let t = n(u, "input_tokens") + n(u, "cache_creation_input_tokens") + n(u, "cache_read_input_tokens") + n(u, "output_tokens");
-                    if t > 0.0 { Msg::ContextTokens(t as u64) } else { Msg::Other(v) }
+                    if t > 0.0 { Msg::ContextTokens(t as u64) } else { Msg::Other }
                 }
-                _ => Msg::Other(v),
+                _ => Msg::Other,
             }
         }
         "assistant" => Msg::Assistant { content: v["message"]["content"].as_array().cloned().unwrap_or_default(), parent: parent(&v) },
@@ -423,12 +415,12 @@ pub fn parse(v: Value) -> Msg {
                 return match o.get("kind").and_then(Value::as_str) {
                     Some("peer") => Msg::Elsewhere { peer: Some(s(o, "name").unwrap_or_else(|| "another session".into())), text: s(o, "body").unwrap_or_else(plain) },
                     Some("human") => Msg::Elsewhere { peer: None, text: plain() },
-                    _ => Msg::Other(v),
+                    _ => Msg::Other,
                 };
             }
             // Compaction summaries and replays are the engine's business; command output is ours.
             if v.get("isSynthetic").and_then(Value::as_bool) == Some(true) || v.get("isReplay").and_then(Value::as_bool) == Some(true) {
-                return Msg::Other(v);
+                return Msg::Other;
             }
             let text = match &v["message"]["content"] {
                 Value::String(t) => t.clone(),
@@ -437,7 +429,7 @@ pub fn parse(v: Value) -> Msg {
             };
             match (text.find("<local-command-stdout>"), text.find("</local-command-stdout>")) {
                 (Some(a), Some(z)) if z > a => Msg::LocalOutput(text[a + "<local-command-stdout>".len()..z].trim().to_string()),
-                _ => Msg::Other(v),
+                _ => Msg::Other,
             }
         }
         "control_request" => {
@@ -446,7 +438,7 @@ pub fn parse(v: Value) -> Msg {
                 return Msg::Mcp { request_id: s(&v, "request_id").unwrap_or_default(), server: s(r, "server_name").unwrap_or_default(), message: r.get("message").cloned().unwrap_or(Value::Null) };
             }
             if r.get("subtype").and_then(Value::as_str) != Some("can_use_tool") {
-                return Msg::Other(v);
+                return Msg::Other;
             }
             let suggestions =
                 r.get("permission_suggestions").and_then(Value::as_array).map(|a| a.iter().map(|o| Suggestion { raw: o.clone(), label: suggestion_label(o) }).collect()).unwrap_or_default();
@@ -455,9 +447,7 @@ pub fn parse(v: Value) -> Msg {
                 tool: s(r, "tool_name").unwrap_or_else(|| "tool".into()),
                 input: r.get("input").cloned().unwrap_or_else(|| json!({})),
                 description: s(r, "description").unwrap_or_default(),
-                reason: s(r, "decision_reason").unwrap_or_default(),
                 suggestions,
-                tool_use_id: s(r, "tool_use_id").unwrap_or_default(),
             })
         }
         "control_response" => {
@@ -497,8 +487,6 @@ pub fn parse(v: Value) -> Msg {
                     agents: list("agents"),
                     permission_mode: s(b, "current_permission_mode"),
                     output_style: s(b, "output_style"),
-                    fast_mode: s(b, "fast_mode_state"),
-                    capabilities: b.get("capabilities").and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
                     remote_available: b.get("remote_control_available").and_then(Value::as_bool).unwrap_or(false),
                     remote_auto: b.get("remote_control_auto_enable").and_then(Value::as_bool).unwrap_or(false),
                 });
@@ -528,7 +516,6 @@ pub fn parse(v: Value) -> Msg {
                 "init" => Msg::Init {
                     session_id: s(&v, "session_id").unwrap_or_default(),
                     model: s(&v, "model").unwrap_or_default(),
-                    cwd: s(&v, "cwd").unwrap_or_default(),
                     permission_mode: s(&v, "permissionMode"),
                     mcp_servers: v.get("mcp_servers").cloned().unwrap_or(Value::Null),
                 },
@@ -538,7 +525,7 @@ pub fn parse(v: Value) -> Msg {
                 _ => Msg::System { subtype: sub, raw: v },
             }
         }
-        _ => Msg::Other(v),
+        _ => Msg::Other,
     }
 }
 
@@ -552,7 +539,6 @@ mod tests {
         let v: Value = serde_json::from_str(r#"{"type":"control_request","request_id":"6fff","request":{"subtype":"can_use_tool","tool_name":"Bash","display_name":"Bash","input":{"command":"curl -sI https://example.com -o /dev/null","description":"Send HEAD request"},"description":"Send HEAD request","permission_suggestions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"curl -sI https://example.com -o /dev/null"}],"behavior":"allow","destination":"localSettings"}],"decision_reason":"This command requires approval","decision_reason_type":"other","tool_use_id":"toolu_01"}}"#).unwrap();
         let Msg::Permission(p) = parse(v) else { panic!("not a permission request") };
         assert_eq!(p.tool, "Bash");
-        assert_eq!(p.reason, "This command requires approval");
         assert_eq!(p.suggestions.len(), 1);
         assert_eq!(p.suggestions[0].label, "Yes, and always allow Bash(curl -sI https://example.com -o /dev/null) in this project (local)");
     }
@@ -619,6 +605,6 @@ mod tests {
         assert_eq!(r["response"]["request_id"], "m7");
         assert_eq!(r["response"]["response"]["mcp_response"]["id"], 3);
         assert_eq!(initialize_with("i", &["crud"])["request"]["sdkMcpServers"][0], "crud");
-        assert!(initialize("i")["request"].get("sdkMcpServers").is_none());
+        assert!(initialize_with("i", &[])["request"].get("sdkMcpServers").is_none());
     }
 }

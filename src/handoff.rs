@@ -340,18 +340,18 @@ impl Handoffs {
             }
         }
         // Calls the personal engine gave up on (its turn was interrupted).
-        for i in 0..panes.len() {
-            let gone = std::mem::take(&mut panes[i].s.mcp_cancelled);
+        for p in panes.iter_mut() {
+            let gone = std::mem::take(&mut p.s.mcp_cancelled);
             for rpc in gone {
-                let pid = panes[i].id;
+                let pid = p.id;
                 if let Some(h) = self.list.iter_mut().find(|h| h.from == pid && h.call.as_ref().is_some_and(|c| c.rpc_id == rpc) && h.state != State::Done) {
                     h.state = State::Done;
                     let hid = h.id;
-                    if panes[i].handoff.as_ref().is_some_and(|a| a.id == hid) {
-                        panes[i].handoff = None;
+                    if p.handoff.as_ref().is_some_and(|a| a.id == hid) {
+                        p.handoff = None;
                     }
-                    panes[i].s.note(Kind::Sys, "⇄ handoff cancelled (the turn was interrupted); the work tab keeps what it was doing");
-                    audit("cancelled", self.get(hid).unwrap(), Some(&panes[i].s), json!({}));
+                    p.s.note(Kind::Sys, "⇄ handoff cancelled (the turn was interrupted); the work tab keeps what it was doing");
+                    audit("cancelled", self.get(hid).unwrap(), Some(&p.s), json!({}));
                 }
             }
         }
@@ -411,8 +411,7 @@ impl Handoffs {
 
     /// Put the next waiting question in front of each personal tab that has one.
     fn show_prompts(&mut self, cfg: &Config, panes: &mut [Pane]) {
-        for k in 0..self.list.len() {
-            let h = &self.list[k];
+        for h in &self.list {
             let Some(at) = panes.iter().position(|p| p.id == h.from) else { continue };
             if panes[at].handoff.is_some() {
                 continue;

@@ -243,7 +243,7 @@ impl Browser {
         self.follow = true;
     }
 
-    fn into_selected(&mut self) {
+    fn enter_selected(&mut self) {
         let shown = self.shown();
         if let Some(&i) = self.sel.and_then(|s| shown.get(s)) {
             let p = self.entries[i].path.clone();
@@ -259,7 +259,7 @@ impl Browser {
             Key::PgDown => self.step(self.list_h.max(2) as isize - 1),
             Key::Home => self.step(-1_000_000),
             Key::End => self.step(1_000_000),
-            Key::Right => self.into_selected(),
+            Key::Right => self.enter_selected(),
             Key::Left => self.up(),
             Key::Enter => {
                 if let Some(p) = self.typed_path() {
@@ -348,7 +348,7 @@ impl Browser {
                 Some(Hit::Row(i)) => {
                     self.sel = Some(i);
                     if clicks >= 2 {
-                        self.into_selected();
+                        self.enter_selected();
                     }
                 }
                 Some(Hit::Up) => self.up(),

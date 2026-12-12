@@ -360,8 +360,7 @@ pub fn parse_result(text: &str) -> Option<Vec<(String, String)>> {
         *i += 1;
         Some(v)
     };
-    loop {
-        let Some(q) = quoted(&mut i) else { break };
+    while let Some(q) = quoted(&mut i) {
         if b.get(i) != Some(&b'=') {
             break;
         }

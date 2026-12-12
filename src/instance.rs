@@ -119,11 +119,7 @@ mod imp {
     fn same_user(s: &UnixStream) -> bool {
         #[cfg(target_os = "linux")]
         {
-            use std::os::fd::AsRawFd;
-            let mut cred = libc::ucred { pid: 0, uid: u32::MAX, gid: 0 };
-            let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-            let r = unsafe { libc::getsockopt(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, (&mut cred as *mut libc::ucred).cast(), &mut len) };
-            r == 0 && cred.uid == unsafe { libc::getuid() }
+            rustix::net::sockopt::socket_peercred(s).is_ok_and(|c| c.uid == rustix::process::getuid())
         }
         #[cfg(not(target_os = "linux"))]
         {

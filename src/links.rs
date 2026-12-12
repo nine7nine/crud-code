@@ -124,9 +124,7 @@ fn path_token(t: &[char]) -> Option<(usize, String, Option<u32>)> {
     let head = parts.next().unwrap_or("").to_string();
     if let Some(n) = parts.next() {
         line = n.parse::<u32>().ok();
-        if line.is_none() {
-            return None;
-        }
+        line?;
     }
     if parts.next().is_some_and(|c| c.parse::<u32>().is_err()) {
         return None;
@@ -138,7 +136,7 @@ fn path_token(t: &[char]) -> Option<(usize, String, Option<u32>)> {
     }
     // A path has a slash, or a name with an extension; not a bare word or a version number.
     let has_slash = head.contains('/');
-    let ext = head.rsplit_once('.').map(|(a, e)| (a, e));
+    let ext = head.rsplit_once('.');
     let has_ext = ext.is_some_and(|(a, e)| !a.is_empty() && !e.is_empty() && e.len() <= 10 && e.chars().all(|c| c.is_ascii_alphanumeric()) && e.chars().any(|c| c.is_ascii_alphabetic()));
     if head.contains("://") || head.chars().all(|c| !c.is_alphanumeric()) || !(has_slash || has_ext) {
         return None;

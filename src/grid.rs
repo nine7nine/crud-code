@@ -86,10 +86,6 @@ impl Grid {
         &self.cells[(y * self.cols + x) as usize]
     }
 
-    pub fn cells(&self) -> &[Cell] {
-        &self.cells
-    }
-
     pub fn panel(&mut self, p: Panel) {
         self.panels.push(p);
     }
@@ -140,9 +136,6 @@ impl Grid {
     pub fn set_fg(&mut self, rgb: u32) {
         self.pen.fg = Some(rgb & 0xff_ffff);
     }
-    pub fn set_fg_default(&mut self) {
-        self.pen.fg = None;
-    }
     pub fn set_bg(&mut self, rgb: u32) {
         self.pen.bg = Some(rgb & 0xff_ffff);
     }
@@ -151,15 +144,6 @@ impl Grid {
     }
     pub fn set_styles(&mut self, styles: u8) {
         self.pen.styles = styles;
-    }
-
-    pub fn cursor_move(&mut self, y: i32, x: i32) {
-        self.cy = y;
-        self.cx = x;
-    }
-
-    pub fn cursor(&self) -> (i32, i32) {
-        (self.cy, self.cx)
     }
 
     /// Put `s` at (y, x) (-1 keeps the cursor's coordinate) with the pen; the cursor advances by

@@ -12,7 +12,6 @@
 use std::os::fd::AsFd;
 use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle,
-    backend::{Backend, ObjectId},
     protocol::{wl_buffer, wl_registry, wl_shm, wl_shm_pool, wl_surface},
 };
 use wayland_protocols_plasma::shadow::client::{org_kde_kwin_shadow, org_kde_kwin_shadow_manager};
@@ -74,17 +73,10 @@ fn falloff(d: f32, size: f32) -> f32 {
 
 /// Attach a shadow to an SDL window's wl_surface. None off KWin, off Wayland, or on any failure.
 /// `radius`: the window's rounded corners (desktop px; 0 = square), which the shadow follows.
-pub fn attach(window: *mut sdl3::sys::video::SDL_Window, radius: i32) -> Option<Shadow> {
-    use sdl3::sys::{properties::SDL_GetPointerProperty, video::*};
-    let (display, surface) = unsafe {
-        let props = SDL_GetWindowProperties(window);
-        (SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER, std::ptr::null_mut()), SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER, std::ptr::null_mut()))
-    };
-    if display.is_null() || surface.is_null() {
-        return None;
-    }
-    let backend = unsafe { Backend::from_foreign_display(display.cast()) };
-    let conn = Connection::from_backend(backend);
+/// The Shadow holds a connection on SDL's wl_display: main declares it after the window, so it's
+/// dropped first.
+pub fn attach(window: &sdl3::video::Window, radius: i32) -> Option<Shadow> {
+    let (conn, sid) = crate::platform::wayland(window)?;
     let mut queue = conn.new_event_queue::<Globals>();
     let qh = queue.handle();
     let registry = conn.display().get_registry(&qh, ());
@@ -95,7 +87,6 @@ pub fn attach(window: *mut sdl3::sys::video::SDL_Window, radius: i32) -> Option<
     };
     let shm: wl_shm::WlShm = registry.bind(shm_name, 1, &qh, ());
     let mgr: org_kde_kwin_shadow_manager::OrgKdeKwinShadowManager = registry.bind(mgr_name, mgr_ver.min(2), &qh, ());
-    let sid = unsafe { ObjectId::from_ptr(wl_surface::WlSurface::interface(), surface.cast()) }.ok()?;
     let surface = wl_surface::WlSurface::from_id(&conn, sid).ok()?;
 
     // The tiles, in KWin's order: left, top-left, top, top-right, right, bottom-right, bottom,
@@ -177,7 +168,21 @@ pub fn attach(window: *mut sdl3::sys::video::SDL_Window, radius: i32) -> Option<
 }
 
 fn memfd() -> Option<std::os::fd::OwnedFd> {
-    use std::os::fd::FromRawFd;
-    let fd = unsafe { libc::memfd_create(c"crud-code-shadow".as_ptr(), libc::MFD_CLOEXEC) };
-    (fd >= 0).then(|| unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+    rustix::fs::memfd_create(c"crud-code-shadow", rustix::fs::MemfdFlags::CLOEXEC).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Seek, Write};
+
+    #[test]
+    fn the_shadow_buffer_is_an_anonymous_file() {
+        let mut f = std::fs::File::from(memfd().expect("memfd"));
+        f.write_all(b"px").unwrap();
+        f.rewind().unwrap();
+        let mut s = String::new();
+        f.read_to_string(&mut s).unwrap();
+        assert_eq!(s, "px");
+    }
 }
