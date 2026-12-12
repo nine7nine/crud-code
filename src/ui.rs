@@ -1674,7 +1674,7 @@ impl Pane {
             for (r, l) in crate::robot::header_rows().iter().enumerate() {
                 g.put_str_yx(hy + r as i32, 1, l);
             }
-            let tx = 2 + crate::robot::COLS as i32 + 1;
+            let tx = 1 + crate::robot::COLS as i32 + 1;
             // The usage panel takes what's left after ~24 columns of text, up to 32; it shrinks
             // its bars first, then drops them, then goes (the compact header has the numbers).
             let panel = (w - 1 - tx - 24).min(32);
@@ -1684,8 +1684,13 @@ impl Pane {
             let ell = |t: &str| if str_width(t) > text_w { format!("{}…", crate::grid::clip_cols(t, (text_w - 1).max(0))) } else { t.to_string() };
             g.set_fg(0xffffff);
             g.set_styles(BOLD);
-            g.put_cols_yx(hy, tx, text_w, &ell(&format!("Crud-Code {}", env!("CARGO_PKG_VERSION"))));
+            let title = format!("Crud-Code {}", env!("CARGO_PKG_VERSION"));
+            let used = g.put_cols_yx(hy, tx, text_w, &ell(&title));
             g.set_styles(0);
+            if used < text_w {
+                g.set_fg(0x8c8c8c);
+                g.put_cols_yx(hy, tx + used, text_w - used, &ell(&format!(" · Claude Code {version}")));
+            }
             let mut who = format!("{} · {}", self.model_name(), s.account.name);
             if !plan.is_empty() {
                 who.push_str(&format!(" ({plan})"));
@@ -1696,7 +1701,6 @@ impl Pane {
             if let Some(e) = &s.opts.effort {
                 who.push_str(&format!(" · effort {e}"));
             }
-            who.push_str(&format!(" · Claude Code {version}"));
             g.set_fg(0xbcbcbc);
             g.put_cols_yx(hy + 1, tx, text_w, &ell(&who));
             g.set_fg(0x8c8c8c);
