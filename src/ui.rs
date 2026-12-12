@@ -70,7 +70,7 @@ const CLIENT_COMMANDS: &[(&str, &str)] = &[
     ("status", "Show account and session status"),
     ("login", "How to log this account in"),
     ("logout", "Log this tab's account out of Claude Code (asks first)"),
-    ("mcp", "Show MCP servers"),
+    ("mcp", "MCP servers: reconnect, sign in, turn on/off; /mcp add|remove … runs claude mcp"),
     ("agents", "Show available agents"),
     ("memory", "The memory files Claude reads here and what each costs; Enter opens one to edit"),
     ("hooks", "Edit this account's hooks (settings.json, checked by Claude Code as you type)"),
@@ -104,6 +104,8 @@ enum ChoiceKind {
     Memory,
     /// /logout: log this account out, or not.
     Logout,
+    /// /mcp: Enter reconnects (or signs in), Space turns a server on or off.
+    Mcp,
 }
 
 enum Overlay {
@@ -265,6 +267,9 @@ enum Job {
     Edited(Result<Option<String>, String>),
     /// `claude auth logout` finished: did it work, and what it said.
     LoggedOut(bool, String),
+    /// `claude mcp …` finished: the subcommand, did it change the servers, did it work, and what
+    /// it said.
+    Mcp(String, bool, bool, String),
 }
 
 /// Which way a handoff prompt is asking about.
@@ -788,6 +793,10 @@ impl Pane {
             self.open_memory_list();
             changed = true;
         }
+        if std::mem::take(&mut self.s.mcp_ready) {
+            self.open_mcp_list();
+            changed = true;
+        }
         if self.pump_status_line() {
             changed = true;
         }
@@ -887,6 +896,19 @@ impl Pane {
                     self.s.restart();
                 } else {
                     self.note(Kind::Error, format!("claude auth logout didn't work: {}", out.trim()));
+                }
+            }
+            Job::Mcp(sub, changes, ok, out) => {
+                let out = out.trim();
+                if !ok {
+                    self.note(Kind::Error, format!("claude mcp {sub} didn't work:\n{out}"));
+                } else if changes && !self.s.busy {
+                    self.note(Kind::Sys, format!("{out}\n\n⎿ Restarting this tab's engine so it uses the change (the conversation carries on)."));
+                    self.s.restart();
+                } else if changes {
+                    self.note(Kind::Sys, format!("{out}\n\n⎿ Ctrl+Shift+R once Claude is done, so this tab uses the change."));
+                } else {
+                    self.note(Kind::Sys, if out.is_empty() { format!("claude mcp {sub}: done.") } else { out.to_string() });
                 }
             }
             Job::Prompts(p) => {
@@ -2475,6 +2497,7 @@ impl Pane {
                         self.resume_pick(s, true);
                     }
                 }
+                Overlay::Choice { kind: ChoiceKind::Mcp, .. } if t == " " => self.mcp_toggle_sel(),
                 Overlay::Choice { items, sel, .. } => {
                     if let Some(d) = digit.filter(|d| (1..=items.len()).contains(d)) {
                         *sel = d - 1;
@@ -2626,6 +2649,7 @@ impl Pane {
                         _ => {}
                     }
                 }
+                Overlay::Choice { kind: ChoiceKind::Mcp, .. } if k == Key::Del => self.mcp_toggle_sel(),
                 Overlay::Choice { kind: ChoiceKind::Tasks, items, sel, .. } if k == Key::Del => {
                     if let Some((label, id)) = items.get(*sel).cloned() {
                         self.s.stop_task(&id);
@@ -3467,6 +3491,8 @@ impl Pane {
                     self.overlay = Some(Overlay::Choice { kind: ChoiceKind::Rewind, title: "rewind to before which prompt?".into(), items, sel: 0 });
                 }
             }
+            "/mcp" if !arg.is_empty() => self.mcp_cli(arg),
+            "/mcp" if self.s.alive => self.s.mcp_panel(),
             "/mcp" => {
                 let mut m = String::from("MCP servers");
                 let servers = self.s.mcp_servers.as_array().cloned().unwrap_or_default();
@@ -3729,6 +3755,88 @@ impl Pane {
     }
 
     /// /memory's list, from the engine's own count: what loads, from where, and its cost.
+    /// An MCP server's status, as the engine last said ("connected", "failed", "disabled", …).
+    fn mcp_status(&self, name: &str) -> String {
+        let list = self.s.mcp_servers.as_array().cloned().unwrap_or_default();
+        list.iter().find(|s| s.get("name").and_then(Value::as_str) == Some(name)).and_then(|s| s.get("status")).and_then(Value::as_str).unwrap_or("").to_string()
+    }
+
+    /// Space (or Del) in /mcp: the highlighted server off, or on again.
+    fn mcp_toggle_sel(&mut self) {
+        let Some(Overlay::Choice { items, sel, .. }) = &self.overlay else { return };
+        let Some((_, name)) = items.get(*sel).cloned() else { return };
+        self.overlay = None;
+        let off = self.mcp_status(&name) == "disabled";
+        self.s.mcp_toggle(&name, off);
+    }
+
+    fn open_mcp_list(&mut self) {
+        let list = self.s.mcp_servers.as_array().cloned().unwrap_or_default();
+        if list.is_empty() {
+            self.note(Kind::Sys, "No MCP servers here. Add one with /mcp add <name> <command or URL> (Claude Code's `claude mcp add`; /mcp add --help shows how), or in this folder's .mcp.json.");
+            return;
+        }
+        let items: Vec<(String, String)> = list
+            .iter()
+            .filter_map(|s| {
+                let name = s.get("name").and_then(Value::as_str)?;
+                let status = s.get("status").and_then(Value::as_str).unwrap_or("");
+                let state = match status {
+                    "connected" => "connected".to_string(),
+                    "disabled" => "off".to_string(),
+                    "pending" => "connecting…".to_string(),
+                    "needs-auth" => "needs signing in".to_string(),
+                    "failed" => format!("failed: {}", s.get("error").and_then(Value::as_str).unwrap_or("")),
+                    other => other.to_string(),
+                };
+                let (state, error) = match state.split_once(": ") {
+                    Some((st, e)) if !e.is_empty() => (st.to_string(), format!(" · {e}")),
+                    _ => (state.trim_end_matches(": ").to_string(), String::new()),
+                };
+                let tools = s.get("tools").and_then(Value::as_array).map(|t| format!(" · {} tool{}", t.len(), if t.len() == 1 { "" } else { "s" })).unwrap_or_default();
+                let scope = match s.get("scope").and_then(Value::as_str).unwrap_or("") {
+                    _ if name == crate::session::HANDOFF_SERVER => " · Crud-Code's own (handoffs to work)",
+                    "project" => " · this folder's .mcp.json",
+                    "local" => " · yours, this folder",
+                    "user" => " · every folder",
+                    "claudeai" => " · claude.ai connector",
+                    "dynamic" => " · this tab",
+                    _ => "",
+                };
+                Some((format!("{name:<20} {state}{tools}{scope}{error}"), name.to_string()))
+            })
+            .collect();
+        let title = "MCP servers · enter: reconnect (or sign in, or turn on) · space: turn on/off".to_string();
+        self.overlay = Some(Overlay::Choice { kind: ChoiceKind::Mcp, title, items, sel: 0 });
+    }
+
+    /// `/mcp <subcommand> …`: Claude Code's own `claude mcp`, run as this tab's engine runs (its
+    /// account, folder and sandbox).
+    fn mcp_cli(&mut self, arg: &str) {
+        let args = match split_args(arg) {
+            Ok(a) => a,
+            Err(e) => return self.note(Kind::Error, e),
+        };
+        let sub = args.first().cloned().unwrap_or_default();
+        let changes = matches!(sub.as_str(), "add" | "add-json" | "remove" | "reset-project-choices") && !args.iter().any(|a| a == "--help" || a == "-h");
+        if !matches!(sub.as_str(), "add" | "add-json" | "remove" | "get" | "list" | "reset-project-choices" | "logout") {
+            return self.note(
+                Kind::Sys,
+                "/mcp add|add-json|remove|get|list|logout|reset-project-choices … runs Claude Code's `claude mcp`; /mcp alone shows the servers. (To sign in to a server, pick it in /mcp.)",
+            );
+        }
+        let mut cmd = self.s.opts.claude_command();
+        cmd.arg("mcp").args(&args);
+        self.note(Kind::Sys, format!("⎿ claude mcp {arg}"));
+        self.spawn_job(move || {
+            let (ok, out) = match cmd.output() {
+                Ok(o) => (o.status.success(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))),
+                Err(e) => (false, e.to_string()),
+            };
+            Job::Mcp(sub, changes, ok, out)
+        });
+    }
+
     fn open_memory_list(&mut self) {
         let files = self.s.context_detail.as_ref().and_then(|b| b.get("memoryFiles")).and_then(Value::as_array).cloned().unwrap_or_default();
         if files.is_empty() {
@@ -3799,6 +3907,11 @@ impl Pane {
                 }
             }
             ChoiceKind::Tasks => self.s.task_output(&value),
+            ChoiceKind::Mcp => match self.mcp_status(&value).as_str() {
+                "needs-auth" => self.s.mcp_auth(&value),
+                "disabled" => self.s.mcp_toggle(&value, true),
+                _ => self.s.mcp_reconnect(&value),
+            },
             ChoiceKind::Memory => return Some(std::path::PathBuf::from(value)),
             ChoiceKind::Logout if value == "yes" => self.logout(),
             ChoiceKind::Logout => {}
@@ -3989,6 +4102,7 @@ const HELP: &str = "Crud-Code — keys & modes
   /remote-control [off]  use this tab from the Claude app or claude.ai; Claude here reaches your other devices
   /btw question   ask on the side: the answer doesn't join the conversation   ·   /tasks
   /memory         the memory files Claude reads, and what each costs   ·   /context  what fills the context
+  /mcp            MCP servers: enter reconnects or signs in, space turns one on/off · /mcp add …  claude mcp
   /context 150k   this tab's limit: the engine compacts before it (100k or more); under 100k you're
                   told when it's passed, to /compact   ·   /context auto  back to the account's
   /statusline [what to show]  Claude sets up a status line (shown under the input box)
@@ -4017,6 +4131,41 @@ fn mention_for(path: &Path, cwd: &Path) -> String {
     let rel = path.strip_prefix(cwd).ok().filter(|r| !r.as_os_str().is_empty()).unwrap_or(path);
     let t = rel.to_string_lossy();
     if t.contains(|c: char| c.is_whitespace() || c == '"') { format!("@\"{t}\"") } else { format!("@{t}") }
+}
+
+/// Words as a shell would split them: quotes ('…' and "…") and backslashes kept together.
+fn split_args(s: &str) -> Result<Vec<String>, String> {
+    let (mut out, mut cur, mut quote, mut any) = (Vec::new(), String::new(), None::<char>, false);
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some('"'), '\\') | (None, '\\') => {
+                if let Some(n) = it.next() {
+                    cur.push(n);
+                }
+            }
+            (Some(_), c) => cur.push(c),
+            (None, '\'' | '"') => {
+                quote = Some(c);
+                any = true;
+            }
+            (None, c) if c.is_whitespace() => {
+                if any || !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+                any = false;
+            }
+            (None, c) => cur.push(c),
+        }
+    }
+    if quote.is_some() {
+        return Err("A quote isn't closed.".into());
+    }
+    if any || !cur.is_empty() {
+        out.push(cur);
+    }
+    Ok(out)
 }
 
 /// The shell command that continues `s`'s conversation in the terminal app: its folder, its
@@ -4102,6 +4251,15 @@ mod tests {
         assert_eq!(p.ed.text(), before);
         assert!(p.s.blocks.last().unwrap().text.contains("can't see"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn arguments_split_as_a_shell_would() {
+        assert_eq!(split_args(r#"add --transport http sentry https://x/mcp"#).unwrap(), ["add", "--transport", "http", "sentry", "https://x/mcp"]);
+        assert_eq!(split_args(r#"add my -e KEY="a b" -- node './my server.js'"#).unwrap(), ["add", "my", "-e", "KEY=a b", "--", "node", "./my server.js"]);
+        assert_eq!(split_args(r#"add-json x '{"type":"http","url":"u"}'"#).unwrap(), ["add-json", "x", r#"{"type":"http","url":"u"}"#]);
+        assert_eq!(split_args(r#"a\ b "" c"#).unwrap(), ["a b", "", "c"]);
+        assert!(split_args("add 'oops").is_err());
     }
 
     #[test]

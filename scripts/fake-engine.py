@@ -254,6 +254,14 @@ def context_usage(tokens):
             "autoCompactThreshold": size - 33000, "isAutoCompactEnabled": True, "memoryFiles": mem}
 
 
+# MCP servers, as mcp_status reports them.
+MCP = [
+    {"name": "github", "status": "connected", "scope": "user", "tools": [{"name": "create_issue"}, {"name": "list_prs"}, {"name": "get_pr"}]},
+    {"name": "postgres", "status": "failed", "error": "Connection closed", "scope": "project"},
+    {"name": "linear", "status": "needs-auth", "scope": "claudeai"},
+]
+
+
 def main():
     pending = {}
     tokens = 0
@@ -317,6 +325,22 @@ def main():
                 hit = [w for w in SLOW["waiting"] if w["uuid"] == u]
                 SLOW["waiting"] = [w for w in SLOW["waiting"] if w["uuid"] != u]
                 ok(m["request_id"], {"cancelled": bool(hit)})
+            elif sub == "mcp_status":
+                ok(m["request_id"], {"mcpServers": MCP})
+            elif sub == "mcp_toggle":
+                for srv in MCP:
+                    if srv["name"] == m["request"].get("serverName"):
+                        srv["status"] = "connected" if m["request"].get("enabled") else "disabled"
+                        srv.pop("error", None)
+                out({"type": "control_response", "response": {"subtype": "success", "request_id": m["request_id"]}})
+            elif sub == "mcp_reconnect":
+                name = m["request"].get("serverName")
+                if name == "postgres":
+                    out({"type": "control_response", "response": {"subtype": "error", "request_id": m["request_id"], "error": "Connection closed"}})
+                else:
+                    ok(m["request_id"])
+            elif sub == "mcp_authenticate":
+                ok(m["request_id"], {"authUrl": "https://mcp.linear.app/authorize?client=fake", "requiresUserAction": True})
             elif sub == "stop_task":
                 ok(m["request_id"])
                 system("task_notification", task_id=m["request"].get("task_id"), status="stopped", summary="stopped", output_file="")

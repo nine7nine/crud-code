@@ -47,6 +47,32 @@ pub struct SpawnOpts {
 }
 
 impl SpawnOpts {
+    /// A `claude` command run as this engine runs (its sandbox, account, folder and environment),
+    /// for its other subcommands (`claude mcp …`).
+    pub fn claude_command(&self) -> Command {
+        let mut cmd = match &self.sandbox {
+            Some(b) => {
+                let mut c = Command::new("bwrap");
+                c.args(b).arg(&self.bin);
+                c.env("DISABLE_AUTOUPDATER", "1");
+                c
+            }
+            None => Command::new(&self.bin),
+        };
+        cmd.current_dir(&self.cwd).stdin(Stdio::null());
+        for k in SCRUBBED_ENV {
+            cmd.env_remove(k);
+        }
+        for (k, v) in &self.env {
+            cmd.env(k, v);
+        }
+        match &self.config_dir {
+            Some(d) => cmd.env("CLAUDE_CONFIG_DIR", d),
+            None => cmd.env_remove("CLAUDE_CONFIG_DIR"),
+        };
+        cmd
+    }
+
     /// The engine's arguments (after the binary).
     pub fn args(&self) -> Vec<String> {
         let mut a: Vec<String> =

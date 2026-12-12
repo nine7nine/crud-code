@@ -180,6 +180,22 @@ enum Req {
     },
     /// Interrupt that also withdraws the waiting messages.
     Interrupt,
+    /// mcp_status; `show`: open the MCP panel with it.
+    McpStatus {
+        show: bool,
+    },
+    /// An MCP server on or off (Claude Code remembers it for the folder).
+    McpToggle {
+        name: String,
+        on: bool,
+    },
+    McpReconnect {
+        name: String,
+    },
+    /// Sign in to an MCP server (OAuth, done by Claude Code).
+    McpAuth {
+        name: String,
+    },
     /// Withdraw one waiting message (↑ to edit it).
     Withdraw {
         uuid: String,
@@ -309,6 +325,10 @@ pub struct Session {
     nudged: bool,
     /// The memory files came for /memory: the view opens their list.
     pub memory_ready: bool,
+    /// /mcp's answer came: open the panel.
+    pub mcp_ready: bool,
+    /// A sign-in page to open in the browser (asked for in /mcp).
+    pub open_url: Option<String>,
     pub cost: f64,
     pub duration_ms: f64,
     pub five_hour: Option<Window>,
@@ -411,6 +431,8 @@ impl Session {
             ctx_limit: None,
             nudged: false,
             memory_ready: false,
+            mcp_ready: false,
+            open_url: None,
             cost: 0.0,
             duration_ms: 0.0,
             five_hour: None,
@@ -476,6 +498,10 @@ impl Session {
             Req::Side { .. } => ("side", None),
             Req::Remote { .. } => ("remote", None),
             Req::Interrupt => ("int", None),
+            Req::McpStatus { .. } => ("mcp-status", None),
+            Req::McpToggle { .. } => ("mcp-toggle", None),
+            Req::McpReconnect { .. } => ("mcp-reconnect", None),
+            Req::McpAuth { .. } => ("mcp-auth", None),
             Req::Withdraw { .. } => ("withdraw", None),
         };
         let id = self.id(what);
@@ -495,6 +521,10 @@ impl Session {
             ),
             (Req::Remote { on }, _) => protocol::control(&id, serde_json::json!({"subtype": "remote_control", "enabled": on})),
             (Req::Interrupt, _) => protocol::interrupt_cancel_queued(&id),
+            (Req::McpStatus { .. }, _) => protocol::query(&id, "mcp_status"),
+            (Req::McpToggle { name, on }, _) => protocol::control(&id, serde_json::json!({"subtype": "mcp_toggle", "serverName": name, "enabled": on})),
+            (Req::McpReconnect { name }, _) => protocol::control(&id, serde_json::json!({"subtype": "mcp_reconnect", "serverName": name})),
+            (Req::McpAuth { name }, _) => protocol::control(&id, serde_json::json!({"subtype": "mcp_authenticate", "serverName": name})),
             (Req::Withdraw { uuid }, _) => protocol::cancel_async_message(&id, uuid),
             _ => protocol::query(&id, "get_status"),
         };
@@ -585,6 +615,32 @@ impl Session {
                 self.note(Kind::Sys, if out.is_empty() { format!("“{name}” hasn't printed anything yet.") } else { format!("Output of “{name}” so far{cut}:\n\n```\n{shown}\n```") });
             }
             Req::StopTask { .. } => {}
+            Req::McpStatus { show } => {
+                if let Some(list) = body.get("mcpServers").filter(|l| l.is_array()) {
+                    self.mcp_servers = list.clone();
+                }
+                self.mcp_ready |= show;
+            }
+            Req::McpToggle { name, on } => {
+                self.note(Kind::Sys, if on { format!("⎿ {name} is on again in this folder.") } else { format!("⎿ {name} is off in this folder (Claude Code remembers it).") });
+                self.request(Req::McpStatus { show: false });
+            }
+            Req::McpReconnect { name } => {
+                self.note(Kind::Sys, format!("⎿ {name} reconnected."));
+                self.request(Req::McpStatus { show: false });
+            }
+            Req::McpAuth { name } => {
+                // Claude Code hands back a page to sign in on, and waits on this computer for the
+                // browser to come back from it.
+                match find_url(&body) {
+                    Some(u) => {
+                        self.note(Kind::Sys, format!("⎿ Sign in to {name} in the browser (it should have opened; if not: {u}). It connects once you're done: /mcp shows it."));
+                        self.open_url = Some(u);
+                    }
+                    None => self.note(Kind::Sys, format!("⎿ {name}: signed in.")),
+                }
+                self.request(Req::McpStatus { show: false });
+            }
             Req::Interrupt => {
                 let gone: Vec<&str> = body.get("cancelled").and_then(Value::as_array).map(|c| c.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
                 let (back, keep): (Vec<Waiting>, Vec<Waiting>) = std::mem::take(&mut self.waiting).into_iter().partition(|w| gone.contains(&w.uuid.as_str()));
@@ -1048,6 +1104,13 @@ impl Session {
                         self.note(Kind::Error, format!("Remote Control couldn't be turned {}: {error}", if on { "on" } else { "off" }));
                     }
                     Some(Req::TaskOutput { .. } | Req::StopTask { .. }) => self.note(Kind::Error, format!("The task: {error}")),
+                    Some(Req::McpStatus { show: true }) => self.note(Kind::Error, format!("The MCP servers couldn't be listed: {error}")),
+                    Some(Req::McpStatus { show: false }) => {}
+                    Some(Req::McpToggle { name, .. } | Req::McpReconnect { name }) => {
+                        self.note(Kind::Error, format!("{name}: {error}"));
+                        self.request(Req::McpStatus { show: false });
+                    }
+                    Some(Req::McpAuth { name }) => self.note(Kind::Error, format!("Signing in to {name} failed: {error}")),
                     _ => self.note(Kind::Error, format!("engine: {error}")),
                 }
             }
@@ -1520,6 +1583,20 @@ impl Session {
         true
     }
 
+    /// /mcp: the servers as they are now, then the panel.
+    pub fn mcp_panel(&mut self) {
+        self.request(Req::McpStatus { show: true });
+    }
+    pub fn mcp_toggle(&mut self, name: &str, on: bool) {
+        self.request(Req::McpToggle { name: name.to_string(), on });
+    }
+    pub fn mcp_reconnect(&mut self, name: &str) {
+        self.request(Req::McpReconnect { name: name.to_string() });
+    }
+    pub fn mcp_auth(&mut self, name: &str) {
+        self.request(Req::McpAuth { name: name.to_string() });
+    }
+
     pub fn stop_task(&mut self, id: &str) {
         self.request(Req::StopTask { id: id.to_string() });
     }
@@ -1716,6 +1793,16 @@ fn context_text(body: &Value, limit: Option<u64>, cwd: &std::path::Path) -> Stri
     m
 }
 
+/// The first web address anywhere in `v` (a sign-in page in a reply).
+fn find_url(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) if s.starts_with("https://") || s.starts_with("http://") => Some(s.clone()),
+        Value::Array(a) => a.iter().find_map(find_url),
+        Value::Object(o) => o.values().find_map(find_url),
+        _ => None,
+    }
+}
+
 /// "[2 images]" after a message's text.
 fn image_note(text: &str, n: usize) -> String {
     format!("{}[{n} image{}]", if text.is_empty() { "" } else { "  " }, if n > 1 { "s" } else { "" })
@@ -1795,6 +1882,42 @@ mod tests {
         s.submit("/compact", vec![]);
         assert!(s.waiting.is_empty());
         assert!(s.blocks.last().unwrap().queued);
+    }
+
+    #[test]
+    fn the_mcp_panel_asks_the_engine_and_acts_on_a_server() {
+        let mut s = sinking();
+        let last = |s: &Session| s.sink.as_ref().unwrap().last().unwrap().clone();
+        let reply = |s: &mut Session, body: Value| {
+            let rid = last(s)["request_id"].as_str().unwrap().to_string();
+            feed(s, json!({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": body}}));
+        };
+        let fail = |s: &mut Session, error: &str| {
+            let rid = last(s)["request_id"].as_str().unwrap().to_string();
+            feed(s, json!({"type": "control_response", "response": {"subtype": "error", "request_id": rid, "error": error}}));
+        };
+        s.mcp_panel();
+        assert_eq!(last(&s)["request"]["subtype"], "mcp_status");
+        reply(&mut s, json!({"mcpServers": [{"name": "github", "status": "connected"}, {"name": "linear", "status": "needs-auth"}]}));
+        assert!(std::mem::take(&mut s.mcp_ready));
+        assert_eq!(s.mcp_servers[1]["name"], "linear");
+
+        s.mcp_toggle("github", false);
+        assert_eq!(last(&s)["request"], json!({"subtype": "mcp_toggle", "serverName": "github", "enabled": false}));
+        reply(&mut s, Value::Null);
+        assert!(s.blocks.last().unwrap().text.contains("github is off"));
+        assert_eq!(last(&s)["request"]["subtype"], "mcp_status", "the list is read again");
+        reply(&mut s, json!({"mcpServers": [{"name": "github", "status": "disabled"}]}));
+        assert!(!s.mcp_ready, "a refresh doesn't open the panel");
+
+        s.mcp_auth("linear");
+        assert_eq!(last(&s)["request"], json!({"subtype": "mcp_authenticate", "serverName": "linear"}));
+        reply(&mut s, json!({"authUrl": "https://mcp.linear.app/authorize?x=1", "requiresUserAction": true}));
+        assert_eq!(s.open_url.take().as_deref(), Some("https://mcp.linear.app/authorize?x=1"));
+
+        s.mcp_reconnect("postgres");
+        fail(&mut s, "Connection closed");
+        assert!(s.blocks.iter().any(|b| b.kind == Kind::Error && b.text == "postgres: Connection closed"));
     }
 
     #[test]

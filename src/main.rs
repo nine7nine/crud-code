@@ -1337,6 +1337,12 @@ impl App {
                 self.dirty = true;
             }
             let notice = p.s.notice.take();
+            // A sign-in page the user asked for (an MCP server's, from /mcp).
+            if let Some(u) = p.s.open_url.take()
+                && self.record
+            {
+                platform::open(std::ffi::OsStr::new(&u));
+            }
             // A scratch tab's sessions are written down as soon as they have ids (to delete later).
             if p.s.scratch && !p.s.kept && !p.s.session_id.is_empty() && !p.s.scratch_ids.contains(&p.s.session_id) {
                 p.s.scratch_ids.push(p.s.session_id.clone());

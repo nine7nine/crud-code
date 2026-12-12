@@ -160,6 +160,11 @@ and each account's settings.json, CLAUDE.md and settings.local.json. Edit opens 
   until then. ↑ takes back the last one to edit it, and Esc puts back whatever Claude hasn't
   read. If the turn ends first, Claude answers it in a turn of its own. Commands and handoff tasks
   still wait for the turn's end.
+- **MCP servers:** `/mcp` lists this tab's servers with their state, tools and where each comes
+  from. Enter reconnects one (or opens its sign-in page, or turns it back on); Space turns one off
+  or on for the folder, which Claude Code remembers. `/mcp add …`, `/mcp remove …` and the other
+  `claude mcp` subcommands run Claude Code's own, as this tab's engine runs (its account and
+  sandbox), and the tab's engine restarts to pick up a change.
 - **Again, or another way:** `/retry` has Claude answer the last prompt again (asking first
   whether to undo what the last reply changed in the files). In `/rewind` (Esc Esc), "A new tab
   from before it" branches: a new tab with the conversation as it was before that prompt, the
