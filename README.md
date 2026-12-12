@@ -141,6 +141,12 @@ and each account's settings.json, CLAUDE.md and settings.local.json. Edit opens 
   each costs; Enter opens one in the file editor. `/context 150k` sets this tab's limit: from 100k the engine
   compacts within it; under that, you're told when it's passed, to `/compact`. The header meter
   turns red as the context nears where it compacts. Settings sets an account's default.
+- **Status line:** an account's `statusLine` command (settings.json) runs here as in Claude
+  Code, with the same JSON on stdin; its rows, colours kept, show under the input box. It runs in
+  the account's sandbox. `/statusline <what to show>` has Claude set one up.
+- **Claude Code's own screens:** `/hooks` and `/permissions` open settings.json in the file editor,
+  `/theme` opens Appearance, `/release-notes` shows what's new in the version a tab runs, and
+  `/logout` logs the tab's account out (after asking).
 - **Everything else:** `/help` lists the rest.
 
 ## Legacy: crud-cli

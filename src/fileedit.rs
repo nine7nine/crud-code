@@ -218,6 +218,14 @@ impl FileEditor {
     }
 
     /// Put the cursor on 1-based `line`.
+    /// Go to the line where `"key":` is first set (else stay put).
+    pub fn find_key(&mut self, key: &str) {
+        let pat = format!("\"{key}\"");
+        if let Some(n) = self.ta.text().lines().position(|l| l.trim_start().starts_with(&pat)) {
+            self.goto_line(n + 1);
+        }
+    }
+
     pub fn goto_line(&mut self, line: usize) {
         let at = textarea::offset_of(self.ta.text(), line, 1);
         self.ta.select(at, at);

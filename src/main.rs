@@ -42,6 +42,7 @@ mod session;
 mod settings;
 mod shadow;
 mod sprites;
+mod statusline;
 mod textarea;
 mod theme;
 mod ui;
@@ -422,6 +423,14 @@ fn main() {
             app.open_launcher();
             app.dirty = true;
         }
+        // Every tab knows the grid's size before it's drawn (its status line's COLUMNS and LINES).
+        {
+            let (pw, ph) = window.size_in_pixels();
+            let (_, _, rows, cols) = layout(pw as f32, ph as f32, app.scale, &app.fonts.m);
+            for p in app.panes.iter_mut() {
+                p.set_grid_size(cols, rows);
+            }
+        }
         // Spinners tick while a turn runs; otherwise sleep until something happens.
         let busy = app.panes.iter().any(|p| p.animating())
             || match &app.page {
@@ -445,7 +454,7 @@ fn main() {
         if a.snapshot.is_some() {
             // Snapshots wait for the engine's handshake, so the header shows real data, and with
             // --send for the turn to end or stop on a question.
-            let ready = app.panes.iter().all(|p| p.s.settled() || !p.s.alive)
+            let ready = app.panes.iter().all(|p| (p.s.settled() && !p.status_line_pending()) || !p.s.alive)
                 && !matches!(&app.page, Some(Page::Launcher(l)) if !l.settled())
                 && !matches!(&app.page, Some(Page::Settings(st)) if st.animating());
             if ready
@@ -1147,9 +1156,20 @@ impl App {
         }
         if let Some(p) = &fx.edit {
             self.edit_file(p);
+            if let (Some(key), Some(Page::Settings(st))) = (fx.edit_at, &mut self.page) {
+                st.editor_find_key(key);
+            }
         }
         if fx.settings {
             self.toggle_settings();
+        }
+        if let Some(sec) = fx.settings_at {
+            if !matches!(self.page, Some(Page::Settings(_))) {
+                self.toggle_settings();
+            }
+            if let Some(Page::Settings(st)) = &mut self.page {
+                st.show_section(sec);
+            }
         }
         if let Some(t) = fx.open_link {
             platform::open(std::ffi::OsStr::new(&t));

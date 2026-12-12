@@ -78,21 +78,7 @@ const CLIENT_COMMANDS: &[(&str, &str)] = &[
 ];
 
 /// Interactive screens of the official CLI that a headless engine can't host.
-const NOT_HOSTED: &[&str] = &[
-    "/statusline",
-    "/install-github-app",
-    "/permissions",
-    "/hooks",
-    "/keybindings",
-    "/terminal-setup",
-    "/release-notes",
-    "/remote-env",
-    "/feedback",
-    "/doctor",
-    "/logout",
-    "/privacy-settings",
-    "/theme",
-];
+const NOT_HOSTED: &[&str] = &["/install-github-app", "/terminal-setup", "/remote-env", "/feedback", "/doctor", "/privacy-settings"];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ChoiceKind {
@@ -105,6 +91,8 @@ enum ChoiceKind {
     Tasks,
     /// /memory: the memory files Claude reads; Enter opens one.
     Memory,
+    /// /logout: log this account out, or not.
+    Logout,
 }
 
 enum Overlay {
@@ -231,6 +219,10 @@ pub struct Fx {
     pub add_dir: Option<String>,
     /// Open this file in the file editor (Enter on /memory's list).
     pub edit: Option<std::path::PathBuf>,
+    /// …at this setting's line (/hooks, /permissions).
+    pub edit_at: Option<&'static str>,
+    /// Open the settings page on this section (/theme: "appearance").
+    pub settings_at: Option<&'static str>,
 }
 
 /// Mouse events in cell coordinates.
@@ -256,6 +248,8 @@ enum Job {
     Loaded { blocks: Vec<Block>, what: String, fork: bool },
     /// The prompt, back from the user's editor (Ctrl+G); None: it stopped waiting.
     Edited(Result<Option<String>, String>),
+    /// `claude auth logout` finished: did it work, and what it said.
+    LoggedOut(bool, String),
 }
 
 /// Which way a handoff prompt is asking about.
@@ -380,6 +374,14 @@ pub struct Pane {
     toast: Option<(String, Instant)>,
     /// A slow job's progress ("reading sessions…"), shown on the spinner row.
     status_line: Option<String>,
+    /// The account's own status line (settings.json `statusLine`), under the input box.
+    sl: crate::statusline::StatusLine,
+    /// The grid's size when last drawn: COLUMNS and LINES for the status line command (None
+    /// until the first draw: nothing runs before it's known).
+    sl_size: Option<(i32, i32)>,
+    /// A turn was running at the last pump: when it ends, the settings are read again (Claude
+    /// may have changed them, e.g. /statusline).
+    sl_busy: bool,
     /// The prompt is open in the user's editor (Ctrl+G): set it to stop waiting.
     editing: Option<Arc<std::sync::atomic::AtomicBool>>,
     find: Option<Find>,
@@ -663,6 +665,9 @@ impl Pane {
             jobs: Vec::new(),
             toast: None,
             status_line: None,
+            sl: Default::default(),
+            sl_size: None,
+            sl_busy: false,
             editing: None,
             find: None,
             hover_link: None,
@@ -740,6 +745,9 @@ impl Pane {
             self.open_memory_list();
             changed = true;
         }
+        if self.pump_status_line() {
+            changed = true;
+        }
         // A rewound conversation: its blocks went, and the prompt is back to edit.
         if let Some(t) = self.s.prefill.take() {
             self.cache.clear();
@@ -751,6 +759,58 @@ impl Pane {
             changed = true;
         }
         changed
+    }
+
+    /// The status line: its command from the engine's settings, run again when what it's given
+    /// changes (a message, the model, the mode, the context, the plan windows, the size).
+    fn pump_status_line(&mut self) -> bool {
+        use std::hash::{Hash, Hasher};
+        if std::mem::replace(&mut self.sl_busy, self.s.busy) && !self.s.busy && self.s.alive {
+            self.s.refresh_settings();
+        }
+        let spec = self.s.settings_detail.as_ref().and_then(|d| d.get("effective")).and_then(crate::statusline::Spec::from_settings);
+        // An engine that can't start (no bwrap for a sandboxed account) runs nothing either.
+        self.sl.set_spec(spec.filter(|_| self.s.blocked.is_none()));
+        if self.sl.spec.is_none() {
+            return false;
+        }
+        let Some((cols, lines)) = self.sl_size else { return false };
+        let s = &self.s;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (&s.session_id, &s.model, &s.permission_mode, &s.name, &s.opts.effort, s.context_tokens, s.compact_at, s.cost.to_bits(), self.sl_size).hash(&mut h);
+        s.blocks.iter().filter(|b| b.kind == Kind::Assistant).count().hash(&mut h);
+        for w in [s.five_hour, s.seven_day].into_iter().flatten() {
+            (w.used.to_bits(), w.resets_at).hash(&mut h);
+        }
+        s.init.is_some().hash(&mut h);
+        self.sl.touch(h.finish());
+        let s = &self.s;
+        self.sl.pump(self.wake.clone(), |spec| crate::statusline::Run {
+            command: spec.command.clone(),
+            cwd: s.cwd.clone(),
+            config_dir: s.opts.config_dir.clone(),
+            sandbox: s.opts.sandbox.clone(),
+            input: crate::statusline::input(s).to_string(),
+            cols,
+            lines,
+        })
+    }
+
+    /// The grid's size in cells (COLUMNS and LINES for the status line), told by the window
+    /// before the tab is drawn too.
+    pub fn set_grid_size(&mut self, cols: i32, rows: i32) {
+        if self.sl_size != Some((cols, rows)) {
+            self.sl_size = Some((cols, rows));
+            if self.sl.spec.is_some() {
+                (self.wake)();
+            }
+        }
+    }
+
+    /// The status line is about to run, or running (snapshots wait for it). A tab whose
+    /// settings haven't come yet may still get one.
+    pub fn status_line_pending(&self) -> bool {
+        self.sl.animating() || (self.s.init.is_some() && self.s.settings_detail.is_none())
     }
 
     fn spawn_job(&mut self, f: impl FnOnce() -> Job + Send + 'static) {
@@ -765,6 +825,17 @@ impl Pane {
 
     fn job_done(&mut self, j: Job) {
         match j {
+            Job::LoggedOut(ok, out) => {
+                if ok {
+                    self.note(
+                        Kind::Sys,
+                        format!("✦ {} is logged out. Restarting this tab's engine; other tabs on this account need Ctrl+Shift+R. /login says how to log in again.", self.s.account.name),
+                    );
+                    self.s.restart();
+                } else {
+                    self.note(Kind::Error, format!("claude auth logout didn't work: {}", out.trim()));
+                }
+            }
             Job::Prompts(p) => {
                 // Anything typed since the tab opened stays newest.
                 let mut all = p;
@@ -846,7 +917,12 @@ impl Pane {
 
     /// Something animates (a spinner, a toast about to expire).
     pub fn animating(&self) -> bool {
-        self.s.busy || !self.bash_jobs.is_empty() || !self.jobs.is_empty() || self.toast.as_ref().is_some_and(|(_, t)| Instant::now() < *t) || (self.sel.drag && self.drag_edge.0 != 0)
+        self.s.busy
+            || self.sl.animating()
+            || !self.bash_jobs.is_empty()
+            || !self.jobs.is_empty()
+            || self.toast.as_ref().is_some_and(|(_, t)| Instant::now() < *t)
+            || (self.sel.drag && self.drag_edge.0 != 0)
     }
 
     // ------------------------------------------------------------------------------ drawing ---
@@ -1045,7 +1121,12 @@ impl Pane {
             0
         };
         let r_footer = if footer { h - 1 - pad } else { -1 };
-        let ib_bot = (if footer { r_footer } else { h - 1 - pad }) - 1 - bx;
+        // The account's status line, under the input box: not while a question waits (as in the
+        // CLI), and never more than a few rows.
+        self.set_grid_size(w, h);
+        let asking = self.s.perm.is_some() || self.ask.is_some() || self.handoff.is_some();
+        let sl_n = if footer && h >= 16 && !asking { self.sl.rows.len().min(crate::statusline::MAX_ROWS).min((h / 6) as usize) as i32 } else { 0 };
+        let ib_bot = (if footer { r_footer - sl_n } else { h - 1 - pad }) - 1 - bx;
         let maxin = (ib_bot - top_rsv - 1).max(1);
         in_rows = in_rows.min(maxin);
         let i_bot = ib_bot;
@@ -1453,6 +1534,32 @@ impl Pane {
             let tail = if toks > 0.0 { format!("({tm} · ↓ {} tokens · esc to interrupt)", fmt_k(toks)) } else { format!("({tm} · esc to interrupt)") };
             g.set_fg(0x9a9aa2);
             g.put_cols_yx(spin_top, str_width(&head), w - str_width(&head), &tail);
+        }
+
+        // ---- status line ----
+        if sl_n > 0 {
+            let pad = self.sl.spec.as_ref().map_or(0, |s| s.padding);
+            let x0 = lm + pad;
+            for (i, row) in self.sl.rows.iter().take(sl_n as usize).enumerate() {
+                let y = r_footer - sl_n + i as i32;
+                let mut x = x0;
+                for &(ch, st) in row {
+                    let cw = crate::grid::char_width(ch).max(0);
+                    if x + cw > content_w {
+                        break;
+                    }
+                    let fg = st.fg.unwrap_or(0xc8c8c8);
+                    g.set_fg(if st.dim { crate::desk::mix(fg, 0x101214, 0.45) } else { fg });
+                    match st.bg {
+                        Some(b) => g.set_bg(b),
+                        None => g.set_bg_default(),
+                    }
+                    g.set_styles(st.styles);
+                    x += g.put_char_yx(y, x, ch).max(cw);
+                }
+                g.set_styles(0);
+                g.set_bg_default();
+            }
         }
 
         // ---- footer ----
@@ -3212,7 +3319,13 @@ impl Pane {
                 self.note(Kind::Sys, m);
             }
             "/status" => self.s.show_status(),
-            "/login" | "/logout" => {
+            "/logout" => {
+                let name = self.s.account.name.clone();
+                let items = vec![(format!("Log out {name}"), "yes".to_string()), ("Cancel".to_string(), "no".to_string())];
+                let title = format!("log {name} out of Claude Code? Every tab on it stops working until you log in again");
+                self.overlay = Some(Overlay::Choice { kind: ChoiceKind::Logout, title, items, sel: 1 });
+            }
+            "/login" => {
                 let a = &self.s.account;
                 let mut m = format!("Account: {}  ({})", a.name, tilde(&a.dir()));
                 match self.s.init.as_ref().map(|r| &r.account) {
@@ -3228,8 +3341,7 @@ impl Pane {
                     _ => m.push_str("\n  not logged in (or the engine hasn't said yet)"),
                 }
                 let dir = a.config_dir.as_ref().map(|d| format!("CLAUDE_CONFIG_DIR={} ", tilde(d))).unwrap_or_default();
-                let verb = if cmd == "/login" { "login" } else { "logout" };
-                m.push_str(&format!("\n  to {verb} this account: run `{dir}claude auth {verb}` in a terminal, then Ctrl+Shift+W and reopen the tab"));
+                m.push_str(&format!("\n  to log in: run `{dir}claude auth login` in a terminal, then Ctrl+Shift+R here"));
                 self.note(Kind::Sys, m);
             }
             "/vim" => {
@@ -3380,6 +3492,32 @@ impl Pane {
             }
             "/memory" => self.s.show_memory(),
             "/help" => self.note(Kind::Sys, HELP),
+            "/keybindings" => {
+                let keys = HELP.split("\n  /").next().unwrap_or(HELP);
+                self.note(
+                    Kind::Sys,
+                    format!("{keys}\n  ctrl+,       settings\nThese are Crud-Code's own keys. Claude Code's keybindings.json is for the claude terminal app; Crud-Code doesn't read it."),
+                );
+            }
+            "/theme" => fx.settings_at = Some("appearance"),
+            "/hooks" | "/permissions" => {
+                fx.edit = Some(self.s.account.dir().join("settings.json"));
+                fx.edit_at = Some(if cmd == "/hooks" { "hooks" } else { "permissions" });
+                let what = if cmd == "/hooks" { "Hooks" } else { "Permission rules" };
+                self.note(Kind::Sys, format!("{what} for every project on {} are in its settings.json, open in the editor (it checks them with Claude Code as you type). A project's own are in its .claude/settings.json and .claude/settings.local.json.", self.s.account.name));
+            }
+            "/release-notes" => self.release_notes(),
+            "/statusline" => {
+                // The CLI's own /statusline: its statusline-setup agent writes the script and the
+                // setting (that agent is there under -p too, probed). The line shows under the
+                // input box once the turn ends and the settings are read again.
+                let ask = if arg.is_empty() { "Configure my statusLine from my shell PS1 configuration" } else { arg };
+                let prompt = format!("Create an Agent with subagent_type \"statusline-setup\" and the prompt \"{}\"", ask.replace('"', "\\\""));
+                self.s.submit(&prompt, Vec::new());
+                if let Some(b) = self.s.blocks.iter_mut().rev().find(|b| b.kind == Kind::User) {
+                    b.text = line.to_string();
+                }
+            }
             "/send" => {
                 // `/send @who message`: @who narrows where (an account, work/personal, a tab number).
                 let (only, msg) = match arg.strip_prefix('@') {
@@ -3476,6 +3614,8 @@ impl Pane {
             }
             ChoiceKind::Tasks => self.s.task_output(&value),
             ChoiceKind::Memory => return Some(std::path::PathBuf::from(value)),
+            ChoiceKind::Logout if value == "yes" => self.logout(),
+            ChoiceKind::Logout => {}
             ChoiceKind::RewindHow => {
                 if let Some((uuid, _)) = self.rewind_to.take() {
                     match value.as_str() {
@@ -3489,6 +3629,47 @@ impl Pane {
         }
         self.scroll = 0;
         None
+    }
+
+    /// /logout, confirmed: the official `claude auth logout`, on this account's config folder.
+    fn logout(&mut self) {
+        let bin = self.s.opts.bin.clone();
+        let dir = self.s.opts.config_dir.clone();
+        self.spawn_job(move || {
+            let mut cmd = std::process::Command::new(&bin);
+            cmd.args(["auth", "logout"]).stdin(std::process::Stdio::null());
+            for k in crate::engine::SCRUBBED_ENV {
+                cmd.env_remove(k);
+            }
+            match &dir {
+                Some(d) => cmd.env("CLAUDE_CONFIG_DIR", d),
+                None => cmd.env_remove("CLAUDE_CONFIG_DIR"),
+            };
+            match cmd.output() {
+                Ok(o) => Job::LoggedOut(o.status.success(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))),
+                Err(e) => Job::LoggedOut(false, e.to_string()),
+            }
+        });
+    }
+
+    /// /release-notes: Claude Code's own notes, from the copy it keeps (cache/changelog.md): the
+    /// version this tab runs, and which newer ones are out.
+    fn release_notes(&mut self) {
+        let path = self.s.account.dir().join("cache").join("changelog.md");
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            self.note(
+                Kind::Sys,
+                format!(
+                    "Claude Code hasn't saved its release notes for {} yet ({} appears once it updates). They're also at https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md",
+                    self.s.account.name,
+                    tilde(&path)
+                ),
+            );
+            return;
+        };
+        let running = self.s.init.as_ref().map(|r| r.version.clone()).unwrap_or_default();
+        let msg = release_notes_for(&text, &running);
+        self.note(Kind::Sys, msg);
     }
 
     /// Rewind's choices, with what putting the files back would do once the engine has said.
@@ -3591,12 +3772,47 @@ const HELP: &str = "Crud-Code — keys & modes
   /memory         the memory files Claude reads, and what each costs   ·   /context  what fills the context
   /context 150k   this tab's limit: the engine compacts before it (100k or more); under 100k you're
                   told when it's passed, to /compact   ·   /context auto  back to the account's
+  /statusline [what to show]  Claude sets up a status line (shown under the input box)
+  /hooks · /permissions  edit them, checked as you type   ·   /theme · /keybindings · /release-notes
   /model · /effort · /plan · /vim · /usage · /cost · /status · /export · /diff
   start: crud-code [dir] [--account work] [-c | -r <name|id>]";
+
+/// The notes for `running` (else the newest), and the versions out since.
+fn release_notes_for(text: &str, running: &str) -> String {
+    let mut sections: Vec<(&str, String)> = Vec::new();
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("## ") {
+            sections.push((v.trim(), String::new()));
+        } else if let Some((_, body)) = sections.last_mut() {
+            body.push_str(line);
+            body.push('\n');
+        }
+    }
+    let Some(at) = sections.iter().position(|(v, _)| *v == running).or((!sections.is_empty()).then_some(0)) else {
+        return "Claude Code's release notes are empty.".into();
+    };
+    let (v, body) = &sections[at];
+    let mut m = format!("What's new in Claude Code {v}{}:\n{}", if *v == running { " (this tab's)" } else { "" }, body.trim_end());
+    let newer: Vec<&str> = sections[..at].iter().map(|(v, _)| *v).collect();
+    if !newer.is_empty() {
+        m.push_str(&format!("\n\nOut since: {}. Claude Code updates itself; restart a tab after it has.", newer.join(", ")));
+    }
+    m
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_notes_show_the_running_version_and_what_is_newer() {
+        let t = "# Changelog\n\n## 2.1.346\n\n- New thing\n\n## 2.1.345\n\n- Fixed a\n- Added b\n\n## 2.1.341\n\n- Old\n";
+        let m = release_notes_for(t, "2.1.345");
+        assert!(m.starts_with("What's new in Claude Code 2.1.345 (this tab's):\n\n- Fixed a\n- Added b"));
+        assert!(m.ends_with("Out since: 2.1.346. Claude Code updates itself; restart a tab after it has."));
+        assert!(!m.contains("Old"));
+        assert!(release_notes_for(t, "9.9.9").starts_with("What's new in Claude Code 2.1.346:"));
+    }
 
     #[test]
     fn context_sizes_parse_as_the_engine_takes_them() {

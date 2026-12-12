@@ -247,6 +247,15 @@ def main():
                         system("bridge_state", state="connected", bridge_epoch=1)
                 else:
                     ok(m["request_id"])
+            elif sub == "get_settings":
+                import os
+                cfg = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+                try:
+                    with open(os.path.join(cfg, "settings.json")) as f:
+                        eff = json.load(f)
+                except (OSError, ValueError):
+                    eff = {}
+                ok(m["request_id"], {"effective": eff, "sources": [{"source": "userSettings", "settings": eff}], "errors": []})
             elif sub == "get_context_usage":
                 ok(m["request_id"], context_usage(tokens))
             elif sub == "get_task_output":

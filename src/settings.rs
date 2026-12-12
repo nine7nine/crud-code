@@ -879,6 +879,25 @@ impl Settings {
         self.open_editor(path, who);
     }
 
+    /// Put the editor's cursor on the line that sets `key` (/hooks, /permissions).
+    pub fn editor_find_key(&mut self, key: &str) {
+        if let Some(f) = self.fe.as_mut() {
+            f.find_key(key);
+        }
+    }
+
+    /// Show a section by name ("appearance"), unless a file in the editor has unsaved changes.
+    pub fn show_section(&mut self, name: &str) {
+        if self.fe.as_ref().is_some_and(|f| f.dirty()) {
+            return;
+        }
+        if let Some(i) = SECS.iter().position(|s| format!("{s:?}").eq_ignore_ascii_case(name)) {
+            self.fe = None;
+            self.go_sec(i);
+            self.nav = false;
+        }
+    }
+
     fn open_editor(&mut self, path: &Path, who: String) {
         if fileedit::refused(path) {
             self.say("Crud-Code doesn't open credentials.", COL_ERR);
