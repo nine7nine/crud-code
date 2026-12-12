@@ -234,6 +234,19 @@ pub fn activate(_: &sdl3::video::Window, _: &str) -> bool {
     false
 }
 
+// ------------------------------------------------------------------------------ memory ---
+
+/// Hand the memory the C allocator holds free back to the system. glibc keeps what a big piece of
+/// work freed (reading a long transcript, a tab closing) for the process to reuse, and a long
+/// transcript's reading frees hundreds of megabytes. On a thread of its own: it can take a moment.
+pub fn give_back_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    std::thread::spawn(|| {
+        // SAFETY: malloc_trim takes no pointers; it only walks glibc's own heaps, under their locks.
+        unsafe { libc::malloc_trim(0) };
+    });
+}
+
 // ------------------------------------------------------------- terminals and editors ---
 
 /// Open a file, folder or web address with the desktop's handler.

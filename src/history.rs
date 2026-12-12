@@ -507,22 +507,69 @@ fn read_entry(items: &mut Vec<Item>, at: u64, line: &[u8]) {
     items.push(Item::Entry { link, at, v: if shown { lean(line) } else { None } });
 }
 
-/// A transcript line as JSON, without what the view never shows: images' data, thinking's
-/// signatures and the tool results' structured copies (`toolUseResult`). In a long transcript
-/// they're most of the bytes; skipped, they're never copied. An image's source becomes
-/// `{"n": its number among the line's images}`, for `picture` to find it by.
+/// A transcript line as JSON, with only what loading reads (`keep`): not images' data, thinking's
+/// signatures, the tool results' structured copies (`toolUseResult`) or the many small fields
+/// about each request (usage, ids, versions, times). In a long transcript they're most of the
+/// bytes, and as JSON values most of the memory; skipped, they're never copied. An image's source
+/// becomes `{"n": its number among the line's images}`, for `picture` to find it by.
 fn lean(line: &[u8]) -> Option<Value> {
     let mut de = serde_json::Deserializer::from_slice(line);
     let pics = std::cell::Cell::new(0);
-    let v = Lean { top: true, pics: &pics }.deserialize(&mut de).ok()?;
+    let v = Lean { at: At::Top, pics: &pics }.deserialize(&mut de).ok()?;
     de.end().ok()?;
     Some(v)
 }
 
+/// Where in a transcript line a value is, for what loading keeps of it.
+#[derive(Clone, Copy, PartialEq)]
+enum At {
+    /// The line's own object.
+    Top,
+    /// Its `message`.
+    Message,
+    /// Content: a string, or parts.
+    Parts,
+    /// A part: text, thinking, a tool's use or result, an image.
+    Part,
+    /// Kept whole (a tool's input, an attachment).
+    All,
+}
+
+impl At {
+    /// Where the items of an array here are.
+    fn items(self) -> At {
+        if self == At::Parts { At::Part } else { self }
+    }
+
+    /// Where the value of key `k` of an object here (its "type" `kind`) is, if loading reads it.
+    /// Images' and documents' sources are never kept (an image's is numbered instead).
+    fn keep(self, k: &str, kind: Option<&str>) -> Option<At> {
+        if k == "source" && matches!(kind, Some("image" | "document")) {
+            return None;
+        }
+        match self {
+            At::Top => match k {
+                "message" => Some(At::Message),
+                "type" | "uuid" | "subtype" | "content" | "isSidechain" | "isMeta" | "isCompactSummary" | "isApiErrorMessage" | "attachment" | "origin" => Some(At::All),
+                _ => None,
+            },
+            At::Message => (k == "content").then_some(At::Parts),
+            At::Parts | At::Part => match k {
+                "content" => Some(At::Parts),
+                "type" | "text" | "thinking" | "id" | "name" | "input" | "tool_use_id" | "is_error" => Some(At::All),
+                _ => None,
+            },
+            At::All => match k {
+                "signature" | "data" if matches!(kind, Some("thinking" | "redacted_thinking")) => None,
+                _ => Some(At::All),
+            },
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Lean<'a> {
-    /// The line's own object (where `toolUseResult` is).
-    top: bool,
+    at: At,
     /// Images skipped so far on the line.
     pics: &'a std::cell::Cell<u32>,
 }
@@ -568,7 +615,7 @@ impl<'de> Visitor<'de> for Lean<'_> {
     }
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
         let mut v = Vec::new();
-        while let Some(x) = seq.next_element_seed(Lean { top: false, ..self })? {
+        while let Some(x) = seq.next_element_seed(Lean { at: self.at.items(), ..self })? {
             v.push(x);
         }
         Ok(Value::Array(v))
@@ -578,13 +625,7 @@ impl<'de> Visitor<'de> for Lean<'_> {
         // The object's "type" (it comes first in the engine's parts): what its heavy fields are.
         let mut kind: Option<String> = None;
         while let Some(k) = map.next_key::<String>()? {
-            let heavy = match k.as_str() {
-                "toolUseResult" => self.top,
-                "source" => matches!(kind.as_deref(), Some("image" | "document")),
-                "signature" | "data" => matches!(kind.as_deref(), Some("thinking" | "redacted_thinking")),
-                _ => false,
-            };
-            if heavy {
+            let Some(at) = self.at.keep(&k, kind.as_deref()) else {
                 map.next_value::<IgnoredAny>()?;
                 if k == "source" && kind.as_deref() == Some("image") {
                     let n = self.pics.get();
@@ -592,8 +633,8 @@ impl<'de> Visitor<'de> for Lean<'_> {
                     m.insert(k, json!({ "n": n }));
                 }
                 continue;
-            }
-            let v = map.next_value_seed(Lean { top: false, ..self })?;
+            };
+            let v = map.next_value_seed(Lean { at, ..self })?;
             if k == "type" {
                 kind = v.as_str().map(str::to_owned);
             }
@@ -613,35 +654,35 @@ pub fn picture(path: &Path, at: u64, n: u32) -> Result<Vec<u8>, String> {
     r.read_until(b'\n', &mut line).map_err(|e| e.to_string())?;
     let v: Value = serde_json::from_slice(&line).map_err(|_| gone())?;
     let mut left = n;
-    let src = nth_image(&v, true, &mut left).ok_or_else(gone)?;
+    let src = nth_image(&v, At::Top, &mut left).ok_or_else(gone)?;
     match (src.get("type").and_then(Value::as_str), src.get("data").and_then(Value::as_str)) {
         (Some("base64"), Some(data)) => crate::pics::from_base64(data.as_bytes()).ok_or_else(|| "its data is damaged".to_string()),
         _ => Err("not kept in the transcript".into()),
     }
 }
 
-/// The source of the `left`th image in `v`, counted as `lean` counts them (in the line's order,
-/// an image's "type" before its "source", nothing in the top's `toolUseResult`).
-fn nth_image<'a>(v: &'a Value, top: bool, left: &mut u32) -> Option<&'a Value> {
+/// The source of the `left`th image in `v` (at `at` in its line), counted as `lean` counts them:
+/// in the line's order, only where loading looks (`At::keep`), an image's "type" before its
+/// "source".
+fn nth_image<'a>(v: &'a Value, at: At, left: &mut u32) -> Option<&'a Value> {
     match v {
-        Value::Array(a) => a.iter().find_map(|x| nth_image(x, false, left)),
+        Value::Array(a) => a.iter().find_map(|x| nth_image(x, at.items(), left)),
         Value::Object(m) => {
             let mut kind = None;
             for (k, x) in m {
-                match k.as_str() {
-                    "toolUseResult" if top => continue,
-                    "source" if kind == Some("image") => {
+                let Some(inner) = at.keep(k, kind) else {
+                    if k == "source" && kind == Some("image") {
                         if *left == 0 {
                             return Some(x);
                         }
                         *left -= 1;
-                        continue;
                     }
-                    "source" if kind == Some("document") => continue,
-                    "type" => kind = x.as_str(),
-                    _ => {}
+                    continue;
+                };
+                if k == "type" {
+                    kind = x.as_str();
                 }
-                if let Some(f) = nth_image(x, false, left) {
+                if let Some(f) = nth_image(x, inner, left) {
                     return Some(f);
                 }
             }

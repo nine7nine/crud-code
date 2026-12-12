@@ -2028,6 +2028,8 @@ impl App {
         let gone = p.id;
         let wt = p.s.worktree.clone().filter(|w| w.created && w.path.is_dir() && !self.panes.iter().any(|q| q.s.cwd == w.path));
         forget_scratch(p);
+        // Its conversation is gone: what it took goes back to the system.
+        platform::give_back_memory();
         // A worktree this tab made goes with it if nothing was done in it; otherwise it's kept,
         // and the tab you're on says so.
         if let Some(w) = wt {

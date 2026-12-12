@@ -1033,6 +1033,10 @@ impl Pane {
                 let first = self.front.is_none();
                 self.took_transcript(blocks, more);
                 self.status_line = more.then(|| "Reading the earlier conversation".into());
+                if !more {
+                    // What reading it took (most of a long one's size) is free now.
+                    crate::platform::give_back_memory();
+                }
                 if !first {
                     return;
                 }
