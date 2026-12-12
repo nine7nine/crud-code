@@ -15,6 +15,16 @@ use crate::config::{Account, Config};
 use crate::devices::Remote;
 use crate::engine::Waker;
 
+/// Accounts in words: "your personal account", "your personal and work accounts".
+pub fn accounts(cfg: &Config, which: &[usize]) -> String {
+    let names: Vec<&str> = which.iter().filter_map(|&i| cfg.accounts.get(i)).map(|a| a.name.as_str()).collect();
+    match names.as_slice() {
+        [] => "your accounts".into(),
+        [a] => format!("your {a} account"),
+        [rest @ .., last] => format!("your {} and {last} accounts", rest.join(", ")),
+    }
+}
+
 /// The lists, as the window's pages and the sidebar share them.
 pub type Shared = Rc<RefCell<Running>>;
 
@@ -32,6 +42,9 @@ pub struct Running {
     remote_loading: Option<(Receiver<(usize, Result<Vec<Remote>, String>)>, usize)>,
     /// Some account has answered a lookup.
     pub remote_looked: bool,
+    /// The accounts a lookup still waits on, and those whose last lookup worked.
+    pub remote_pending: Vec<usize>,
+    pub remote_ok: Vec<usize>,
     /// Counts changes: whatever keeps indexes into the lists rebuilds them when it moves.
     pub version: u64,
 }
@@ -83,6 +96,7 @@ impl Running {
             });
         }
         self.remote_loading = (n > 0).then_some((rx, n));
+        self.remote_pending = (0..n).collect();
         self.version += 1;
     }
 
@@ -108,10 +122,16 @@ impl Running {
             }
             self.remote.retain(|r| r.account != i);
             self.remote_errors.retain(|e| e.0 != i);
+            self.remote_pending.retain(|&p| p != i);
+            self.remote_ok.retain(|&p| p != i);
             match got {
-                Ok(v) => self.remote.extend(v),
+                Ok(v) => {
+                    self.remote.extend(v);
+                    self.remote_ok.push(i);
+                }
                 Err(e) => self.remote_errors.push((i, e)),
             }
+            self.remote_ok.sort();
             self.remote_errors.sort();
             self.remote_looked = true;
             changed = true;
@@ -236,5 +256,15 @@ mod tests {
         assert_eq!((v[1].session.as_str(), v[1].name.as_str(), v[1].started), ("s3", "", 0));
         assert!(parse_live(0, "Not logged in").is_empty());
         assert!(parse_live(0, "").is_empty());
+    }
+
+    #[test]
+    fn accounts_are_named_in_words() {
+        let a = |n: &str| Account { name: n.into(), config_dir: None, work: false };
+        let cfg = Config { claude_bin: None, accounts: vec![a("personal"), a("work"), a("side")], default_account: "personal".into(), folders: Vec::new(), handoff: Default::default(), sandbox: Default::default(), theme: None, font_size: None, opacity: None, reverse_scroll: false, notifications: true, window_size: None, sidebar_width: None };
+        assert_eq!(accounts(&cfg, &[0]), "your personal account");
+        assert_eq!(accounts(&cfg, &[0, 1]), "your personal and work accounts");
+        assert_eq!(accounts(&cfg, &[0, 1, 2]), "your personal, work and side accounts");
+        assert_eq!(accounts(&cfg, &[]), "your accounts");
     }
 }

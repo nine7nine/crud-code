@@ -96,15 +96,15 @@ struct Args {
     size_given: bool,
     /// --new-window: a window of its own, even with Crud-Code already running.
     new_window: bool,
-    /// --sidebar: start with the sidebar open.
-    sidebar: bool,
+    /// --sidebar [tabs|devices|cloud]: start with the sidebar open (on that).
+    sidebar: Option<sidebar::Group>,
 }
 
-const USAGE: &str = "usage: crud-code [dir] [--account <name>] [-c | -r <name|id>] [--model <m>] [--pick] [--scratch] [--settings] [--claude-bin <path>]\n                [--theme <preset>] [--font <family>] [--font-size <pt>] [--size WxH] [--new-window] [--sidebar] [--snapshot <out.png>]\n\nWith Crud-Code already running, it opens what was asked for in that window (--new-window: a window of its own).";
+const USAGE: &str = "usage: crud-code [dir] [--account <name>] [-c | -r <name|id>] [--model <m>] [--pick] [--scratch] [--settings] [--claude-bin <path>]\n                [--theme <preset>] [--font <family>] [--font-size <pt>] [--size WxH] [--new-window] [--sidebar [tabs|devices|cloud]] [--snapshot <out.png>]\n\nWith Crud-Code already running, it opens what was asked for in that window (--new-window: a window of its own).";
 
 fn args() -> Args {
-    let mut a = Args { theme: String::new(), font: "Hack".into(), font_pt: 0.0, snapshot: None, size: config::DEFAULT_WINDOW, dir: None, account: None, resume: None, model: None, claude_bin: None, send: None, cont: false, type_: None, pick: false, browse: false, settings: false, scratch: false, size_given: false, new_window: false, sidebar: false };
-    let mut it = std::env::args().skip(1);
+    let mut a = Args { theme: String::new(), font: "Hack".into(), font_pt: 0.0, snapshot: None, size: config::DEFAULT_WINDOW, dir: None, account: None, resume: None, model: None, claude_bin: None, send: None, cont: false, type_: None, pick: false, browse: false, settings: false, scratch: false, size_given: false, new_window: false, sidebar: None };
+    let mut it = std::env::args().skip(1).peekable();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--theme" => a.theme = it.next().unwrap_or_default(),
@@ -132,7 +132,18 @@ fn args() -> Args {
             }
             "--settings" => a.settings = true,
             "--new-window" => a.new_window = true,
-            "--sidebar" => a.sidebar = true,
+            "--sidebar" => {
+                let g = match it.peek().map(String::as_str) {
+                    Some("devices") => Some(sidebar::Group::Devices),
+                    Some("cloud") => Some(sidebar::Group::Cloud),
+                    Some("tabs") => Some(sidebar::Group::Tabs),
+                    _ => None,
+                };
+                if g.is_some() {
+                    it.next();
+                }
+                a.sidebar = Some(g.unwrap_or(sidebar::Group::Tabs));
+            }
             "-h" | "--help" => {
                 eprintln!("{USAGE}");
                 eprintln!("themes: {}", theme::PRESETS.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", "));
@@ -371,7 +382,8 @@ fn main() {
     if a.settings {
         app.toggle_settings();
     }
-    if a.sidebar {
+    if let Some(g) = a.sidebar {
+        app.sidebar.show(g);
         app.toggle_sidebar();
     }
     let mut grid = Grid::new(1, 1);
@@ -1063,7 +1075,7 @@ impl App {
     fn toggle_sidebar(&mut self) {
         self.sidebar.open = !self.sidebar.open;
         self.sidebar.hover = None;
-        if self.sidebar.open {
+        if self.sidebar.open && self.sidebar.group == sidebar::Group::Devices {
             self.running.borrow_mut().load_live(&self.bin, &self.cfg.accounts, self.waker.clone());
         }
         self.dirty = true;
@@ -1074,6 +1086,13 @@ impl App {
         use sidebar::Act;
         self.dirty = true;
         match act {
+            // Devices: this computer's list, asked again.
+            Act::Show(g) => {
+                if g == sidebar::Group::Devices {
+                    self.running.borrow_mut().load_live(&self.bin, &self.cfg.accounts, self.waker.clone());
+                }
+                self.sidebar.show(g);
+            }
             Act::Tab(i) => {
                 self.page = None;
                 self.switch(i);

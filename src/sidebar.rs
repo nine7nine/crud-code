@@ -1,12 +1,13 @@
-//! The sidebar: every session in one list, to switch between them. Hidden until the ☰ button
-//! left of the tabs (or Ctrl+Shift+B) opens it; closed, it takes no room at all.
-//!
+//! The sidebar: every session, to switch between them. Hidden until the ☰ button left of the
+//! tabs (or Ctrl+Shift+B) opens it; closed, it takes no room at all. Pills at its top pick what
+//! it lists:
 //! - Tabs: Crud-Code's own; a click goes to one. "New session…" opens the Sessions page.
-//! - This computer: Claude sessions running here outside Crud-Code (`claude agents`, asked again
-//!   each time the sidebar opens); a click opens a copy in a new tab.
-//! - Other devices, and Cloud: from the lookup the Sessions page uses too (running.rs), started
-//!   by a click on "Find…"; a click on a session starts a message to it. "Claude Code on the
-//!   web" opens claude.ai/code in the browser.
+//! - Devices: this computer's Claude sessions outside Crud-Code (`claude agents`, asked again
+//!   each time Devices is shown; a click opens a copy in a new tab), then other devices'.
+//! - Cloud: your cloud sessions, then "Claude Code on the web" (claude.ai/code in the browser).
+//!
+//! Other devices' and the cloud's sessions come from the lookup the Sessions page uses too
+//! (running.rs), started by a click on "Find…"; a click on one starts a message to it.
 
 use std::path::PathBuf;
 
@@ -31,9 +32,19 @@ pub struct TabInfo {
     pub session: String,
 }
 
+/// What the sidebar lists (its pills).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Group {
+    Tabs,
+    Devices,
+    Cloud,
+}
+
 /// What a click on a row does.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Act {
+    /// A pill: list this.
+    Show(Group),
     /// Go to this tab.
     Tab(usize),
     /// The Sessions page.
@@ -63,6 +74,8 @@ enum Entry {
 
 pub struct Sidebar {
     pub open: bool,
+    /// What it lists.
+    pub group: Group,
     /// Its width, in points (dragging its edge changes it; Settings keeps one).
     pub width_pt: f32,
     pub hover: Option<Act>,
@@ -75,12 +88,20 @@ pub struct Sidebar {
 impl Sidebar {
     /// Closed, `width_pt` wide.
     pub fn new(width_pt: f32) -> Sidebar {
-        Sidebar { open: false, width_pt, hover: None, scroll: 0.0, step: 0.0, hits: Vec::new() }
+        Sidebar { open: false, group: Group::Tabs, width_pt, hover: None, scroll: 0.0, step: 0.0, hits: Vec::new() }
     }
 
     /// Its width in pixels in a window `window_w` wide (0 when closed): never more than 60% of it.
     pub fn width(&self, scale: f32, window_w: f32) -> f32 {
         if self.open { (self.width_pt.clamp(MIN, MAX) * scale).min(window_w * 0.6).round() } else { 0.0 }
+    }
+
+    /// List `g` (from the top).
+    pub fn show(&mut self, g: Group) {
+        if self.group != g {
+            self.group = g;
+            self.scroll = 0.0;
+        }
     }
 
     /// Its edge dragged to window pixel `x`.
@@ -112,10 +133,29 @@ impl Sidebar {
         let line = d.u(1.0).round().max(1.0);
         d.fill(Rect::new(area.r() - line, area.y, line, area.h), 0.0, l.sep);
 
-        let entries = self.entries(d, cfg, run, tabs, current, host);
         let (pad, row_h, title_h, note_h) = (d.u(8.0), d.u(46.0), d.u(30.0), d.u(20.0));
         self.step = row_h;
-        let view = Rect::new(area.x, area.y, area.w - line, area.h);
+        // The pills: what it lists. They stay put; the list scrolls under them.
+        let bar = Rect::new(area.x + pad, area.y + pad, area.w - line - 2.0 * pad, d.u(30.0));
+        d.frame(bar, bar.h / 2.0, l.field, l.field_line);
+        let seg = bar.w / 3.0;
+        for (k, (label, g)) in [("Tabs", Group::Tabs), ("Devices", Group::Devices), ("Cloud", Group::Cloud)].into_iter().enumerate() {
+            let r = Rect::new(bar.x + k as f32 * seg, bar.y, seg, bar.h);
+            let inner = r.inset(d.u(3.0), d.u(3.0));
+            let on = self.group == g;
+            if on {
+                d.fill(inner, inner.h / 2.0, l.sel);
+            } else if self.hover == Some(Act::Show(g)) {
+                d.fill(inner, inner.h / 2.0, l.hover);
+            }
+            let label = d.fit(label, BODY, on, inner.w - d.u(8.0));
+            let tw = d.width(&label, BODY, on);
+            d.text(r.x + (r.w - tw) / 2.0, r.cy(), &label, BODY, on, if on { l.fg } else { l.dim });
+            self.hits.push((r, Act::Show(g)));
+        }
+        let top = bar.b() + d.u(6.0);
+        let entries = self.entries(d, cfg, run, tabs, current, host);
+        let view = Rect::new(area.x, top, area.w - line, (area.b() - top).max(0.0));
         let height = |e: &Entry| match e {
             Entry::Title(_) => title_h,
             Entry::Row { .. } => row_h,
@@ -174,64 +214,73 @@ impl Sidebar {
             "idle" | "" => String::new(),
             o => o.to_string(),
         };
-        let mut v = vec![Entry::Title("Tabs".into())];
-        for (i, t) in tabs.iter().enumerate() {
-            let c = colour(t.work);
-            let sub = if t.scratch { format!("{} · scratch chat", t.account) } else { format!("{} · {}", t.account, tilde(&t.cwd)) };
-            v.push(Entry::Row { act: Act::Tab(i), mark: if t.scratch { Mark::Ring(c) } else { Mark::Dot(c) }, name: t.title.clone(), sub, badge: t.state.into(), hot: t.state == "needs you", current: i == current, path: !t.scratch });
-        }
-        v.push(Entry::Row { act: Act::New, mark: Mark::Plus, name: "New session…".into(), sub: "A folder, or a scratch chat".into(), badge: String::new(), hot: false, current: false, path: false });
-
-        v.push(Entry::Title(match host {
-            Some(h) => format!("This computer · {h}"),
-            None => "This computer".into(),
-        }));
-        let mut here = 0;
-        for (i, s) in run.live.iter().enumerate() {
-            if tabs.iter().any(|t| !t.session.is_empty() && t.session == s.session) {
-                continue;
-            }
-            here += 1;
-            let work = cfg.accounts.get(s.account).is_some_and(|a| a.is_work());
-            let name = if s.name.is_empty() { s.cwd.file_name().map(|b| b.to_string_lossy().into_owned()).unwrap_or_else(|| "/".into()) } else { s.name.clone() };
-            let mut sub = tilde(&s.cwd);
-            if !s.kind.is_empty() && s.kind != "interactive" {
-                sub = format!("{} · {sub}", s.kind);
-            }
-            v.push(Entry::Row { act: Act::Here(i), mark: Mark::Ring(colour(work)), name, sub, badge: status(&s.status), hot: false, current: false, path: true });
-        }
-        if here == 0 {
-            v.push(Entry::Note(if run.live_loading() && !run.live_loaded { "Looking…" } else { "Nothing else is running here." }.into()));
-        }
-
+        let mut v = Vec::new();
         let looking = run.remote_loading();
-        for (cloud, title) in [(false, "Other devices"), (true, "Cloud")] {
-            v.push(Entry::Title(title.into()));
-            let mut found = 0;
+        // The other devices' sessions, or the cloud's: what the lookup found, or its Find row.
+        let found = |v: &mut Vec<Entry>, d: &mut Desk, cloud: bool| {
+            let mut n = 0;
             if run.remote_looked {
                 for (i, r) in run.remote.iter().enumerate().filter(|(_, r)| r.cloud == cloud) {
-                    found += 1;
+                    n += 1;
                     let work = cfg.accounts.get(r.account).is_some_and(|a| a.is_work());
                     let sub = format!("{} · {} account", if cloud { "Cloud" } else { "Remote Control" }, cfg.accounts.get(r.account).map_or("?", |a| a.name.as_str()));
                     v.push(Entry::Row { act: Act::Other(i), mark: Mark::Ring(colour(work)), name: if r.name.is_empty() { r.reference.clone() } else { r.name.clone() }, sub, badge: status(&r.status), hot: false, current: false, path: false });
                 }
             }
             if !run.remote_looked || looking {
-                let name = if looking { "Looking…" } else if cloud { "Find cloud sessions" } else { "Find sessions" };
-                v.push(Entry::Row { act: Act::Find, mark: Mark::Plus, name: name.into(), sub: "Turns Remote Control on for a moment".into(), badge: String::new(), hot: false, current: false, path: false });
-            } else if found == 0 {
-                v.push(Entry::Note(if cloud { "No cloud sessions." } else { "None found." }.into()));
+                let name = if looking { format!("Looking on {}…", crate::running::accounts(cfg, &run.remote_pending)) } else if cloud { "Find cloud sessions".into() } else { "Find sessions".into() };
+                v.push(Entry::Row { act: Act::Find, mark: Mark::Plus, name, sub: "Turns Remote Control on for a moment".into(), badge: String::new(), hot: false, current: false, path: false });
+            } else if n == 0 {
+                let on = crate::running::accounts(cfg, &run.remote_ok);
+                v.push(Entry::Note(if cloud { format!("None on {on}.") } else { format!("None found on {on}.") }));
             }
-            if !cloud {
-                // Why an account couldn't look, in a few lines.
-                let w = self.width_pt.clamp(MIN, MAX) - 30.0;
-                for (i, e) in &run.remote_errors {
-                    let msg = format!("{}: {e}", cfg.accounts.get(*i).map_or("?", |a| a.name.as_str()));
-                    for line in d.wrap(&msg, SMALL, false, d.u(w)).into_iter().take(3) {
-                        v.push(Entry::Note(line));
-                    }
+            // Why an account couldn't look, in a few lines.
+            let w = self.width_pt.clamp(MIN, MAX) - 30.0;
+            for (i, e) in &run.remote_errors {
+                let msg = format!("{}: {e}", cfg.accounts.get(*i).map_or("?", |a| a.name.as_str()));
+                for line in d.wrap(&msg, SMALL, false, d.u(w)).into_iter().take(3) {
+                    v.push(Entry::Note(line));
                 }
-            } else {
+            }
+        };
+        match self.group {
+            Group::Tabs => {
+                for (i, t) in tabs.iter().enumerate() {
+                    let c = colour(t.work);
+                    let sub = if t.scratch { format!("{} · scratch chat", t.account) } else { format!("{} · {}", t.account, tilde(&t.cwd)) };
+                    v.push(Entry::Row { act: Act::Tab(i), mark: if t.scratch { Mark::Ring(c) } else { Mark::Dot(c) }, name: t.title.clone(), sub, badge: t.state.into(), hot: t.state == "needs you", current: i == current, path: !t.scratch });
+                }
+                v.push(Entry::Row { act: Act::New, mark: Mark::Plus, name: "New session…".into(), sub: "A folder, or a scratch chat".into(), badge: String::new(), hot: false, current: false, path: false });
+            }
+            Group::Devices => {
+                v.push(Entry::Title(match host {
+                    Some(h) => format!("This computer · {h}"),
+                    None => "This computer".into(),
+                }));
+                let mut here = 0;
+                for (i, s) in run.live.iter().enumerate() {
+                    if tabs.iter().any(|t| !t.session.is_empty() && t.session == s.session) {
+                        continue;
+                    }
+                    here += 1;
+                    let work = cfg.accounts.get(s.account).is_some_and(|a| a.is_work());
+                    let name = if s.name.is_empty() { s.cwd.file_name().map(|b| b.to_string_lossy().into_owned()).unwrap_or_else(|| "/".into()) } else { s.name.clone() };
+                    let mut sub = tilde(&s.cwd);
+                    if !s.kind.is_empty() && s.kind != "interactive" {
+                        sub = format!("{} · {sub}", s.kind);
+                    }
+                    v.push(Entry::Row { act: Act::Here(i), mark: Mark::Ring(colour(work)), name, sub, badge: status(&s.status), hot: false, current: false, path: true });
+                }
+                if here == 0 {
+                    v.push(Entry::Note(if run.live_loading() { "Looking…" } else { "Nothing else is running here." }.into()));
+                }
+                v.push(Entry::Title("Other devices".into()));
+                found(&mut v, d, false);
+            }
+            Group::Cloud => {
+                v.push(Entry::Title("Cloud sessions".into()));
+                found(&mut v, d, true);
+                v.push(Entry::Title("On the web".into()));
                 v.push(Entry::Row { act: Act::Web, mark: Mark::Globe, name: "Claude Code on the web".into(), sub: "claude.ai/code, in your browser".into(), badge: String::new(), hot: false, current: false, path: false });
             }
         }

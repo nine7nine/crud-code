@@ -883,11 +883,12 @@ impl Launcher {
         let n = self.live_rows.len();
         let pick = |f: &dyn Fn(Item) -> bool| -> Vec<usize> { (0..n).filter(|&k| f(self.live_rows[k])).collect() };
         let nothing = !self.query.is_empty();
+        let ok = crate::running::accounts(&self.cfg, &self.run.borrow().remote_ok);
         // (title, its rows, what an empty card says)
-        let groups: Vec<(String, Vec<usize>, &str)> = if self.view == View::Cloud {
+        let groups: Vec<(String, Vec<usize>, String)> = if self.view == View::Cloud {
             vec![
-                ("Cloud sessions".to_string(), pick(&|it| matches!(it, Item::Other(_) | Item::Find)), if nothing { "Nothing matches." } else { "No cloud sessions. Sessions with Remote Control on are under Devices." }),
-                ("On the web".to_string(), pick(&|it| it == Item::Web), ""),
+                ("Cloud sessions".to_string(), pick(&|it| matches!(it, Item::Other(_) | Item::Find)), if nothing { "Nothing matches.".into() } else { format!("No cloud sessions on {ok}. Sessions with Remote Control on are under Devices.") }),
+                ("On the web".to_string(), pick(&|it| it == Item::Web), String::new()),
             ]
         } else {
             let here = if self.run.borrow().live_loading() {
@@ -902,8 +903,8 @@ impl Launcher {
                 None => "This computer".to_string(),
             };
             vec![
-                (title, pick(&|it| matches!(it, Item::Here(_))), here),
-                ("Other devices".to_string(), pick(&|it| !matches!(it, Item::Here(_))), if nothing { "Nothing matches." } else { "No sessions on your other devices." }),
+                (title, pick(&|it| matches!(it, Item::Here(_))), here.to_string()),
+                ("Other devices".to_string(), pick(&|it| !matches!(it, Item::Here(_))), if nothing { "Nothing matches.".into() } else { format!("No sessions on other devices, on {ok}.") }),
             ]
         };
         // Each group's card: (its top, its height), from the top of the column.
@@ -1043,11 +1044,11 @@ impl Launcher {
                 let (arm, t) = (d.u(6.0), d.u(2.0));
                 d.fill(Rect::new(cx - arm, cy - t / 2.0, arm * 2.0, t), t / 2.0, l.accent);
                 d.fill(Rect::new(cx - t / 2.0, cy - arm, t, arm * 2.0), t / 2.0, l.accent);
+                let waiting = crate::running::accounts(&self.cfg, &self.run.borrow().remote_pending);
                 let name = match (self.view == View::Cloud, self.run.borrow().remote_loading()) {
-                    (false, false) => "Find sessions on your other devices",
-                    (false, true) => "Looking for sessions on your other devices…",
-                    (true, false) => "Find your cloud sessions",
-                    (true, true) => "Looking for your cloud sessions…",
+                    (false, false) => "Find sessions on your other devices".to_string(),
+                    (true, false) => "Find your cloud sessions".to_string(),
+                    (_, true) => format!("Looking on {waiting}…"),
                 };
                 let sub = "Claude Code on each account lists them, with Remote Control on for a moment. Nothing is kept.";
                 (name.to_string(), sub.to_string(), String::new(), l.faint, String::new())

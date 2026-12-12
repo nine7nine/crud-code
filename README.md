@@ -36,15 +36,17 @@ Personal is `~/.claude`; work is `~/.claude-work` if it exists. Settings → Acc
 `~/.local/state/crud-cli` over and leaves the old folders as they were.
 
 **Sidebar.** Hidden until you want it: ☰ beside the tabs (or Ctrl+Shift+B) opens a list of
-every session, to switch between them. It shows:
-- your tabs, then "New session…";
-- the Claude sessions running on this computer outside Crud-Code (a click opens a copy);
-- other devices' and cloud sessions, from the same lookup as the Sessions page (a click starts a
-  message to one);
-- "Claude Code on the web".
+every session, to switch between them. Pills at its top pick what it lists:
+- Tabs: your tabs, then "New session…".
+- Devices: the Claude sessions running on this computer outside Crud-Code (a click opens a
+  copy), then other devices' (a click starts a message to one).
+- Cloud: your cloud sessions (a click starts a message), then "Claude Code on the web".
+
+Other devices' and cloud sessions come from the same lookup as the Sessions page. While it runs
+it names the accounts it's still waiting on, and afterwards the accounts it looked on.
 
 Drag its edge to make it wider or narrower. Settings → Window → "Sidebar width" keeps a width
-(type one, or take the one you dragged to). `--sidebar` starts with it open.
+(type one, or take the one you dragged to). `--sidebar` starts with it open (`--sidebar devices` on Devices).
 
 **One window.** Starting Crud-Code again opens what you asked for (a folder, a scratch chat, the
 launcher) as a tab in the window you have, and brings it to the front. `--new-window` gives a
