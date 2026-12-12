@@ -15,7 +15,7 @@
 //! Restoring a .bak swaps the two, so a restore can itself be undone. Credentials are never read,
 //! `.claude.json` is never written, and no directory is ever created for an account or deleted.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 
-use crate::config::{self, Account, Config};
+use crate::config::{self, Account, Config, SandboxMode};
 use crate::desk::{BIG, BODY, Btn, Desk, Look, Rect, SMALL, TITLE, mix};
 use crate::editor::Editor;
 use crate::engine::{SCRUBBED_ENV, Waker};
@@ -128,7 +128,7 @@ impl Sec {
             Sec::Accounts => "Accounts",
             Sec::Folders => "Folders",
             Sec::Claude => "Claude Code",
-            Sec::Work => "Work & handoffs",
+            Sec::Work => "Sandbox & handoffs",
             Sec::Appearance => "Appearance",
             Sec::Files => "Files",
         }
@@ -137,7 +137,7 @@ impl Sec {
     fn short(self) -> &'static str {
         match self {
             Sec::Claude => "Claude",
-            Sec::Work => "Work",
+            Sec::Work => "Sandbox",
             Sec::Appearance => "Look",
             s => s.name(),
         }
@@ -147,7 +147,7 @@ impl Sec {
             Sec::Accounts => "Each account is its own Claude Code login: a config folder with its own settings, memory and history.",
             Sec::Folders => "Which account a new tab opens on, by its folder.",
             Sec::Claude => "Each account's own settings.json, and what actually applies in its tabs.",
-            Sec::Work => "How the work account is fenced in, and how a personal tab hands it a task.",
+            Sec::Work => "What each account's Claude can see on this computer, and how a personal tab hands work a task.",
             Sec::Appearance => "The window's look and feel.",
             Sec::Files => "The files behind these pages. Every write keeps the previous version as .bak.",
         }
@@ -332,16 +332,23 @@ enum Act {
     Handoff(&'static str),
     HandoffReturns,
     OpenAudit,
-    Sandbox(&'static str),
-    SandboxPath {
-        ro: bool,
+    /// Account `n`'s sandbox mode.
+    SbMode(usize),
+    /// Account `n` signs commits from inside its sandbox.
+    SbSign(usize),
+    /// Entry `i` of account `acct`'s `list` ("allow", "allow_ro" or "hide").
+    SbPath {
+        acct: usize,
+        list: &'static str,
         i: usize,
     },
-    NewSandboxPath {
-        ro: bool,
+    NewSbPath {
+        acct: usize,
+        list: &'static str,
     },
-    AddSandboxPath {
-        ro: bool,
+    AddSbPath {
+        acct: usize,
+        list: &'static str,
     },
     OpenConfig,
     Theme(usize),
@@ -578,8 +585,8 @@ struct Draft {
     folder: String,
     folder_account: usize,
     probe: String,
-    allow: String,
-    allow_ro: String,
+    /// A folder being typed for an account's sandbox list: (account, list).
+    sb: BTreeMap<(usize, &'static str), String>,
 }
 
 struct Editing {
@@ -958,8 +965,8 @@ impl Settings {
     /// alone replace it), saved in `<account dir>/gh`, where its tabs look (GH_CONFIG_DIR).
     fn github_login(&mut self, ai: usize) {
         let Some(a) = self.cfg.accounts.get(ai).cloned() else { return };
-        if !self.cfg.sandbox.work {
-            return self.say("Turn on “Sandbox work tabs” first: outside the sandbox, gh would use the GitHub login in your keyring.", COL_WARN);
+        if self.cfg.sandbox_for(&a).mode != SandboxMode::OwnFolders {
+            return self.say(format!("Set {}'s sandbox to “only its own folders” first: outside it, gh could use the GitHub login in your keyring.", a.name), COL_WARN);
         }
         if !crate::sandbox::available() {
             return self.say("bubblewrap (bwrap) isn't installed, so this can't run sandboxed.", COL_ERR);
@@ -1413,56 +1420,90 @@ impl Settings {
 
     fn rows_work(&self) -> Vec<Row> {
         let h = &self.cfg.handoff;
-        let mut v = vec![Row::heading("Work sandbox")];
-        let b = |path: &[&str], d: bool| self.raw_get(path).and_then(Value::as_bool).unwrap_or(d);
-        v.push(Row::control(
-            "Sandbox work tabs",
-            "sandbox.work: run work engines inside a bwrap sandbox that only sees the work folders.",
-            vec![Widget::Toggle { on: b(&["sandbox", "work"], true), act: Act::Sandbox("work") }],
-        ));
-        v.push(Row::control(
-            "Personal can't see work",
-            "sandbox.personal_hides_work: personal engines get the work account's folder hidden from them.",
-            vec![Widget::Toggle { on: b(&["sandbox", "personal_hides_work"], false), act: Act::Sandbox("personal_hides_work") }],
-        ));
-        v.push(Row::control("Sign commits", "sandbox.sign_commits: work tabs sign commits with your gpg key through the gpg-agent outside the sandbox. The key never goes in; if a passphrase is needed, the prompt shows on your desktop as usual.", vec![Widget::Toggle { on: b(&["sandbox", "sign_commits"], true), act: Act::Sandbox("sign_commits") }]));
-        let works: Vec<(usize, &Account)> = self.cfg.accounts.iter().enumerate().filter(|(_, a)| a.is_work()).collect();
-        for &(i, a) in &works {
-            let gh = self.acct_dir(a).join("gh");
-            let set = gh.join("hosts.yml").is_file();
-            let (note, col) = if set { (format!("Logged in · kept in {}", self.tilde(&gh)), COL_OK) } else { ("Not set up: work tabs can't pull or push private repositories".to_string(), COL_WARN) };
-            let label = if works.len() > 1 { format!("GitHub for {}", a.name) } else { "GitHub".to_string() };
-            let help = "Work tabs use their own GitHub login, never the one in your keyring. Log in with a fine-grained token that only reaches your work organisation's repositories.";
+        let mut v = Vec::new();
+        if !crate::sandbox::available() {
+            v.push(Row::info("bubblewrap (bwrap) isn't installed", "").note("Tabs whose account is sandboxed won't start until it is.", COL_ERR));
+        }
+        let modes: Vec<String> = ["sees everything", "hides the other accounts", "only its own folders"].map(String::from).to_vec();
+        for (ai, a) in self.cfg.accounts.iter().enumerate() {
+            let sb = self.cfg.sandbox_for(a);
+            if ai > 0 {
+                v.push(Row::gap());
+            }
+            v.push(Row::heading(format!("{} · {}", a.name, self.tilde(&self.acct_dir(a)))));
+            let sel = SandboxMode::ALL.iter().position(|m| *m == sb.mode);
+            let others: Vec<String> = self.cfg.accounts.iter().filter(|o| o.name != a.name).map(|o| o.name.clone()).collect();
+            let sees = match sb.mode {
+                SandboxMode::Off => "Its Claude sees everything you can.".to_string(),
+                SandboxMode::HideOthers if others.is_empty() => "Nothing to hide: it's the only account.".to_string(),
+                SandboxMode::HideOthers => format!("Its Claude sees everything but the {} account's folders{}.", others.join(" and "), if sb.hide.is_empty() { "" } else { " and the ones below" }),
+                SandboxMode::OwnFolders => "Its Claude sees only the tab's folder, this account's folders, and toolchains read-only.".to_string(),
+            };
             v.push(
                 Row::control(
-                    label,
-                    help,
-                    vec![Widget::Button { label: if set { "Log in again" } else { "Log in" }.into(), act: Act::GithubLogin(i), tone: if set { Tone::Normal } else { Tone::Primary } }],
+                    "Sandbox",
+                    "sandbox.accounts.<name>.mode: how much of this computer this account's Claude can see. Only its own folders is a bwrap allowlist; hiding the other accounts covers their Claude folders and the folders mapped to them.",
+                    vec![Widget::Pills { opts: modes.clone(), sel, act: Act::SbMode(ai) }],
                 )
-                .note(note, col),
+                .note(sees, COL_DIM),
             );
-        }
-        for (ro, key, title, help) in [
-            (false, "allow", "Extra folders, read-write", "sandbox.allow: folders work engines may read and write, beyond their own."),
-            (true, "allow_ro", "Extra folders, read-only", "sandbox.allow_ro: folders work engines may read but not change."),
-        ] {
-            let list: Vec<String> = self.raw_get(&["sandbox", key]).and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
-            v.push(Row::info(title, if list.is_empty() { "none" } else { "" }).value_col(COL_DIM));
-            for (i, p) in list.iter().enumerate() {
-                let missing = !self.expand(p).exists();
+            let lists: &[(&'static str, &str, &str)] = match sb.mode {
+                SandboxMode::Off => &[],
+                SandboxMode::HideOthers => &[("hide", "Also hidden", "sandbox.accounts.<name>.hide: more folders (or files) its Claude doesn't see.")],
+                SandboxMode::OwnFolders => &[
+                    ("allow", "Extra folders, read-write", "sandbox.accounts.<name>.allow: folders its Claude may read and write, beyond its own."),
+                    ("allow_ro", "Extra folders, read-only", "sandbox.accounts.<name>.allow_ro: folders (or files) its Claude may read but not change."),
+                ],
+            };
+            if sb.mode == SandboxMode::OwnFolders {
+                v.push(Row::control(
+                    "Sign commits",
+                    "sandbox.accounts.<name>.sign_commits: sign commits with your gpg key through the gpg-agent outside the sandbox. The key never goes in; if a passphrase is needed, the prompt shows on your desktop as usual.",
+                    vec![Widget::Toggle { on: sb.sign_commits, act: Act::SbSign(ai) }],
+                ));
+                let gh = self.acct_dir(a).join("gh");
+                let set = gh.join("hosts.yml").is_file();
+                let (note, col) =
+                    if set { (format!("Logged in · kept in {}", self.tilde(&gh)), COL_OK) } else { ("Not set up: its tabs can't pull or push private repositories".to_string(), COL_WARN) };
+                let help = "Sandboxed tabs use their own GitHub login, never the one in your keyring. Log in with a fine-grained token that only reaches the repositories this account works on.";
                 v.push(
                     Row::control(
-                        "",
+                        "GitHub",
                         help,
-                        vec![Widget::field(p, "folder", 0, Act::SandboxPath { ro, i }), Widget::Button { label: "Remove".into(), act: Act::SandboxPath { ro, i }, tone: Tone::Danger }],
+                        vec![Widget::Button { label: if set { "Log in again" } else { "Log in" }.into(), act: Act::GithubLogin(ai), tone: if set { Tone::Normal } else { Tone::Primary } }],
                     )
-                    .indent(2)
-                    .note(if missing { "missing" } else { "" }, COL_WARN)
-                    .after(),
+                    .note(note, col),
                 );
             }
-            let draft = if ro { &self.draft.allow_ro } else { &self.draft.allow };
-            v.push(Row::control("", help, vec![Widget::field(draft, "add a folder (~/… is fine)", 0, Act::NewSandboxPath { ro }), Widget::button("Add", Act::AddSandboxPath { ro })]).indent(2));
+            for &(list, title, help) in lists {
+                let items = match list {
+                    "allow" => &sb.allow,
+                    "allow_ro" => &sb.allow_ro,
+                    _ => &sb.hide,
+                };
+                v.push(Row::info(title, if items.is_empty() { "none" } else { "" }).value_col(COL_DIM));
+                for (i, p) in items.iter().enumerate() {
+                    let missing = !p.exists();
+                    v.push(
+                        Row::control(
+                            "",
+                            help,
+                            vec![
+                                Widget::field(&self.tilde(p), "folder", 0, Act::SbPath { acct: ai, list, i }),
+                                Widget::Button { label: "Remove".into(), act: Act::SbPath { acct: ai, list, i }, tone: Tone::Danger },
+                            ],
+                        )
+                        .indent(2)
+                        .note(if missing { "missing" } else { "" }, COL_WARN)
+                        .after(),
+                    );
+                }
+                let draft = self.draft.sb.get(&(ai, list)).map(String::as_str).unwrap_or("");
+                v.push(
+                    Row::control("", help, vec![Widget::field(draft, "add a folder (~/… is fine)", 0, Act::NewSbPath { acct: ai, list }), Widget::button("Add", Act::AddSbPath { acct: ai, list })])
+                        .indent(2),
+                );
+            }
         }
         v.push(Row::hint("Sandbox changes apply when a tab's engine restarts (Ctrl+Shift+R) and to new tabs."));
         v.push(Row::gap());
@@ -1876,7 +1917,7 @@ impl Settings {
                 Act::Cc(_) | Act::Opacity | Act::WindowSize => return self.run(a, How::Reset),
                 Act::FontSize => return self.run(a, How::Text(String::new())),
                 Act::FolderRemove(_) => return self.run(a, How::Press),
-                Act::SandboxPath { .. } => return self.run(a, How::Press),
+                Act::SbPath { .. } => return self.run(a, How::Press),
                 _ => {}
             }
         }
@@ -1972,7 +2013,7 @@ impl Settings {
     /// written to a file behind the user's back).
     fn commit_quietly(&mut self) {
         if let Some(e) = &self.editing
-            && matches!(e.act, Act::NewName | Act::NewDir | Act::NewFolder | Act::TryFolder | Act::NewSandboxPath { .. })
+            && matches!(e.act, Act::NewName | Act::NewDir | Act::NewFolder | Act::TryFolder | Act::NewSbPath { .. })
         {
             let _ = self.commit_edit();
         }
@@ -2225,23 +2266,24 @@ impl Settings {
             },
             Act::OpenAudit => SetFx::open(self.paths.audit.clone()),
             Act::OpenConfig => SetFx::open(if self.paths.config.is_file() { self.paths.config.clone() } else { self.paths.config.parent().map(Path::to_path_buf).unwrap_or_default() }),
-            Act::Sandbox(k) => match toggle(&how) {
-                Some(on) => self.edit_config(&format!("sandbox.{k} {}", if on { "on" } else { "off" }), |m, _| {
-                    obj(m, "sandbox")?.insert(k.into(), json!(on));
-                    Ok(())
-                }),
+            Act::SbMode(ai) => match pick(&how).and_then(|i| SandboxMode::ALL.get(i).copied()) {
+                Some(mode) => self.sb_set(ai, "mode", json!(mode.key())),
                 None => SetFx::default(),
             },
-            Act::SandboxPath { ro, i } => self.sandbox_path(ro, Some(i), text(&how)),
-            Act::NewSandboxPath { ro } => {
+            Act::SbSign(ai) => match toggle(&how) {
+                Some(on) => self.sb_set(ai, "sign_commits", json!(on)),
+                None => SetFx::default(),
+            },
+            Act::SbPath { acct, list, i } => self.sb_path(acct, list, Some(i), text(&how)),
+            Act::NewSbPath { acct, list } => {
                 if let Some(t) = text(&how) {
-                    *(if ro { &mut self.draft.allow_ro } else { &mut self.draft.allow }) = t;
+                    self.draft.sb.insert((acct, list), t);
                 }
                 SetFx::default()
             }
-            Act::AddSandboxPath { ro } => {
-                let t = if ro { self.draft.allow_ro.clone() } else { self.draft.allow.clone() };
-                self.sandbox_path(ro, None, Some(t))
+            Act::AddSbPath { acct, list } => {
+                let t = self.draft.sb.get(&(acct, list)).cloned().unwrap_or_default();
+                self.sb_path(acct, list, None, Some(t))
             }
             Act::Theme(i) => {
                 let name = PRESETS.get(i).map(|(n, _)| *n).unwrap_or("Crud-Code");
@@ -2553,9 +2595,22 @@ impl Settings {
         fx
     }
 
-    /// sandbox.allow / allow_ro: change entry `i` to `text` (None or empty: remove it), or add one.
-    fn sandbox_path(&mut self, ro: bool, i: Option<usize>, text: Option<String>) -> SetFx {
-        let key = if ro { "allow_ro" } else { "allow" };
+    /// Set `key` in account `ai`'s entry in sandbox.accounts (only that key; the rest of the
+    /// entry, and the older global keys, stay as they are).
+    fn sb_set(&mut self, ai: usize, key: &'static str, value: Value) -> SetFx {
+        let Some(a) = self.cfg.accounts.get(ai).cloned() else { return SetFx::default() };
+        let what = format!("{}'s sandbox: {key} {}", a.name, value.as_str().map(String::from).unwrap_or_else(|| value.to_string()));
+        self.edit_config(&what, move |m, _| {
+            let e = obj(obj(obj(m, "sandbox")?, "accounts")?, &a.name)?;
+            e.insert(key.into(), value);
+            Ok(())
+        })
+    }
+
+    /// Account `ai`'s `list` ("allow", "allow_ro", "hide"): change entry `i` to `text` (None or
+    /// empty: remove it), or add one. A list it doesn't have yet starts from what applies now.
+    fn sb_path(&mut self, ai: usize, list: &'static str, i: Option<usize>, text: Option<String>) -> SetFx {
+        let Some(a) = self.cfg.accounts.get(ai).cloned() else { return SetFx::default() };
         let new = match text.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
             Some(t) => match self.norm_folder(t) {
                 Ok(n) => Some(n),
@@ -2564,30 +2619,35 @@ impl Settings {
             None if i.is_none() => return self.fail("type a folder first"),
             None => None,
         };
-        let what = match (&new, i) {
-            (Some(n), _) => format!("sandbox.{key} {n}"),
-            (None, _) => format!("sandbox.{key} entry removed"),
+        let sb = self.cfg.sandbox_for(&a);
+        let now: Vec<String> = match list {
+            "allow" => &sb.allow,
+            "allow_ro" => &sb.allow_ro,
+            _ => &sb.hide,
+        }
+        .iter()
+        .map(|p| self.tilde(p))
+        .collect();
+        let what = match &new {
+            Some(n) => format!("{}'s sandbox: {list} {n}", a.name),
+            None => format!("{}'s sandbox: {list} entry removed", a.name),
         };
         let fx = self.edit_config(&what, move |m, _| {
-            let s = obj(m, "sandbox")?;
-            let list = s.entry(key).or_insert_with(|| json!([])).as_array_mut().ok_or(format!("sandbox.{key} isn't a list"))?;
+            let e = obj(obj(obj(m, "sandbox")?, "accounts")?, &a.name)?;
+            let l = e.entry(list).or_insert_with(|| json!(now)).as_array_mut().ok_or(format!("{list} isn't a list"))?;
             match (i, new) {
-                (Some(i), Some(n)) if i < list.len() => list[i] = json!(n),
-                (Some(i), None) if i < list.len() => {
-                    list.remove(i);
+                (Some(i), Some(n)) if i < l.len() => l[i] = json!(n),
+                (Some(i), None) if i < l.len() => {
+                    l.remove(i);
                 }
-                (None, Some(n)) if !list.iter().any(|x| x.as_str() == Some(n.as_str())) => list.push(json!(n)),
+                (None, Some(n)) if !l.iter().any(|x| x.as_str() == Some(n.as_str())) => l.push(json!(n)),
                 (None, Some(n)) => return Err(format!("{n} is already listed")),
                 _ => {}
             }
             Ok(())
         });
         if fx.config_changed && i.is_none() {
-            if ro {
-                self.draft.allow_ro.clear();
-            } else {
-                self.draft.allow.clear();
-            }
+            self.draft.sb.remove(&(ai, list));
         }
         fx
     }
@@ -3792,10 +3852,27 @@ fn check_config(v: &Value) -> Result<(), String> {
             ["enabled", "approve_out", "approve_back"].iter().all(|k| h.get(*k).is_none_or(|x| x.is_null() || x.is_boolean())) && h.get("returns").is_none_or(|r| r.is_null() || r.is_string())
         })
     })?;
+    fn strings(x: Option<&Value>) -> bool {
+        x.is_none_or(|x| x.is_null() || x.as_array().is_some_and(|a| a.iter().all(Value::is_string)))
+    }
+    fn flag(x: Option<&Value>) -> bool {
+        x.is_none_or(|x| x.is_null() || x.is_boolean())
+    }
     is("sandbox", |s| {
         s.as_object().is_some_and(|s| {
-            ["work", "personal_hides_work"].iter().all(|k| s.get(*k).is_none_or(|x| x.is_null() || x.is_boolean()))
-                && ["allow", "allow_ro"].iter().all(|k| s.get(*k).is_none_or(|x| x.is_null() || x.as_array().is_some_and(|a| a.iter().all(Value::is_string))))
+            ["work", "personal_hides_work", "sign_commits"].iter().all(|k| flag(s.get(*k)))
+                && ["allow", "allow_ro"].iter().all(|k| strings(s.get(*k)))
+                && s.get("accounts").is_none_or(|a| {
+                    a.as_object().is_some_and(|a| {
+                        a.values().all(|e| {
+                            e.as_object().is_some_and(|e| {
+                                e.get("mode").is_none_or(|m| m.as_str().is_some_and(|m| SandboxMode::parse(m).is_some()))
+                                    && ["allow", "allow_ro", "hide"].iter().all(|k| strings(e.get(*k)))
+                                    && flag(e.get("sign_commits"))
+                            })
+                        })
+                    })
+                })
         })
     })?;
     Ok(())
@@ -4195,24 +4272,37 @@ mod tests {
     #[test]
     fn sandbox_reverse_scroll_theme_and_font_size_keys() {
         let (_t, mut s) = setup("sandbox");
-        s.run(Act::Sandbox("work"), How::Toggle(false));
-        s.draft.allow = "/srv/shared/".into();
-        s.run(Act::AddSandboxPath { ro: false }, How::Press);
-        s.draft.allow_ro = "/srv/docs".into();
-        s.run(Act::AddSandboxPath { ro: true }, How::Press);
-        s.run(Act::SandboxPath { ro: false, i: 0 }, How::Text("/srv/shared2".into()));
+        // Work keeps to its own folders, personal sees everything: as before, with nothing written.
+        let (personal, work) = (s.cfg.accounts[0].clone(), s.cfg.accounts[1].clone());
+        assert_eq!((s.cfg.sandbox_for(&work).mode, s.cfg.sandbox_for(&personal).mode), (SandboxMode::OwnFolders, SandboxMode::Off));
+        s.draft.sb.insert((1, "allow"), "/srv/shared/".into());
+        s.run(Act::AddSbPath { acct: 1, list: "allow" }, How::Press);
+        s.draft.sb.insert((1, "allow_ro"), "/srv/docs".into());
+        s.run(Act::AddSbPath { acct: 1, list: "allow_ro" }, How::Press);
+        s.run(Act::SbPath { acct: 1, list: "allow", i: 0 }, How::Text("/srv/shared2".into()));
+        s.run(Act::SbMode(0), How::Pick(1));
+        s.draft.sb.insert((0, "hide"), "/srv/private".into());
+        s.run(Act::AddSbPath { acct: 0, list: "hide" }, How::Press);
+        s.run(Act::SbSign(1), How::Toggle(false));
         s.run(Act::ReverseScroll, How::Toggle(true));
         s.run(Act::Theme(2), How::Press);
         s.run(Act::FontSize, How::Step(1));
         let v: Value = serde_json::from_str(&fs::read_to_string(&s.paths.config).unwrap()).unwrap();
-        assert_eq!(v["sandbox"], json!({"work": false, "allow": ["/srv/shared2"], "allow_ro": ["/srv/docs"]}));
+        // Only what was changed is written, each under its account.
+        assert_eq!(
+            v["sandbox"],
+            json!({"accounts": {"work": {"allow": ["/srv/shared2"], "allow_ro": ["/srv/docs"], "sign_commits": false}, "personal": {"mode": "hide_others", "hide": ["/srv/private"]}}})
+        );
+        assert_eq!(s.cfg.sandbox_for(&personal).mode, SandboxMode::HideOthers);
         assert_eq!(v["reverse_scroll"], json!(true));
         assert_eq!(v["theme"], json!(PRESETS[2].0));
         assert_eq!(v["font_size"], json!(12.5));
-        s.run(Act::SandboxPath { ro: true, i: 0 }, How::Press);
+        s.run(Act::SbPath { acct: 1, list: "allow_ro", i: 0 }, How::Press);
         let v: Value = serde_json::from_str(&fs::read_to_string(&s.paths.config).unwrap()).unwrap();
-        assert_eq!(v["sandbox"]["allow_ro"], json!([]));
+        assert_eq!(v["sandbox"]["accounts"]["work"]["allow_ro"], json!([]));
         assert!(check_config(&json!({"sandbox": {"allow": "/x"}})).is_err());
+        assert!(check_config(&json!({"sandbox": {"accounts": {"work": {"mode": "sideways"}}}})).is_err());
+        assert!(check_config(&json!({"sandbox": {"accounts": {"work": {"hide": "/x"}}}})).is_err());
         assert!(check_config(&json!({"accounts": {}})).is_err());
         assert!(check_config(&json!({"font_size": "12"})).is_err());
         assert!(check_config(&v).is_ok());

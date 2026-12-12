@@ -586,16 +586,14 @@ fn prepare(s: &mut Session, cfg: &config::Config) {
     s.handoff_tool = !s.account.is_work() && handoff::available(cfg);
     s.sandbox = sandbox::policy(cfg, &s.account, &s.cwd, &s.opts.add_dirs);
     // Work engines use their own GitHub CLI login (and so git's gh credential helper does too),
-    // never the one in your keyring.
-    if s.account.is_work() && !s.opts.env.iter().any(|(k, _)| k == "GH_CONFIG_DIR") {
+    // never the one in your keyring; so does any engine sandboxed to its own folders (the keyring
+    // is out of its reach).
+    let own = cfg.sandbox_for(&s.account).mode == config::SandboxMode::OwnFolders;
+    if (s.account.is_work() || own) && !s.opts.env.iter().any(|(k, _)| k == "GH_CONFIG_DIR") {
         s.opts.env.push(("GH_CONFIG_DIR".into(), s.account.dir().join("gh").to_string_lossy().into_owned()));
     }
     s.blocked = (s.sandbox.is_some() && !sandbox::available()).then(|| {
-        format!(
-            "this {} tab should run sandboxed, but bubblewrap (bwrap) isn't installed. Install it, or turn the sandbox off in ~/.config/crud-code/config.json (\"sandbox\": {{\"{}\": false}}), then Ctrl+Shift+R.",
-            s.account.name,
-            if s.account.is_work() { "work" } else { "personal_hides_work" }
-        )
+        format!("this {} tab should run sandboxed, but bubblewrap (bwrap) isn't installed. Install it, or turn its sandbox off in Settings › Sandbox & handoffs, then Ctrl+Shift+R.", s.account.name)
     });
 }
 

@@ -78,12 +78,18 @@ its tab's dot is hollow:
 - **Keeping it:** `/keep [name]` keeps it (named after your first question unless you give a
   name). The launcher lists it by that name, to pick up where you left off.
 
-**The work sandbox.** Work tabs run inside bubblewrap.
-- **What they see:** the system read-only, their own folders, and your toolchains. They can't see
-  the rest of your home folder, your other processes, or your keyring.
-- **Signing:** commits are signed through your gpg-agent outside the sandbox, so the key never goes
-  in.
-- **GitHub:** work tabs use their own login (Settings → Work & handoffs → GitHub).
+**Sandboxes.** Each account picks how much of this computer its Claude sees (Settings →
+Sandbox & handoffs), using bubblewrap:
+- **Only its own folders** (work accounts, unless you change it): the system read-only, the tab's
+  folder, the account's folders, and your toolchains. Not the rest of your home folder, your
+  other processes, or your keyring. Extra folders can be added, read-write or read-only.
+- **Hides the other accounts:** everything but the other accounts' Claude folders and the folders
+  mapped to them, and anything else you add to its list.
+- **Sees everything** (personal accounts, unless you change it).
+- **Signing:** a tab kept to its own folders signs commits through your gpg-agent outside the
+  sandbox, so the key never goes in.
+- **GitHub:** work tabs, and any tab kept to its own folders, use their own login (Settings →
+  Sandbox & handoffs → GitHub).
 
 **Sending between tabs.** `/send` sends a message from any tab to another one, on any account:
 personal → work, work → personal, or between two tabs on the same account. The reply comes back

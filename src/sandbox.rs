@@ -1,6 +1,7 @@
 //! Engine sandboxes (Linux, bubblewrap).
 //!
-//! A work account's engine runs on an allowlist: the system read-only; an empty, throwaway `$HOME`,
+//! Each account picks how much its engine sees (config.rs: `sandbox`). In `own_folders` (work
+//! accounts' default) its engine runs on an allowlist: the system read-only; an empty, throwaway `$HOME`,
 //! `/tmp` and `/run/user/<uid>`; then, bound back in, its own config directory, the tab's folder
 //! (and `--add-dir`s), the folders mapped to it and `sandbox.allow` read-write, and toolchains, git's
 //! config and `sandbox.allow_ro` read-only. Its processes get their own PID namespace: without it,
@@ -12,15 +13,15 @@
 //! secret keys never enter the sandbox, and the extra socket can't export or change them.
 //! The session bus and ssh-agent stay out (so does the keyring behind them).
 //!
-//! A personal engine runs unconfined unless `sandbox.personal_hides_work`: then it sees everything
-//! but the work accounts' directories and folders.
+//! In `hide_others` an engine sees everything but the other accounts' directories and folders
+//! (and its own `hide` list); in `off` (personal accounts' default), everything.
 //!
 //! bwrap creates missing mount points on the real filesystem for some layouts, so only paths that
 //! exist are ever bound or hidden.
 
 use std::path::{Path, PathBuf};
 
-use crate::config::{Account, Config, home, tilde};
+use crate::config::{Account, Config, SandboxMode, home, tilde};
 
 /// Read-only by default (relative to `$HOME`; the ones that exist): the engine itself, language
 /// toolchains, shell and git configuration.
@@ -145,28 +146,34 @@ fn existing(v: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
     out
 }
 
-/// Whether `account`'s tabs may be given `path` (/add-dir): a work tab never gets a personal
-/// account's Claude folder or a folder mapped to personal (nor one holding either); a personal tab
-/// that keeps out of work doesn't get a work folder.
+/// Whether `account`'s tabs may be given `path` (/add-dir). A tab in `own_folders`, and any work
+/// tab, never gets another account's Claude folder or a folder mapped to another account, nor one
+/// holding either; a tab in `hide_others` doesn't get one inside them, or inside its `hide`.
 pub fn may_add(cfg: &Config, account: &Account, path: &Path) -> Result<(), String> {
     let t = |p: &Path| crate::config::tilde(p);
-    if account.is_work() {
-        let inside = |a: &Path| path.starts_with(a) || a.starts_with(path);
-        for a in cfg.accounts.iter().filter(|a| !a.is_work()) {
-            if inside(&a.dir()) {
-                return Err(format!("{} holds the {} account's Claude folder, and work tabs can't reach that.", t(path), a.name));
-            }
+    let sb = cfg.sandbox_for(account);
+    let strict = account.is_work() || sb.mode == SandboxMode::OwnFolders;
+    if !strict && sb.mode == SandboxMode::Off {
+        return Ok(());
+    }
+    let check = |x: &Path, what: String| -> Result<(), String> {
+        if path.starts_with(x) {
+            Err(format!("{} is in {}, {what}, and this tab keeps out of it.", t(path), t(x)))
+        } else if strict && x.starts_with(path) {
+            Err(format!("{} holds {}, {what}, and this tab keeps out of it.", t(path), t(x)))
+        } else {
+            Ok(())
         }
-        for (f, a) in &cfg.folders {
-            if cfg.account(a).is_some_and(|a| !a.is_work()) && inside(f) {
-                return Err(format!("{} is (or holds) {}, a {a} folder, and work tabs can't reach personal folders.", t(path), t(f)));
-            }
-        }
-    } else if cfg.sandbox.personal_hides_work {
-        let mut work: Vec<PathBuf> = cfg.accounts.iter().filter(|a| a.is_work()).map(|a| a.dir()).collect();
-        work.extend(cfg.folders.iter().filter(|(_, a)| cfg.account(a).is_some_and(|a| a.is_work())).map(|(f, _)| f.clone()));
-        if let Some(w) = work.iter().find(|w| path.starts_with(w)) {
-            return Err(format!("{} is in {}, which belongs to work, and personal tabs keep out of work's folders.", t(path), t(w)));
+    };
+    for a in cfg.accounts.iter().filter(|a| a.name != account.name) {
+        check(&a.dir(), format!("the {} account's Claude folder", a.name))?;
+    }
+    for (f, a) in cfg.folders.iter().filter(|(_, a)| *a != account.name) {
+        check(f, format!("a {a} folder"))?;
+    }
+    if sb.mode == SandboxMode::HideOthers {
+        for h in &sb.hide {
+            check(h, "which its sandbox hides".into())?;
         }
     }
     Ok(())
@@ -178,42 +185,51 @@ pub fn policy(cfg: &Config, account: &Account, cwd: &Path, add_dirs: &[String]) 
 }
 
 fn policy_in(cfg: &Config, account: &Account, cwd: &Path, add_dirs: &[String], home: &Path, gpg: impl FnOnce() -> Option<Gpg>) -> Option<Policy> {
-    let work_folders = |pred: &dyn Fn(&Account) -> bool| -> Vec<PathBuf> { cfg.folders.iter().filter(|(_, a)| cfg.account(a).is_some_and(pred)).map(|(f, _)| f.clone()).collect() };
-    if account.is_work() {
-        if !cfg.sandbox.work {
-            return None;
-        }
-        let mut rw = vec![account.dir(), cwd.to_path_buf()];
-        rw.extend(add_dirs.iter().map(PathBuf::from));
-        let name = account.name.clone();
-        rw.extend(work_folders(&|a: &Account| a.name == name));
-        rw.extend(cfg.sandbox.allow.iter().cloned());
-        let mut ro: Vec<PathBuf> = TOOLCHAINS.iter().map(|t| home.join(t)).collect();
-        ro.extend(cfg.sandbox.allow_ro.iter().cloned());
-        // The engine binary, wherever it lives.
-        if let Some(b) = cfg.claude_bin.as_deref().map(PathBuf::from).filter(|b| b.is_absolute()).or_else(|| which(cfg.claude_bin.as_deref().unwrap_or("claude"))) {
-            ro.push(b.clone());
-            if let Ok(real) = std::fs::canonicalize(&b) {
-                ro.push(real);
+    let sb = cfg.sandbox_for(account);
+    let folders = |mine: bool| -> Vec<PathBuf> { cfg.folders.iter().filter(|(_, a)| (a.as_str() == account.name) == mine).map(|(f, _)| f.clone()).collect() };
+    match sb.mode {
+        SandboxMode::Off => None,
+        SandboxMode::OwnFolders => {
+            let mut rw = vec![account.dir(), cwd.to_path_buf()];
+            rw.extend(add_dirs.iter().map(PathBuf::from));
+            rw.extend(folders(true));
+            rw.extend(sb.allow);
+            let mut ro: Vec<PathBuf> = TOOLCHAINS.iter().map(|t| home.join(t)).collect();
+            ro.extend(sb.allow_ro);
+            // The engine binary, wherever it lives.
+            if let Some(b) = cfg.claude_bin.as_deref().map(PathBuf::from).filter(|b| b.is_absolute()).or_else(|| which(cfg.claude_bin.as_deref().unwrap_or("claude"))) {
+                ro.push(b.clone());
+                if let Ok(real) = std::fs::canonicalize(&b) {
+                    ro.push(real);
+                }
             }
+            // Other accounts' folders that aren't under home (home itself is gone already).
+            let mut hide = folders(false);
+            hide.extend(sb.hide);
+            hide.retain(|f| !f.starts_with(home));
+            let gpg = if sb.sign_commits { gpg() } else { None };
+            Some(Policy { kind: Kind::Allow, rw: existing(rw), ro: existing(ro), hide: existing(hide), gpg })
         }
-        // Personal folders that aren't under home (home itself is gone already).
-        let mut hide = work_folders(&|a: &Account| !a.is_work());
-        hide.retain(|f| !f.starts_with(home));
-        let gpg = if cfg.sandbox.sign_commits { gpg() } else { None };
-        Some(Policy { kind: Kind::Allow, rw: existing(rw), ro: existing(ro), hide: existing(hide), gpg })
-    } else if cfg.sandbox.personal_hides_work {
-        let mut hide: Vec<PathBuf> = cfg.accounts.iter().filter(|a| a.is_work()).map(|a| a.dir()).collect();
-        hide.extend(work_folders(&|a: &Account| a.is_work()));
-        // The tab's own folder stays visible even inside a work folder (the user opened it).
-        hide.retain(|h| !cwd.starts_with(h));
-        let hide = existing(hide);
-        if hide.is_empty() {
-            return None;
+        SandboxMode::HideOthers => {
+            let mut hide = Vec::new();
+            for a in cfg.accounts.iter().filter(|a| a.name != account.name) {
+                hide.push(a.dir());
+                // The default directory's account keeps its state (projects, MCP servers) beside it.
+                if a.config_dir.is_none() {
+                    hide.push(home.join(".claude.json"));
+                }
+            }
+            hide.extend(folders(false));
+            hide.extend(sb.hide);
+            // The tab's own folder stays visible even inside a hidden one (the user opened it), and
+            // so does the account's own directory.
+            hide.retain(|h| !cwd.starts_with(h) && !account.dir().starts_with(h) && *h != account.dir());
+            let hide = existing(hide);
+            if hide.is_empty() {
+                return None;
+            }
+            Some(Policy { kind: Kind::Hide, rw: Vec::new(), ro: Vec::new(), hide, gpg: None })
         }
-        Some(Policy { kind: Kind::Hide, rw: Vec::new(), ro: Vec::new(), hide, gpg: None })
-    } else {
-        None
     }
 }
 
@@ -278,7 +294,7 @@ pub fn describe(p: &Policy) -> String {
     let list = |v: &[PathBuf]| v.iter().map(|x| tilde(x)).collect::<Vec<_>>().join(", ");
     match p.kind {
         Kind::Allow => format!(
-            "sandboxed: of your files this engine sees only {} (read-write) and {} toolchain/config paths (read-only); the rest of home, /tmp and other processes are hidden.{} More in Settings → Work & handoffs.",
+            "sandboxed: of your files this engine sees only {} (read-write) and {} toolchain/config paths (read-only); the rest of home, /tmp and other processes are hidden.{} More in Settings → Sandbox & handoffs.",
             list(&p.rw),
             p.ro.len(),
             if p.gpg.is_some() { " Commits are signed by your gpg-agent outside (the key stays out)." } else { "" }
@@ -296,7 +312,7 @@ pub fn uid() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Handoff, Sandbox};
+    use crate::config::{Handoff, Sandbox, SandboxEntry};
     use std::process::Command;
 
     fn cfg(home: &Path, work_dir: &Path, personal_out: &Path) -> Config {
@@ -325,11 +341,11 @@ mod tests {
         // Work: not a personal folder, nor anything holding one or personal's Claude folder.
         assert!(may_add(&c, &work, Path::new("/h/job/api")).is_ok());
         assert!(may_add(&c, &work, Path::new("/srv/shared")).is_ok());
-        assert!(may_add(&c, &work, Path::new("/data/mine/x")).unwrap_err().contains("personal folders"));
-        assert!(may_add(&c, &work, Path::new("/data")).unwrap_err().contains("personal folders"));
-        assert!(may_add(&c, &work, &crate::config::home()).unwrap_err().contains("personal account's Claude folder"));
+        assert!(may_add(&c, &work, Path::new("/data/mine/x")).unwrap_err().contains("is in /data/mine, a personal folder"));
+        assert!(may_add(&c, &work, Path::new("/data")).unwrap_err().contains("holds /data/mine, a personal folder"));
+        assert!(may_add(&c, &work, &crate::config::home()).unwrap_err().contains("the personal account's Claude folder"));
         // Personal (keeping out of work): not inside a work folder; a folder above one is fine (it stays hidden).
-        assert!(may_add(&c, &personal, Path::new("/h/job/api")).unwrap_err().contains("belongs to work"));
+        assert!(may_add(&c, &personal, Path::new("/h/job/api")).unwrap_err().contains("a work folder"));
         assert!(may_add(&c, &personal, Path::new("/h/.claude-work/projects")).is_err());
         assert!(may_add(&c, &personal, Path::new("/h")).is_ok());
         c.sandbox.personal_hides_work = false;
@@ -381,6 +397,23 @@ mod tests {
         assert!(ok);
         let (ok, out) = run(&p2, &home, &format!("cat {h}/job/repo/code"));
         assert!(!ok, "work visible to personal: {out}");
+        // Any account can be kept to its own folders, and any can hide the others.
+        let mut c3 = c.clone();
+        c3.sandbox.accounts.insert("personal".into(), SandboxEntry { mode: Some(SandboxMode::OwnFolders), ..Default::default() });
+        c3.sandbox.accounts.insert("work".into(), SandboxEntry { mode: Some(SandboxMode::HideOthers), ..Default::default() });
+        let p3 = policy_in(&c3, &personal, &home.join("private"), &[], &home, || None).unwrap();
+        assert_eq!(p3.kind, Kind::Allow);
+        let pe = personal_out.display();
+        let (ok, out) = run(&p3, &home, &format!("cat {h}/private/secret {pe}/secret && echo ok"));
+        assert!(ok, "personal's own folders: {out}");
+        let (ok, out) = run(&p3, &home, &format!("cat {h}/job/repo/code"));
+        assert!(!ok, "work visible to a fenced-in personal: {out}");
+        let p4 = policy_in(&c3, &work, &home.join("job/repo"), &[], &home, || None).unwrap();
+        assert_eq!(p4.kind, Kind::Hide);
+        let (ok, out) = run(&p4, &home, &format!("cat {h}/job/repo/code {h}/private/secret && echo ok"));
+        assert!(ok, "hide_others sees the rest: {out}");
+        let (ok, out) = run(&p4, &home, &format!("cat {pe}/secret"));
+        assert!(!ok, "a personal folder visible to work: {out}");
         std::fs::remove_dir_all(&root).unwrap();
         assert!(!home.exists());
     }

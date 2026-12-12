@@ -14,21 +14,27 @@
 //!   "notifications": true,
 //!   "window_size": [1180, 820],
 //!   "sandbox": {
-//!     "work": true,
-//!     "allow": ["~/Work/shared"],
-//!     "allow_ro": ["~/Work/reference"],
-//!     "personal_hides_work": false,
-//!     "sign_commits": true
+//!     "accounts": {
+//!       "work":     { "mode": "own_folders", "allow": ["~/Work/shared"], "allow_ro": ["~/Work/reference"], "sign_commits": true },
+//!       "personal": { "mode": "hide_others", "hide": ["~/Documents/taxes"] }
+//!     }
 //!   }
 //! }
 //! ```
 //!
-//! `sandbox` (Linux, bubblewrap): a work account's engine sees the system read-only and, of your
-//! home, only its own config directory, the tab's folder, the folders mapped to it, `allow`
-//! (read-write) and a few toolchain folders plus `allow_ro` (read-only). `personal_hides_work`
-//! hides the work account's directory and folders from personal engines. `sign_commits` lets work
-//! engines sign through gpg-agent outside (the keys stay out). Work engines get their own GitHub
-//! CLI login: `GH_CONFIG_DIR` is `<account dir>/gh` (Settings → Work & handoffs logs it in).
+//! `sandbox` (Linux, bubblewrap), per account, in one of three modes:
+//! - `own_folders`: its engine sees the system read-only and, of your home, only its own config
+//!   directory, the tab's folder, the folders mapped to it, `allow` (read-write) and a few
+//!   toolchain folders plus `allow_ro` (read-only). `sign_commits` lets it sign through gpg-agent
+//!   outside (the keys stay out).
+//! - `hide_others`: everything but the other accounts' directories and folders, and `hide`.
+//! - `off`: everything you can see.
+//!
+//! An account without an entry keeps the older, global keys: work accounts `own_folders` unless
+//! `"work": false`, with the global `allow`/`allow_ro`; personal ones `off`, or `hide_others` with
+//! `"personal_hides_work": true`; `sign_commits` for all. An entry's missing keys come from there
+//! too. Work accounts, and any account in `own_folders` (the keyring is out of reach there), get
+//! their own GitHub CLI login: `GH_CONFIG_DIR` is `<account dir>/gh` (Settings logs it in).
 //!
 //! An account is a Claude Code login: its own config directory (`CLAUDE_CONFIG_DIR`; null is the
 //! default `~/.claude`), so its own credentials, settings, memory and session history. `folders`
@@ -127,12 +133,64 @@ pub struct Sandbox {
     pub personal_hides_work: bool,
     /// Work engines sign commits through gpg-agent outside the sandbox.
     pub sign_commits: bool,
+    /// Per account, by name (overrides the keys above for it).
+    pub accounts: BTreeMap<String, SandboxEntry>,
 }
 
 impl Default for Sandbox {
     fn default() -> Sandbox {
-        Sandbox { work: true, allow: Vec::new(), allow_ro: Vec::new(), personal_hides_work: false, sign_commits: true }
+        Sandbox { work: true, allow: Vec::new(), allow_ro: Vec::new(), personal_hides_work: false, sign_commits: true, accounts: BTreeMap::new() }
     }
+}
+
+/// How much of the computer an account's engine sees.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SandboxMode {
+    /// Everything you can.
+    Off,
+    /// Everything but the other accounts' directories and folders (and its `hide`).
+    HideOthers,
+    /// Only its own folders, toolchains read-only, and its `allow`/`allow_ro`.
+    OwnFolders,
+}
+
+impl SandboxMode {
+    pub const ALL: [SandboxMode; 3] = [SandboxMode::Off, SandboxMode::HideOthers, SandboxMode::OwnFolders];
+    /// As config.json spells it.
+    pub fn key(self) -> &'static str {
+        match self {
+            SandboxMode::Off => "off",
+            SandboxMode::HideOthers => "hide_others",
+            SandboxMode::OwnFolders => "own_folders",
+        }
+    }
+    pub fn parse(s: &str) -> Option<SandboxMode> {
+        SandboxMode::ALL.into_iter().find(|m| m.key() == s)
+    }
+}
+
+/// One account's sandbox, with the older global keys filled in (Config::sandbox_for).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AccountSandbox {
+    pub mode: SandboxMode,
+    /// Extra folders it may read and write (own_folders).
+    pub allow: Vec<PathBuf>,
+    /// Extra folders or files it may read (own_folders).
+    pub allow_ro: Vec<PathBuf>,
+    /// More it doesn't see (hide_others; own_folders: those outside home).
+    pub hide: Vec<PathBuf>,
+    /// It signs commits through gpg-agent outside (own_folders).
+    pub sign_commits: bool,
+}
+
+/// An account's entry in `sandbox.accounts`: what it sets (the rest is the global keys').
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SandboxEntry {
+    pub mode: Option<SandboxMode>,
+    pub allow: Option<Vec<PathBuf>>,
+    pub allow_ro: Option<Vec<PathBuf>>,
+    pub hide: Option<Vec<PathBuf>>,
+    pub sign_commits: Option<bool>,
 }
 
 impl Default for Handoff {
@@ -147,6 +205,16 @@ struct RawSandbox {
     allow: Option<Vec<String>>,
     allow_ro: Option<Vec<String>>,
     personal_hides_work: Option<bool>,
+    sign_commits: Option<bool>,
+    accounts: Option<BTreeMap<String, RawSandboxEntry>>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawSandboxEntry {
+    mode: Option<String>,
+    allow: Option<Vec<String>>,
+    allow_ro: Option<Vec<String>>,
+    hide: Option<Vec<String>>,
     sign_commits: Option<bool>,
 }
 
@@ -309,6 +377,16 @@ impl Config {
             allow_ro: sb.allow_ro.unwrap_or_default().iter().map(|p| expand(p)).collect(),
             personal_hides_work: sb.personal_hides_work.unwrap_or(false),
             sign_commits: sb.sign_commits.unwrap_or(true),
+            accounts: sb
+                .accounts
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(name, e)| {
+                    let paths = |v: Option<Vec<String>>| v.map(|v| v.iter().map(|p| expand(p)).collect());
+                    // An unknown mode is left to the default (Settings won't write one).
+                    (name, SandboxEntry { mode: e.mode.as_deref().and_then(SandboxMode::parse), allow: paths(e.allow), allow_ro: paths(e.allow_ro), hide: paths(e.hide), sign_commits: e.sign_commits })
+                })
+                .collect(),
         };
         Config {
             claude_bin: raw.claude_bin,
@@ -328,6 +406,36 @@ impl Config {
 
     pub fn account(&self, name: &str) -> Option<&Account> {
         self.accounts.iter().find(|a| a.name == name)
+    }
+
+    /// `a`'s sandbox: its own entry, over what the older global keys give it.
+    pub fn sandbox_for(&self, a: &Account) -> AccountSandbox {
+        let g = &self.sandbox;
+        let base = if a.is_work() {
+            AccountSandbox {
+                mode: if g.work { SandboxMode::OwnFolders } else { SandboxMode::Off },
+                allow: g.allow.clone(),
+                allow_ro: g.allow_ro.clone(),
+                hide: Vec::new(),
+                sign_commits: g.sign_commits,
+            }
+        } else {
+            AccountSandbox {
+                mode: if g.personal_hides_work { SandboxMode::HideOthers } else { SandboxMode::Off },
+                allow: Vec::new(),
+                allow_ro: Vec::new(),
+                hide: Vec::new(),
+                sign_commits: g.sign_commits,
+            }
+        };
+        let Some(e) = g.accounts.get(&a.name) else { return base };
+        AccountSandbox {
+            mode: e.mode.unwrap_or(base.mode),
+            allow: e.allow.clone().unwrap_or(base.allow),
+            allow_ro: e.allow_ro.clone().unwrap_or(base.allow_ro),
+            hide: e.hide.clone().unwrap_or(base.hide),
+            sign_commits: e.sign_commits.unwrap_or(base.sign_commits),
+        }
     }
 
     /// The account a tab in `cwd` starts on.
@@ -375,6 +483,43 @@ mod tests {
         assert!(c.account("acme").unwrap().is_work());
         assert!(!c.account("me").unwrap().is_work());
         assert!(c.handoff.enabled && c.handoff.approve_out && !c.handoff.approve_back && !c.handoff.return_full);
+    }
+
+    #[test]
+    fn each_account_gets_its_sandbox_from_its_entry_over_the_older_keys() {
+        let mut c = cfg();
+        let (personal, work) = (c.accounts[0].clone(), c.accounts[1].clone());
+        // Nothing set: work keeps to its own folders, personal sees everything.
+        assert_eq!(c.sandbox_for(&work).mode, SandboxMode::OwnFolders);
+        assert_eq!(c.sandbox_for(&personal).mode, SandboxMode::Off);
+        // The older global keys still say the same.
+        c.sandbox.work = false;
+        c.sandbox.personal_hides_work = true;
+        c.sandbox.allow = vec!["/shared".into()];
+        assert_eq!(c.sandbox_for(&work).mode, SandboxMode::Off);
+        assert_eq!(c.sandbox_for(&personal).mode, SandboxMode::HideOthers);
+        // An entry wins for what it sets; the rest still comes from them.
+        c.sandbox.accounts.insert("work".into(), SandboxEntry { mode: Some(SandboxMode::OwnFolders), allow_ro: Some(vec!["/docs".into()]), ..Default::default() });
+        let w = c.sandbox_for(&work);
+        assert_eq!((w.mode, w.allow, w.allow_ro, w.sign_commits), (SandboxMode::OwnFolders, vec![PathBuf::from("/shared")], vec![PathBuf::from("/docs")], true));
+        assert!(c.sandbox_for(&personal).allow.is_empty(), "the global lists are work's");
+    }
+
+    #[test]
+    fn sandbox_entries_load_and_an_unknown_mode_is_left_alone() {
+        let dir = std::env::temp_dir().join(format!("crud-cfg-sb-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("config.json");
+        std::fs::write(
+            &p,
+            r#"{"accounts": {"me": {}, "acme": {"config_dir": "/x", "role": "work"}}, "sandbox": {"accounts": {"me": {"mode": "own_folders", "hide": ["/srv/x"]}, "acme": {"mode": "sideways"}}}}"#,
+        )
+        .unwrap();
+        let c = Config::load_from(&p);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let me = c.sandbox_for(c.account("me").unwrap());
+        assert_eq!((me.mode, me.hide), (SandboxMode::OwnFolders, vec![PathBuf::from("/srv/x")]));
+        assert_eq!(c.sandbox_for(c.account("acme").unwrap()).mode, SandboxMode::OwnFolders);
     }
 
     #[test]
