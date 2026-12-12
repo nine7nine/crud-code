@@ -213,7 +213,16 @@ mod tests {
         let stale = std::os::unix::net::UnixListener::bind(&path).unwrap();
         drop(stale);
         assert!(path.exists());
-        let (_rx, _held) = imp::listen_at(&path, std::sync::Arc::new(|| {})).expect("clears the stale socket");
+        // (A process another test forks just then holds the dropped listener until it execs, and
+        // a connection goes through meanwhile: so it's tried again, briefly.)
+        let listened = (0..50).find_map(|_| {
+            let l = imp::listen_at(&path, std::sync::Arc::new(|| {}));
+            if l.is_none() {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            l
+        });
+        let (_rx, _held) = listened.expect("clears the stale socket");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

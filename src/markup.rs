@@ -8,9 +8,6 @@ use serde_json::Value;
 use crate::grid::{BOLD, ITALIC, char_width, str_width};
 use crate::session::{Block, Kind};
 
-mod issues;
-pub(crate) mod report;
-
 /// A run of text in one style.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Span {
@@ -580,10 +577,15 @@ fn result(o: &mut Out, b: &Block, expand: bool) {
         o.browser();
         return;
     }
-    // A log's problems (show_sanitizer); processes (show_processes): their panel.
+    // A display tool's panel: as tall as it needs (a report, a log), or as it is.
     match b.panel.as_deref() {
-        Some(crate::panel::Panel::Sanitizer(log)) => {
-            issues::draw(o, log, expand);
+        Some(crate::panel::Panel::Report(r)) => {
+            let cols = o.avail(0);
+            o.panel(r.fit.rows(|| r.guess(cols)));
+            return;
+        }
+        Some(crate::panel::Panel::Sanitizer(s)) => {
+            o.panel(s.fit.rows(|| s.guess()));
             return;
         }
         Some(crate::panel::Panel::Processes(live)) => {
@@ -595,14 +597,6 @@ fn result(o: &mut Out, b: &Block, expand: bool) {
             return;
         }
         None => {}
-    }
-    // A report (show_report): the card, from what Claude sent.
-    if !b.is_error
-        && b.tool.as_deref() == Some(report::TOOL)
-        && let Some(input) = &b.input
-    {
-        report::draw(o, input);
-        return;
     }
     // Pictures (a Read of an image, a screenshot): any text with them, then them, not "[image]".
     if !b.pics.is_empty() {
@@ -830,7 +824,7 @@ fn tool(o: &mut Out, b: &Block, expand: bool) {
         "AskUserQuestion" => named(&mut head, "Asked", &crate::ask::summary(&input)),
         "Skill" => named(&mut head, "Skill", &s("skill")),
         crate::thumbs::SHOW_TOOL => named(&mut head, "Show files", &sanitize(&crate::thumbs::summary(&input))),
-        report::TOOL => named(&mut head, "Report", &report::title(&input)),
+        crate::report::TOOL => named(&mut head, "Report", &sanitize(&crate::report::title(&input))),
         crate::sanitizer::TOOL => named(&mut head, "Sanitizer log", &sanitize(&crate::config::tilde(std::path::Path::new(&s("path"))))),
         crate::profile::TOOL => named(&mut head, "Profile", &sanitize(&crate::config::tilde(std::path::Path::new(&s("path"))))),
         crate::procs::TOOL => {

@@ -2,12 +2,19 @@
 //! thread when Claude's call comes (Claude's answer waits for it), then kept for the call's
 //! result to show.
 
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
 use serde_json::Value;
+
+/// A panel's rows at most (a line keeps its row in a byte).
+pub const MOST_ROWS: usize = 255;
 
 #[derive(Debug)]
 pub enum Panel {
+    /// show_report: a report card.
+    Report(crate::report::Report),
     /// show_sanitizer: a log's problems.
-    Sanitizer(crate::sanitizer::Log),
+    Sanitizer(crate::sanitizer::Shown),
     /// show_processes: processes, live.
     Processes(std::sync::Arc<crate::procs::Live>),
     /// show_profile: a flame graph and the hottest functions.
@@ -24,6 +31,59 @@ pub enum Act {
     Tab(u8),
     /// A profile's flame graph zoomed to this node.
     Zoom(u32),
+    /// A sanitizer log's problem: its stacks shown, or not.
+    Open(u32),
+    /// A sanitizer log: every problem, not the first few.
+    More,
+    /// A sanitizer log: every problem's stacks, or none.
+    Stacks,
+    /// A sanitizer log's place, to open: the problem, the stack (`u16::MAX`: UBSan's own place)
+    /// and the frame.
+    Place(u32, u16, u16),
+}
+
+/// A panel as tall as what it shows. Its text is measured when it's drawn, so the rows it needs
+/// are known then (at the window's width, in its fonts); until then, a guess. A change lays its
+/// block out again.
+#[derive(Debug, Default)]
+pub struct Fit {
+    rows: AtomicUsize,
+    changes: AtomicU64,
+}
+
+impl Fit {
+    /// The rows to keep for it: those it needed when last drawn, else `guess`.
+    pub fn rows(&self, guess: impl FnOnce() -> usize) -> usize {
+        match self.rows.load(Ordering::Relaxed) {
+            0 => guess(),
+            n => n,
+        }
+        .clamp(1, MOST_ROWS)
+    }
+    /// Drawn, it needed `rows`: whether that's news (its block is laid out again).
+    pub fn found(&self, rows: usize) -> bool {
+        let rows = rows.clamp(1, MOST_ROWS);
+        if self.rows.swap(rows, Ordering::Relaxed) == rows {
+            return false;
+        }
+        self.changes.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+    /// Changes so far: part of its block's layout key.
+    pub fn changes(&self) -> u64 {
+        self.changes.load(Ordering::Relaxed)
+    }
+}
+
+impl Panel {
+    /// Its height's changes so far (for those as tall as what they show).
+    pub fn changes(&self) -> u64 {
+        match self {
+            Panel::Report(r) => r.fit.changes(),
+            Panel::Sanitizer(s) => s.fit.changes(),
+            Panel::Processes(_) | Panel::Profile(_) => 0,
+        }
+    }
 }
 
 /// Something in a panel to click: where, in which block.
@@ -35,7 +95,8 @@ pub struct Hit {
 }
 
 /// The tab's panels over the rows kept for them (`at`: the grid's corner, `cell`: a cell's size,
-/// `mouse`: where the pointer is). Backgrounds now; text in `d`, to play after. What to click.
+/// `mouse`: where the pointer is). Backgrounds now; text in `d`, to play after. What to click,
+/// and whether a panel found it needs other rows than it has (draw again: it's laid out anew).
 pub fn draw(
     r: &mut crate::render::Renderer,
     d: &mut crate::desk::Desk,
@@ -44,16 +105,27 @@ pub fn draw(
     at: (f32, f32),
     cell: (f32, f32),
     mouse: (f32, f32),
-) -> Vec<Hit> {
+) -> (Vec<Hit>, bool) {
     let mut hits = Vec::new();
+    let mut refit = false;
     for band in bands.iter().filter(|b| b.panel) {
         match blocks.get(band.block).and_then(|b| b.panel.as_deref()) {
             Some(Panel::Processes(live)) => crate::procs::draw(r, d, band, live, at, cell, mouse, &mut hits),
             Some(Panel::Profile(p)) => crate::profile::draw(r, d, band, p, at, cell, mouse, &mut hits),
-            Some(Panel::Sanitizer(_)) | None => {}
+            Some(Panel::Report(rep)) => {
+                if let Some(rows) = crate::report::draw(d, band, rep, at, cell, mouse) {
+                    refit |= rep.fit.found(rows);
+                }
+            }
+            Some(Panel::Sanitizer(s)) => {
+                if let Some(rows) = crate::sanitizer::draw(d, band, s, at, cell, mouse, &mut hits) {
+                    refit |= s.fit.found(rows);
+                }
+            }
+            None => {}
         }
     }
-    hits
+    (hits, refit)
 }
 
 /// A click on a panel in `blocks`.
@@ -61,8 +133,18 @@ pub fn act(blocks: &[crate::session::Block], h: &Hit) {
     match blocks.get(h.block).and_then(|b| b.panel.as_deref()) {
         Some(Panel::Processes(live)) => live.stop(h.act == Act::Stop),
         Some(Panel::Profile(p)) => crate::profile::act(p, h.act),
+        Some(Panel::Sanitizer(s)) => crate::sanitizer::act(s, h.act),
         _ => {}
     }
+}
+
+/// The file and line a click on a place in a panel opens (a relative one is in `cwd`).
+pub fn place(blocks: &[crate::session::Block], h: &Hit, cwd: &std::path::Path) -> Option<(std::path::PathBuf, Option<u32>)> {
+    let (Some(Panel::Sanitizer(s)), Act::Place(k, st, fr)) = (blocks.get(h.block).and_then(|b| b.panel.as_deref()), h.act) else { return None };
+    let f = s.log.issues.get(k as usize)?.frame(st, fr)?;
+    let file = f.file.as_deref()?;
+    let path = if file.starts_with('/') || file.starts_with('~') { file.to_string() } else { cwd.join(file).to_string_lossy().into_owned() };
+    Some((crate::browse::on_disk(&path)?, f.line))
 }
 
 /// A call's work, done: what Claude hears, whether that's an error, and what's shown.
@@ -76,4 +158,20 @@ pub struct Done {
 /// server) and its result (in the conversation) have them.
 pub fn key(tool: &str, args: &Value) -> String {
     format!("{}\n{}", tool.trim_start_matches("mcp__crud__"), args)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_panel_keeps_its_guess_until_drawn_then_what_it_needed() {
+        let fit = Fit::default();
+        assert_eq!(fit.rows(|| 12), 12);
+        assert!(fit.found(20), "news: lay it out again");
+        assert_eq!((fit.rows(|| 12), fit.changes()), (20, 1));
+        assert!(!fit.found(20), "the same again: nothing to do");
+        assert_eq!(fit.changes(), 1);
+        assert!(fit.found(9999) && fit.rows(|| 0) == MOST_ROWS, "no taller than a line can say");
+    }
 }

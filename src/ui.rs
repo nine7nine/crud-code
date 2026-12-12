@@ -142,7 +142,7 @@ impl Selection {
     }
 }
 
-type CacheKey = (usize, bool, bool, i32, bool, bool, usize);
+type CacheKey = (usize, bool, bool, i32, bool, bool, usize, u64);
 
 /// Ctrl+F: find in the conversation (what's shown: Ctrl+O shows more).
 #[derive(Default)]
@@ -409,6 +409,8 @@ pub struct Pane {
     expanded: std::collections::HashSet<usize>,
     /// Keep this line where it is on the next draw (expanding or resizing moves everything).
     anchor: Option<Anchor>,
+    /// Layouts the anchor holds through (a panel clicked grows or shrinks once it's drawn).
+    hold: u8,
     /// Each block's first line in `view` (usize::MAX: not shown).
     starts: Vec<usize>,
     /// Some blocks still have a layout for another width (or none): later frames catch up.
@@ -726,6 +728,7 @@ impl Pane {
             expand: false,
             expanded: std::collections::HashSet::new(),
             anchor: None,
+            hold: 0,
             starts: Vec::new(),
             stale: false,
             laid_w: 0,
@@ -1134,7 +1137,9 @@ impl Pane {
         let ex = self.expand || self.expanded.contains(&i);
         // (Files shown to browse: how many, which a folder gone to changes.)
         let shown = b.browse.as_ref().map_or(0, |x| x.len(b.pics.len()) + 1);
-        ((b.text.len(), b.queued, b.is_error, w, ex, b.input.is_some(), shown), ex)
+        // (A panel as tall as what it shows: when it found it needs other rows.)
+        let fit = b.panel.as_deref().map_or(0, crate::panel::Panel::changes);
+        ((b.text.len(), b.queued, b.is_error, w, ex, b.input.is_some(), shown, fit), ex)
     }
 
     fn fresh(&self, i: usize, w: i32) -> bool {
@@ -1480,7 +1485,13 @@ impl Pane {
         self.layout_blocks(w, body as usize, finding);
         let total = self.view.len();
         let max_scroll = total.saturating_sub(body as usize);
-        if let Some(a) = self.anchor.take()
+        let held = if self.hold > 0 {
+            self.hold -= 1;
+            self.anchor
+        } else {
+            self.anchor.take()
+        };
+        if let Some(a) = held
             && let Some(&start) = self.starts.get(a.block).filter(|s| **s != usize::MAX)
         {
             let n = self.cache[a.block].as_ref().map_or(1, |c| c.lines.len()).max(1);
@@ -3386,6 +3397,13 @@ impl Pane {
                 self.expanded.remove(&b);
             }
         }
+    }
+
+    /// Keep what's at row `row` there through the next few layouts: a panel clicked there finds
+    /// its new height when it's next drawn, and is laid out again after that.
+    pub fn hold_row(&mut self, row: i32) {
+        self.anchor_row(row);
+        self.hold = 3;
     }
 
     /// Remember what's at body row `row` so the next draw keeps it there.

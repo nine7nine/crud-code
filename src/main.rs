@@ -41,6 +41,7 @@ mod procs;
 mod profile;
 mod protocol;
 mod render;
+mod report;
 mod robot;
 mod running;
 mod sandbox;
@@ -478,6 +479,7 @@ fn main() {
         viewer: None,
         browse_hits: Vec::new(),
         panel_hits: Vec::new(),
+        refit: false,
         strips: Vec::new(),
         mouse: (-1.0, -1.0),
         clicked: Arc::new(Mutex::new(Vec::new())),
@@ -862,6 +864,7 @@ fn main() {
             app.browse_hits.clear();
             app.panel_hits.clear();
             app.strips.clear();
+            app.refit = false;
             if app.keys.is_none() {
                 let cell = (app.fonts.m.cw as f32, app.fonts.m.ch as f32);
                 let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), app.scale);
@@ -873,7 +876,9 @@ fn main() {
                     let bands = p.bands().to_vec();
                     app.pic_hits = pics::draw_bands(&mut r, &mut d, &mut app.pics, &bands, &p.s.blocks, (gx, gy), cell);
                     (app.browse_hits, app.strips) = browse::draw(&mut r, &mut d, &mut app.pics, &bands, &mut p.s.blocks, (gx, gy), cell, app.mouse);
-                    app.panel_hits = panel::draw(&mut r, &mut d, &bands, &p.s.blocks, (gx, gy), cell, app.mouse);
+                    (app.panel_hits, app.refit) = panel::draw(&mut r, &mut d, &bands, &p.s.blocks, (gx, gy), cell, app.mouse);
+                    // A panel needs other rows than it was given: laid out again, drawn again.
+                    app.dirty |= app.refit;
                 }
                 let ops = d.ops;
                 desk::play(&ops, &mut r, &mut app.fonts);
@@ -893,7 +898,7 @@ fn main() {
             *g = HitGeom { w: pw as f32, h: ph as f32, bar_h: (chrome::BAR_H * app.scale).round(), controls, density: app.density, scale: app.scale, maximized: app.maximized };
         }
         // A snapshot waits for the pictures it shows, and for the bar to settle.
-        if a.snapshot.is_some() && (!app.pics.idle() || app.chrome.animating()) && Instant::now() < snap_deadline {
+        if a.snapshot.is_some() && (!app.pics.idle() || app.chrome.animating() || app.refit) && Instant::now() < snap_deadline {
             continue;
         }
         // CRUD_CLICK=<x,y>: a click there once it's drawn (what's to click is known then), then
@@ -1012,6 +1017,8 @@ struct App {
     browse_hits: Vec<browse::Hit>,
     /// Display tools' panels: what's to click in them (Stop, …).
     panel_hits: Vec<panel::Hit>,
+    /// A panel found it needs other rows than it was given (a snapshot waits for it to settle).
+    refit: bool,
     strips: Vec<browse::Strip>,
     mouse: (f32, f32),
 }
@@ -1372,6 +1379,17 @@ impl App {
             }
             Input::Press { x, y, button: 1, .. } if self.panel_hits.iter().any(|h| h.r.contains(x, y)) => {
                 if let Some(h) = self.panel_hits.iter().find(|h| h.r.contains(x, y)).copied() {
+                    // What was clicked stays under the pointer while the panel grows or shrinks.
+                    // A place in it: its file, at the line.
+                    if let panel::Act::Place(..) = h.act {
+                        let s = &self.panes[cur].s;
+                        if let Some((path, line)) = panel::place(&s.blocks, &h, &s.cwd) {
+                            self.view_file(cur, &path, line, false);
+                        }
+                        return;
+                    }
+                    let (row, _) = self.cell_at(x, y);
+                    self.panes[cur].hold_row(row);
                     panel::act(&self.panes[cur].s.blocks, &h);
                     self.dirty = true;
                 }

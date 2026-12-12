@@ -141,12 +141,12 @@ pub struct McpCall {
 /// A tool's result that keeps its call's input: a Read's or Bash's path or command picks the
 /// highlighting, a question's answers find their chips in it, a report is drawn from it.
 fn keeps_input(tool: Option<&str>) -> bool {
-    matches!(tool, Some("Read" | "Bash" | "AskUserQuestion" | crate::markup::report::TOOL))
+    matches!(tool, Some("Read" | "Bash" | "AskUserQuestion" | crate::report::TOOL))
 }
 
 /// Crud-Code's tools that only show the user something, asking nothing of them.
 pub fn only_shows(tool: &str) -> bool {
-    matches!(tool, crate::thumbs::SHOW_TOOL | crate::gitview::GIT_TOOL | crate::markup::report::TOOL | crate::sanitizer::TOOL | crate::procs::TOOL | crate::profile::TOOL)
+    matches!(tool, crate::thumbs::SHOW_TOOL | crate::gitview::GIT_TOOL | crate::report::TOOL | crate::sanitizer::TOOL | crate::procs::TOOL | crate::profile::TOOL)
 }
 
 fn show_files_tool() -> Value {
@@ -1013,6 +1013,15 @@ impl Session {
             if b.kind == Kind::Result && b.input.is_none() && keeps_input(b.tool.as_deref()) {
                 b.input = b.tool_use_id.as_ref().and_then(|id| reads.get(id)).cloned();
             }
+            // A report is drawn from what Claude sent: a resumed one shows again.
+            if b.kind == Kind::Result
+                && !b.is_error
+                && b.panel.is_none()
+                && b.tool.as_deref() == Some(crate::report::TOOL)
+                && let Some(input) = &b.input
+            {
+                b.panel = Some(std::sync::Arc::new(crate::panel::Panel::Report(crate::report::Report::new(input))));
+            }
         }
         self.version += 1;
     }
@@ -1135,7 +1144,7 @@ impl Session {
                 "serverInfo": {"name": "crud-code", "version": env!("CARGO_PKG_VERSION")}
             })),
             ("tools/list", _) => {
-                let mut tools = vec![show_files_tool(), show_git_tool(), crate::markup::report::definition(), crate::sanitizer::definition(), crate::procs::definition(), crate::profile::definition()];
+                let mut tools = vec![show_files_tool(), show_git_tool(), crate::report::definition(), crate::sanitizer::definition(), crate::procs::definition(), crate::profile::definition()];
                 if self.handoff_tool {
                     tools.push(ask_work_tool());
                 }
@@ -1168,7 +1177,11 @@ impl Session {
             }
             // Drawn from the call itself as its result comes in.
             ("tools/call", Some(_)) if m["params"]["name"] == "show_report" => {
-                let (text, bad) = crate::markup::report::reply(&m["params"]["arguments"]);
+                let args = &m["params"]["arguments"];
+                let (text, bad) = crate::report::reply(args);
+                if !bad {
+                    self.panels.insert(crate::panel::key("show_report", args), std::sync::Arc::new(crate::panel::Panel::Report(crate::report::Report::new(args))));
+                }
                 reply(serde_json::json!({"content": [{"type": "text", "text": text}], "isError": bad}))
             }
             // The log read and gathered off the window's thread, inside the tab's sandbox if any.
@@ -1177,7 +1190,7 @@ impl Session {
                 let (cwd, sandbox, input) = (self.cwd.clone(), self.opts.sandbox.clone(), args.clone());
                 self.start_job(request_id, rpc_id.clone(), "show_sanitizer", &args, move || {
                     let (text, is_error, log) = crate::sanitizer::run(&input, &cwd, sandbox.as_deref());
-                    crate::panel::Done { text, is_error, panel: log.map(crate::panel::Panel::Sanitizer) }
+                    crate::panel::Done { text, is_error, panel: log.map(|l| crate::panel::Panel::Sanitizer(crate::sanitizer::Shown::new(l))) }
                 });
                 return;
             }
@@ -2233,7 +2246,7 @@ mod tests {
         s.tool_names.insert("toolu_9".into(), crate::sanitizer::TOOL.into());
         s.apply(Msg::ToolResults { results: vec![protocol::ToolResult { tool_use_id: "toolu_9".into(), text: "Shown to the user".into(), is_error: false, pics: Vec::new() }], parent: None });
         let shown = s.blocks.last().unwrap();
-        assert!(matches!(shown.panel.as_deref(), Some(crate::panel::Panel::Sanitizer(l)) if l.issues.len() == 1 && l.issues[0].kind == "heap-use-after-free"), "{:?}", shown.panel);
+        assert!(matches!(shown.panel.as_deref(), Some(crate::panel::Panel::Sanitizer(s)) if s.log.issues.len() == 1 && s.log.issues[0].kind == "heap-use-after-free"), "{:?}", shown.panel);
         assert!(s.panels.is_empty(), "taken by its result");
         std::fs::remove_dir_all(&dir).unwrap();
     }

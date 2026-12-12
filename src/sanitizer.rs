@@ -110,6 +110,20 @@ impl Issue {
         let first = self.stacks.iter().find(|s| !s.frames.is_empty());
         self.loc.as_ref().or_else(|| first.and_then(|s| s.frames.iter().find(|f| f.own))).or(self.caller.as_ref()).or_else(|| first.and_then(|s| s.frames.iter().find(|f| f.file.is_some())))
     }
+    /// A frame by where it is: stack `st` (`u16::MAX`: UBSan's place), frame `fr`.
+    pub fn frame(&self, st: u16, fr: u16) -> Option<&Frame> {
+        if st == u16::MAX {
+            return self.loc.as_ref();
+        }
+        self.stacks.get(st as usize)?.frames.get(fr as usize)
+    }
+    /// Where `f` (one of its own) is: stack and frame.
+    fn index_of(&self, f: &Frame) -> Option<(u16, u16)> {
+        if self.loc.as_ref().is_some_and(|l| std::ptr::eq(l, f)) {
+            return Some((u16::MAX, 0));
+        }
+        self.stacks.iter().enumerate().find_map(|(s, st)| st.frames.iter().position(|x| std::ptr::eq(x, f)).map(|k| (s as u16, k as u16)))
+    }
     pub fn leak(&self) -> bool {
         matches!(self.tool, Tool::Lsan) || self.kind.ends_with(" lost") || self.kind == "still reachable"
     }
@@ -828,6 +842,342 @@ pub fn run(input: &Value, cwd: &Path, sandbox: Option<&[String]>) -> (String, bo
     }
 }
 
+// ------------------------------------------------------------------------------ drawing ---
+
+/// Problems shown until asked for the rest.
+const SHOWN: usize = 6;
+
+/// A log as shown: which problems have their stacks open, whether all of them are listed.
+#[derive(Debug)]
+pub struct Shown {
+    pub log: Log,
+    pub view: std::sync::Mutex<View>,
+    pub fit: crate::panel::Fit,
+}
+
+#[derive(Debug, Default)]
+pub struct View {
+    /// Every problem's stacks open (but those in `open`), or none (but those).
+    pub stacks: bool,
+    pub open: Vec<usize>,
+    pub all: bool,
+}
+
+impl View {
+    fn is_open(&self, k: usize) -> bool {
+        self.stacks != self.open.contains(&k)
+    }
+}
+
+impl Shown {
+    pub fn new(log: Log) -> Shown {
+        Shown { log, view: std::sync::Mutex::new(View::default()), fit: crate::panel::Fit::default() }
+    }
+    /// Rows it might take before it's drawn and known.
+    pub fn guess(&self) -> usize {
+        let shown = self.log.issues.iter().take(SHOWN);
+        let rows: f32 = shown.map(|i| 2.2 + if i.detail.is_empty() || i.leak() { 0.0 } else { 0.9 } + i.stacks.len().min(3) as f32 * 1.0).sum();
+        (3.6 + rows + if self.log.issues.len() > SHOWN { 1.7 } else { 0.0 }).ceil() as usize
+    }
+}
+
+/// A click: a problem's stacks, every problem, every problem's stacks.
+pub fn act(s: &Shown, a: crate::panel::Act) {
+    let Ok(mut v) = s.view.lock() else { return };
+    match a {
+        crate::panel::Act::Open(k) => {
+            let k = k as usize;
+            match v.open.iter().position(|&o| o == k) {
+                Some(at) => {
+                    v.open.remove(at);
+                }
+                None => v.open.push(k),
+            }
+        }
+        crate::panel::Act::More => v.all = true,
+        crate::panel::Act::Stacks => {
+            v.stacks = !v.stacks;
+            v.open.clear();
+        }
+        _ => {}
+    }
+}
+
+/// The log over its band: the rows it needs (none if none of it is on screen).
+pub fn draw(d: &mut crate::desk::Desk, band: &crate::pics::Band, s: &Shown, at: (f32, f32), cell: (f32, f32), mouse: (f32, f32), hits: &mut Vec<crate::panel::Hit>) -> Option<usize> {
+    use crate::desk::Rect;
+    let (cw, ch) = cell;
+    let x = at.0 + band.col as f32 * cw;
+    let top = at.1 + band.row as f32 * ch;
+    let full = band.cols as f32 * cw;
+    let w = (full - d.u(10.0)).min(d.u(1100.0)).max(d.u(160.0));
+    let mut h = None;
+    for &(y0, y1) in &band.open {
+        let clip = Rect::new(x - 2.0, at.1 + y0 as f32 * ch, full + 4.0, (y1 - y0) as f32 * ch);
+        d.clip(Some(clip));
+        let m = clip.contains(mouse.0, mouse.1).then_some(mouse);
+        let mut hit = |r: Rect, act: crate::panel::Act| {
+            let r = r.and(&clip);
+            if r.w > 0.0 && r.h > 0.0 {
+                hits.push(crate::panel::Hit { r, block: band.block, act });
+            }
+        };
+        h = Some(lay(d, s, x, top, w, m, &mut hit));
+        d.clip(None);
+    }
+    h.map(|h| (h / ch).ceil() as usize)
+}
+
+/// A mark on a soft disc: ✗ (red), ! (amber) or ✓ (green).
+fn disc(d: &mut crate::desk::Desk, cx: f32, cy: f32, r: f32, mark: &str, c: u32, pt: f32) {
+    let l = d.look;
+    d.fill(crate::desk::Rect::new((cx - r).round(), (cy - r).round(), 2.0 * r, 2.0 * r), r, crate::desk::mix(l.card, c, if l.light { 0.16 } else { 0.24 }));
+    let w = d.width(mark, pt, true);
+    d.text(cx - w / 2.0, cy, mark, pt, true, c);
+}
+
+/// A frame's place (file:line, else its module) from `x` to `right`, on the row at `y`, `h`
+/// tall; a file's opens it there (underlined under the pointer).
+#[allow(clippy::too_many_arguments)]
+fn draw_place(
+    d: &mut crate::desk::Desk,
+    hit: &mut dyn FnMut(crate::desk::Rect, crate::panel::Act),
+    i: &Issue,
+    k: usize,
+    f: &Frame,
+    x: f32,
+    right: f32,
+    y: f32,
+    h: f32,
+    under: impl Fn(&crate::desk::Rect) -> bool,
+    c: u32,
+) {
+    use crate::desk::{self, Rect};
+    let Some(p) = f.place().or_else(|| f.module.clone()) else { return };
+    let p = d.fit_start(&p, desk::SMALL, false, (right - x).max(0.0));
+    let w = d.width(&p, desk::SMALL, false);
+    let q = Rect::new(x - d.u(2.0), y, w + d.u(4.0), h);
+    let opens = f.file.is_some() && i.index_of(f).is_some();
+    let lit = opens && under(&q);
+    d.text(x, y + h / 2.0, &p, desk::SMALL, false, if lit { d.look.accent } else { c });
+    if opens && let Some((st, fr)) = i.index_of(f) {
+        if lit {
+            let t = d.u(1.0).max(1.0);
+            d.fill(Rect::new(x, (y + h / 2.0 + d.u(7.0)).round(), w, t), 0.0, d.look.accent);
+        }
+        hit(q, crate::panel::Act::Place(k as u32, st, fr));
+    }
+}
+
+/// The log drawn from (x, top), `w` wide: its height. `hit`: something to click.
+fn lay(d: &mut crate::desk::Desk, s: &Shown, x: f32, top: f32, w: f32, mouse: Option<(f32, f32)>, hit: &mut dyn FnMut(crate::desk::Rect, crate::panel::Act)) -> f32 {
+    use crate::desk::{self, Btn, Rect};
+    use crate::panel::Act;
+    let l = d.look;
+    let log = &s.log;
+    let (stacks, all, open): (bool, bool, Vec<bool>) = match s.view.lock() {
+        Ok(v) => (v.stacks, v.all, (0..log.issues.len()).map(|k| v.is_open(k)).collect()),
+        Err(_) => (false, false, vec![false; log.issues.len()]),
+    };
+    let under = |r: &Rect| mouse.is_some_and(|(mx, my)| r.contains(mx, my));
+    let pad = d.u(16.0);
+    let bp = (d.line_h(desk::BODY) * 1.32).round();
+    let sp = (d.line_h(desk::SMALL) * 1.45).round();
+    let n = |k: usize, one: &str| format!("{k} {one}{}", if k == 1 { "" } else { "s" });
+    let mut y = top + d.u(4.0);
+
+    // The header: how it went, the file, the counts, its tools, and the stacks' switch.
+    let worst = if log.issues.is_empty() {
+        ("✓", l.ok)
+    } else if log.issues.iter().all(Issue::milder) {
+        ("!", l.warn)
+    } else {
+        ("✗", l.err)
+    };
+    let vp = d.u(14.0);
+    let icon = d.u(17.0);
+    let tx = x + pad + icon * 2.0 + d.u(14.0);
+    let tp = (d.line_h(desk::BIG) * 1.32).round();
+    let note_lines = log.note.as_deref().map(|t| d.wrap(t, desk::SMALL, false, x + w - pad - tx)).unwrap_or_default();
+    let text_h = tp + bp + note_lines.len() as f32 * sp;
+    let hh = vp * 2.0 + text_h.max(icon * 2.0);
+    d.card(Rect::new(x, y, w, hh));
+    disc(d, x + pad + icon, y + vp + icon, icon, worst.0, worst.1, desk::BIG);
+    let mut right = x + w - pad;
+    let has_stacks = log.issues.iter().any(|i| i.stacks.iter().any(|s| !s.frames.is_empty()));
+    let ty = y + vp + ((icon * 2.0 - text_h).max(0.0) / 2.0).round();
+    if has_stacks {
+        let label = if stacks { "Hide stacks" } else { "Show stacks" };
+        let bw = d.width(label, desk::BODY, true) + d.u(26.0);
+        let q = Rect::new(right - bw, (ty + tp / 2.0 - d.u(15.0)).round(), bw, d.u(30.0));
+        d.button(q, label, Btn::Normal, under(&q));
+        hit(q, Act::Stacks);
+        right = q.x - d.u(10.0);
+    }
+    // Its tools, as pills.
+    for t in log.tools().iter().rev() {
+        let tw = d.width(t.short(), desk::SMALL, true) + d.u(18.0);
+        if right - tw < tx + d.u(120.0) {
+            break;
+        }
+        let q = Rect::new(right - tw, (ty + tp / 2.0 - d.u(11.0)).round(), tw, d.u(22.0));
+        d.fill(q, q.h / 2.0, desk::mix(l.card, l.fg, if l.light { 0.07 } else { 0.09 }));
+        d.text(q.x + d.u(9.0), q.cy(), t.short(), desk::SMALL, true, l.dim);
+        right = q.x - d.u(6.0);
+    }
+    let file = log.path.rsplit('/').next().unwrap_or(&log.path);
+    let file = if file.is_empty() { "Sanitizer log" } else { file };
+    let title = d.fit(file, desk::BIG, true, (right - tx - d.u(8.0)).max(d.u(40.0)));
+    d.text(tx, ty + tp / 2.0, &title, desk::BIG, true, l.fg);
+    let said = if log.issues.is_empty() { "No problems reported".to_string() } else { format!("{} · {}", n(log.reports, "report"), n(log.issues.len(), "problem")) };
+    d.text(tx, ty + tp + bp / 2.0, &said, desk::BODY, false, l.dim);
+    for (k, line) in note_lines.iter().enumerate() {
+        d.text(tx, ty + tp + bp + k as f32 * sp + sp / 2.0, line, desk::SMALL, false, l.warn);
+    }
+    y += hh + d.u(10.0);
+    if log.issues.is_empty() {
+        return y - top;
+    }
+
+    // The problems, in one card.
+    let mark = d.ops.len();
+    let card_top = y;
+    let shown = if all { log.issues.len() } else { log.issues.len().min(SHOWN) };
+    let (ix, iw) = (x + pad, w - 2.0 * pad);
+    let tx = ix + d.u(30.0);
+    // Where each happened ("at", "freed", "allocated", …), its stacks shut: one column for all.
+    let wheres: Vec<Vec<(String, &Frame)>> = log.issues[..shown]
+        .iter()
+        .map(|i| {
+            let mut rows: Vec<(String, &Frame)> = Vec::new();
+            if let Some(f) = i.at() {
+                rows.push((if f.file.is_none() && f.own { "in" } else { "at" }.into(), f));
+            }
+            for st in i.stacks.iter().skip(1) {
+                if let Some(f) = st.frames.iter().find(|f| f.own)
+                    && !label(&st.title).ends_with(" created")
+                {
+                    rows.push((label(&st.title), f));
+                }
+            }
+            rows
+        })
+        .collect();
+    let lw = wheres.iter().flatten().map(|(l, _)| d.width(l, desk::SMALL, false)).fold(0.0, f32::max) + d.u(12.0);
+    for (k, i) in log.issues[..shown].iter().enumerate() {
+        if k > 0 {
+            d.row_line(x + d.u(1.0), x + w - d.u(1.0), y);
+        }
+        // Its line: a mark, what it is, how often, its bytes; the tool, and whether it's open.
+        let lh = d.u(40.0);
+        let q = Rect::new(x + d.u(5.0), y + d.u(3.0), w - d.u(10.0), lh - d.u(6.0));
+        let can_open = i.stacks.iter().any(|s| !s.frames.is_empty());
+        if can_open {
+            if under(&q) {
+                d.fill(q, d.u(7.0), l.hover);
+            }
+            hit(q, Act::Open(k as u32));
+        }
+        let cy = y + lh / 2.0;
+        let (m, c) = if i.milder() { ("!", l.warn) } else { ("✗", l.err) };
+        disc(d, ix + d.u(10.0), cy, d.u(10.0), m, c, desk::SMALL);
+        let mut cx = tx;
+        let right = ix + iw - if can_open { d.u(22.0) } else { 0.0 };
+        let tool_w = d.width(i.tool.short(), desk::SMALL, false);
+        let kind = d.fit(&i.kind, desk::BODY, true, (right - tool_w - d.u(16.0) - cx).max(d.u(40.0)));
+        cx += d.text(cx, cy, &kind, desk::BODY, true, l.fg);
+        if i.count > 1 {
+            let t = format!("×{}", i.count);
+            let pw = d.width(&t, desk::SMALL, true) + d.u(14.0);
+            let r = Rect::new(cx + d.u(8.0), (cy - d.u(10.0)).round(), pw, d.u(20.0));
+            d.fill(r, r.h / 2.0, desk::mix(l.card, c, if l.light { 0.14 } else { 0.2 }));
+            d.text(r.x + d.u(7.0), cy, &t, desk::SMALL, true, c);
+            cx = r.r();
+        }
+        if i.bytes > 0 {
+            let t = format!("{} bytes", i.bytes);
+            if cx + d.u(12.0) + d.width(&t, desk::BODY, false) < right - tool_w - d.u(16.0) {
+                d.text(cx + d.u(12.0), cy, &t, desk::BODY, false, l.dim);
+            }
+        }
+        d.text_right(right, cy, i.tool.short(), desk::SMALL, false, l.faint);
+        if can_open {
+            if open[k] {
+                d.chevron_down(ix + iw - d.u(6.0), cy, l.dim);
+            } else {
+                d.text_right(ix + iw - d.u(2.0), cy, "›", desk::BIG, false, l.dim);
+            }
+        }
+        y += lh - d.u(6.0);
+        // What more it said (a leak's is its bytes, said already).
+        let title_says = |s: &Stack| unaddressed(&s.title) == i.detail;
+        if !i.detail.is_empty() && !i.leak() && !(open[k] && i.stacks.first().is_some_and(title_says)) {
+            let t = d.fit(&i.detail, desk::BODY, false, ix + iw - tx);
+            d.text(tx, y + bp / 2.0, &t, desk::BODY, false, l.dim);
+            y += bp;
+        }
+        let ub_func = i.loc.as_ref().and_then(|_| i.stacks.first()).and_then(|s| s.frames.iter().find(|f| f.own)).map(|f| f.func.clone());
+        let func_of = |f: &Frame| if f.func.is_empty() { ub_func.clone().unwrap_or_default() } else { f.func.clone() };
+        if !open[k] {
+            // Where: its own code's first frame in each stack.
+            let rows = &wheres[k];
+            let fw = rows.iter().map(|(_, f)| d.width(&func_of(f), desk::BODY, false)).fold(0.0, f32::max).min((iw - lw) * 0.5);
+            for (lab, f) in rows {
+                let cy = y + bp / 2.0;
+                d.text(tx, cy, lab, desk::SMALL, false, l.faint);
+                let func = d.fit(&func_of(f), desk::BODY, false, fw);
+                d.text(tx + lw, cy, &func, desk::BODY, false, if f.own { l.accent } else { l.dim });
+                let px = tx + lw + fw + d.u(14.0);
+                draw_place(d, &mut *hit, i, k, f, px, ix + iw, y, bp, under, l.dim);
+                y += bp;
+            }
+        } else {
+            // Its stacks as they were: the program's own frames bright, the rest faint.
+            if let Some(f) = i.loc.as_ref() {
+                d.text(tx, y + bp / 2.0, "at", desk::SMALL, false, l.faint);
+                draw_place(d, &mut *hit, i, k, f, tx + d.u(30.0), ix + iw, y, bp, under, l.fg);
+                y += bp;
+            }
+            for st in &i.stacks {
+                if !st.title.is_empty() {
+                    y += d.u(4.0);
+                    let t = d.fit(&st.title, desk::SMALL, true, ix + iw - tx);
+                    d.text(tx, y + sp / 2.0, &t, desk::SMALL, true, if st.frames.is_empty() { l.faint } else { l.dim });
+                    y += sp;
+                }
+                let nw = d.width(&format!("#{}", st.frames.len().saturating_sub(1)), desk::SMALL, false) + d.u(10.0);
+                let fw = st.frames.iter().map(|f| d.width(&f.func, desk::BODY, false)).fold(0.0, f32::max).min((iw - nw) * 0.5);
+                for (j, f) in st.frames.iter().enumerate() {
+                    let cy = y + sp / 2.0;
+                    d.text(tx, cy, &format!("#{j}"), desk::SMALL, false, l.faint);
+                    let func = d.fit(&f.func, desk::BODY, false, fw);
+                    d.text(tx + nw, cy, &func, desk::BODY, false, if f.own { l.accent } else { l.faint });
+                    let px = tx + nw + fw + d.u(14.0);
+                    draw_place(d, &mut *hit, i, k, f, px, ix + iw, y, sp, under, if f.own { l.dim } else { l.faint });
+                    y += sp;
+                }
+            }
+        }
+        y += d.u(10.0);
+    }
+    if shown < log.issues.len() {
+        d.row_line(x + d.u(1.0), x + w - d.u(1.0), y);
+        let rh = d.u(40.0);
+        let q = Rect::new(x + d.u(5.0), y + d.u(3.0), w - d.u(10.0), rh - d.u(6.0));
+        if under(&q) {
+            d.fill(q, d.u(7.0), l.hover);
+        }
+        hit(q, Act::More);
+        let more = log.issues.len() - shown;
+        d.text(tx, y + rh / 2.0, &format!("Show {more} more problem{}", if more == 1 { "" } else { "s" }), desk::BODY, true, l.accent);
+        y += rh;
+    }
+    let over: Vec<desk::Op> = d.ops.drain(mark..).collect();
+    d.card(Rect::new(x, card_top, w, y - card_top));
+    d.ops.extend(over);
+    y + d.u(6.0) - top
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1047,5 +1397,36 @@ Exiting
         let (said, bad, log) = run(&serde_json::json!({"path": d.join("asan.101").to_string_lossy()}), &d, None);
         assert!(!bad && said.contains("1 report,") && log.is_some(), "{said}");
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn the_panel_lists_the_problems_opens_one_and_its_places_click() {
+        let mut log = parse(&[ASAN, ASAN, LSAN].concat());
+        log.path = "~/run/asan.log".into();
+        let shown = Shown::new(log);
+        let mut f = crate::desk::test_fonts();
+        let look = crate::desk::Look::new(&crate::theme::palette(&crate::theme::Appearance::default()));
+        let draw = |f: &mut crate::fonts::Fonts| {
+            let mut d = crate::desk::Desk::new(f, look, 1.0);
+            let mut hits: Vec<(crate::desk::Rect, crate::panel::Act)> = Vec::new();
+            let h = lay(&mut d, &shown, 0.0, 0.0, 900.0, None, &mut |r, a| hits.push((r, a)));
+            let texts: Vec<String> = d.ops.iter().filter_map(|o| if let crate::desk::Op::Text { s, .. } = o { Some(s.clone()) } else { None }).collect();
+            (h, texts, hits)
+        };
+        let (shut, t, hits) = draw(&mut f);
+        for want in ["asan.log", "3 reports · 3 problems", "ASan", "LSan", "Show stacks", "heap-use-after-free", "×2", "use_after_free", "/src/bugs.c:8", "freed", "allocated", "make_node"] {
+            assert!(t.iter().any(|s| s == want), "{want} in {t:?}");
+        }
+        assert!(hits.iter().any(|(_, a)| *a == crate::panel::Act::Stacks));
+        assert!(hits.iter().any(|(_, a)| matches!(a, crate::panel::Act::Place(0, 0, _))), "the place where it happened opens");
+        // Its stacks open: every frame, and taller.
+        act(&shown, crate::panel::Act::Open(0));
+        let (open, t, _) = draw(&mut f);
+        assert!(open > shut + 100.0, "{open} vs {shut}");
+        assert!(t.iter().any(|s| s == "__libc_start_main") && t.iter().any(|s| s == "#2"), "{t:?}");
+        let blocks = vec![];
+        let h = crate::panel::Hit { r: crate::desk::Rect::new(0.0, 0.0, 1.0, 1.0), block: 0, act: crate::panel::Act::Place(0, 0, 0) };
+        assert!(crate::panel::place(&blocks, &h, Path::new("/")).is_none(), "no block, nothing to open");
+        assert_eq!(shown.log.issues[0].frame(0, 0).map(|f| f.func.as_str()), Some("use_after_free"));
     }
 }
