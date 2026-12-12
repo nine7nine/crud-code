@@ -828,6 +828,8 @@ impl Session {
     /// (Re)start the engine: kills the old one, optionally resuming (or forking) a stored session.
     pub fn start(&mut self, resume: Option<String>, fork: bool) {
         self.engine = None;
+        // What the engine this replaces was asked, it can't answer now.
+        self.pending.clear();
         self.end_tagged("the work session's engine restarted before it answered");
         if self.handoff_tool {
             self.opts.mcp_config = Some(serde_json::json!({"mcpServers": {HANDOFF_SERVER: {"type": "sdk", "name": HANDOFF_SERVER}}}).to_string());
@@ -1953,6 +1955,21 @@ mod tests {
         s.alive = true;
         s.caps = vec!["interrupt_cancel_queued_v1".into()];
         s
+    }
+
+    #[test]
+    fn what_an_engine_was_asked_is_forgotten_when_another_takes_its_place() {
+        // A resumed tab replaces the engine it started with: it never answers what it was asked,
+        // and the tab would wait for it for ever (a snapshot of a small transcript did).
+        let dir = std::env::temp_dir().join(format!("crud-restart-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session::new(Account { name: "personal".into(), config_dir: Some(dir.clone()), work: false }, dir.clone(), "true".into(), Arc::new(|| {}));
+        s.sink = Some(Vec::new());
+        s.request(Req::Usage { show: false });
+        let asked = s.pending.keys().next().cloned().expect("asked");
+        s.start(Some("11111111-2222-3333-4444-555555555555".into()), false);
+        assert!(!s.pending.contains_key(&asked), "the old engine's question is gone");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
