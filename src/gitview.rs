@@ -675,6 +675,11 @@ impl GitPage {
         self.status.is_some()
     }
 
+    /// Whole messages shown (snapshots).
+    pub fn show_messages(&mut self) {
+        self.full_message = true;
+    }
+
     /// The changes this far along (snapshots).
     pub fn scroll_to(&mut self, px: f32) {
         self.view_scroll = px;

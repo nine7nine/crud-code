@@ -708,6 +708,9 @@ fn main() {
                     }
                     continue;
                 }
+                if std::env::var_os("CRUD_GIT_MESSAGE").is_some() {
+                    g.show_messages();
+                }
                 if let Some(px) = std::env::var("CRUD_GIT_SCROLL").ok().and_then(|v| v.parse::<f32>().ok()) {
                     g.scroll_to(px);
                 }
