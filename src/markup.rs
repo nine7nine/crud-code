@@ -102,13 +102,13 @@ const FG_SYS: u32 = 0xa4a4a4;
 const FG_OUTPUT: u32 = 0xc8c8c8;
 const FG_ARG: u32 = 0xdedede;
 
-// Diffs: dark green / red rows, a dim number column, a coloured gutter.
-const ADD_BG: u32 = 0x0f3314;
-const DEL_BG: u32 = 0x3d1418;
-const ADD_GUT: u32 = 0xb6f3b1;
-const DEL_GUT: u32 = 0xff9bb8;
-const NUM_FG: u32 = 0x8c8c8c;
-const CODE_FG: u32 = 0xe6e6e6;
+// Diffs: dark green / red rows, a dim number column, a coloured gutter (the git page's too).
+pub(crate) const ADD_BG: u32 = 0x0f3314;
+pub(crate) const DEL_BG: u32 = 0x3d1418;
+pub(crate) const ADD_GUT: u32 = 0xb6f3b1;
+pub(crate) const DEL_GUT: u32 = 0xff9bb8;
+pub(crate) const NUM_FG: u32 = 0x8c8c8c;
+pub(crate) const CODE_FG: u32 = 0xe6e6e6;
 
 // Syntax colours (Crud-Code's palette; keywords pink, types teal, as the official CLI).
 const HL_KW: u32 = 0xe48fd0;

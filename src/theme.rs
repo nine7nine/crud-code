@@ -129,7 +129,7 @@ fn claude_code(c: u32) -> u32 {
 
 /// A dark-theme colour for a light background: greys and dark fills flip lightness (fills stay
 /// light enough for dark text, with a wash of their hue); coloured text darkens to stay readable.
-fn light(c: u32, bg: bool) -> u32 {
+pub(crate) fn light(c: u32, bg: bool) -> u32 {
     let (h, s, l) = to_hsl(c);
     if bg {
         let l2 = if l < 0.5 { 1.0 - l } else { l };

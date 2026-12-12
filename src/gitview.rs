@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 use crate::desk::{BIG, BODY, Btn, Desk, Look, Rect, SMALL, TITLE, mix};
 use crate::engine::Waker;
 use crate::keys::{Key, Mods};
+use crate::theme::ColourMap;
 use crate::ui::{Mouse, Pointer};
 
 /// Commits asked for at a time (more as the list is scrolled to its end).
@@ -305,7 +306,9 @@ pub fn parse_patch(lines: &[String]) -> Vec<FileDiff> {
         if let Some(h) = l.strip_prefix("@@ ") {
             (old, new) = hunk_starts(h);
             in_hunk = true;
-            f.lines.push(DLine { kind: LineKind::Hunk, old: 0, new: 0, text: crate::markup::sanitize(l), cols: Vec::new() });
+            // Kept: where it starts, and the function it's in ("@@ -1,2 +1,3 @@ fn x()").
+            let context = h.split_once(" @@").map_or("", |(_, c)| c.trim_start());
+            f.lines.push(DLine { kind: LineKind::Hunk, old, new, text: crate::markup::sanitize(context), cols: Vec::new() });
             continue;
         }
         if !in_hunk {
@@ -812,7 +815,8 @@ impl GitPage {
 
     // --------------------------------------------------------------------------- draw ---
 
-    pub fn draw(&mut self, d: &mut Desk, area: Rect) {
+    /// `map`: the conversation's colours for the theme (its diffs' and code's, used here too).
+    pub fn draw(&mut self, d: &mut Desk, area: Rect, map: &ColourMap) {
         self.hits.clear();
         let l = d.look;
         let pad = d.u(28.0);
@@ -866,7 +870,7 @@ impl GitPage {
             self.draw_list(d);
         }
         if !self.narrow || self.narrow_view {
-            self.draw_view(d);
+            self.draw_view(d, map);
         }
         self.foot(d, area, foot_h, x0, x1);
     }
@@ -987,7 +991,7 @@ impl GitPage {
         d.scrollbar(r, total, r.h, self.list_scroll);
     }
 
-    fn draw_view(&mut self, d: &mut Desk) {
+    fn draw_view(&mut self, d: &mut Desk, map: &ColourMap) {
         let l = d.look;
         let r = self.view_r;
         if self.narrow {
@@ -1008,12 +1012,12 @@ impl GitPage {
             let e = d.fit(e, BODY, false, r.w);
             d.text(r.x, r.y + d.u(20.0), &e, BODY, false, l.err);
         } else if let Ok(s) = &shown {
-            self.draw_shown(d, r, s);
+            self.draw_shown(d, r, s, map);
         }
         self.shown = Some((id, shown));
     }
 
-    fn draw_shown(&mut self, d: &mut Desk, r: Rect, s: &Shown) {
+    fn draw_shown(&mut self, d: &mut Desk, r: Rect, s: &Shown, map: &ColourMap) {
         let l = d.look;
         let inner = r.w - d.u(14.0);
         let key = (self.asked, inner.to_bits(), d.u(100.0).to_bits());
@@ -1112,30 +1116,37 @@ impl GitPage {
                     d.text(x + d.u(12.0), top + h / 2.0, &msg, SMALL, false, l.dim);
                 }
                 Row::Line { file, line, a, b, first } => {
+                    // As the conversation draws an edit: dark green and red rows, a light + and −,
+                    // dim numbers, ⋯ where lines are left out (with the hunk's function).
+                    use crate::markup::{ADD_BG, ADD_GUT, CODE_FG, DEL_BG, DEL_GUT, NUM_FG};
                     let dl = &s.files[*file].lines[*line];
-                    let band = Rect::new(x, top, inner, *h);
+                    let num_c = map.fg(NUM_FG);
                     let (bg, sign, sc) = match dl.kind {
-                        LineKind::Add => (Some(mix(l.bg, l.ok, 0.16)), "+", l.ok),
-                        LineKind::Del => (Some(mix(l.bg, l.err, 0.16)), "-", l.err),
-                        LineKind::Hunk => (Some(mix(l.bg, l.accent, 0.10)), "", l.dim),
-                        _ => (None, "", l.dim),
+                        LineKind::Add => (Some(map.bg(ADD_BG)), "+", map.fg(ADD_GUT)),
+                        LineKind::Del => (Some(map.bg(DEL_BG)), "-", map.fg(DEL_GUT)),
+                        _ => (None, "", num_c),
                     };
                     if let Some(c) = bg {
-                        d.fill(band, 0.0, c);
+                        d.fill(Rect::new(x, top, inner, *h), 0.0, c);
                     }
                     if *first {
-                        let num = |n: u32| if n == 0 { String::new() } else { n.to_string() };
-                        let (o, n) = (num(dl.old), num(dl.new));
-                        d.mono(x + (5 - o.len().min(5)) as f32 * cw, top, &o, l.faint);
-                        d.mono(x + (11 - n.len().min(5)) as f32 * cw, top, &n, l.faint);
-                        d.mono(x + 12.5 * cw, top, sign, sc);
+                        if dl.kind == LineKind::Hunk {
+                            d.mono(x + 4.0 * cw, top, "⋯", num_c);
+                            d.mono(x + 10.0 * cw, top, "⋯", num_c);
+                        } else {
+                            let num = |n: u32| if n == 0 { String::new() } else { n.to_string() };
+                            let (o, n) = (num(dl.old), num(dl.new));
+                            d.mono(x + (5 - o.len().min(5)) as f32 * cw, top, &o, num_c);
+                            d.mono(x + (11 - n.len().min(5)) as f32 * cw, top, &n, num_c);
+                            d.mono(x + 12.5 * cw, top, sign, sc);
+                        }
                     }
                     let tx = x + GUTTER_CELLS as f32 * cw;
                     let fg = match dl.kind {
-                        LineKind::Hunk | LineKind::Note => l.dim,
-                        _ => l.fg,
+                        LineKind::Hunk | LineKind::Note => num_c,
+                        _ => map.fg(CODE_FG),
                     };
-                    spans(d, &dl.text, *a, *b, &dl.cols, tx, top, fg, &l);
+                    spans(d, &dl.text, *a, *b, &dl.cols, tx, top, fg, map);
                 }
                 Row::Gap => {}
             }
@@ -1224,6 +1235,10 @@ fn lay_out(d: &mut Desk, w: f32, s: &Shown, key: (u64, u32, u32)) -> Laid {
             push(&mut laid, d.u(30.0), Row::Binary);
         }
         for (li, line) in f.lines.iter().enumerate() {
+            // Nothing's left out before a file's first lines.
+            if line.kind == LineKind::Hunk && line.old <= 1 && line.new <= 1 && line.text.is_empty() {
+                continue;
+            }
             for (k, (a, b)) in pieces(&line.text, cols).into_iter().enumerate() {
                 push(&mut laid, ch, Row::Line { file: fi, line: li, a, b, first: k == 0 });
             }
@@ -1269,7 +1284,7 @@ fn pieces(text: &str, cols: usize) -> Vec<(usize, usize)> {
 
 /// Text [a, b) of a line at (x, top), in its colours (the rest in `fg`).
 #[allow(clippy::too_many_arguments)]
-fn spans(d: &mut Desk, text: &str, a: usize, b: usize, cols: &[(usize, usize, u32)], x: f32, top: f32, fg: u32, l: &Look) {
+fn spans(d: &mut Desk, text: &str, a: usize, b: usize, cols: &[(usize, usize, u32)], x: f32, top: f32, fg: u32, map: &ColourMap) {
     let cw = d.cell().0;
     let mut at = a;
     let mut col = 0usize;
@@ -1286,7 +1301,7 @@ fn spans(d: &mut Desk, text: &str, a: usize, b: usize, cols: &[(usize, usize, u3
         if s > at {
             put(d, at, s, fg, &mut col);
         }
-        put(d, s.max(at), e, if l.light { mix(c, 0x000000, 0.4) } else { c }, &mut col);
+        put(d, s.max(at), e, map.fg(c), &mut col);
         at = at.max(e);
     }
     put(d, at, b, fg, &mut col);
@@ -1362,8 +1377,9 @@ Binary files /dev/null and b/logo.png differ",
         assert_eq!(f.len(), 4);
         assert_eq!((f[0].path.as_str(), f[0].status, f[0].add, f[0].del), ("src/a b.rs", 'M', 2, 1));
         let nums: Vec<(LineKind, u32, u32)> = f[0].lines.iter().map(|l| (l.kind, l.old, l.new)).collect();
-        assert_eq!(nums, [(LineKind::Hunk, 0, 0), (LineKind::Ctx, 10, 10), (LineKind::Del, 11, 0), (LineKind::Add, 0, 11), (LineKind::Add, 0, 12), (LineKind::Ctx, 12, 13), (LineKind::Note, 0, 0)]);
+        assert_eq!(nums, [(LineKind::Hunk, 10, 10), (LineKind::Ctx, 10, 10), (LineKind::Del, 11, 0), (LineKind::Add, 0, 11), (LineKind::Add, 0, 12), (LineKind::Ctx, 12, 13), (LineKind::Note, 0, 0)]);
         assert_eq!(f[0].lines[3].text, "let b = 3;");
+        assert_eq!(f[0].lines[0].text, "fn x() {", "a hunk: the function it's in");
         assert_eq!((f[1].path.as_str(), f[1].from.as_deref(), f[1].status), ("new.txt", Some("old.txt"), 'R'));
         assert_eq!((f[2].path.as_str(), f[2].status, f[2].del), ("gone.md", 'D', 1));
         assert!(f[3].binary && f[3].status == 'A');

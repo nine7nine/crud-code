@@ -1120,8 +1120,8 @@ fn tok_colour(t: Tok, l: &crate::desk::Look) -> u32 {
         Tok::Lit => mix(l.accent, l.err, 0.5),
         Tok::Punct => l.dim,
         Tok::Bad => l.err,
-        // The conversation's colours suit a dark page; on a light one, darker.
-        Tok::Colour(c) if l.light => mix(c, 0x000000, 0.4),
+        // The conversation's colours, as a light theme gives them.
+        Tok::Colour(c) if l.light => crate::theme::light(c, false),
         Tok::Colour(c) => c,
     }
 }

@@ -812,7 +812,7 @@ fn main() {
                 Some(Page::Git(g)) => {
                     grid.erase();
                     let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), app.scale);
-                    g.draw(&mut d, area);
+                    g.draw(&mut d, area, &grid_theme.map);
                     ops = d.ops;
                 }
                 Some(Page::File(f, _)) => {
