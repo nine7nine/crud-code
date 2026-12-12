@@ -374,6 +374,11 @@ def main():
                 ask(QUESTIONS[:1], pending)
             elif word == "tasks":
                 tasks()
+            elif word == "limit":
+                import time as _t
+                out({"type": "rate_limit_event", "session_id": SESSION, "rate_limit_info": {"status": "rejected", "resetsAt": int(_t.time()) + 7200, "rateLimitType": "five_hour"}})
+                out({"type": "result", "subtype": "success", "is_error": True, "result": "You've hit your limit · resets 5pm", "session_id": SESSION,
+                     "duration_ms": 300, "total_cost_usd": 0, "usage": {}})
             elif word == "slow":
                 slow_turn()
             elif word == "remote":

@@ -503,8 +503,9 @@ fn main() {
             let wait = if busy { 100 } else { 500 };
             if let Some(ev) = pump.wait_event_timeout(Duration::from_millis(wait)) {
                 app.handle(ev, &mut window, keyboard.mod_state(), &pending);
-            } else if busy {
-                // Timers (the file editor's check) run on this tick, not on a wake from a thread.
+            } else if busy || app.panes.iter().any(|p| p.s.continue_at.is_some()) {
+                // Timers (the file editor's check, auto-continue) run on this tick, not on a wake
+                // from a thread (whose sleep would stop while the computer does).
                 app.pump_engines(&mut window);
                 app.dirty = true;
             }
@@ -1325,6 +1326,10 @@ impl App {
         let mut notes = Vec::new();
         let mut first_msgs = Vec::new();
         for (i, p) in self.panes.iter_mut().enumerate() {
+            p.s.auto_continue = self.cfg.auto_continue;
+            if !p.s.auto_continue {
+                p.s.cancel_continue();
+            }
             let was = p.s.attention;
             if p.pump() {
                 self.dirty = true;

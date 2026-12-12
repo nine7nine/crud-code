@@ -1376,6 +1376,7 @@ mod tests {
             reverse_scroll: false,
             notifications: true,
             keep_awake: true,
+            auto_continue: false,
             window_size: None,
         };
         let run = crate::running::Running::shared();
@@ -1417,6 +1418,7 @@ mod tests {
             reverse_scroll: false,
             notifications: true,
             keep_awake: true,
+            auto_continue: false,
             window_size: None,
         };
         let here = Some((cfg.accounts[0].clone(), PathBuf::from("/p/here")));

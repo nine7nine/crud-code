@@ -327,6 +327,12 @@ pub struct Session {
     pub memory_ready: bool,
     /// /mcp's answer came: open the panel.
     pub mcp_ready: bool,
+    /// Continue by itself when the plan's limit resets (the auto_continue setting).
+    pub auto_continue: bool,
+    /// The engine said the plan's limit is reached: when it resets (epoch seconds; 0: not said).
+    limited: Option<i64>,
+    /// When this tab sends "continue" (epoch seconds), the limit having reset.
+    pub continue_at: Option<i64>,
     /// A sign-in page to open in the browser (asked for in /mcp).
     pub open_url: Option<String>,
     pub cost: f64,
@@ -432,6 +438,9 @@ impl Session {
             nudged: false,
             memory_ready: false,
             mcp_ready: false,
+            auto_continue: false,
+            limited: None,
+            continue_at: None,
             open_url: None,
             cost: 0.0,
             duration_ms: 0.0,
@@ -1308,6 +1317,14 @@ impl Session {
                 }
                 let long = self.turn_started.is_some_and(|t| t.elapsed().as_secs() >= 8);
                 self.turn_started = None;
+                // Stopped by the plan's limit: say when it resets, and carry on then if asked to
+                // (what's queued waits for that too).
+                if is_error && (self.limited.is_some() || at_limit_words(&text)) {
+                    self.limit_reached();
+                    if self.continue_at.is_some() {
+                        return;
+                    }
+                }
                 if let Some((text, images, block, tag)) = self.queue.pop_front() {
                     if let Some(b) = self.blocks.get_mut(block) {
                         b.queued = false;
@@ -1321,12 +1338,17 @@ impl Session {
                     self.notice = Some(if is_error { ("Turn stopped".into(), text.clone()) } else { ("Done".into(), first_line(&last)) });
                 }
             }
-            Msg::RateLimit { five_hour, seven_day } => {
+            Msg::RateLimit { five_hour, seven_day, status, resets_at } => {
                 if five_hour.is_some() {
                     self.five_hour = five_hour;
                 }
                 if seven_day.is_some() {
                     self.seven_day = seven_day;
+                }
+                match status.as_str() {
+                    "rejected" => self.limited = Some(resets_at),
+                    "" => {}
+                    _ => self.limited = None,
                 }
             }
             Msg::ThinkingTokens(t) => self.think_est = t,
@@ -1447,6 +1469,7 @@ impl Session {
 
     /// `submit`, marking the turn so its end shows up in `tagged_done` (a handoff's task).
     pub fn submit_tagged(&mut self, text: &str, images: Vec<Image>, tag: u64) {
+        self.cancel_continue();
         let mut b = Block::new(Kind::User, text);
         b.uuid = Some(protocol::new_uuid());
         if !images.is_empty() {
@@ -1580,6 +1603,55 @@ impl Session {
         let Some(w) = self.waiting.last() else { return false };
         let uuid = w.uuid.clone();
         self.request(Req::Withdraw { uuid });
+        true
+    }
+
+    /// A turn stopped at the plan's limit: when it resets, and what happens then.
+    fn limit_reached(&mut self) {
+        let now = now_secs();
+        let windows = [self.five_hour, self.seven_day].into_iter().flatten();
+        let full = windows.filter(|w| w.used >= 0.995 && w.resets_at > now).map(|w| w.resets_at).max();
+        let reset = self.limited.filter(|&t| t > now).or(full);
+        match reset {
+            Some(t) if self.auto_continue => {
+                // A minute's margin: the limit has surely gone by then.
+                self.continue_at = Some(t + 60);
+                self.status = format!("carries on at {}", local_clock(t + 60));
+                self.note(
+                    Kind::Sys,
+                    format!(
+                        "⏸ The plan's limit is reached. This tab carries on at {} (a minute after it resets): auto-continue is on, and that uses plan usage. Esc, or sending something yourself, calls it off.",
+                        local_clock(t + 60)
+                    ),
+                );
+            }
+            Some(t) => self.note(Kind::Sys, format!("⏸ The plan's limit is reached; it resets at {}. (Settings › Appearance › Plan limits can carry on by itself then.)", local_clock(t))),
+            None => self.note(Kind::Sys, "⏸ The plan's limit is reached. /usage says when it resets."),
+        }
+    }
+
+    /// Auto-continue's moment come: send "continue". True if it went.
+    pub fn tick(&mut self) -> bool {
+        let Some(at) = self.continue_at else { return false };
+        if now_secs() < at || self.busy || !self.alive {
+            return false;
+        }
+        self.continue_at = None;
+        self.limited = None;
+        self.status = "idle".into();
+        self.note(Kind::Sys, "▶ The plan's limit has reset: carrying on.");
+        self.submit("continue", Vec::new());
+        true
+    }
+
+    /// Esc, or a message typed: no carrying on by itself this time. True if it was waiting to.
+    pub fn cancel_continue(&mut self) -> bool {
+        if self.continue_at.take().is_none() {
+            return false;
+        }
+        if !self.busy {
+            self.status = "idle".into();
+        }
         true
     }
 
@@ -1793,6 +1865,25 @@ fn context_text(body: &Value, limit: Option<u64>, cwd: &std::path::Path) -> Stri
     m
 }
 
+/// A turn's error that says the plan's limit stopped it (when no rate_limit_event did).
+fn at_limit_words(text: &str) -> bool {
+    let t = text.to_lowercase();
+    ["hit your limit", "hit your usage limit", "usage limit reached"].iter().any(|w| t.contains(w))
+}
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+/// A moment as the clock here shows it: "15:01", or "Sat 15:01" if not today.
+pub fn local_clock(t: i64) -> String {
+    let tz = jiff::tz::TimeZone::system();
+    let Ok(ts) = jiff::Timestamp::from_second(t) else { return String::new() };
+    let z = ts.to_zoned(tz.clone());
+    let today = jiff::Timestamp::now().to_zoned(tz).date() == z.date();
+    z.strftime(if today { "%H:%M" } else { "%a %H:%M" }).to_string()
+}
+
 /// The first web address anywhere in `v` (a sign-in page in a reply).
 fn find_url(v: &Value) -> Option<String> {
     match v {
@@ -1882,6 +1973,54 @@ mod tests {
         s.submit("/compact", vec![]);
         assert!(s.waiting.is_empty());
         assert!(s.blocks.last().unwrap().queued);
+    }
+
+    #[test]
+    fn at_the_plans_limit_it_carries_on_after_the_reset_if_asked_to() {
+        let mut s = sinking();
+        s.auto_continue = true;
+        let reset = now_secs() + 3600;
+        let limit = |s: &mut Session, event: bool| {
+            s.submit("refactor it", Vec::new());
+            if event {
+                feed(s, json!({"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "resetsAt": reset, "rateLimitType": "five_hour"}}));
+            }
+            feed(s, json!({"type": "result", "subtype": "success", "is_error": true, "result": "You've hit your limit · resets 3pm", "session_id": "s"}));
+        };
+        limit(&mut s, true);
+        assert_eq!(s.continue_at, Some(reset + 60));
+        assert!(s.status.starts_with("carries on at "), "{}", s.status);
+        assert!(s.blocks.iter().any(|b| b.text.starts_with("⏸ The plan's limit is reached. This tab carries on at")));
+        assert!(!s.tick(), "not before the reset");
+        // The moment comes: "continue" goes, as a message of its own.
+        s.continue_at = Some(now_secs() - 1);
+        assert!(s.tick());
+        let sent = s.sink.as_ref().unwrap().last().unwrap().clone();
+        let c = &sent["message"]["content"];
+        assert_eq!((sent["type"].as_str(), c.as_str().or(c[0]["text"].as_str())), (Some("user"), Some("continue")));
+        assert!(s.busy && s.continue_at.is_none() && s.status != "idle");
+        feed(&mut s, json!({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "resetsAt": reset + 18000}}));
+        feed(&mut s, json!({"type": "result", "subtype": "success", "is_error": false, "result": "", "session_id": "s"}));
+        assert_eq!((s.continue_at, s.status.as_str()), (None, "idle"));
+
+        // Sending something yourself calls it off; so does turning the setting off (cancel).
+        limit(&mut s, true);
+        assert!(s.continue_at.is_some());
+        s.submit("never mind, do this", Vec::new());
+        assert!(s.continue_at.is_none());
+        feed(&mut s, json!({"type": "result", "subtype": "success", "is_error": false, "result": "", "session_id": "s"}));
+
+        // Off: it only says when the limit resets. With no event, the words and a full window do.
+        s.auto_continue = false;
+        feed(&mut s, json!({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed_warning"}}));
+        s.five_hour = Some(Window { used: 1.0, resets_at: reset });
+        limit(&mut s, false);
+        assert!(s.continue_at.is_none());
+        assert!(s.blocks.last().unwrap().text.starts_with("⏸ The plan's limit is reached; it resets at "), "{}", s.blocks.last().unwrap().text);
+        // Any other error isn't the limit.
+        s.submit("again", Vec::new());
+        feed(&mut s, json!({"type": "result", "subtype": "error_during_execution", "is_error": true, "result": "API Error: 500", "session_id": "s"}));
+        assert!(!s.blocks.last().unwrap().text.starts_with("⏸"));
     }
 
     #[test]

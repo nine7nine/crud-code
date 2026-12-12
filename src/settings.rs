@@ -363,6 +363,7 @@ enum Act {
     ReverseScroll,
     Notifications,
     KeepAwake,
+    AutoContinue,
     /// The window's size when it opens: typed (or Del for the default).
     WindowSize,
     /// … or this window's.
@@ -1740,6 +1741,14 @@ impl Settings {
             "keep_awake: no sleep while a tab is working (waiting for you doesn't count). The screen still locks.",
             vec![Widget::Toggle { on, act: Act::KeepAwake }],
         ));
+        v.push(Row::gap());
+        v.push(Row::heading("Plan limits"));
+        let on = self.raw_get(&["auto_continue"]).and_then(Value::as_bool).unwrap_or(false);
+        v.push(Row::control(
+            "Carry on by itself when the plan's limit resets",
+            "auto_continue: when a turn stops at the plan's limit, the tab sends “continue” a minute after the limit resets. That uses plan usage, as any message does. Esc in the tab, or sending something yourself, calls it off.",
+            vec![Widget::Toggle { on, act: Act::AutoContinue }],
+        ));
         v
     }
 
@@ -2535,6 +2544,13 @@ impl Settings {
             Act::KeepAwake => match toggle(&how) {
                 Some(on) => self.edit_config(&format!("keep awake {}", if on { "on" } else { "off" }), |m, _| {
                     m.insert("keep_awake".into(), json!(on));
+                    Ok(())
+                }),
+                None => SetFx::default(),
+            },
+            Act::AutoContinue => match toggle(&how) {
+                Some(on) => self.edit_config(&format!("auto-continue {}", if on { "on" } else { "off" }), |m, _| {
+                    m.insert("auto_continue".into(), json!(on));
                     Ok(())
                 }),
                 None => SetFx::default(),
@@ -4034,6 +4050,7 @@ pub(crate) fn check_config(v: &Value) -> Result<(), String> {
     is("reverse_scroll", Value::is_boolean)?;
     is("notifications", Value::is_boolean)?;
     is("keep_awake", Value::is_boolean)?;
+    is("auto_continue", Value::is_boolean)?;
     is("folders", |f| f.as_object().is_some_and(|f| f.values().all(Value::is_string)))?;
     is("accounts", |a| {
         a.as_object().is_some_and(|a| {
@@ -4282,6 +4299,7 @@ mod tests {
             reverse_scroll: false,
             notifications: true,
             keep_awake: true,
+            auto_continue: false,
             window_size: None,
         };
         let paths = Paths { config: t.0.join("xdg/crud-code/config.json"), home: t.0.join("home"), audit: t.0.join("state/handoffs.jsonl"), bin: "/nonexistent/claude".into(), checks: false };
@@ -4732,6 +4750,7 @@ mod tests {
             reverse_scroll: false,
             notifications: true,
             keep_awake: true,
+            auto_continue: false,
             window_size: None,
         };
         let a = cfg.accounts[0].clone();

@@ -160,6 +160,10 @@ and each account's settings.json, CLAUDE.md and settings.local.json. Edit opens 
   until then. ↑ takes back the last one to edit it, and Esc puts back whatever Claude hasn't
   read. If the turn ends first, Claude answers it in a turn of its own. Commands and handoff tasks
   still wait for the turn's end.
+- **When the plan's limit is reached:** the tab says when it resets. With Settings › Appearance ›
+  "Carry on by itself when the plan's limit resets" on (it's off unless you turn it on), the tab
+  sends "continue" a minute after the reset, and what was queued follows. That uses plan usage, as
+  any message does. Esc in the tab, or sending something yourself, calls it off.
 - **Plan usage on every account:** the Sessions page (Ctrl+T) has a "Plan usage" tab: each
   account's session and week limits, how much is used and when each resets, without a tab open on
   it. Checking starts each account's Claude Code for a moment (with its hooks and MCP servers

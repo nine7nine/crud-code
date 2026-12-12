@@ -343,6 +343,7 @@ mod tests {
             reverse_scroll: false,
             notifications: true,
             keep_awake: true,
+            auto_continue: false,
             window_size: None,
         }
     }

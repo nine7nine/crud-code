@@ -66,7 +66,7 @@ const CLIENT_COMMANDS: &[(&str, &str)] = &[
     ("tasks", "Background tasks: see their output or stop them"),
     ("context", "Show current context usage"),
     ("usage", "Show plan usage and limits"),
-    ("cost", "Show session cost and duration"),
+    ("cost", "This session's duration, context and turns (a plan's use: /usage)"),
     ("status", "Show account and session status"),
     ("login", "How to log this account in"),
     ("logout", "Log this tab's account out of Claude Code (asks first)"),
@@ -749,6 +749,8 @@ impl Pane {
     /// Take in what the engine and any `!` commands produced. True if anything changed.
     pub fn pump(&mut self) -> bool {
         let mut changed = self.s.pump();
+        // Auto-continue, once the plan's limit has reset.
+        changed |= self.s.tick();
         // Withdrawn messages (Esc, ↑, a restart) come back to the input box.
         let back = std::mem::take(&mut self.s.put_back);
         if !back.is_empty() {
@@ -2110,20 +2112,13 @@ impl Pane {
         };
         let stx = w - str_width(status) - 1;
         let ses = if s.session_id.is_empty() { "new session".to_string() } else { format!("session {}", &s.session_id[..s.session_id.len().min(8)]) };
-        let sesx = w - 1 - STATEW - 2 - str_width(&ses);
+        // Room for the status, however long it is ("carries on at Sat 15:01").
+        let sesx = w - 1 - STATEW.max(str_width(status)) - 2 - str_width(&ses);
         if sesx > fx + 2 {
             g.set_fg(0x6b6b73);
             g.put_str_yx(row, sesx, &ses);
         }
-
-        if s.cost > 0.0 {
-            let cst = if s.cost < 1.0 { format!("${:.4}", s.cost) } else { format!("${:.2}", s.cost) };
-            let cx = sesx - str_width(&cst) - 2;
-            if cx > fx + 2 {
-                g.set_fg(0x5f8f6f);
-                g.put_str_yx(row, cx, &cst);
-            }
-        }
+        // (No money figure: a plan's use shows in the header's bars and /usage.)
         if stx > fx + 1 {
             g.set_fg(scol);
             g.put_str_yx(row, stx, status);
@@ -2892,6 +2887,8 @@ impl Pane {
                 if k == Key::Esc {
                     if self.s.busy {
                         self.s.interrupt();
+                    } else if self.s.cancel_continue() {
+                        self.note(Kind::Sys, "⏸ Not carrying on by itself this time: send something when you're ready.");
                     } else if !self.ed.is_empty() || !self.images.is_empty() {
                         self.ed.clear();
                         self.images.clear();
@@ -3657,8 +3654,7 @@ impl Pane {
                 self.note(
                     Kind::Sys,
                     format!(
-                        "Session cost\n  total:    ${:.4}\n  duration: {}m {:02}s (wall)\n  context:  {} tokens\n  turns:    {turns}",
-                        self.s.cost,
+                        "This session\n  duration: {}m {:02}s (wall)\n  context:  {} tokens\n  turns:    {turns}\nOn a plan, messages have no price of their own: /usage shows how much of the plan is used (every account's: the Sessions page, Plan usage).",
                         s / 60,
                         s % 60,
                         fmt_k(self.s.context_tokens as f64)
