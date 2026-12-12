@@ -7,6 +7,7 @@ picks a scene by its first word:
   ask1   one question
   tasks  a background shell task that keeps running, then a hook's output
   edit   an edit to a file (so /rewind has code to put back)
+  code   a reply with a long one-line command and a PowerShell script in code blocks
   remote messages from elsewhere, as with Remote Control on: one typed in the Claude app, one
          from another session, and a permission request answered in the app
   (else) a short reply
@@ -261,6 +262,9 @@ def main():
                 tasks()
             elif word == "remote":
                 remote()
+            elif word == "code":
+                assistant([{"type": "text", "text": "Clean up old logs (a dry run first):\n\n```powershell\nGet-ChildItem -Path C:\\Logs -Recurse -Filter *.log | Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-30) } | Remove-Item -WhatIf\n```\n\nAnd the script for the nightly job:\n\n```powershell\n$ErrorActionPreference = 'Stop'\nforeach ($f in Get-ChildItem C:\\Logs -Filter *.log) {\n    if ($f.Length -gt 1MB) {\n        Compress-Archive -Path $f.FullName -DestinationPath \"$($f.FullName).zip\" -Force\n        Remove-Item $f.FullName\n    }\n}\nWrite-Host 'done'\n```"}])
+                result("done")
             elif word == "essay":
                 parts = ["## How the cache works", ""]
                 for i in range(1, 31):

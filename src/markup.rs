@@ -20,12 +20,35 @@ pub struct Span {
     pub styles: u8,
 }
 
+/// Columns a code block's copy button takes at the right of its first row (" copy " and a gap).
+pub const COPY_BUTTON_W: i32 = 10;
+
 /// One drawn row of the transcript.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Line {
     pub spans: Vec<Span>,
     /// Fill the whole row with this background (the user's messages).
     pub row_bg: Option<u32>,
+    /// What of the row a copy takes (None: all of it).
+    pub copy: Option<CopySpan>,
+    /// A code block's rows: the block's code as written (tabs and all), for its copy button
+    /// (shared by all of them, so the button can sit on whichever is in view).
+    pub code: Option<std::sync::Arc<str>>,
+}
+
+/// The part of a row that's text, for copying: the block's lead, hanging indents, code padding,
+/// quote bars and line-number gutters are left out, and a row wrapped from the one above joins
+/// it again (with the spaces the wrap dropped), so a copy has the text's own lines.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CopySpan {
+    /// Characters at the start that aren't copied.
+    pub skip: usize,
+    /// Characters after them that are.
+    pub len: usize,
+    /// The row continues the one above (a wrap, not a new line).
+    pub join: bool,
+    /// Spaces the wrap dropped after this row.
+    pub gap: usize,
 }
 
 impl Line {
@@ -247,7 +270,39 @@ fn to_line(cells: &[Cell], row_bg: Option<u32>) -> Line {
             }
         }
     }
-    Line { spans, row_bg }
+    Line { spans, row_bg, copy: None, code: None }
+}
+
+/// The text a selection covers: rows `first..=last` (None: a gap between blocks), from column
+/// `c0` of the first to before column `c1` of the last. Each row gives what its `copy` says;
+/// wrapped rows join, other rows end with a newline (trailing spaces trimmed).
+pub fn copy_text(rows: &[Option<&Line>], c0: i32, c1: i32) -> String {
+    let mut out = String::new();
+    for (i, row) in rows.iter().enumerate() {
+        let text = row.map(|l| l.text()).unwrap_or_default();
+        let info = row.and_then(|l| l.copy);
+        let (skip, end) = info.map_or((0, usize::MAX), |c| (c.skip, c.skip + c.len));
+        let (a, b) = (if i == 0 { c0 } else { 0 }, if i + 1 == rows.len() { c1 } else { i32::MAX });
+        let mut x = 0;
+        for (k, ch) in text.chars().enumerate() {
+            if x >= a && x < b && k >= skip && k < end {
+                out.push(ch);
+            }
+            x += char_width(ch).max(1);
+        }
+        if i + 1 < rows.len() {
+            let joins = rows[i + 1].and_then(|l| l.copy).is_some_and(|c| c.join);
+            match info {
+                Some(c) if joins => out.extend(std::iter::repeat_n(' ', c.gap)),
+                _ => {
+                    let t = out.trim_end_matches(' ').len();
+                    out.truncate(t);
+                    out.push('\n');
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Collects a block's rows. The block's first row starts with its lead ("⏺ ", "● ", "  ⎿  ", …);
@@ -257,11 +312,15 @@ struct Out {
     lines: Vec<Line>,
     lead: Option<Vec<Cell>>,
     indent: i32,
+    /// `put`'s `first` is part of the text (a list's bullet, an indent), not a gutter: copied.
+    keep_first: bool,
+    /// Columns kept free at the right (a code block's first line leaves room for its copy button).
+    reserve: i32,
 }
 
 impl Out {
     fn new(w: i32) -> Out {
-        Out { w: w.max(1), lines: Vec::new(), lead: None, indent: 0 }
+        Out { w: w.max(1), lines: Vec::new(), lead: None, indent: 0, keep_first: false, reserve: 0 }
     }
     /// The next row starts with `s`; rows after it are indented by its width.
     fn lead(&mut self, s: &str, st: Sty) {
@@ -271,7 +330,7 @@ impl Out {
     }
     /// Columns left for content after the indent and a `pre`-wide prefix.
     fn avail(&self, pre: i32) -> i32 {
-        (self.w - self.indent - pre).max(1)
+        (self.w - self.indent - pre - self.reserve).max(1)
     }
     /// One logical line: `first` before its first row, `cont` before the wrapped ones, then
     /// `body` wrapped. `fill`: a background for everything after the indent, padded to the
@@ -279,12 +338,20 @@ impl Out {
     fn put(&mut self, first: &[Cell], cont: &[Cell], body: &[Cell], fill: Option<u32>, row_bg: Option<u32>) {
         let pre_w = cells_width(first).max(cells_width(cont));
         let avail = self.avail(pre_w);
-        for (j, (a, b)) in wrap_ranges(body, avail).into_iter().enumerate() {
+        let ranges = wrap_ranges(body, avail);
+        for (j, &(a, b)) in ranges.iter().enumerate() {
             let mut row: Vec<Cell> = match self.lead.take() {
                 Some(l) => l,
                 None => vec![(' ', Sty::new(FG_ARG)); self.indent as usize],
             };
             let start = row.len();
+            let kept = if j == 0 && self.keep_first { first.len() } else { 0 };
+            let mut copy = CopySpan {
+                skip: start + if j == 0 { first.len() } else { cont.len() } - kept,
+                len: kept + (b - a),
+                join: j > 0,
+                gap: ranges.get(j + 1).map_or(0, |n| n.0 - b),
+            };
             row.extend_from_slice(if j == 0 { first } else { cont });
             row.extend_from_slice(&body[a..b]);
             if let Some(bg) = fill {
@@ -304,7 +371,10 @@ impl Out {
             });
             let keep = keep.count();
             row.truncate(keep);
-            self.lines.push(to_line(&row, row_bg));
+            copy.len = copy.len.min(row.len().saturating_sub(copy.skip));
+            let mut line = to_line(&row, row_bg);
+            line.copy = Some(copy);
+            self.lines.push(line);
         }
     }
     fn text(&mut self, s: &str, st: Sty) {
@@ -415,11 +485,9 @@ fn result(o: &mut Out, b: &Block, expand: bool) {
         && b.tool.as_deref() == Some("Read")
         && let Some(path) = b.input.as_ref().and_then(|i| i.get("file_path")).and_then(Value::as_str)
     {
-        let lang = Lang::from_path(path);
-        if lang != Lang::Plain {
-            read_lines(o, &b.text, lang, expand);
-            return;
-        }
+        // Any file, highlighted or not: its numbers in a gutter (left out of a copy).
+        read_lines(o, &b.text, Lang::from_path(path), expand);
+        return;
     }
     if !b.is_error
         && b.tool.as_deref() == Some("Bash")
@@ -501,6 +569,9 @@ fn tool(o: &mut Out, b: &Block, expand: bool) {
     o.lead(if nested { "  ⎿ " } else { "● " }, if st { Sty::new(COL_OK) } else { brand });
     let mut head: Vec<Cell> = Vec::new();
     let mut more_head: Vec<Vec<Cell>> = Vec::new();
+    // A command's rows: what's before the command on each ("$ ", "Bash(", the later lines' indent)
+    // and the stock look's closing ")" aren't copied, so a copy is the command as it ran.
+    let (mut head_pre, mut more_pre, mut closed) = (0, 0, false);
     let named = |head: &mut Vec<Cell>, label: &str, rest: &str| {
         push(head, label, brand);
         if st {
@@ -522,6 +593,8 @@ fn tool(o: &mut Out, b: &Block, expand: bool) {
             } else {
                 push(&mut head, "$ ", brand);
             }
+            head_pre = head.len();
+            more_pre = 2;
             let (mut hl, mut hl_doc) = (HlState::default(), HlState::default());
             // Inside a heredoc: (its end marker, its language).
             let mut doc: Option<(String, Lang)> = None;
@@ -555,6 +628,7 @@ fn tool(o: &mut Out, b: &Block, expand: bool) {
                 more_head.push(cells_of(&format!("  … +{n} line{}  (ctrl-o to expand)", if n == 1 { "" } else { "s" }), dim.ital()));
             } else if st {
                 push(more_head.last_mut().unwrap_or(&mut head), ")", arg);
+                closed = true;
             }
         }
         "Read" => {
@@ -606,9 +680,23 @@ fn tool(o: &mut Out, b: &Block, expand: bool) {
             }
         }
     }
-    o.put(&[], &[], &head, None, None);
-    for r in more_head {
-        o.put(&[], &[], &r, None, None);
+    let close = |o: &mut Out| {
+        if let Some(c) = o.lines.last_mut().and_then(|l| l.copy.as_mut()) {
+            c.len = c.len.saturating_sub(1);
+        }
+    };
+    let pre = head_pre.min(head.len());
+    o.put(&head[..pre], &[], &head[pre..], None, None);
+    if closed && more_head.is_empty() {
+        close(o);
+    }
+    let n = more_head.len();
+    for (k, r) in more_head.into_iter().enumerate() {
+        let pre = more_pre.min(r.len());
+        o.put(&r[..pre], &[], &r[pre..], None, None);
+        if closed && k + 1 == n {
+            close(o);
+        }
     }
     if nested {
         return;
@@ -650,7 +738,9 @@ fn tool(o: &mut Out, b: &Block, expand: bool) {
                     Some("in_progress") => ("▸ ", Sty::new(COL_WARN).bold()),
                     _ => ("☐ ", Sty::new(0xb0b0b0)),
                 };
+                o.keep_first = true;
                 o.put(&cells_of(mark, st), &cells_of("  ", st), &cells_of(&content, st), None, None);
+                o.keep_first = false;
             }
         }
         _ => {}
@@ -840,7 +930,9 @@ fn shell_output(o: &mut Out, raw: &str, cmd: &str, expand: bool) -> bool {
             let mut first = cells_of(path, Sty::new(COL_DIM));
             push(&mut first, &format!(":{num}  "), Sty::new(NUM_FG));
             let body = highlight(&sanitize(code), Lang::from_path(path), &mut st, base);
+            o.keep_first = true;
             o.put(&first, &cells_of("  ", base), &body, None, None);
+            o.keep_first = false;
         } else if k.numbered
             && let Some((num, code)) = num_code(l)
         {
@@ -850,7 +942,10 @@ fn shell_output(o: &mut Out, raw: &str, cmd: &str, expand: bool) -> bool {
                 Some(lang) => highlight(&sanitize(code), lang, &mut st, base),
                 None => cells_of(&sanitize(code), base),
             };
+            // The command printed these numbers: they're its output.
+            o.keep_first = true;
             o.put(&first, &cont, &body, None, None);
+            o.keep_first = false;
         } else {
             match k.lang.filter(|_| k.only_code) {
                 Some(lang) => {
@@ -1204,9 +1299,22 @@ fn table(o: &mut Out, rows: &[Vec<String>], align: &[Align], base: Sty) {
 
 /// A markdown text (assistant, thinking, Crud-Code's notes) in `base` style.
 fn markdown(o: &mut Out, text: &str, base: Sty) {
+    // The text as written, line for line with the cleaned one (cleaning keeps the newlines): what
+    // a code block's copy button copies.
+    let raw: Vec<String> = text.split('\n').map(|l| l.chars().filter(|&c| c == '\t' || !c.is_control()).collect()).collect();
     let text = sanitize(text);
     let lines: Vec<&str> = text.split('\n').collect();
     let mut fence: Option<Fence> = None;
+    // The open code block: its first row, and its code so far.
+    let mut code_at: Option<(usize, Vec<String>)> = None;
+    let finish = |o: &mut Out, at: Option<(usize, Vec<String>)>| {
+        if let Some((row, code)) = at {
+            let code: std::sync::Arc<str> = std::sync::Arc::from(code.join("\n"));
+            for l in o.lines.iter_mut().skip(row) {
+                l.code = Some(code.clone());
+            }
+        }
+    };
     let mut hl = HlState::default();
     let mut i = 0;
     while i < lines.len() {
@@ -1214,12 +1322,21 @@ fn markdown(o: &mut Out, text: &str, base: Sty) {
         if let Some(f) = &fence {
             if fence_closes(line, f) {
                 fence = None;
+                finish(o, code_at.take());
             } else {
+                let mut first = false;
+                if let Some((_, code)) = &mut code_at {
+                    first = code.is_empty();
+                    code.push(strip_indent(raw.get(i).map_or(line, |r| r.as_str()), f.indent).to_string());
+                }
                 let code = strip_indent(line, f.indent);
                 let st = Sty::new(CODE_FG);
                 let cells = highlight(code, f.lang, &mut hl, st);
                 let pad = [(' ', st.on(Some(COL_CODEBG)))];
+                // The block's first line leaves room at the right for its copy button.
+                o.reserve = if first { COPY_BUTTON_W } else { 0 };
                 o.put(&pad, &pad, &cells, Some(COL_CODEBG), None);
+                o.reserve = 0;
             }
             i += 1;
             continue;
@@ -1239,6 +1356,7 @@ fn markdown(o: &mut Out, text: &str, base: Sty) {
                 continue;
             }
             fence = Some(f);
+            code_at = Some((o.lines.len(), Vec::new()));
             hl = HlState::default();
             i += 1;
             continue;
@@ -1291,14 +1409,20 @@ fn markdown(o: &mut Out, text: &str, base: Sty) {
             let cont = cells_of(&" ".repeat(ind + str_width(&marker) as usize), base);
             let rc: Vec<char> = rest.chars().collect();
             inline(&rc, base, &mut body);
+            o.keep_first = true;
             o.put(&first, &cont, &body, None, None);
+            o.keep_first = false;
         } else {
             let lead = cells_of(&" ".repeat(ind), base);
             inline(&chars, base, &mut body);
+            o.keep_first = true;
             o.put(&lead, &lead, &body, None, None);
+            o.keep_first = false;
         }
         i += 1;
     }
+    // A block still coming in (no closing fence yet) can be copied too.
+    finish(o, code_at);
 }
 
 fn strip_indent(line: &str, n: usize) -> &str {
@@ -2322,6 +2446,83 @@ pub fn edit_start_line(input: &Value) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Everything a block draws, selected and copied.
+    fn copy_all(lines: &[Line]) -> String {
+        let rows: Vec<Option<&Line>> = lines.iter().map(Some).collect();
+        copy_text(&rows, 0, i32::MAX)
+    }
+
+    #[test]
+    fn a_copy_has_the_texts_own_lines_not_the_screens_rows() {
+        let text = "This is a long paragraph that will wrap across several rows at this width.\n\n- first item that is long enough to wrap around\n  - nested item\n\n```rust\nfn main() {\n    let x = 1; // a comment long enough to wrap the code row\n}\n```\n\n> quoted words that wrap onto another row here\n\n    indented line";
+        let lines = block_lines(&block(Kind::Assistant, text), 30, false);
+        let got = copy_all(&lines);
+        eprintln!("{got}");
+        assert_eq!(
+            got,
+            "This is a long paragraph that will wrap across several rows at this width.\n\n• first item that is long enough to wrap around\n  • nested item\n\nfn main() {\n    let x = 1; // a comment long enough to wrap the code row\n}\n\nquoted words that wrap onto another row here\n\n    indented line"
+        );
+        // The user's own message: its lines, without the "> ".
+        let lines = block_lines(&block(Kind::User, "first line of mine, long enough to wrap\nsecond"), 24, false);
+        assert_eq!(copy_all(&lines), "first line of mine, long enough to wrap\nsecond");
+        // Part of a row: from where the selection starts, never the lead.
+        let lines = block_lines(&block(Kind::Assistant, "hello world"), 40, false);
+        assert_eq!(copy_text(&[Some(&lines[0])], 0, 7), "hello");
+        assert_eq!(copy_text(&[Some(&lines[0])], 8, i32::MAX), "world");
+        // A file Claude read: its code, without the line numbers.
+        let mut r = block(Kind::Result, "     1\tfn main() {\n     2\t    println!(\"hi\");\n     3\t}");
+        r.tool = Some("Read".into());
+        r.input = Some(json!({"file_path": "src/main.rs"}));
+        assert_eq!(copy_all(&block_lines(&r, 60, false)), "fn main() {\n    println!(\"hi\");\n}");
+        r.input = Some(json!({"file_path": "notes.txt"}));
+        r.text = "     1\tplain words\n     2\tmore".into();
+        assert_eq!(copy_all(&block_lines(&r, 60, false)), "plain words\nmore");
+        // A command's output, as it printed it.
+        let mut r = block(Kind::Result, "total 8\n-rw-r--r-- 1 me me 42 notes.txt");
+        r.tool = Some("Bash".into());
+        assert_eq!(copy_all(&block_lines(&r, 60, false)), "total 8\n-rw-r--r-- 1 me me 42 notes.txt");
+        // An edit's rows: the code, without the line numbers and +/- gutter.
+        let mut b = tool_block("Edit", json!({"file_path": "src/main.rs", "old_string": "let a = 1;\n", "new_string": "let a = 2;\nlet b = 3;\n"}));
+        b.line = Some(41);
+        let lines = block_lines(&b, 80, false);
+        assert_eq!(copy_all(&lines[2..]), "let a = 1;\nlet a = 2;\nlet b = 3;");
+        // A long one-line command wraps on screen but copies as the one line it is; a long
+        // unbroken argument too; a multi-line one keeps its lines.
+        let cmd = "cargo build --release --target x86_64-unknown-linux-gnu && ./target/x86_64-unknown-linux-gnu/release/crud-code --snapshot /tmp/out.png";
+        let lines = block_lines(&tool_block("Bash", json!({"command": cmd})), 36, false);
+        assert!(lines.len() > 3);
+        assert_eq!(copy_all(&lines), cmd);
+        let lines = block_lines(&tool_block("Bash", json!({"command": "cat <<'EOF' > a.txt\nhello  there\nEOF"})), 60, false);
+        assert_eq!(copy_all(&lines), "cat <<'EOF' > a.txt\nhello  there\nEOF");
+        set_stock(true);
+        let lines = block_lines(&tool_block("Bash", json!({"command": "ls -la"})), 60, false);
+        set_stock(false);
+        assert_eq!(lines[0].text().trim_end(), "● Bash(ls -la)");
+        assert_eq!(copy_all(&lines), "ls -la");
+        // In a reply's code block, the same.
+        let text = format!("Run:\n\n```bash\n{cmd}\n```");
+        let lines = block_lines(&block(Kind::Assistant, &text), 40, false);
+        assert_eq!(copy_all(&lines), format!("Run:\n\n{cmd}"));
+    }
+
+    #[test]
+    fn a_code_blocks_copy_button_copies_its_code_as_written() {
+        let script = "$ErrorActionPreference = 'Stop'\nforeach ($f in Get-ChildItem -Recurse -Filter *.log | Where-Object { $_.Length -gt 1MB }) {\n\tCompress-Archive -Path $f.FullName -DestinationPath \"$($f.FullName).zip\" -Force\n}\n";
+        let text = format!("Here:\n\n```powershell\n{script}```\n\nand\n\n```\nsecond\n```");
+        let lines = block_lines(&block(Kind::Assistant, &text), 40, false);
+        // Each block's rows (and only those) carry its code: exactly, tabs kept, no fences.
+        let mut codes: Vec<(usize, String)> = lines.iter().enumerate().filter_map(|(i, l)| l.code.as_ref().map(|c| (i, c.to_string()))).collect();
+        assert!(codes.iter().all(|(i, _)| lines[*i].text().trim() != "and" && !lines[*i].text().contains("Here")));
+        codes.dedup_by(|a, b| a.1 == b.1);
+        assert_eq!(codes.len(), 2);
+        assert_eq!(codes[0], (2, script.trim_end_matches('\n').to_string()));
+        assert_eq!(codes[1].1, "second");
+        assert!(lines[codes[1].0].text().contains("second"));
+        // Still being written (no closing fence yet): copyable already.
+        let lines = block_lines(&block(Kind::Assistant, "```sh\nls -la\necho hi"), 40, false);
+        assert_eq!(lines[0].code.as_deref(), Some("ls -la\necho hi"));
+    }
     use serde_json::json;
 
     fn block(kind: Kind, text: &str) -> Block {

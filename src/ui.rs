@@ -187,6 +187,8 @@ struct Geo {
     /// The scrollbar: column, and the rows of its track.
     sb_col: i32,
     sb: Option<(i32, i32)>,
+    /// Code blocks' copy buttons: (row, first column, end column, the code).
+    copy_btns: Vec<(i32, i32, i32, std::sync::Arc<str>)>,
 }
 
 /// What a pane asks of the window.
@@ -363,6 +365,11 @@ pub struct Pane {
     find: Option<Find>,
     /// The link under the mouse: (view row, first column, end column), underlined.
     hover_link: Option<(usize, i32, i32)>,
+    /// The row of the code block copy button under the mouse.
+    hover_copy: Option<i32>,
+    /// A selection being dragged past the conversation's top (-1) or bottom (1) edge: it keeps
+    /// scrolling while held there (the column, and when it last moved).
+    drag_edge: (i32, i32, Instant),
     /// The handoff prompt's option under the mouse.
     prompt_hover: Option<usize>,
     /// Opening a copy of a session that's running elsewhere (from the Sessions page).
@@ -638,6 +645,8 @@ impl Pane {
             editing: None,
             find: None,
             hover_link: None,
+            hover_copy: None,
+            drag_edge: (0, 0, Instant::now()),
             prompt_hover: None,
             copying: false,
             last_esc: None,
@@ -811,7 +820,7 @@ impl Pane {
 
     /// Something animates (a spinner, a toast about to expire).
     pub fn animating(&self) -> bool {
-        self.s.busy || !self.bash_jobs.is_empty() || !self.jobs.is_empty() || self.toast.as_ref().is_some_and(|(_, t)| Instant::now() < *t)
+        self.s.busy || !self.bash_jobs.is_empty() || !self.jobs.is_empty() || self.toast.as_ref().is_some_and(|(_, t)| Instant::now() < *t) || (self.sel.drag && self.drag_edge.0 != 0)
     }
 
     // ------------------------------------------------------------------------------ drawing ---
@@ -1074,11 +1083,22 @@ impl Pane {
             // More to lay out: another frame soon.
             (self.wake)();
         }
+        // A selection held past an edge keeps going.
+        let (edge, _, last) = self.drag_edge;
+        if self.sel.drag && edge != 0 && last.elapsed() >= Duration::from_millis(30) {
+            self.scroll = if edge < 0 { (self.scroll + 1).min(max_scroll) } else { self.scroll.saturating_sub(1) };
+            self.drag_edge.2 = Instant::now();
+        }
         let first = total.saturating_sub(body as usize + self.scroll);
+        if self.sel.drag && edge != 0 && total > 0 {
+            let li = if edge < 0 { first } else { (first + body.max(1) as usize - 1).min(total - 1) };
+            self.sel.c = (li, if edge < 0 { 0 } else { i32::MAX / 2 });
+        }
         self.geo.hdr = hdr;
         self.geo.body = body;
         self.geo.first = first;
         let selr = self.sel.on.then(|| self.sel.ordered());
+        let mut btns: Vec<(i32, i32, i32, std::sync::Arc<str>)> = Vec::new();
         for r in 0..body {
             let li = first + r as usize;
             if li >= total {
@@ -1101,6 +1121,28 @@ impl Pane {
             }
             g.set_styles(0);
             g.set_bg_default();
+            // A code block's copy button: at the right of its first row in view with room for it.
+            if let Some(code) = &line.code
+                && !btns.iter().any(|b| std::sync::Arc::ptr_eq(&b.3, code))
+            {
+                const LABEL: &str = " copy ";
+                let x0 = w - LABEL.len() as i32 - 2;
+                if str_width(line.text().trim_end()) + markup::COPY_BUTTON_W - LABEL.len() as i32 - 2 <= x0 {
+                    let hot = self.hover_copy == Some(y);
+                    g.set_fg(if hot { COL_LINK } else { 0x8a93a6 });
+                    match line.spans.last().and_then(|s| s.bg) {
+                        Some(b) => g.set_bg(b),
+                        None => g.set_bg_default(),
+                    }
+                    if hot {
+                        g.set_styles(crate::grid::UNDERLINE);
+                    }
+                    g.put_cols_yx(y, x0, LABEL.len() as i32, LABEL);
+                    g.set_styles(0);
+                    g.set_bg_default();
+                    btns.push((y, x0, x0 + LABEL.len() as i32, code.clone()));
+                }
+            }
             if let Some(((sl, sc), (el, ec))) = selr
                 && li >= sl
                 && li <= el
@@ -1128,6 +1170,7 @@ impl Pane {
                 }
             }
         }
+        self.geo.copy_btns = btns;
         // A slim scrollbar when there's more than fits; wider while it's being dragged.
         self.geo.sb = None;
         if total > body as usize && body >= 3 {
@@ -2606,6 +2649,12 @@ impl Pane {
                     self.sel.on = false;
                     return fx;
                 }
+                if let Some(code) = self.copy_btn_at(row, col) {
+                    let n = code.lines().count();
+                    self.toast(format!("✓ copied the code ({n} line{})", if n == 1 { "" } else { "s" }));
+                    self.sel.on = false;
+                    return Fx { copy: Some(code.to_string()), ..fx };
+                }
                 let (li, c, inbody) = self.sel_hit(row, col);
                 if clicks >= 2 {
                     self.sel_word(li, c, inbody);
@@ -2619,6 +2668,7 @@ impl Pane {
             }
             Mouse::Hover => {
                 self.hover_link = self.link_at(row, col).map(|(li, a, b, _)| (li, a, b));
+                self.hover_copy = self.copy_btn_at(row, col).map(|_| row);
                 // Over a handoff's options: the box takes that option's account colour.
                 self.prompt_hover = match (&self.handoff, &self.overlay, &self.menu) {
                     (Some(_), None, None) => self.geo.click.get(row.max(0) as usize).copied().flatten(),
@@ -2643,18 +2693,25 @@ impl Pane {
                     return fx;
                 }
                 if self.sel.drag {
-                    // Dragging past the transcript's edges scrolls it.
-                    if row < self.geo.hdr {
-                        self.scroll += 1;
+                    // Past the transcript's edges, it scrolls (and keeps scrolling while held).
+                    let edge = if row < self.geo.hdr {
+                        -1
                     } else if row >= self.geo.hdr + self.geo.body {
-                        self.scroll = self.scroll.saturating_sub(1);
+                        1
+                    } else {
+                        0
+                    };
+                    if edge != 0 && self.drag_edge.0 == 0 {
+                        self.drag_edge.2 = Instant::now() - Duration::from_secs(1);
                     }
+                    self.drag_edge = (edge, col, self.drag_edge.2);
                     let (li, c, _) = self.sel_hit(row, col);
                     self.sel.c = (li, c);
                 }
             }
             Mouse::Release => {
                 self.sb_drag = false;
+                self.drag_edge.0 = 0;
                 if self.sel.drag {
                     self.sel.drag = false;
                     if self.sel.a == self.sel.c {
@@ -2671,6 +2728,14 @@ impl Pane {
             }
         }
         fx
+    }
+
+    /// The code a copy button at this cell copies (none under an overlay or menu).
+    fn copy_btn_at(&self, row: i32, col: i32) -> Option<std::sync::Arc<str>> {
+        if self.overlay.is_some() || self.menu.is_some() {
+            return None;
+        }
+        self.geo.copy_btns.iter().find(|b| b.0 == row && col >= b.1 && col < b.2).map(|b| b.3.clone())
     }
 
     /// The link at a cell of the conversation: (view row, first column, end column, target). A
@@ -2759,6 +2824,9 @@ impl Pane {
         if self.geo.click.get(row.max(0) as usize).is_some_and(|c| c.is_some()) {
             return Pointer::Hand;
         }
+        if self.copy_btn_at(row, col).is_some() {
+            return Pointer::Hand;
+        }
         if self.link_at(row, col).is_some() {
             return Pointer::Hand;
         }
@@ -2832,23 +2900,12 @@ impl Pane {
             return None;
         }
         let ((sl, sc), (el, ec)) = self.sel.ordered();
-        let mut out = String::new();
-        for li in sl..=el.min(self.view.len().saturating_sub(1)) {
-            let text = self.view.get(li).and_then(|v| self.view_line(*v)).map(|l| l.text()).unwrap_or_default();
-            let (c0, c1) = (if li == sl { sc } else { 0 }, if li == el { ec } else { i32::MAX });
-            let mut x = 0;
-            for ch in text.chars() {
-                if x >= c0 && x < c1 {
-                    out.push(ch);
-                }
-                x += char_width(ch).max(1);
-            }
-            if li < el {
-                let trimmed = out.trim_end_matches(' ').len();
-                out.truncate(trimmed);
-                out.push('\n');
-            }
+        let last = el.min(self.view.len().saturating_sub(1));
+        if sl > last {
+            return None;
         }
+        let rows: Vec<Option<&markup::Line>> = (sl..=last).map(|li| self.view.get(li).and_then(|v| self.view_line(*v))).collect();
+        let out = markup::copy_text(&rows, sc, if last == el { ec } else { i32::MAX });
         (!out.is_empty()).then_some(out)
     }
 
@@ -3604,6 +3661,41 @@ mod tests {
         p.mouse(Mouse::Drag, row, col("example") + 5);
         assert!(p.mouse(Mouse::Release, row, col("example") + 5).open_link.is_none());
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_long_command_copies_whole_by_its_button_or_a_selection() {
+        let account = crate::config::Account { name: "personal".into(), config_dir: Some("/nonexistent".into()), work: false };
+        let mut s = Session::new(account, "/tmp".into(), "true".into(), std::sync::Arc::new(|| {}));
+        let cmd = "Get-ChildItem -Recurse -Filter *.log | Where-Object { $_.Length -gt 1MB } | Remove-Item -WhatIf";
+        s.blocks.push(Block::new(Kind::Assistant, &format!("Run this:\n\n```powershell\n{cmd}\n\tWrite-Host done\n```\n\nThat's all.")));
+        let mut p = Pane::bare(s, std::sync::Arc::new(|| {}));
+        let (rows, cols) = (24, 48);
+        let mut g = Grid::new(rows, cols);
+        let now = Instant::now();
+        p.draw(&mut g, now);
+        let lines = screen(&g, rows, cols);
+        let top = lines.iter().position(|l| l.contains("Get-ChildItem")).unwrap() as i32;
+        let end = lines.iter().position(|l| l.contains("Write-Host")).unwrap() as i32;
+        assert!(end > top + 1, "the command wraps: {lines:#?}");
+        // The button: on the block's first row, a hand; a click copies the code as written.
+        let at = lines[top as usize].find("copy").expect("a copy button") as i32 + 1;
+        assert_eq!(p.pointer(top, at), Pointer::Hand);
+        let fx = p.mouse(Mouse::Press { clicks: 1 }, top, at);
+        assert_eq!(fx.copy.as_deref(), Some(format!("{cmd}\n\tWrite-Host done").as_str()));
+        p.mouse(Mouse::Release, top, at);
+        // A selection over the wrapped rows: the command as one line (no padding, no button).
+        p.mouse(Mouse::Press { clicks: 1 }, top, 0);
+        p.mouse(Mouse::Drag, end - 1, cols - 1);
+        let fx = p.mouse(Mouse::Release, end - 1, cols - 1);
+        assert_eq!(fx.primary.as_deref(), Some(cmd));
+        // Held past the bottom edge: it keeps scrolling while held, then stops.
+        p.mouse(Mouse::Press { clicks: 1 }, top, 0);
+        p.mouse(Mouse::Drag, rows + 2, 3);
+        assert_eq!(p.drag_edge.0, 1);
+        assert!(p.animating());
+        p.mouse(Mouse::Release, rows + 2, 3);
+        assert_eq!(p.drag_edge.0, 0);
     }
 
     #[test]

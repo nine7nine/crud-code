@@ -105,6 +105,10 @@ to the tab that sent it.
 
 - **Tabs:** Ctrl+Tab and Alt+1…9 switch tabs, and Ctrl+Shift+W closes one. Drag tabs, or use
   Ctrl+Shift+PgUp/PgDn, to reorder them.
+- **Copying:** selecting copies the text's own lines, so wrapped rows join back up. The
+  markers and indents around text aren't copied ("⏺ ", "> ", "$ ", line numbers). A long
+  command pastes into a terminal as the one line it is. Every code block has a **copy** button
+  that copies its code exactly as written, tabs included.
 - **Engine:** Ctrl+Shift+R restarts a tab's engine.
 - **Settings:** Ctrl+, opens them.
 - **Everything else:** `/help` lists the rest.
