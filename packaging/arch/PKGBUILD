@@ -18,7 +18,7 @@ depends=('gcc-libs' 'glibc' 'wayland' 'libxkbcommon' 'libglvnd' 'fontconfig' 'tt
          'bubblewrap')
 makedepends=('cargo' 'cmake' 'git' 'pkgconf' 'patch' 'dbus')
 optdepends=('libnotify: a notification when a reply finishes or needs you'
-            'git: the branch in the header, /diff'
+            'git: the branch in the header, /diff, /worktree'
             'gnupg: signed commits from inside the work sandbox')
 # makepkg's LTO would leave the static SDL as bytecode the Rust link can't use.
 options=('!lto')
