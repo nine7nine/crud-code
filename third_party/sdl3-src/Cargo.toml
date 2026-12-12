@@ -2,8 +2,8 @@
 #
 # Replaces the crates.io `sdl3-src` through [patch.crates-io] in the top-level Cargo.toml. sdl3-sys
 # configures, builds and links whatever SOURCE_DIR names: here our CMake wrapper (cmake/), which
-# holds our configuration and builds the gitignored tree third_party/SDL (upstream at the pinned
-# tag, plus patches/sdl-codename.patch, CodeName's verbatim; scripts/sdl.sh provisions it). sdl3-sys keeps doing the
+# holds our configuration and builds the vendored tree third_party/SDL (upstream at the pinned
+# tag, plus patches/sdl-codename.patch, CodeName's verbatim; scripts/sdl.sh remakes and checks it). sdl3-sys keeps doing the
 # linking, so the bindings stay unforked and link order stays theirs.
 [package]
 name = "sdl3-src"

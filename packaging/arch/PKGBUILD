@@ -16,17 +16,15 @@ license=('MIT')
 depends=('gcc-libs' 'glibc' 'wayland' 'libxkbcommon' 'libglvnd' 'fontconfig' 'ttf-font'
          # work tabs run sandboxed, and won't start without it
          'bubblewrap')
-makedepends=('cargo' 'cmake' 'git' 'pkgconf' 'patch' 'dbus')
+makedepends=('cargo' 'cmake' 'git' 'pkgconf' 'dbus')
 optdepends=('libnotify: a notification when a reply finishes or needs you'
             'git: the branch in the header, /diff, /worktree'
             'gnupg: signed commits from inside the work sandbox')
 # makepkg's LTO would leave the static SDL as bytecode the Rust link can't use.
 options=('!lto')
-_sdl=3.4.20
-source=("$pkgname::git+file://$(git -C "$startdir" rev-parse --show-toplevel)"
-        "https://github.com/libsdl-org/SDL/releases/download/release-$_sdl/SDL3-$_sdl.tar.gz")
-sha256sums=('SKIP'
-            'f3bb06f55bed9557227a700af2ea62e49497ebdf58037732a731a5fb3ef8581f')
+# SDL comes with the source (third_party/SDL, vendored: the pinned release with our patch).
+source=("$pkgname::git+file://$(git -C "$startdir" rev-parse --show-toplevel)")
+sha256sums=('SKIP')
 
 pkgver() {
   cd "$pkgname"
@@ -36,11 +34,6 @@ pkgver() {
 
 prepare() {
   cd "$pkgname"
-  # The pinned SDL release plus our patch, where Cargo builds it from (in development,
-  # scripts/sdl.sh makes the same tree from SDL's git tag).
-  rm -rf third_party/SDL
-  cp -a "$srcdir/SDL3-$_sdl" third_party/SDL
-  patch -d third_party/SDL -p1 -s < patches/sdl-codename.patch
   export RUSTUP_TOOLCHAIN=stable
   cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
 }

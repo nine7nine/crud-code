@@ -15,12 +15,15 @@ Crud-Code started as **crud-cli**, a notcurses terminal front-end in C. Everythi
 ## Build and run
 
 ```sh
-scripts/sdl.sh fetch      # once: the pinned, patched SDL3 source
 cargo build --release     # → target/release/crud-code
 scripts/check.sh          # rustfmt, clippy (warnings fail), the tests, then the tests under
                           # AddressSanitizer + LeakSanitizer and ThreadSanitizer (nightly;
                           # SKIP_ASAN=1, SKIP_TSAN=1 skip them)
 ```
+
+SDL3 comes with the source: `third_party/SDL` is the pinned release with our patch
+(`patches/sdl-codename.patch`), built and linked statically, Wayland only. A build needs CMake
+and a C compiler for it; `scripts/sdl.sh` remakes and checks the tree.
 
 ```sh
 crud-code [dir] [message…] [options]
