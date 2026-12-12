@@ -566,6 +566,7 @@ fn main() {
             || match &app.page {
                 Some(Page::Settings(st)) => st.animating(),
                 Some(Page::Launcher(l)) => l.animating(),
+                Some(Page::File(f, _)) => f.animating(),
                 None => false,
             };
         if !app.dirty {
@@ -675,6 +676,19 @@ fn main() {
             if let Some((x, y)) = std::env::var("CRUD_MOUSE").ok().and_then(|v| v.split_once(',').and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?)))) {
                 app.mouse = (x, y);
             }
+            // CRUD_VIEW=<file>[:line]: that file to look at; CRUD_VIEW_EDIT=1: being edited.
+            if let Some(v) = std::env::var("CRUD_VIEW").ok().filter(|_| app.page.is_none()) {
+                let (p, n) = match v.rsplit_once(':') {
+                    Some((p, n)) if n.parse::<u32>().is_ok() => (p.to_string(), n.parse().ok()),
+                    _ => (v, None),
+                };
+                app.view_file(app.current, std::path::Path::new(&p), n, false);
+                if std::env::var_os("CRUD_VIEW_EDIT").is_some()
+                    && let Some(Page::File(f, _)) = app.page.as_mut()
+                {
+                    f.key(keys::Key::Char('e'), keys::Mods { ctrl: true, ..Default::default() });
+                }
+            }
             // CRUD_PICTURE=<n>: the tab's nth picture from its end shown whole (1: the last).
             if let Some(k) = std::env::var("CRUD_PICTURE").ok().and_then(|v| v.parse::<usize>().ok()).filter(|k| *k > 0)
                 && app.viewer.is_none()
@@ -770,6 +784,14 @@ fn main() {
                     grid.erase();
                     let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), app.scale);
                     l.draw(&mut d, area, now);
+                    ops = d.ops;
+                }
+                Some(Page::File(f, _)) => {
+                    grid.erase();
+                    let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), app.scale);
+                    let (mx, my, foot_h) = (d.u(28.0), d.u(18.0), d.u(46.0));
+                    d.fill(desk::Rect::new(area.x, area.b() - foot_h, area.w, d.u(1.0).max(1.0)), 0.0, d.look.sep);
+                    f.draw(&mut d, desk::Rect::new(area.x + mx, area.y + my, area.w - 2.0 * mx, area.h - my), now);
                     ops = d.ops;
                 }
                 None => match app.panes.get_mut(app.current) {
@@ -972,6 +994,8 @@ struct TabDrag {
 enum Page {
     Settings(Box<settings::Settings>),
     Launcher(Box<launcher::Launcher>),
+    /// A file to look at (and edit), opened from the tab with this id (where a quote goes).
+    File(Box<fileedit::FileEditor>, u64),
 }
 
 impl App {
@@ -1128,6 +1152,9 @@ impl App {
                     return;
                 }
                 Some(Hit::Tab(i)) => {
+                    if self.page_kept() {
+                        return;
+                    }
                     self.page = None;
                     self.switch(i);
                     // Held, it can be dragged along the bar.
@@ -1333,6 +1360,7 @@ impl App {
             Some(Page::Settings(_)) => keymap::Place::Settings,
             Some(Page::Launcher(l)) if l.browsing() => keymap::Place::Browse,
             Some(Page::Launcher(_)) => keymap::Place::Sessions,
+            Some(Page::File(..)) => keymap::Place::File,
             None => keymap::Place::Tab,
         }
     }
@@ -1354,12 +1382,92 @@ impl App {
                     browse::go(b, &dir);
                 }
             }
-            browse::Act::Open(k) => self.show_picture(tab, h.block, k - folders, false),
+            browse::Act::Open(k) => {
+                // Pictures shown whole, ← → through the others; text to look at here.
+                match b.pics.get(k - folders) {
+                    Some(q) if crate::thumbs::whole(q).is_some() => self.show_picture(tab, h.block, k - folders, false),
+                    Some(pics::Pic { src: pics::Src::Thumb(path), .. }) => {
+                        let path = path.to_path_buf();
+                        self.view_file(tab, &path, None, true);
+                    }
+                    _ => self.show_picture(tab, h.block, k - folders, false),
+                }
+            }
             browse::Act::Page(way) => {
                 if let Some(s) = self.strips.iter().find(|s| s.block == h.block).copied() {
                     browse::scroll(&mut self.panes[tab].s.blocks, &self.strips, h.block, way as f32 * browse::page(&s));
                 }
             }
+        }
+    }
+
+    /// A file to look at: text in Crud-Code's viewer, a picture it shows itself whole, anything
+    /// else (and from the browser, pages made for a web browser) in its usual app.
+    fn view_file(&mut self, tab: usize, path: &std::path::Path, line: Option<u32>, browsing: bool) {
+        if self.page_kept() {
+            return;
+        }
+        if path.is_dir() {
+            platform::open(path.as_os_str());
+            return;
+        }
+        if let Some(w) = crate::thumbs::whole(&crate::thumbs::pic(path)) {
+            self.viewer = Some(pics::Viewer::new(vec![(w, config::tilde(path))], 0));
+            self.set_pointer(ui::Pointer::Arrow);
+            return;
+        }
+        let web = browsing && path.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "html" | "htm" | "xhtml" | "svg"));
+        if web || !fileedit::viewable(path) {
+            platform::open(path.as_os_str());
+            return;
+        }
+        let from = self.panes.get(tab).map_or(0, |p| p.id);
+        self.page = Some(Page::File(Box::new(fileedit::FileEditor::view(path, line, &self.bin, self.waker.clone())), from));
+        self.keys = None;
+        self.set_pointer(ui::Pointer::Arrow);
+        self.dirty = true;
+    }
+
+    /// The file page's wishes: copy, open elsewhere, a quote into its tab's message, close.
+    fn file_out(&mut self, out: fileedit::Out) {
+        if let Some(t) = &out.copy {
+            let _ = self.clipboard.set_clipboard_text(t);
+            let _ = self.clipboard.set_primary_selection_text(t);
+        }
+        if let Some(p) = &out.open {
+            platform::open(p.as_os_str());
+        }
+        let from = match &self.page {
+            Some(Page::File(_, from)) => *from,
+            _ => return,
+        };
+        if let Some(q) = out.quote
+            && let Some(i) = self.panes.iter().position(|p| p.id == from)
+        {
+            self.page = None;
+            self.switch(i);
+            self.panes[i].paste_text(&q);
+        }
+        if out.close {
+            self.page = None;
+        }
+        self.dirty = true;
+    }
+
+    /// A page with unsaved changes stays (and asks) rather than being left: true if it did.
+    fn page_kept(&mut self) -> bool {
+        match self.page.as_mut() {
+            Some(Page::File(f, _)) if f.dirty() => {
+                f.ask = Some(fileedit::Ask::Discard);
+                self.dirty = true;
+                true
+            }
+            Some(Page::Settings(st)) if st.unsaved() => {
+                st.ask_close();
+                self.dirty = true;
+                true
+            }
+            _ => false,
         }
     }
 
@@ -1479,6 +1587,29 @@ impl App {
             _ => None,
         };
         match self.page.as_mut() {
+            Some(Page::File(f, _)) => {
+                let out = if let Some(t) = paste.or(primary) {
+                    f.paste(&t);
+                    fileedit::Out::default()
+                } else if let Some((ev, x, y)) = px {
+                    if matches!(ev, Mouse::Hover | Mouse::Drag) {
+                        let shape = f.pointer(x, y);
+                        self.set_pointer(shape);
+                    }
+                    let Some(Page::File(f, _)) = self.page.as_mut() else { return };
+                    f.mouse(ev, x, y)
+                } else {
+                    match inp {
+                        Input::Key(k, m) => f.key(k, m),
+                        Input::Text(t) => {
+                            f.text_input(&t);
+                            fileedit::Out::default()
+                        }
+                        _ => return,
+                    }
+                };
+                self.file_out(out);
+            }
             Some(Page::Settings(st)) => {
                 let fx = if let Some(t) = paste.or(primary) {
                     st.paste(&t);
@@ -1731,6 +1862,9 @@ impl App {
         if let Some(t) = fx.open_link {
             platform::open(std::ffi::OsStr::new(&t));
         }
+        if let Some((path, line)) = fx.view {
+            self.view_file(tab, &path, line, false);
+        }
         if let Some(arg) = fx.add_dir {
             self.add_dir(tab, &arg);
         }
@@ -1780,8 +1914,14 @@ impl App {
         let changed = match self.page.as_mut() {
             Some(Page::Settings(st)) => st.pump(),
             Some(Page::Launcher(l)) => l.pump(),
+            Some(Page::File(f, _)) => f.pump(),
             None => false,
         };
+        if let Some(Page::File(f, _)) = self.page.as_mut()
+            && let Some(out) = f.take_out()
+        {
+            self.file_out(out);
+        }
         if let Some(Page::Settings(st)) = self.page.as_mut()
             && let Some(fx) = st.take_fx()
         {
@@ -2081,6 +2221,9 @@ impl App {
         match act {
             sidebar::Act::Close(i) => self.close_tab(i),
             sidebar::Act::Tab(i) => {
+                if self.page_kept() {
+                    return;
+                }
                 self.page = None;
                 self.keys = None;
                 self.viewer = None;

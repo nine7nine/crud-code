@@ -164,13 +164,24 @@ and each account's settings.json, CLAUDE.md and settings.local.json. Edit opens 
   back. A resumed transcript's pictures stay in the transcript, and those that arrive while it
   runs wait on disk: each is read when it comes into view, and let go once it hasn't been drawn
   for a minute.
+- **Files to read, here:** a text file (code, notes, configs) opens in Crud-Code to read, in the
+  conversation's colours with line numbers: a file path clicked in the conversation (at its line,
+  for `src/main.rs:42`), a text file clicked in the file browser, or `/open <file>` (its name is
+  enough: found in this tab's folder, the folders under it, or home; `/open main.rs:42` for a
+  line). Select lines and **Quote in message** puts them in your message with the file and line
+  numbers, so Claude gets just those lines rather than reading the whole file. **Edit**
+  (Ctrl+E) lets you change it; Ctrl+S saves, asking first if the file changed on disk since, and
+  keeps the version before in Crud-Code's state folder (the last 100). Keys and credential files
+  aren't opened here, and nothing of a file goes to Claude unless you quote it.
 - **Files and folders to look through:** ask Claude to show you a folder or some files ("show
   me my Downloads") and it uses Crud-Code's own `show_files` tool: a small file browser in the
   conversation. A path bar (a click on a folder in it goes there), then the folders and files,
   each with a preview or an icon in its kind's colour, its name, what it is and its size, in a
   strip that scrolls sideways (‹ ›, a trackpad, Shift+wheel). A click on a folder goes in; on a
-  picture, shows it whole in Crud-Code (← → go through the others); on any other file, opens it
-  in its usual app. It's only for looking: nothing in it changes a file. Browsing happens in
+  picture, shows it whole in Crud-Code (← → go through the others); on a text file, opens it to
+  read here (below); on any other file, opens it in its usual app. It keeps one height from
+  folder to folder, so what's under it stays put. It's only for looking: nothing in it changes a
+  file. Browsing happens in
   Crud-Code and nothing of it, nor the files' contents, goes to Claude, so it costs next to
   nothing (Claude always has the tool at hand: it isn't left for it to search for). `/files`
   opens one without asking Claude: this tab's folder, or one named as a path or just by name

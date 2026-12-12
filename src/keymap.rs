@@ -201,6 +201,7 @@ static SETTINGS: Section = Section {
 static FILE: Section = Section {
     title: "Editing a file",
     rows: &[
+        (&["Ctrl+E"], "edit a file opened to look at (/open, a path clicked)"),
         (&["Ctrl+S"], "save (checked first; Ctrl+S again saves anyway)"),
         (&["F8"], "the next problem"),
         (&["Ctrl+Shift+F"], "tidy the layout"),

@@ -113,6 +113,48 @@ pub fn find(arg: &str, cwd: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Files called `want` (any case; with a `/` in it, a path ending so) in `dir` and the folders
+/// under it, a few levels down (hidden folders and build output passed by): the nearest, or all
+/// those as near if there's more than one (none: an empty list).
+pub fn find_below(want: &str, dir: &Path) -> Result<PathBuf, Vec<PathBuf>> {
+    const DEEPEST: usize = 6;
+    const MOST_LOOKED_AT: usize = 20_000;
+    let want = Path::new(want.trim_start_matches("./"));
+    let Some(last) = want.file_name().map(|n| n.to_string_lossy().to_lowercase()) else { return Err(Vec::new()) };
+    let (mut level, mut seen) = (vec![dir.to_path_buf()], 0);
+    for _ in 0..=DEEPEST {
+        let (mut next, mut found) = (Vec::new(), Vec::new());
+        for d in &level {
+            let Ok(rd) = std::fs::read_dir(d) else { continue };
+            for e in rd.flatten() {
+                seen += 1;
+                if seen > MOST_LOOKED_AT {
+                    break;
+                }
+                let n = e.file_name().to_string_lossy().into_owned();
+                let Ok(t) = e.file_type() else { continue };
+                if t.is_dir() {
+                    if !n.starts_with('.') && !matches!(n.as_str(), "target" | "node_modules" | "__pycache__") {
+                        next.push(e.path());
+                    }
+                } else if n.to_lowercase() == last && e.path().strip_prefix(dir).is_ok_and(|rel| rel.to_string_lossy().to_lowercase().ends_with(&want.to_string_lossy().to_lowercase())) {
+                    found.push(e.path());
+                }
+            }
+        }
+        if found.len() == 1 {
+            return Ok(found.remove(0));
+        }
+        if !found.is_empty() {
+            found.sort();
+            return Err(found);
+        }
+        next.sort();
+        level = next;
+    }
+    Err(Vec::new())
+}
+
 /// The `k`th of a browser's folders and files (`files`): its name, and what it is and its size.
 fn label(pics: &mut Pics, br: &Browse, files: &[Pic], k: usize) -> (String, String) {
     match k.checked_sub(br.folders.len()) {
@@ -212,10 +254,12 @@ fn natural(a: &str, b: &str) -> Ordering {
 }
 
 /// How many rows `n` files take, `avail` cells across: the path bar's, then enough files down
-/// that they fit without scrolling, up to MOST_DOWN (then they scroll sideways).
-pub fn rows(n: usize, avail: i32) -> u8 {
+/// that they fit without scrolling, up to MOST_DOWN (then they scroll sideways). A folder listed
+/// whole is always MOST_DOWN, so going from folder to folder doesn't move what's under it.
+pub fn rows(n: usize, avail: i32, whole: bool) -> u8 {
     let across = (avail / COL_CELLS).max(1) as usize;
-    BAR_ROWS + ENTRY_ROWS * n.div_ceil(across).clamp(1, MOST_DOWN) as u8
+    let down = if whole { MOST_DOWN } else { n.div_ceil(across).clamp(1, MOST_DOWN) };
+    BAR_ROWS + ENTRY_ROWS * down as u8
 }
 
 /// The path bar's folders, from the top: "Home" for the home folder, "Root" otherwise.
@@ -471,6 +515,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_file_is_found_below_by_its_name_the_nearest_first() {
+        let d = std::env::temp_dir().join(format!("crud-find-below-{}", std::process::id()));
+        for sub in ["src/ui", "docs", "target/debug", ".git"] {
+            std::fs::create_dir_all(d.join(sub)).unwrap();
+        }
+        for f in ["src/main.rs", "src/ui/main.rs", "target/debug/build.rs", ".git/config", "docs/a.md", "src/a.md"] {
+            std::fs::write(d.join(f), "").unwrap();
+        }
+        assert_eq!(find_below("MAIN.rs", &d), Ok(d.join("src/main.rs")), "the nearest, any case");
+        assert_eq!(find_below("ui/main.rs", &d), Ok(d.join("src/ui/main.rs")));
+        assert_eq!(find_below("a.md", &d), Err(vec![d.join("docs/a.md"), d.join("src/a.md")]), "as near: both");
+        assert_eq!(find_below("build.rs", &d), Err(vec![]), "build output passed by");
+        assert_eq!(find_below("config", &d), Err(vec![]), "hidden folders too");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
     fn names_are_in_the_order_people_expect() {
         let mut v = vec!["b10.txt", "B2.txt", "a.txt", "b1.txt", "A.txt", "b02.txt"];
         v.sort_by(|a, b| natural(a, b));
@@ -534,10 +595,12 @@ mod tests {
     #[test]
     fn the_strip_is_as_tall_as_its_files_need_up_to_eight() {
         // 120 cells: 3 columns in view.
-        assert_eq!(rows(0, 120), BAR_ROWS + ENTRY_ROWS);
-        assert_eq!(rows(3, 120), BAR_ROWS + ENTRY_ROWS);
-        assert_eq!(rows(7, 120), BAR_ROWS + 3 * ENTRY_ROWS);
-        assert_eq!(rows(500, 120), BAR_ROWS + 8 * ENTRY_ROWS);
-        assert_eq!(rows(2, 20), BAR_ROWS + 2 * ENTRY_ROWS, "narrow: one column");
+        assert_eq!(rows(0, 120, false), BAR_ROWS + ENTRY_ROWS);
+        assert_eq!(rows(3, 120, false), BAR_ROWS + ENTRY_ROWS);
+        assert_eq!(rows(7, 120, false), BAR_ROWS + 3 * ENTRY_ROWS);
+        assert_eq!(rows(500, 120, false), BAR_ROWS + 8 * ENTRY_ROWS);
+        assert_eq!(rows(2, 20, false), BAR_ROWS + 2 * ENTRY_ROWS, "narrow: one column");
+        // A folder: the same height whatever's in it.
+        assert_eq!(rows(2, 120, true), rows(500, 120, true));
     }
 }

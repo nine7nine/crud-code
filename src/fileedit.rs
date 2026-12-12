@@ -1,5 +1,11 @@
 //! The file editor: Claude Code's and Crud-Code's config files and memory, edited in place
-//! (Settings › Files, and Enter on /memory's list).
+//! (Settings › Files, and Enter on /memory's list); and any text file, to look at (a file shown,
+//! a path clicked in the conversation, /open) and to change once you choose Edit.
+//!
+//! A file opened to look at is coloured as the conversation colours code. Its selection can be
+//! quoted into the message (its path and lines with it), so Claude gets those lines rather than
+//! reading the file. Saving it keeps the version before in Crud-Code's state folder, not beside
+//! it.
 //!
 //! It checks as you type (filecheck.rs): the JSON, keys set twice, misspelt settings, and for
 //! Claude Code's settings, Claude Code's own reading of the draft (a tenth of a second, in a
@@ -9,7 +15,7 @@
 //! changes on disk while there's nothing unsaved is loaded again.
 
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant, SystemTime};
@@ -60,7 +66,35 @@ impl Kind {
 /// Files the editor never opens: credentials.
 pub fn refused(path: &Path) -> bool {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
-    name.contains("credential") || name.ends_with(".key") || name.ends_with(".pem")
+    name.contains("credential")
+        || name.ends_with(".key")
+        || name.ends_with(".pem")
+        || matches!(name.as_str(), "id_rsa" | "id_dsa" | "id_ecdsa" | "id_ed25519" | "id_ecdsa_sk" | "id_ed25519_sk" | ".netrc" | ".pgpass")
+}
+
+/// Most a file opened to look at can be.
+const MOST_VIEWED: u64 = 8 << 20;
+
+/// Whether `path` opens here to look at: a file of text, not too big, and not keys or
+/// credentials (which aren't shown, so never quoted to Claude either).
+pub fn viewable(path: &Path) -> bool {
+    if refused(path) {
+        return false;
+    }
+    let Ok(m) = fs::metadata(path) else { return false };
+    if !m.is_file() || m.len() > MOST_VIEWED {
+        return false;
+    }
+    let mut head = vec![0u8; 8192];
+    let Ok(n) = fs::File::open(path).and_then(|mut f| f.read(&mut head)) else { return false };
+    let head = &head[..n];
+    let text = match std::str::from_utf8(head) {
+        Ok(s) => s,
+        // Cut off in a character's middle: what's before it.
+        Err(e) if e.error_len().is_none() => std::str::from_utf8(&head[..e.valid_up_to()]).unwrap_or(""),
+        Err(_) => return false,
+    };
+    !text.contains('\0') && !text.contains("PRIVATE KEY-----")
 }
 
 /// A question waiting for Enter (yes) or Esc (no).
@@ -76,6 +110,8 @@ pub enum Ask {
 #[derive(Default, Debug)]
 pub struct Out {
     pub close: bool,
+    /// The selection, with its path and lines, for the message.
+    pub quote: Option<String>,
     /// The file was written (tabs reload their settings; config.json is read again).
     pub saved: bool,
     pub copy: Option<String>,
@@ -85,6 +121,8 @@ pub struct Out {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Act {
+    Edit,
+    Quote,
     Save,
     Format,
     Bak,
@@ -121,6 +159,17 @@ pub struct FileEditor {
     pub kind: Kind,
     /// Not written (Claude Code's own state file, or one that couldn't be read).
     pub read_only: bool,
+    /// Any file opened to look at (not a config): the language it's coloured in.
+    pub lang: Option<crate::markup::Lang>,
+    /// Opened to look at: Edit (Ctrl+E) to change it.
+    viewing: bool,
+    /// How many lines the text has, at which revision.
+    lines: (Option<u64>, usize),
+    /// The cursor's line wants to be a third of the way down (a line asked for, with what's
+    /// around it), not at an edge.
+    centre: bool,
+    /// Where the version before a save is kept, for files opened to look at.
+    keep_in: PathBuf,
     ta: TextArea,
     /// The file as last read or written (None: it isn't there).
     disk: Option<String>,
@@ -174,6 +223,11 @@ impl FileEditor {
             who,
             kind,
             read_only,
+            lang: None,
+            viewing: false,
+            lines: (None, 0),
+            centre: false,
+            keep_in: crate::config::state_dir().join("saved"),
             saved_rev: ta.rev,
             ta,
             disk,
@@ -224,6 +278,34 @@ impl FileEditor {
         if let Some(n) = self.ta.text().lines().position(|l| l.trim_start().starts_with(&pat)) {
             self.goto_line(n + 1);
         }
+    }
+
+    /// Any text file, to look at (Edit to change it); at `line` if one is given.
+    pub fn view(path: &Path, line: Option<u32>, claude_bin: &str, wake: Waker) -> FileEditor {
+        // Text, whatever it is: JSON with comments (tsconfig.json) still saves.
+        let who = path.parent().map(crate::config::tilde).unwrap_or_default();
+        let mut fe = FileEditor::open(path, name(path), who, Kind::Text, claude_bin, wake);
+        fe.lang = Some(crate::markup::Lang::from_path(&path.to_string_lossy()));
+        fe.viewing = true;
+        fe.ta.read_only = true;
+        if let Some(n) = line.filter(|n| *n > 0) {
+            fe.goto_line(n as usize);
+            fe.centre = true;
+        }
+        fe
+    }
+
+    /// The selection, for the message: where it's from, then it, fenced.
+    fn quote(&self) -> Option<String> {
+        let (a, b) = self.ta.selection().filter(|(a, b)| a < b)?;
+        let t = self.ta.text();
+        let sel = t.get(a..b)?.trim_end_matches('\n');
+        let (l0, l1) = (textarea::line_col(t, a).0, textarea::line_col(t, a + sel.len().saturating_sub(1)).0);
+        let lines = if l0 == l1 { format!("line {l0}") } else { format!("lines {l0}–{l1}") };
+        let run = sel.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+        let fence = "`".repeat(run.max(2) + 1);
+        let tag = self.path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        Some(format!("{} ({lines}):\n{fence}{tag}\n{sel}\n{fence}\n", self.path.display()))
     }
 
     pub fn goto_line(&mut self, line: usize) {
@@ -277,6 +359,10 @@ impl FileEditor {
             let dir = self.path.parent().unwrap_or(Path::new("/"));
             self.local = filecheck::md_imports(t, dir, &crate::config::home());
             self.toks = filecheck::md_toks(t);
+        } else if self.lang == Some(crate::markup::Lang::Markdown) {
+            self.toks = filecheck::md_toks(t);
+        } else if let Some(lang) = self.lang.filter(|_| t.len() <= MOST_COLOURED) {
+            self.toks = crate::markup::code_colours(t, lang).into_iter().map(|(a, b, c)| (a, b, Tok::Colour(c))).collect();
         } else {
             self.toks.clear();
         }
@@ -391,6 +477,13 @@ impl FileEditor {
 
     fn act(&mut self, a: Act) -> Out {
         match a {
+            Act::Edit => {
+                self.viewing = false;
+                self.ta.read_only = self.read_only;
+                self.say("Editing: Ctrl+S saves (the version before is kept), Esc closes.", 0);
+                Out::default()
+            }
+            Act::Quote => Out { quote: self.quote(), close: true, ..Out::default() },
             Act::Save => self.save(false, false),
             Act::Format => self.format(),
             Act::Bak => self.load_bak(),
@@ -532,10 +625,26 @@ impl FileEditor {
             return Out::default();
         }
         let had = target.exists();
-        if had && let Err(e) = fs::copy(&target, crate::settings::bak_of(&target)) {
-            self.say(format!("Not saved: couldn't keep a backup first: {e}"), 2);
-            return Out::default();
-        }
+        // The version before: a config's beside it (.bak); any other file's in Crud-Code's state
+        // folder, so none are left among the user's files.
+        let kept = if !had {
+            None
+        } else if self.lang.is_some() {
+            match keep_previous(&target, &self.keep_in) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    self.say(format!("Not saved: couldn't keep the version before first: {e}"), 2);
+                    return Out::default();
+                }
+            }
+        } else {
+            let bak = crate::settings::bak_of(&target);
+            if let Err(e) = fs::copy(&target, &bak) {
+                self.say(format!("Not saved: couldn't keep a backup first: {e}"), 2);
+                return Out::default();
+            }
+            Some(bak)
+        };
         if let Err(e) = crate::settings::write_atomic(&target, self.ta.text().as_bytes()) {
             self.say(format!("Not saved: {e}"), 2);
             return Out::default();
@@ -543,7 +652,13 @@ impl FileEditor {
         self.disk = Some(self.ta.text().to_string());
         self.saved_rev = self.ta.rev;
         self.mtime = fs::metadata(&self.path).and_then(|m| m.modified()).ok();
-        self.say(if had { format!("Saved. The previous version is in {}.bak.", name(&target)) } else { "Saved (a new file).".to_string() }, 1);
+        self.say(
+            match kept {
+                Some(p) => format!("Saved. The previous version is in {}.", crate::config::tilde(&p)),
+                None => "Saved (a new file).".to_string(),
+            },
+            1,
+        );
         Out { saved: true, ..Out::default() }
     }
 
@@ -569,6 +684,7 @@ impl FileEditor {
             };
         }
         match k {
+            Key::Char('e') if m.ctrl && self.viewing && !self.read_only => return self.act(Act::Edit),
             Key::Char('s') if m.ctrl => return self.save(false, false),
             Key::Char('f') if m.ctrl && m.shift => return self.format(),
             Key::F(8) => {
@@ -694,11 +810,20 @@ impl FileEditor {
         let by = area.y + th / 2.0 - bh / 2.0;
         let mut bx = x1;
         let mut btns: Vec<(Act, &str, Btn)> = vec![(Act::Close, "Close", Btn::Normal)];
-        if !self.read_only {
+        if self.viewing {
+            if !self.read_only {
+                btns.push((Act::Edit, "Edit", Btn::Normal));
+            }
+        } else if !self.read_only {
             btns.push((Act::Save, "Save", if self.dirty() { Btn::Suggested } else { Btn::Normal }));
         }
-        btns.push((Act::Reload, "Reload", Btn::Normal));
-        if !self.read_only && crate::settings::bak_of(&crate::settings::resolve(&self.path)).exists() {
+        if self.ta.selection().is_some_and(|(a, b)| a < b) && self.lang.is_some() {
+            btns.push((Act::Quote, "Quote in message", Btn::Normal));
+        }
+        if !self.viewing {
+            btns.push((Act::Reload, "Reload", Btn::Normal));
+        }
+        if !self.read_only && self.lang.is_none() && crate::settings::bak_of(&crate::settings::resolve(&self.path)).exists() {
             btns.push((Act::Bak, "Load .bak", Btn::Normal));
         }
         if self.kind.json() && !self.read_only {
@@ -726,6 +851,8 @@ impl FileEditor {
         let mut y = area.y + th + d.u(4.0);
         let (state, sc) = if self.read_only {
             ("read-only here".to_string(), l.dim)
+        } else if self.viewing {
+            ("for looking: Edit (Ctrl+E) to change it".to_string(), l.dim)
         } else if self.dirty() {
             ("unsaved changes".to_string(), l.warn)
         } else if self.disk.is_none() {
@@ -838,6 +965,10 @@ impl FileEditor {
             vec![("Enter", self.ask_yes()), ("Esc", "cancel")]
         } else if self.read_only {
             vec![("Ctrl+C", "copy"), ("Esc", "close")]
+        } else if self.viewing {
+            vec![("Ctrl+C", "copy"), ("Ctrl+E", "edit"), ("Esc", "close")]
+        } else if self.lang.is_some() {
+            vec![("Ctrl+S", "save"), ("Ctrl+Z", "undo"), ("Esc", "close")]
         } else {
             vec![("Ctrl+S", "save"), ("Ctrl+Z", "undo"), ("F8", "next problem"), ("Esc", "close")]
         };
@@ -879,8 +1010,11 @@ impl FileEditor {
         self.hits.push((r, Hit::Text));
         let (cw, ch) = d.cell();
         let pad = d.u(10.0);
-        let lines = self.ta.text().matches('\n').count() + 1;
-        let digits = lines.to_string().len().max(2);
+        // Counted again only when the text changes (a big file, every frame, would show).
+        if self.lines.0 != Some(self.ta.rev) {
+            self.lines = (Some(self.ta.rev), self.ta.text().matches('\n').count() + 1);
+        }
+        let digits = self.lines.1.to_string().len().max(2);
         let gutter = (digits + 3) as f32 * cw;
         let x0 = r.x + pad + gutter;
         let y0 = r.y + pad;
@@ -888,8 +1022,11 @@ impl FileEditor {
         let nrows = ((r.h - pad * 2.0) / ch).floor().max(1.0) as usize;
         self.ta.layout(cols);
         self.tb = Box_ { r, x0, y0, cw, ch, rows: nrows };
-        let rows = self.ta.rows().to_vec();
         let cur_row = self.ta.row_of(self.ta.cursor());
+        if std::mem::take(&mut self.centre) {
+            self.scroll = cur_row.saturating_sub(nrows / 3);
+            self.follow = false;
+        }
         if self.follow {
             if cur_row < self.scroll {
                 self.scroll = cur_row;
@@ -898,16 +1035,16 @@ impl FileEditor {
             }
             self.follow = false;
         }
-        self.scroll = self.scroll.min(rows.len().saturating_sub(nrows));
-        let text = self.ta.text().to_string();
+        self.scroll = self.scroll.min(self.ta.rows().len().saturating_sub(nrows));
+        let (rows, text) = (self.ta.rows(), self.ta.text());
         let sel = self.ta.selection();
         let cur_line = rows.get(cur_row).map_or(0, |r| r.line);
-        let bad_lines: Vec<(usize, Sev)> = diags.iter().map(|dg| (textarea::line_col(&text, dg.at).0 - 1, dg.sev)).collect();
+        let bad_lines: Vec<(usize, Sev)> = diags.iter().map(|dg| (textarea::line_col(text, dg.at).0 - 1, dg.sev)).collect();
         d.clip(Some(r.inset(d.u(1.0), d.u(1.0))));
         for (i, vr) in rows.iter().enumerate().skip(self.scroll).take(nrows) {
             let top = y0 + (i - self.scroll) as f32 * ch;
             // The cursor's line.
-            if vr.line == cur_line && !self.read_only {
+            if vr.line == cur_line && !self.read_only && !self.viewing {
                 d.fill(Rect::new(r.x + d.u(1.0), top, r.w - d.u(2.0), ch), 0.0, mix(l.field, l.fg, 0.035));
             }
             // The line number, on a line's first row; a dot where there's a problem.
@@ -968,7 +1105,7 @@ impl FileEditor {
         if cur_row >= self.scroll && cur_row < self.scroll + nrows {
             let top = y0 + (cur_row - self.scroll) as f32 * ch;
             let x = x0 + self.ta.col_in(cur_row, self.ta.cursor()) as f32 * cw;
-            d.fill(Rect::new(x - d.u(1.0), top + d.u(1.0), d.u(2.0), ch - d.u(2.0)), 0.0, if self.read_only { l.dim } else { l.accent });
+            d.fill(Rect::new(x - d.u(1.0), top + d.u(1.0), d.u(2.0), ch - d.u(2.0)), 0.0, if self.read_only || self.viewing { l.dim } else { l.accent });
         }
         d.clip(None);
         d.scrollbar(Rect::new(r.x, r.y + d.u(4.0), r.w - d.u(3.0), r.h - d.u(8.0)), rows.len() as f32 * ch, nrows as f32 * ch, self.scroll as f32 * ch);
@@ -983,7 +1120,34 @@ fn tok_colour(t: Tok, l: &crate::desk::Look) -> u32 {
         Tok::Lit => mix(l.accent, l.err, 0.5),
         Tok::Punct => l.dim,
         Tok::Bad => l.err,
+        // The conversation's colours suit a dark page; on a light one, darker.
+        Tok::Colour(c) if l.light => mix(c, 0x000000, 0.4),
+        Tok::Colour(c) => c,
     }
+}
+
+/// Bigger than this, a file opened to look at isn't coloured (it would be on every change).
+const MOST_COLOURED: usize = 1 << 20;
+
+/// How many earlier versions of files saved here are kept.
+const MOST_KEPT: usize = 100;
+
+/// A copy of `target` as it is, in `dir` (Crud-Code's state folder's "saved", only its owner
+/// can read it), the oldest let go past MOST_KEPT: where it went.
+fn keep_previous(target: &Path, dir: &Path) -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    let ms = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    let to = dir.join(format!("{ms}-{}", name(target)));
+    fs::copy(target, &to)?;
+    let mut all: Vec<PathBuf> = fs::read_dir(dir)?.flatten().map(|e| e.path()).collect();
+    if all.len() > MOST_KEPT {
+        all.sort();
+        for old in &all[..all.len() - MOST_KEPT] {
+            let _ = fs::remove_file(old);
+        }
+    }
+    Ok(to)
 }
 
 fn name(p: &Path) -> String {
@@ -1008,6 +1172,74 @@ mod tests {
     fn ed(path: &Path, kind: Kind) -> FileEditor {
         // No claude here: the editor's own checks only.
         FileEditor::open(path, "f".into(), "test".into(), kind, "/nonexistent/claude", Arc::new(|| {}))
+    }
+
+    #[test]
+    fn text_files_open_to_look_at_and_keys_dont() {
+        let d = temp("viewable");
+        let w = |n: &str, b: &[u8]| {
+            fs::write(d.join(n), b).unwrap();
+            d.join(n)
+        };
+        assert!(viewable(&w("notes.txt", "café\n".as_bytes())));
+        assert!(viewable(&w("empty", b"")));
+        assert!(viewable(&w("Makefile", b"all:\n\tcc x.c\n")));
+        // Cut off in a character's middle at the end of what's sniffed: still text.
+        let mut long = vec![b'a'; 8191];
+        long.extend_from_slice("é and more".as_bytes());
+        assert!(viewable(&w("long.txt", &long)));
+        assert!(!viewable(&w("a.bin", b"\x7fELF\0\0")), "not text");
+        assert!(!viewable(&w("latin1.txt", b"caf\xe9 au lait")), "not UTF-8");
+        assert!(!viewable(&w("deploy", b"-----BEGIN OPENSSH PRIVATE KEY-----\nb3Blbn\n")), "a key, whatever it's called");
+        assert!(!viewable(&w("id_ed25519", b"x")));
+        assert!(!viewable(&w(".credentials.json", b"{}")));
+        assert!(!viewable(&d), "a folder");
+        assert!(!viewable(&d.join("gone.txt")));
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_file_opened_to_look_at_quotes_lines_and_edits_once_asked() {
+        let d = temp("view");
+        let f = d.join("calc.rs");
+        fs::write(&f, "fn one() {}\nfn two() {}\nfn three() {}\n").unwrap();
+        let mut fe = FileEditor::view(&f, Some(2), "/nonexistent/claude", Arc::new(|| {}));
+        fe.keep_in = d.join("saved");
+        // Looking: typing changes nothing; colours as the conversation's.
+        fe.text_input("x");
+        assert!(!fe.dirty());
+        fe.refresh();
+        assert!(fe.toks.iter().any(|t| matches!(t.2, Tok::Colour(_))));
+        // At line 2; its two lines selected and quoted, with where they're from.
+        assert_eq!(fe.ta.line_col().0, 2);
+        let (a, b) = (fe.ta.cursor(), fe.ta.text().len());
+        fe.ta.select(a, b);
+        let out = fe.act(Act::Quote);
+        assert!(out.close);
+        assert_eq!(out.quote.unwrap(), format!("{} (lines 2–3):\n```rs\nfn two() {{}}\nfn three() {{}}\n```\n", f.display()));
+        // Edit: it can be changed and saved; the version before is kept away from it.
+        fe.key(Key::Char('e'), CTRL);
+        fe.ta.select(0, 0);
+        fe.text_input("// sums\n");
+        assert!(fe.dirty());
+        assert!(save(&mut fe));
+        assert!(fs::read_to_string(&f).unwrap().starts_with("// sums\nfn one"));
+        let kept: Vec<PathBuf> = fs::read_dir(d.join("saved")).unwrap().flatten().map(|e| e.path()).collect();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(fs::read_to_string(&kept[0]).unwrap(), "fn one() {}\nfn two() {}\nfn three() {}\n");
+        assert!(!d.join("calc.rs.bak").exists(), "nothing left beside it");
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_quote_fences_past_the_backticks_it_has() {
+        let d = temp("quote");
+        let f = d.join("notes");
+        fs::write(&f, "use ```rust\n").unwrap();
+        let mut fe = FileEditor::view(&f, None, "/nonexistent/claude", Arc::new(|| {}));
+        fe.ta.select(0, 11);
+        assert_eq!(fe.quote().unwrap(), format!("{} (line 1):\n````\nuse ```rust\n````\n", f.display()));
+        fs::remove_dir_all(&d).unwrap();
     }
 
     /// Ctrl+S, and the check it waits for (which can't run here: no claude) to come back.

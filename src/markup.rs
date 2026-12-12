@@ -448,8 +448,8 @@ impl Out {
 
     /// Rows kept for files shown to browse (`n` of them): browse.rs draws its path bar and its
     /// strip of files over them. Nothing in them is copied.
-    fn browser(&mut self, n: usize) {
-        let rows = crate::browse::rows(n, self.w - self.indent - 2);
+    fn browser(&mut self, n: usize, whole: bool) {
+        let rows = crate::browse::rows(n, self.w - self.indent - 2, whole);
         for row in 0..rows {
             let cells = match self.lead.take() {
                 Some(l) => l,
@@ -558,7 +558,7 @@ fn result(o: &mut Out, b: &Block, expand: bool) {
     if b.tool.as_deref() == Some(crate::thumbs::SHOW_TOOL)
         && let Some(br) = &b.browse
     {
-        o.browser(br.len(b.pics.len()));
+        o.browser(br.len(b.pics.len()), br.whole);
         return;
     }
     // Pictures (a Read of an image, a screenshot): any text with them, then them, not "[image]".
@@ -2234,6 +2234,55 @@ static GENERIC: Spec = Spec {
 };
 
 /// One line of code, coloured for `lang`; `st` carries comments and strings across lines.
+/// A whole text's colours, as the conversation gives code in `lang`: (start, end, colour) byte
+/// ranges, those in the plain colour left out.
+pub fn code_colours(text: &str, lang: Lang) -> Vec<(usize, usize, u32)> {
+    let base = Sty::new(FG_OUTPUT);
+    let mut st = HlState::default();
+    let mut out: Vec<(usize, usize, u32)> = Vec::new();
+    let mut at = 0;
+    for line in text.split_inclusive('\n') {
+        let body = line.strip_suffix('\n').unwrap_or(line);
+        let cells = highlight(body, lang, &mut st, base);
+        // A highlighter that draws the text differently (Markdown's, without its marks) can't
+        // colour it as it is.
+        if cells.len() != body.chars().count() {
+            at += line.len();
+            continue;
+        }
+        let mut b = at;
+        for (ch, sty) in cells {
+            let e = b + ch.len_utf8();
+            if sty.fg != FG_OUTPUT {
+                match out.last_mut() {
+                    Some(last) if last.1 == b && last.2 == sty.fg => last.1 = e,
+                    _ => out.push((b, e, sty.fg)),
+                }
+            }
+            b = e;
+        }
+        at += line.len();
+    }
+    out
+}
+
+#[cfg(test)]
+mod code_colours_tests {
+    use super::*;
+
+    #[test]
+    fn colours_land_on_the_characters_they_are_for() {
+        let text = "// é note\nlet s = \"ü\";\n";
+        let got = code_colours(text, Lang::Rust);
+        let at = |w: &str| got.iter().find(|r| &text[r.0..r.1] == w).map(|r| r.2);
+        assert_eq!(at("// é note"), Some(HL_COMMENT));
+        assert_eq!(at("\"ü\""), Some(HL_STR));
+        assert_eq!(at("let"), Some(HL_KW));
+        // Markdown's highlighter leaves its marks out: nothing, rather than colours a little off.
+        assert!(code_colours("see `code` and **this**\n", Lang::Markdown).is_empty());
+    }
+}
+
 fn highlight(line: &str, lang: Lang, st: &mut HlState, base: Sty) -> Vec<Cell> {
     let c: Vec<char> = line.chars().collect();
     let mut out = Vec::with_capacity(c.len());

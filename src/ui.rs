@@ -63,6 +63,7 @@ const CLIENT_COMMANDS: &[(&str, &str)] = &[
     ("btw", "Ask a quick side question; the answer doesn't join the conversation"),
     ("keep", "Keep this scratch chat (it's deleted when the tab closes otherwise)"),
     ("files", "Look through a folder here (this tab's, or one named): no Claude, nothing of the plan"),
+    ("open", "Look at a file here (its name is enough; name:line for a line): no Claude, nothing of the plan"),
     ("add-dir", "Let Claude work in another folder too, for this tab"),
     ("remote-control", "Use this tab from the Claude app or claude.ai, and let Claude reach your other devices (on/off)"),
     ("tasks", "Background tasks: see their output or stop them"),
@@ -236,6 +237,9 @@ pub struct Fx {
     pub send: Option<(Option<String>, String)>,
     /// A link clicked in the conversation: open it with the desktop's handler.
     pub open_link: Option<String>,
+    /// A file to look at (a path clicked in the conversation, /open), at this line: text in
+    /// Crud-Code's viewer, a picture whole, anything else in its usual app.
+    pub view: Option<(std::path::PathBuf, Option<u32>)>,
     /// `/add-dir <path>` (checked against the sandbox's rules by main, which knows them).
     pub add_dir: Option<String>,
     /// Open this file in the file editor (Enter on /memory's list).
@@ -3290,8 +3294,10 @@ impl Pane {
                     if self.sel.a == self.sel.c {
                         self.sel.on = false;
                         // A click on a link opens it (a drag from one still selects).
-                        if let Some((_, _, _, t)) = self.link_at(row, col) {
-                            return Fx { open_link: Some(t.open_arg()), ..fx };
+                        match self.link_at(row, col) {
+                            Some((_, _, _, crate::links::Target::File(p, n))) if p.is_file() => return Fx { view: Some((p, n)), ..fx },
+                            Some((_, _, _, t)) => return Fx { open_link: Some(t.open_arg()), ..fx },
+                            None => {}
                         }
                         self.toggle_at(row);
                     } else {
@@ -3549,6 +3555,37 @@ impl Pane {
     /// `/files [what]`: files to look through, as show_files shows them. A folder or file found
     /// here (this tab's folder with nothing named) is shown at once, without asking Claude;
     /// anything else ("the invoices from March") is Claude's to find and show.
+    /// /open: a file here to look at, found by name in this tab's folder (and those under it) or
+    /// your home folder; `name:line` for a line in it.
+    fn open_file(&mut self, arg: &str, fx: &mut Fx) {
+        let arg = arg.trim().trim_matches(|c| c == '"' || c == '\'');
+        if arg.is_empty() {
+            self.note(Kind::Sys, "/open <file>: a file to look at (its name is enough; name:42 for line 42).");
+            return;
+        }
+        let (name, line) = match arg.rsplit_once(':') {
+            Some((p, n)) if !p.is_empty() && n.parse::<u32>().is_ok() => (p, n.parse().ok()),
+            _ => (arg, None),
+        };
+        let found = match crate::browse::find(name, &self.s.cwd) {
+            Some(p) if p.is_file() => Ok(p),
+            Some(p) if p.is_dir() => {
+                self.note(Kind::Sys, format!("{} is a folder: /files {name} looks through it.", tilde(&p)));
+                return;
+            }
+            _ => crate::browse::find_below(name, &self.s.cwd),
+        };
+        match found {
+            Ok(p) => fx.view = Some((p, line)),
+            Err(v) if v.is_empty() => self.note(Kind::Sys, format!("No file called {name} in {} (or the folders under it) or your home folder.", tilde(&self.s.cwd))),
+            Err(v) => {
+                let list: Vec<String> = v.iter().take(6).map(|p| tilde(p)).collect();
+                let more = if v.len() > 6 { format!(", and {} more", v.len() - 6) } else { String::new() };
+                self.note(Kind::Sys, format!("More than one {name}: {}{more}. /open with more of its path picks one.", list.join(", ")));
+            }
+        }
+    }
+
     fn show_files(&mut self, arg: &str) {
         let arg = arg.trim().trim_matches(|c| c == '"' || c == '\'');
         let Some(path) = crate::browse::find(arg, &self.s.cwd) else {
@@ -3865,6 +3902,7 @@ impl Pane {
                 }
             }
             "/files" => self.show_files(arg),
+            "/open" => self.open_file(arg, fx),
             "/keep" => {
                 if !self.s.scratch {
                     self.note(Kind::Sys, "This conversation is already kept, like every one that isn't a scratch chat.");
@@ -4765,6 +4803,31 @@ mod tests {
     }
 
     #[test]
+    fn slash_open_finds_a_file_by_name_and_its_line() {
+        let d = std::env::temp_dir().join(format!("crud-ui-open-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("src/net")).unwrap();
+        for f in ["src/lib.rs", "src/net/mod.rs", "mod.rs"] {
+            std::fs::write(d.join(f), "").unwrap();
+        }
+        let account = crate::config::Account { name: "personal".into(), config_dir: Some("/nonexistent".into()), work: false };
+        let s = Session::new(account, d.clone(), "true".into(), std::sync::Arc::new(|| {}));
+        let mut p = Pane::bare(s, std::sync::Arc::new(|| {}));
+        let typed = |p: &mut Pane, t: &str| {
+            p.ed.set(t);
+            p.key(Key::Enter, Mods::default())
+        };
+        assert_eq!(typed(&mut p, "/open lib.rs:3").view, Some((d.join("src/lib.rs"), Some(3))), "found below");
+        assert_eq!(typed(&mut p, "/open mod.rs").view, Some((d.join("mod.rs"), None)), "the tab's folder first");
+        assert_eq!(typed(&mut p, "/open net/mod.rs").view, Some((d.join("src/net/mod.rs"), None)));
+        assert!(typed(&mut p, "/open nothing.rs").view.is_none());
+        assert!(p.s.blocks.last().unwrap().text.contains("No file called nothing.rs"));
+        assert!(typed(&mut p, "/open src").view.is_none());
+        assert!(p.s.blocks.last().unwrap().text.contains("is a folder"));
+        assert!(p.s.blocks.iter().all(|b| b.kind != Kind::User), "nothing went to Claude");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
     fn slash_send_alone_sends_the_next_message_and_esc_cancels() {
         let account = crate::config::Account { name: "work".into(), config_dir: Some("/nonexistent".into()), work: true };
         let s = Session::new(account, "/tmp".into(), "true".into(), std::sync::Arc::new(|| {}));
@@ -4848,7 +4911,7 @@ mod tests {
     }
 
     #[test]
-    fn files_shown_get_rows_to_browse_in_and_more_when_a_folder_has_more() {
+    fn files_shown_get_rows_to_browse_in_and_a_folder_the_same_whatever_it_has() {
         let account = crate::config::Account { name: "personal".into(), config_dir: Some("/nonexistent".into()), work: false };
         let mut s = Session::new(account, "/tmp".into(), "true".into(), std::sync::Arc::new(|| {}));
         let mut b = Block::new(Kind::Result, "Shown to the user: 2 files.");
@@ -4864,15 +4927,19 @@ mod tests {
         assert!(bands[0].browse);
         let short = bands[0].rows;
         assert!(!g.cell(bands[0].row, 0).ch.is_alphanumeric(), "the reply's text isn't shown");
-        // Gone to a folder with many more: the block is laid out again, taller.
+        // Gone to a folder: laid out again, taller; and as tall in a folder with less in it.
         let dir = std::env::temp_dir().join(format!("crud-browse-rows-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir.join("few")).unwrap();
         for k in 0..40 {
             std::fs::write(dir.join(format!("f{k}.txt")), b"x").unwrap();
         }
         crate::browse::go(&mut p.s.blocks[0], &dir);
         p.draw(&mut g, Instant::now());
-        assert!(p.bands()[0].rows > short, "{} rows, then {}", short, p.bands()[0].rows);
+        let tall = p.bands()[0].rows;
+        assert!(tall > short, "{short} rows, then {tall}");
+        crate::browse::go(&mut p.s.blocks[0], &dir.join("few"));
+        p.draw(&mut g, Instant::now());
+        assert_eq!(p.bands()[0].rows, tall);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4931,10 +4998,10 @@ mod tests {
         p.mouse(Mouse::Press { clicks: 1 }, row, col("example"));
         let fx = p.mouse(Mouse::Release, row, col("example"));
         assert_eq!(fx.open_link.as_deref(), Some("https://example.com/docs"));
-        // A file that exists opens; one that doesn't isn't a link.
+        // A file that exists opens (to look at, here); one that doesn't isn't a link.
         p.mouse(Mouse::Press { clicks: 1 }, row, col("cache.rs"));
         let fx = p.mouse(Mouse::Release, row, col("cache.rs"));
-        assert_eq!(fx.open_link, Some(d.join("src/cache.rs").to_string_lossy().into_owned()));
+        assert_eq!(fx.view, Some((d.join("src/cache.rs"), None)));
         assert_eq!(p.pointer(row, col("gone.rs")), Pointer::Text);
         p.mouse(Mouse::Press { clicks: 1 }, row, col("gone.rs"));
         assert!(p.mouse(Mouse::Release, row, col("gone.rs")).open_link.is_none());

@@ -232,6 +232,8 @@ pub enum Tok {
     /// Brackets, colons, commas; Markdown list markers.
     Punct,
     Bad,
+    /// Code, in the colour the conversation gives it.
+    Colour(u32),
 }
 
 /// A JSON text read loosely (it may be half typed): its tokens, where each key and array item
