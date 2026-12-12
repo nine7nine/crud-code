@@ -29,6 +29,7 @@ mod handoff;
 mod history;
 mod instance;
 mod running;
+mod sidebar;
 mod input;
 mod keys;
 mod launcher;
@@ -95,12 +96,14 @@ struct Args {
     size_given: bool,
     /// --new-window: a window of its own, even with Crud-Code already running.
     new_window: bool,
+    /// --sidebar: start with the sidebar open.
+    sidebar: bool,
 }
 
-const USAGE: &str = "usage: crud-code [dir] [--account <name>] [-c | -r <name|id>] [--model <m>] [--pick] [--scratch] [--settings] [--claude-bin <path>]\n                [--theme <preset>] [--font <family>] [--font-size <pt>] [--size WxH] [--new-window] [--snapshot <out.png>]\n\nWith Crud-Code already running, it opens what was asked for in that window (--new-window: a window of its own).";
+const USAGE: &str = "usage: crud-code [dir] [--account <name>] [-c | -r <name|id>] [--model <m>] [--pick] [--scratch] [--settings] [--claude-bin <path>]\n                [--theme <preset>] [--font <family>] [--font-size <pt>] [--size WxH] [--new-window] [--sidebar] [--snapshot <out.png>]\n\nWith Crud-Code already running, it opens what was asked for in that window (--new-window: a window of its own).";
 
 fn args() -> Args {
-    let mut a = Args { theme: String::new(), font: "Hack".into(), font_pt: 0.0, snapshot: None, size: config::DEFAULT_WINDOW, dir: None, account: None, resume: None, model: None, claude_bin: None, send: None, cont: false, type_: None, pick: false, browse: false, settings: false, scratch: false, size_given: false, new_window: false };
+    let mut a = Args { theme: String::new(), font: "Hack".into(), font_pt: 0.0, snapshot: None, size: config::DEFAULT_WINDOW, dir: None, account: None, resume: None, model: None, claude_bin: None, send: None, cont: false, type_: None, pick: false, browse: false, settings: false, scratch: false, size_given: false, new_window: false, sidebar: false };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -129,6 +132,7 @@ fn args() -> Args {
             }
             "--settings" => a.settings = true,
             "--new-window" => a.new_window = true,
+            "--sidebar" => a.sidebar = true,
             "-h" | "--help" => {
                 eprintln!("{USAGE}");
                 eprintln!("themes: {}", theme::PRESETS.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", "));
@@ -141,13 +145,14 @@ fn args() -> Args {
     a
 }
 
-/// The grid's place in the window: (x, y, rows, cols) for a `w`×`h` pixel window.
-fn layout(w: f32, h: f32, scale: f32, m: &fonts::Metrics) -> (f32, f32, i32, i32) {
+/// The grid's place in the window: (x, y, rows, cols) for a `w`×`h` pixel window whose left
+/// `left` pixels are the sidebar's.
+fn layout(w: f32, h: f32, left: f32, scale: f32, m: &fonts::Metrics) -> (f32, f32, i32, i32) {
     let top = (chrome::BAR_H * scale).round() + (PAD_Y * scale).round();
-    let x = (PAD_X * scale).round();
+    let pad = (PAD_X * scale).round();
     let rows = ((h - top - PAD_Y * scale) / m.ch as f32).floor().max(1.0) as i32;
-    let cols = ((w - 2.0 * x) / m.cw as f32).floor().max(1.0) as i32;
-    (x, top, rows, cols)
+    let cols = ((w - left - 2.0 * pad) / m.cw as f32).floor().max(1.0) as i32;
+    (left + pad, top, rows, cols)
 }
 
 /// The window's palette and the conversation's colours for theme `name`.
@@ -305,6 +310,7 @@ fn main() {
     });
 
     let no_tab = first_tab.is_none();
+    let cfg_sidebar_pt = cfg.sidebar_width.unwrap_or(config::SIDEBAR_DEFAULT) as f32;
     let mut app = App {
         quit: false,
         dirty: true,
@@ -340,6 +346,10 @@ fn main() {
         clicked: Arc::new(Mutex::new(Vec::new())),
         instance_rx,
         running: running::Running::shared(),
+        sidebar: sidebar::Sidebar::new(cfg_sidebar_pt),
+        host: platform::hostname(),
+        side_w: 0.0,
+        side_drag: false,
     };
     if let Some(p) = app.panes.first() {
         app.mru.push(p.id);
@@ -361,6 +371,9 @@ fn main() {
     if a.settings {
         app.toggle_settings();
     }
+    if a.sidebar {
+        app.toggle_sidebar();
+    }
     let mut grid = Grid::new(1, 1);
 
     if a.snapshot.is_none() {
@@ -374,6 +387,7 @@ fn main() {
         // Settings offers this window's size as the one to open at.
         if let Some(Page::Settings(st)) = &mut app.page {
             st.window_now = window.size();
+            st.sidebar_now = app.sidebar.width_pt.round() as u32;
         }
         // No tab and nothing else open (the last tab closed, Settings closed over none): pick one.
         if app.page.is_none() && app.panes.is_empty() {
@@ -401,7 +415,7 @@ fn main() {
         if a.snapshot.is_some() {
             // Snapshots wait for the engine's handshake, so the header shows real data, and with
             // --send for the turn to end or stop on a question.
-            let ready = app.panes.iter().all(|p| p.s.settled() || !p.s.alive) && !matches!(&app.page, Some(Page::Launcher(l)) if !l.settled());
+            let ready = app.panes.iter().all(|p| p.s.settled() || !p.s.alive) && !matches!(&app.page, Some(Page::Launcher(l)) if !l.settled()) && !(app.sidebar.open && app.running.borrow().live_loading());
             if ready && !sent && let Some(t) = &a.send {
                 // As if typed and entered, so Crud-Code's own commands run too.
                 app.panes[0].paste_text(t);
@@ -486,15 +500,19 @@ fn main() {
         if want != window.title() {
             let _ = window.set_title(&want);
         }
+        let side = app.sidebar.width(app.scale, pw as f32);
+        app.side_w = side;
+        app.chrome.menu_open = app.sidebar.open;
+        let tab_info: Vec<sidebar::TabInfo> = if app.sidebar.open { app.panes.iter().map(|p| p.sidebar_info()).collect() } else { Vec::new() };
         loop {
             r.begin(pw, ph);
             app.chrome.draw(&mut r, &mut app.fonts, &palette, pw as f32, ph as f32, app.scale, app.maximized, &tabs, app.current);
-            let (gx, gy, rows, cols) = layout(pw as f32, ph as f32, app.scale, &app.fonts.m);
+            let (gx, gy, rows, cols) = layout(pw as f32, ph as f32, side, app.scale, &app.fonts.m);
             app.grid_at = (gx, gy);
             grid.resize(rows, cols);
             // Crud-Code's own pages are drawn desktop-style (desk.rs); the conversation is the grid.
             let bar_h = (chrome::BAR_H * app.scale).round() + app.scale.max(1.0).round();
-            let area = desk::Rect::new(0.0, bar_h, pw as f32, ph as f32 - bar_h);
+            let area = desk::Rect::new(side, bar_h, pw as f32 - side, ph as f32 - bar_h);
             let mut ops: Vec<desk::Op> = Vec::new();
             match app.page.as_mut() {
                 Some(Page::Settings(st)) => {
@@ -513,6 +531,13 @@ fn main() {
                     Some(p) => p.draw(&mut grid, now),
                     None => grid.erase(),
                 },
+            }
+            if app.sidebar.open {
+                let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), app.scale);
+                let corner = if app.maximized { 0.0 } else { chrome::WINDOW_RADIUS * app.scale };
+                let current = if app.page.is_none() { app.current } else { usize::MAX };
+                app.sidebar.draw(&mut d, desk::Rect::new(0.0, bar_h, side, ph as f32 - bar_h), corner, &app.cfg, &app.running.borrow(), &tab_info, current, app.host.as_deref());
+                ops.extend(d.ops);
             }
             r.grid(&grid, &mut app.fonts, gx, gy, &grid_theme);
             desk::play(&ops, &mut r, &mut app.fonts);
@@ -587,6 +612,12 @@ struct App {
     /// The sessions running outside the tabs (this computer's, other devices', the cloud's),
     /// shared by the Sessions page and the sidebar.
     running: running::Shared,
+    /// The sidebar (hidden until ☰ or Ctrl+Shift+B), and this computer's name for it.
+    sidebar: sidebar::Sidebar,
+    host: Option<String>,
+    /// The sidebar's width as last drawn (0: closed), and its edge being dragged.
+    side_w: f32,
+    side_drag: bool,
     /// What later starts of Crud-Code handed over (see instance.rs).
     instance_rx: Option<std::sync::mpsc::Receiver<instance::Request>>,
     handoffs: handoff::Handoffs,
@@ -671,6 +702,10 @@ impl App {
                 self.toggle_settings();
                 return;
             }
+            Input::Key(Key::Char('b'), m) if m.ctrl && m.shift => {
+                self.toggle_sidebar();
+                return;
+            }
             // A held tab follows the pointer and changes places with the tabs it passes.
             Input::Motion { x, held, .. } if self.tab_drag.is_some() => {
                 if !*held {
@@ -748,6 +783,10 @@ impl App {
                     self.toggle_settings();
                     return;
                 }
+                Some(Hit::Menu) => {
+                    self.toggle_sidebar();
+                    return;
+                }
                 None => {}
             },
             Input::Press { x, y, button: 2, .. } => {
@@ -757,6 +796,51 @@ impl App {
                 }
             }
             _ => {}
+        }
+        // The sidebar's own: its edge (dragged to resize it), the pointer over it (not dragging
+        // from elsewhere), a click, the wheel.
+        if self.sidebar.open {
+            let over = |x: f32, y: f32, s: &Self| x < s.side_w && y > s.bar_px();
+            let edge = |x: f32, y: f32, s: &Self| (x - s.side_w).abs() <= 4.0 * s.scale && y > s.bar_px();
+            match inp {
+                Input::Press { x, y, button: 1, .. } if edge(x, y, self) => {
+                    self.side_drag = true;
+                    return;
+                }
+                Input::Motion { x, held: true, .. } if self.side_drag => {
+                    self.sidebar.drag_to(x, self.scale);
+                    return;
+                }
+                Input::Release { .. } | Input::Motion { held: false, .. } if self.side_drag => {
+                    self.side_drag = false;
+                    return;
+                }
+                Input::Motion { x, y, held: false } if edge(x, y, self) => {
+                    self.sidebar.hover = None;
+                    self.set_pointer(ui::Pointer::ResizeH);
+                    return;
+                }
+                Input::Motion { x, y, held: false } if over(x, y, self) => {
+                    self.sidebar.hover = self.sidebar.at(x, y);
+                    self.set_pointer(if self.sidebar.hover.is_some() { ui::Pointer::Hand } else { ui::Pointer::Arrow });
+                    return;
+                }
+                Input::Press { x, y, button: 1, .. } if over(x, y, self) => {
+                    if let Some(act) = self.sidebar.at(x, y) {
+                        self.sidebar_act(act);
+                    }
+                    return;
+                }
+                Input::Press { x, y, .. } | Input::Wheel { x, y, .. } if over(x, y, self) => {
+                    if let Input::Wheel { lines, .. } = inp {
+                        let n = self.wheel_lines(lines);
+                        self.sidebar.wheel(n);
+                    }
+                    return;
+                }
+                Input::Motion { .. } => self.sidebar.hover = None,
+                _ => {}
+            }
         }
         if self.page.is_some() {
             self.page_input(inp);
@@ -975,6 +1059,48 @@ impl App {
         v
     }
 
+    /// Open or close the sidebar. Opening it asks again what's running on this computer.
+    fn toggle_sidebar(&mut self) {
+        self.sidebar.open = !self.sidebar.open;
+        self.sidebar.hover = None;
+        if self.sidebar.open {
+            self.running.borrow_mut().load_live(&self.bin, &self.cfg.accounts, self.waker.clone());
+        }
+        self.dirty = true;
+    }
+
+    /// A click on a sidebar row.
+    fn sidebar_act(&mut self, act: sidebar::Act) {
+        use sidebar::Act;
+        self.dirty = true;
+        match act {
+            Act::Tab(i) => {
+                self.page = None;
+                self.switch(i);
+            }
+            Act::New => self.open_launcher(),
+            Act::Here(i) => {
+                let Some(l) = self.running.borrow().live.get(i).cloned() else { return };
+                if let Some(t) = self.panes.iter().position(|p| p.s.session_id == l.session) {
+                    self.page = None;
+                    self.switch(t);
+                } else if let Some(a) = self.cfg.accounts.get(l.account).cloned() {
+                    self.page = None;
+                    self.open_copy(a, l.cwd, &l.session);
+                }
+            }
+            Act::Other(i) => {
+                let Some(r) = self.running.borrow().remote.get(i).cloned() else { return };
+                if let Some(a) = self.cfg.accounts.get(r.account).cloned() {
+                    self.page = None;
+                    self.message_remote(a, &r.name, &r.reference, r.cloud);
+                }
+            }
+            Act::Find => self.running.borrow_mut().load_remote(&self.cfg, &self.bin, self.waker.clone()),
+            Act::Web => platform::open(std::ffi::OsStr::new("https://claude.ai/code")),
+        }
+    }
+
     fn toggle_settings(&mut self) {
         if matches!(self.page, Some(Page::Settings(_))) {
             self.page = None;
@@ -994,8 +1120,13 @@ impl App {
         if fx.config_changed {
             let keep_bin = self.bin.clone();
             let was = (self.cfg.opacity, self.opacity_preview.take());
+            let side_was = self.cfg.sidebar_width;
             self.cfg = Config::load();
             self.bin = keep_bin;
+            // A width set in Settings applies now (a dragged one stays until then).
+            if self.cfg.sidebar_width != side_was {
+                self.sidebar.width_pt = self.cfg.sidebar_width.unwrap_or(config::SIDEBAR_DEFAULT) as f32;
+            }
             if !self.theme_fixed {
                 let want = self.cfg.theme.clone().unwrap_or_else(|| "Crud-Code".into());
                 if want != self.theme {
@@ -1038,11 +1169,17 @@ impl App {
             ui::Pointer::Arrow => sdl3::mouse::SystemCursor::Arrow,
             ui::Pointer::Text => sdl3::mouse::SystemCursor::IBeam,
             ui::Pointer::Hand => sdl3::mouse::SystemCursor::Hand,
+            ui::Pointer::ResizeH => sdl3::mouse::SystemCursor::SizeWE,
         };
         if let Ok(c) = sdl3::mouse::Cursor::from_system(sys) {
             c.set();
             self.cursor = Some(c);
         }
+    }
+
+    /// The title bar's height, in pixels.
+    fn bar_px(&self) -> f32 {
+        (chrome::BAR_H * self.scale).round()
     }
 
     /// Window pixel → grid cell.

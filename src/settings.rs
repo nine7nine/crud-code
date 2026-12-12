@@ -255,6 +255,9 @@ enum Act {
     WindowSize,
     /// … or this window's.
     WindowSizeNow,
+    /// The sidebar's width: typed (or Del for the default), or the sidebar's now.
+    SidebarWidth,
+    SidebarWidthNow,
     OpenFile(usize),
     RestoreBak(usize),
     Confirm,
@@ -513,6 +516,8 @@ pub struct Settings {
     editing: Option<Editing>,
     /// The window's size now (main keeps it current), for "Use this window's".
     pub window_now: (u32, u32),
+    /// The sidebar's width now (points), to offer as the one to keep.
+    pub sidebar_now: u32,
     confirm: Option<Act>,
     status: Option<(String, u32, Instant)>,
     hover: Option<Target>,
@@ -607,6 +612,7 @@ impl Settings {
             draft: Draft::default(),
             editing: None,
             window_now: config::DEFAULT_WINDOW,
+            sidebar_now: config::SIDEBAR_DEFAULT,
             confirm: None,
             status: None,
             hover: None,
@@ -1296,6 +1302,15 @@ impl Settings {
             )
             .note(if size.is_empty() { "Default" } else { "" }, COL_HINT),
         );
+        let sw = self.cfg.sidebar_width.map(|w| w.to_string()).unwrap_or_default();
+        v.push(
+            Row::control(
+                "Sidebar width",
+                "sidebar_width: how wide the sidebar is (☰ beside the tabs, or Ctrl+Shift+B), in points. Type one, or drag its edge and take that. Del goes back to the default.",
+                vec![Widget::field(&sw, &config::SIDEBAR_DEFAULT.to_string(), 6, Act::SidebarWidth), Widget::button(&format!("Use the sidebar's now ({})", self.sidebar_now), Act::SidebarWidthNow)],
+            )
+            .note(if sw.is_empty() { "Default" } else { "" }, COL_HINT),
+        );
         v.push(Row::hint("Changes apply right away (the size, the next time it opens). The --theme, --font-size and --size flags, when given, win over these."));
         v.push(Row::gap());
         v.push(Row::heading("Mouse"));
@@ -1619,7 +1634,7 @@ impl Settings {
         let acts: Vec<Act> = rows.get(r).map(|row| row.widgets.iter().map(|w| w.act().clone()).collect()).unwrap_or_default();
         for a in acts {
             match a {
-                Act::Cc(_) | Act::Opacity | Act::WindowSize => return self.run(a, How::Reset),
+                Act::Cc(_) | Act::Opacity | Act::WindowSize | Act::SidebarWidth => return self.run(a, How::Reset),
                 Act::FontSize => return self.run(a, How::Text(String::new())),
                 Act::FolderRemove(_) => return self.run(a, How::Press),
                 Act::SandboxPath { .. } => return self.run(a, How::Press),
@@ -2061,6 +2076,29 @@ impl Settings {
                     }),
                     None => self.edit_config("window size default", |m, _| {
                         m.shift_remove("window_size");
+                        Ok(())
+                    }),
+                }
+            }
+            Act::SidebarWidth | Act::SidebarWidthNow => {
+                let new = match (&act, how) {
+                    (Act::SidebarWidthNow, _) => Some(self.sidebar_now),
+                    (_, How::Reset) => None,
+                    (_, How::Text(t)) if t.trim().is_empty() => None,
+                    (_, How::Text(t)) => match t.trim().trim_end_matches("pt").trim().parse::<u32>() {
+                        Ok(w) => Some(w),
+                        Err(_) => return self.fail("Sidebar width: a number of points, e.g. 280."),
+                    },
+                    _ => return SetFx::default(),
+                };
+                match new {
+                    Some(w) if !config::SIDEBAR_WIDTH.contains(&w) => self.fail(format!("Sidebar width: from {} to {}.", config::SIDEBAR_WIDTH.start(), config::SIDEBAR_WIDTH.end())),
+                    Some(w) => self.edit_config(&format!("sidebar width {w}"), |m, _| {
+                        m.insert("sidebar_width".into(), json!(w));
+                        Ok(())
+                    }),
+                    None => self.edit_config("sidebar width default", |m, _| {
+                        m.shift_remove("sidebar_width");
                         Ok(())
                     }),
                 }
@@ -3505,6 +3543,7 @@ fn check_config(v: &Value) -> Result<(), String> {
     is("theme", Value::is_string)?;
     is("font_size", Value::is_number)?;
     is("window_size", |v| v.as_array().is_some_and(|a| a.len() == 2 && a.iter().all(Value::is_u64)))?;
+    is("sidebar_width", Value::is_u64)?;
     is("reverse_scroll", Value::is_boolean)?;
     is("notifications", Value::is_boolean)?;
     is("folders", |f| f.as_object().is_some_and(|f| f.values().all(Value::is_string)))?;
@@ -3728,6 +3767,7 @@ mod tests {
             reverse_scroll: false,
             notifications: true,
             window_size: None,
+            sidebar_width: None,
         };
         let paths = Paths { config: t.0.join("xdg/crud-code/config.json"), home: t.0.join("home"), audit: t.0.join("state/handoffs.jsonl"), bin: "/nonexistent/claude".into(), checks: false };
         let s = Settings::with_paths(&cfg, Vec::new(), Arc::new(|| {}), paths);
@@ -3907,6 +3947,25 @@ mod tests {
         s.run(Act::WindowSize, How::Reset);
         assert!(read(&s).get("window_size").is_none());
         assert!(check_config(&json!({"window_size": [1, "2"]})).is_err());
+    }
+
+    #[test]
+    fn the_sidebar_width_is_typed_taken_or_reset() {
+        let (_t, mut s) = setup("sidewidth");
+        let read = |s: &Settings| -> Value { serde_json::from_str(&fs::read_to_string(&s.paths.config).unwrap()).unwrap() };
+        s.run(Act::SidebarWidth, How::Text("320".into()));
+        assert_eq!((read(&s)["sidebar_width"].clone(), s.cfg.sidebar_width), (json!(320), Some(320)));
+        // As dragged.
+        s.sidebar_now = 412;
+        s.run(Act::SidebarWidthNow, How::Press);
+        assert_eq!(read(&s)["sidebar_width"], json!(412));
+        // Out of range, or not a number: refused, the file as it was.
+        assert!(!s.run(Act::SidebarWidth, How::Text("90".into())).config_changed);
+        assert!(!s.run(Act::SidebarWidth, How::Text("wide".into())).config_changed);
+        assert_eq!(read(&s)["sidebar_width"], json!(412));
+        s.run(Act::SidebarWidth, How::Reset);
+        assert!(read(&s).get("sidebar_width").is_none());
+        assert!(check_config(&json!({"sidebar_width": "wide"})).is_err());
     }
 
     #[test]
@@ -4164,6 +4223,7 @@ mod tests {
             reverse_scroll: false,
             notifications: true,
             window_size: None,
+            sidebar_width: None,
         };
         let a = cfg.accounts[0].clone();
         let gh = acct.join("gh");

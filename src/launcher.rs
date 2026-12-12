@@ -1352,6 +1352,7 @@ mod tests {
             reverse_scroll: false,
             notifications: true,
             window_size: None,
+            sidebar_width: None,
         };
         let run = crate::running::Running::shared();
         let mut l = Launcher::new(&cfg, None, true, std::sync::Arc::new(|| {}), "/nonexistent/claude", vec![("s2".into(), 3)], run.clone());

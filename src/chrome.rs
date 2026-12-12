@@ -101,6 +101,8 @@ pub enum Hit {
     CloseTab(usize),
     NewTab,
     Settings,
+    /// ☰: the sidebar.
+    Menu,
 }
 
 pub struct Chrome {
@@ -109,6 +111,8 @@ pub struct Chrome {
     pub hover: Option<Hit>,
     /// A tab being dragged: its index and where its left edge is (it follows the pointer).
     pub drag: Option<(usize, f32)>,
+    /// The sidebar is open (☰ shows it).
+    pub menu_open: bool,
     /// This frame's clickable rectangles.
     hits: Vec<(Rect, Hit)>,
 }
@@ -116,7 +120,7 @@ pub struct Chrome {
 impl Chrome {
     pub fn from_system() -> Chrome {
         let (left, buttons) = kde_layout().or_else(gnome_layout).unwrap_or((true, vec![Button::Close, Button::Minimize, Button::Maximize]));
-        Chrome { buttons, left, hover: None, drag: None, hits: Vec::new() }
+        Chrome { buttons, left, hover: None, drag: None, menu_open: false, hits: Vec::new() }
     }
 
     pub fn hit(&self, x: f32, y: f32) -> Option<Hit> {
@@ -185,6 +189,21 @@ impl Chrome {
         let limit = gear.x0 - 8.0 * scale;
         let pill_h = bar_h - 12.0 * scale;
         let (py0, py1) = (cy - pill_h / 2.0, cy + pill_h / 2.0);
+        // ☰, before the tabs: the sidebar.
+        let menu = Rect { x0: x, y0: py0, x1: x + pill_h, y1: py1 };
+        if self.menu_open || self.hover == Some(Hit::Menu) {
+            let a = if self.menu_open { 0.12 } else { 0.08 };
+            r.rounded(menu.x0, menu.y0, menu.x1, menu.y1, pill_h / 2.0, rgba(p.bars_fg, a));
+        }
+        {
+            let (mcx, half, t) = (x + pill_h / 2.0, 6.0 * scale, (1.5 * scale).max(1.0));
+            for k in [-1.0f32, 0.0, 1.0] {
+                let y = (cy + k * 4.5 * scale).round();
+                r.rect(mcx - half, y - t / 2.0, mcx + half, y + t / 2.0, rgba(p.bars_fg, if self.menu_open { 0.95 } else { 0.7 }));
+            }
+        }
+        self.hits.push((menu, Hit::Menu));
+        x = menu.x1 + 6.0 * scale;
         let first_x = x;
         let mut lifted: Option<(usize, f32)> = None;
         for (i, t) in tabs.iter().enumerate() {

@@ -313,6 +313,7 @@ mod tests {
             reverse_scroll: false,
             notifications: true,
             window_size: None,
+            sidebar_width: None,
         }
     }
 

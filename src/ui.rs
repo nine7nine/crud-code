@@ -313,6 +313,8 @@ pub enum Pointer {
     Arrow,
     Text,
     Hand,
+    /// ↔: an edge to drag (the sidebar's).
+    ResizeH,
 }
 
 struct BashDone {
@@ -819,6 +821,18 @@ impl Pane {
     }
 
     /// Something animates (a spinner, a toast about to expire).
+    /// What the sidebar shows of this tab.
+    pub fn sidebar_info(&self) -> crate::sidebar::TabInfo {
+        let state = if self.s.perm.is_some() || self.handoff.is_some() {
+            "needs you"
+        } else if self.s.busy {
+            "working"
+        } else {
+            ""
+        };
+        crate::sidebar::TabInfo { title: self.s.title(), account: self.s.account.name.clone(), work: self.s.account.is_work(), scratch: self.s.scratch && !self.s.kept, cwd: self.s.cwd.clone(), state, session: self.s.session_id.clone() }
+    }
+
     pub fn animating(&self) -> bool {
         self.s.busy || !self.bash_jobs.is_empty() || !self.jobs.is_empty() || self.toast.as_ref().is_some_and(|(_, t)| Instant::now() < *t) || (self.sel.drag && self.drag_edge.0 != 0)
     }

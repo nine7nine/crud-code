@@ -35,6 +35,17 @@ Personal is `~/.claude`; work is `~/.claude-work` if it exists. Settings → Acc
 `src/config.rs`. If you used crud-cli, the first start copies `~/.config/crud-cli` and
 `~/.local/state/crud-cli` over and leaves the old folders as they were.
 
+**Sidebar.** Hidden until you want it: ☰ beside the tabs (or Ctrl+Shift+B) opens a list of
+every session, to switch between them. It shows:
+- your tabs, then "New session…";
+- the Claude sessions running on this computer outside Crud-Code (a click opens a copy);
+- other devices' and cloud sessions, from the same lookup as the Sessions page (a click starts a
+  message to one);
+- "Claude Code on the web".
+
+Drag its edge to make it wider or narrower. Settings → Window → "Sidebar width" keeps a width
+(type one, or take the one you dragged to). `--sidebar` starts with it open.
+
 **One window.** Starting Crud-Code again opens what you asked for (a folder, a scratch chat, the
 launcher) as a tab in the window you have, and brings it to the front. `--new-window` gives a
 window of its own.
@@ -113,7 +124,7 @@ to the tab that sent it.
 ## Keys
 
 - **Tabs:** Ctrl+Tab and Alt+1…9 switch tabs, and Ctrl+Shift+W closes one. Drag tabs, or use
-  Ctrl+Shift+PgUp/PgDn, to reorder them.
+  Ctrl+Shift+PgUp/PgDn, to reorder them. Ctrl+Shift+B opens or closes the sidebar.
 - **Copying:** selecting copies the text's own lines, so wrapped rows join back up. The
   markers and indents around text aren't copied ("⏺ ", "> ", "$ ", line numbers). A long
   command pastes into a terminal as the one line it is. Every code block has a **copy** button
