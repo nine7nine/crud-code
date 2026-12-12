@@ -155,6 +155,10 @@ and each account's settings.json, CLAUDE.md and settings.local.json. Edit opens 
   markers and indents around text aren't copied ("⏺ ", "> ", "$ ", line numbers). A long
   command pastes into a terminal as the one line it is. Every code block has a **copy** button
   that copies its code exactly as written, tabs included.
+- **Dropping files:** drag a file or folder from your file manager onto a tab. Images (PNG, JPEG,
+  GIF, WebP) are attached as a pasted image is; anything else goes in as an `@` mention. A tab
+  kept to its own folders says when it can't see what you dropped (`/add-dir` lets it in).
+  Dropping a folder on the Sessions page opens a tab there.
 - **Engine:** Ctrl+Shift+R restarts a tab's engine.
 - **Settings:** Ctrl+, opens them.
 - **Sleep:** the computer doesn't go to sleep while a tab is working (a logind lock, as

@@ -2484,12 +2484,53 @@ impl Pane {
 
     /// A pasted PNG: attached to the next message, with an [Image #N] chip in the text.
     pub fn paste_image(&mut self, png: &[u8]) {
+        self.attach_image("image/png", png);
+    }
+
+    fn attach_image(&mut self, media_type: &str, data: &[u8]) -> bool {
         if self.images.len() >= 8 || self.s.perm.is_some() {
-            return;
+            return false;
         }
-        self.images.push(Image { media_type: "image/png".into(), data: base64(png) });
+        self.images.push(Image { media_type: media_type.into(), data: base64(data) });
         let chip = format!("[Image #{}]", self.images.len());
         self.ed.paste(&chip);
+        true
+    }
+
+    /// A file or folder dropped on the tab (from a file manager). An image is attached as a pasted
+    /// one is; anything else goes in as an @ mention (in quotes when it has spaces), relative to
+    /// the tab's folder when inside it. A tab whose sandbox can't see it says so instead.
+    pub fn drop_path(&mut self, path: &Path) {
+        if self.overlay.is_some() || self.s.perm.is_some() || self.handoff.is_some() || self.find.is_some() {
+            return;
+        }
+        let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let space = |ed: &Editor| ed.text()[..ed.cursor()].chars().next_back().is_some_and(|c| !c.is_whitespace());
+        if let Some(mt) = image_type(&path)
+            && std::fs::metadata(&path).is_ok_and(|m| m.len() <= MAX_IMAGE_BYTES)
+            && let Ok(data) = std::fs::read(&path)
+        {
+            if space(&self.ed) {
+                self.ed.paste(" ");
+            }
+            if self.attach_image(mt, &data) {
+                self.ed.paste(" ");
+            }
+            return;
+        }
+        if let Some(p) = &self.s.sandbox
+            && !p.sees(&path, &crate::config::home(), crate::sandbox::uid())
+        {
+            let dir = if path.is_dir() { path.as_path() } else { path.parent().unwrap_or(&path) };
+            self.note(Kind::Sys, format!("This tab can't see {}: its sandbox keeps it to its own folders. /add-dir {} lets it in.", tilde(&path), tilde(dir)));
+            return;
+        }
+        let mention = mention_for(&path, &self.s.cwd);
+        if space(&self.ed) {
+            self.ed.paste(" ");
+        }
+        self.ed.paste(&format!("{mention} "));
+        self.menu = None;
     }
 
     pub fn key(&mut self, k: Key, m: Mods) -> Fx {
@@ -3847,6 +3888,29 @@ const HELP: &str = "Crud-Code — keys & modes
   /model · /effort · /plan · /vim · /usage · /cost · /status · /export · /diff
   start: crud-code [dir] [--account work] [-c | -r <name|id>]";
 
+/// Images up to this size are attached when dropped (base64 stays under the API's 5 MB);
+/// bigger ones go in as @ mentions, which Claude Code reads and scales itself.
+const MAX_IMAGE_BYTES: u64 = 3_750_000;
+
+/// The media type of an image Claude takes, by its file name.
+fn image_type(p: &Path) -> Option<&'static str> {
+    match p.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        _ => None,
+    }
+}
+
+/// An @ mention of `path`: relative to `cwd` when inside it, in quotes when it needs them (Claude
+/// Code reads `@"a b/c"` as one path).
+fn mention_for(path: &Path, cwd: &Path) -> String {
+    let rel = path.strip_prefix(cwd).ok().filter(|r| !r.as_os_str().is_empty()).unwrap_or(path);
+    let t = rel.to_string_lossy();
+    if t.contains(|c: char| c.is_whitespace() || c == '"') { format!("@\"{t}\"") } else { format!("@{t}") }
+}
+
 /// The shell command that continues `s`'s conversation in the terminal app: its folder, its
 /// account's config dir (when not Claude Code's default), and `--resume <id>`.
 fn terminal_command(s: &Session) -> Option<String> {
@@ -3902,6 +3966,45 @@ mod tests {
             }
         }
         assert!(missing.is_empty(), "not in CLIENT_COMMANDS: {missing:?}");
+    }
+
+    #[test]
+    fn a_dropped_file_goes_into_the_message() {
+        let dir = std::env::temp_dir().join(format!("crud-drop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("my docs")).unwrap();
+        std::fs::write(dir.join("notes.txt"), "hi").unwrap();
+        std::fs::write(dir.join("shot.png"), [0x89, b'P', b'N', b'G']).unwrap();
+        let dir = std::fs::canonicalize(&dir).unwrap();
+        let account = crate::config::Account { name: "personal".into(), config_dir: Some("/nonexistent".into()), work: false };
+        let s = Session::new(account, dir.clone(), "true".into(), std::sync::Arc::new(|| {}));
+        let mut p = Pane::bare(s, std::sync::Arc::new(|| {}));
+        p.ed.paste("look at");
+        p.drop_path(&dir.join("notes.txt"));
+        p.drop_path(&dir.join("my docs"));
+        p.drop_path(&dir.join("shot.png"));
+        assert_eq!(p.ed.text(), "look at @notes.txt @\"my docs\" [Image #1] ");
+        assert_eq!(p.images.len(), 1);
+        assert_eq!(p.images[0].media_type, "image/png");
+        // A sandbox kept to the folder can't see a file elsewhere in home: said, not mentioned.
+        p.s.sandbox = Some(crate::sandbox::Policy { kind: crate::sandbox::Kind::Allow, rw: vec![dir.join("my docs")], ro: vec![], hide: vec![], gpg: None });
+        let before = p.ed.text().to_string();
+        let home = crate::config::home().join(".bashrc-not-bound");
+        p.drop_path(&home);
+        assert_eq!(p.ed.text(), before);
+        assert!(p.s.blocks.last().unwrap().text.contains("can't see"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dropped_paths_become_mentions_relative_to_the_folder() {
+        let cwd = Path::new("/w/proj");
+        assert_eq!(mention_for(Path::new("/w/proj/src/main.rs"), cwd), "@src/main.rs");
+        assert_eq!(mention_for(Path::new("/w/other/a.txt"), cwd), "@/w/other/a.txt");
+        assert_eq!(mention_for(Path::new("/w/proj/my notes.md"), cwd), "@\"my notes.md\"");
+        assert_eq!(mention_for(Path::new("/w/proj"), cwd), "@/w/proj");
+        assert_eq!(image_type(Path::new("/a/Shot.JPG")), Some("image/jpeg"));
+        assert_eq!(image_type(Path::new("/a/notes.txt")), None);
     }
 
     #[test]

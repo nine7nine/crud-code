@@ -765,6 +765,19 @@ impl App {
                 self.pump_engines(window);
                 return;
             }
+            Event::DropFile { filename, .. } => {
+                self.dropped(PathBuf::from(filename));
+                return;
+            }
+            Event::DropText { filename, .. } => {
+                if self.page.is_none()
+                    && let Some(p) = self.panes.get_mut(self.current)
+                {
+                    p.paste_text(filename);
+                    self.dirty = true;
+                }
+                return;
+            }
             Event::Window { win_event, .. } => {
                 match win_event {
                     WindowEvent::Maximized => self.maximized = true,
@@ -1080,6 +1093,26 @@ impl App {
                 }
             }
             None => {}
+        }
+    }
+
+    /// A file or folder dropped on the window: a folder on the Sessions page opens a tab there;
+    /// on a tab, it goes into the message.
+    fn dropped(&mut self, path: PathBuf) {
+        self.dirty = true;
+        match &self.page {
+            Some(Page::Launcher(_)) if path.is_dir() => {
+                let dir = std::fs::canonicalize(&path).unwrap_or(path);
+                let account = self.cfg.account_for(&dir).clone();
+                self.page = None;
+                self.new_tab(account, dir);
+            }
+            Some(_) => {}
+            None => {
+                if let Some(p) = self.panes.get_mut(self.current) {
+                    p.drop_path(&path);
+                }
+            }
         }
     }
 

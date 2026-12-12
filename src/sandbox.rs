@@ -68,6 +68,20 @@ pub struct Policy {
     pub gpg: Option<Gpg>,
 }
 
+impl Policy {
+    /// Whether the sandboxed engine can read `path` (canonical): for an allowlist, what's bound
+    /// and the system outside home, /tmp and the runtime dir; otherwise all but what's hidden.
+    pub fn sees(&self, path: &Path, home: &Path, uid: u32) -> bool {
+        if self.hide.iter().any(|h| path.starts_with(h)) {
+            return false;
+        }
+        match self.kind {
+            Kind::Hide => true,
+            Kind::Allow => self.rw.iter().chain(&self.ro).any(|x| path.starts_with(x)) || !(path.starts_with(home) || path.starts_with("/tmp") || path.starts_with(format!("/run/user/{uid}"))),
+        }
+    }
+}
+
 /// gpg-agent, reached through its restricted socket.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Gpg {
