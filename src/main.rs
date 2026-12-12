@@ -32,6 +32,7 @@ mod markup;
 mod platform;
 mod protocol;
 mod render;
+mod robot;
 mod running;
 mod sandbox;
 mod scratch;
@@ -261,6 +262,17 @@ fn main() {
     let flags = b.window_flags() | sdl3::sys::video::SDL_WINDOW_TRANSPARENT.0 as u32;
     b.set_window_flags(flags);
     let mut window = b.build().expect("window");
+    // The robot, for desktops that take the icon from the window rather than the .desktop file.
+    if let Ok(mut icon) = sdl3::surface::Surface::new(128, 128, sdl3::pixels::PixelFormat::RGBA32) {
+        let px = robot::icon_rgba(128, ui::COL_BRAND);
+        let pitch = icon.pitch() as usize;
+        icon.with_lock_mut(|buf| {
+            for (y, row) in px.as_chunks::<{ 128 * 4 }>().0.iter().enumerate() {
+                buf[y * pitch..][..row.len()].copy_from_slice(row);
+            }
+        });
+        let _ = window.set_icon(icon);
+    }
     let _ = window.set_minimum_size(config::MIN_WINDOW.0, config::MIN_WINDOW.1);
     let gl_ctx = window.gl_create_context().expect("GL context");
     window.gl_make_current(&gl_ctx).expect("GL current");

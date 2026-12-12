@@ -6,7 +6,7 @@
 
 /// Whether `ch` is drawn here rather than from a font.
 pub fn is_sprite(ch: char) -> bool {
-    matches!(ch as u32, 0x2500..=0x254B | 0x2574..=0x257B | 0x256D..=0x2570 | 0x2580..=0x259F | 0x23BF)
+    matches!(ch as u32, 0x2500..=0x254B | 0x2574..=0x257B | 0x256D..=0x2570 | 0x2580..=0x259F | 0x23BF) || crate::robot::is_cell(ch)
 }
 
 /// Line weights for the four arms of a box-drawing character: (left, right, up, down);
@@ -78,6 +78,9 @@ fn light(h: usize) -> i32 {
 
 /// Draw `ch` into a `w`×`h` alpha bitmap (None: not ours).
 pub fn draw(ch: char, w: usize, h: usize) -> Option<Vec<u8>> {
+    if crate::robot::is_cell(ch) {
+        return crate::robot::draw_cell(ch, w, h);
+    }
     let mut b = Bmp::new(w, h);
     let (wi, hi) = (w as i32, h as i32);
     let t1 = light(h);

@@ -1671,10 +1671,10 @@ impl Pane {
             let hy = 1;
             g.set_bg_default();
             g.set_fg(if work { COL_WORK } else { COL_BRAND });
-            for (r, l) in [" ▐▛███▜▌ ", "▝▜█████▛▘", "  ▘▘ ▝▝  "].iter().enumerate() {
+            for (r, l) in crate::robot::header_rows().iter().enumerate() {
                 g.put_str_yx(hy + r as i32, 1, l);
             }
-            let tx = 12;
+            let tx = 2 + crate::robot::COLS as i32 + 1;
             // The usage panel takes what's left after ~24 columns of text, up to 32; it shrinks
             // its bars first, then drops them, then goes (the compact header has the numbers).
             let panel = (w - 1 - tx - 24).min(32);
@@ -1684,7 +1684,7 @@ impl Pane {
             let ell = |t: &str| if str_width(t) > text_w { format!("{}…", crate::grid::clip_cols(t, (text_w - 1).max(0))) } else { t.to_string() };
             g.set_fg(0xffffff);
             g.set_styles(BOLD);
-            g.put_cols_yx(hy, tx, text_w, &ell(&format!("Claude Code {version}")));
+            g.put_cols_yx(hy, tx, text_w, &ell(&format!("Crud-Code {}", env!("CARGO_PKG_VERSION"))));
             g.set_styles(0);
             let mut who = format!("{} · {}", self.model_name(), s.account.name);
             if !plan.is_empty() {
@@ -1696,6 +1696,7 @@ impl Pane {
             if let Some(e) = &s.opts.effort {
                 who.push_str(&format!(" · effort {e}"));
             }
+            who.push_str(&format!(" · Claude Code {version}"));
             g.set_fg(0xbcbcbc);
             g.put_cols_yx(hy + 1, tx, text_w, &ell(&who));
             g.set_fg(0x8c8c8c);
@@ -1753,11 +1754,11 @@ impl Pane {
             g.set_bg_default();
             g.set_fg(if work { COL_WORK } else { COL_BRAND });
             g.set_styles(BOLD);
-            let hc = format!("Claude Code {version}");
+            let hc = format!("Crud-Code {}", env!("CARGO_PKG_VERSION"));
             g.put_cols_yx(0, 1, w - 2, &hc);
             g.set_styles(0);
             let mx = 1 + str_width(&hc) + 1;
-            let hm = format!("· {} · {}{}", self.model_name(), s.account.name, if plan.is_empty() { String::new() } else { format!(" · {plan}") });
+            let hm = format!("· {} · {}{} · Claude Code {version}", self.model_name(), s.account.name, if plan.is_empty() { String::new() } else { format!(" · {plan}") });
             g.set_fg(0xbcbcbc);
             if mx < w - 2 {
                 g.put_cols_yx(0, mx, w - 1 - mx, &hm);
