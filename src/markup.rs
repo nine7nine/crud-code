@@ -559,16 +559,19 @@ fn read_lines(o: &mut Out, raw: &str, lang: Lang, expand: bool) {
     }
 }
 
-/// Tool calls drawn as the stock Claude Code CLI draws them — "● Bash(cmd)", a green bullet, the
-/// name in white — for the "Claude Code" theme.
-static STOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+thread_local! {
+    /// Tool calls drawn as the stock Claude Code CLI draws them — "● Bash(cmd)", a green bullet,
+    /// the name in white — for the "Claude Code" theme. Per thread: only the window's thread
+    /// draws, and tests drawing side by side don't see each other's.
+    static STOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 pub fn set_stock(on: bool) {
-    STOCK.store(on, std::sync::atomic::Ordering::Relaxed);
+    STOCK.with(|s| s.set(on));
 }
 
 fn stock() -> bool {
-    STOCK.load(std::sync::atomic::Ordering::Relaxed)
+    STOCK.with(std::cell::Cell::get)
 }
 
 fn tool(o: &mut Out, b: &Block, expand: bool) {
