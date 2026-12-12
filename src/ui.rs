@@ -40,6 +40,8 @@ pub(crate) const SEL_BG: u32 = 0x33455f;
 pub(crate) const COL_WORK: u32 = crate::chrome::WORK_COLOUR;
 /// The work colour, dimmed (borders).
 pub(crate) const COL_WORK_DIM: u32 = 0x8f6a3e;
+/// Remote Control, connected.
+const COL_REMOTE: u32 = 0x5fd7af;
 
 /// The commands Crud-Code runs itself, for the / palette (the engine's own are added from its
 /// init reply).
@@ -58,6 +60,7 @@ const CLIENT_COMMANDS: &[(&str, &str)] = &[
     ("btw", "Ask a quick side question; the answer doesn't join the conversation"),
     ("keep", "Keep this scratch chat (it's deleted when the tab closes otherwise)"),
     ("add-dir", "Let Claude work in another folder too, for this tab"),
+    ("remote-control", "Use this tab from the Claude app or claude.ai, and let Claude reach your other devices (on/off)"),
     ("tasks", "Background tasks: see their output or stop them"),
     ("context", "Show current context usage"),
     ("usage", "Show plan usage and limits"),
@@ -1582,13 +1585,25 @@ impl Pane {
             g.set_fg(0xbcbcbc);
             g.put_cols_yx(hy + 1, tx, text_w, &ell(&who));
             g.set_fg(0x8c8c8c);
-            if s.scratch && !s.kept {
+            // Remote Control's state goes after the folder (or the scratch note), when it's on.
+            let rc = s.remote.on.then(|| match s.remote.state.as_str() {
+                "connected" => ("  ⇱ Remote Control".to_string(), COL_REMOTE),
+                "" | "ready" | "connecting" => ("  ⇱ Remote Control · connecting".to_string(), COL_WARN),
+                "failed" => ("  ⇱ Remote Control · failed".to_string(), COL_ERR),
+                other => (format!("  ⇱ Remote Control · {other}"), COL_WARN),
+            });
+            let room = text_w - rc.as_ref().map_or(0, |r| str_width(&r.0));
+            let used = if s.scratch && !s.kept {
                 g.set_fg(crate::chrome::SCRATCH_COLOUR);
-                g.put_cols_yx(hy + 2, tx, text_w, &ell("✎ scratch · deleted when closed · /keep saves it"));
+                g.put_cols_yx(hy + 2, tx, room, &ell("✎ scratch · deleted when closed · /keep saves it"))
             } else if s.scratch {
-                g.put_cols_yx(hy + 2, tx, text_w, &ell("✎ scratch chat · kept"));
+                g.put_cols_yx(hy + 2, tx, room, &ell("✎ scratch chat · kept"))
             } else {
-                g.put_cols_yx(hy + 2, tx, text_w, &ell(&tilde(&s.cwd)));
+                g.put_cols_yx(hy + 2, tx, room, &ell(&tilde(&s.cwd)))
+            };
+            if let Some((label, col)) = rc {
+                g.set_fg(col);
+                g.put_cols_yx(hy + 2, tx + used, text_w - used, &label);
             }
             if panel > 0 {
                 // label (4) · bar · value column (12, right-aligned).
@@ -3120,6 +3135,25 @@ impl Pane {
                     self.note(Kind::Sys, if was { format!("✓ Renamed it “{name}”.") } else { format!("✓ Kept as “{name}”. It's in the launcher's list to come back to.") });
                 }
             }
+            "/remote-control" | "/rc" => {
+                let available = self.s.init.as_ref().map(|r| r.remote_available);
+                let r = &self.s.remote;
+                match (arg, r.on) {
+                    ("off", false) => self.note(Kind::Sys, "Remote Control is already off for this tab."),
+                    ("off", true) => self.s.set_remote(false),
+                    ("" | "on", true) => {
+                        let state = if r.state == "connected" { "connected".to_string() } else if r.state.is_empty() { "connecting".to_string() } else { r.state.clone() };
+                        let link = r.url.as_deref().map(|u| format!("\n\nThis tab on claude.ai: {u}")).unwrap_or_default();
+                        self.note(Kind::Sys, format!("⇱ Remote Control is on ({state}). `/remote-control off` stops it.{link}"));
+                    }
+                    ("" | "on", false) if available == Some(false) => self.note(
+                        Kind::Error,
+                        "Remote Control isn't available on this account. It needs a claude.ai sign-in (not an API key), and on a Team or Enterprise plan an Owner has to allow it.",
+                    ),
+                    ("" | "on", false) => self.s.set_remote(true),
+                    _ => self.note(Kind::Sys, "/remote-control turns Remote Control on (or off: /remote-control off). With it on, this tab is in the Claude app and on claude.ai/code, and Claude here can message your sessions on other devices."),
+                }
+            }
             "/btw" => {
                 if arg.is_empty() {
                     self.note(Kind::Sys, "/btw <question>: a quick question about the conversation so far. Claude answers here, and neither the question nor the answer joins the conversation.");
@@ -3344,6 +3378,7 @@ const HELP: &str = "Crud-Code — keys & modes
   /resume [name]  reopen a session   ·   /rename name   ·   /branch   ·   /clear
   /send [@who]    send a message to another tab, any account (@work, @personal, @2); the reply
                   comes back here; you're asked before it goes and before Claude gets the reply
+  /remote-control [off]  use this tab from the Claude app or claude.ai; Claude here reaches your other devices
   /btw question   ask on the side: the answer doesn't join the conversation   ·   /tasks
   /model · /effort · /plan · /vim · /context · /usage · /cost · /status · /export · /diff
   start: crud-code [dir] [--account work] [-c | -r <name|id>]";

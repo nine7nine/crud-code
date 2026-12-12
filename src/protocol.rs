@@ -183,6 +183,10 @@ pub struct InitReply {
     pub output_style: Option<String>,
     pub fast_mode: Option<String>,
     pub capabilities: Vec<String>,
+    /// Remote Control can be turned on for this account (a claude.ai sign-in its org allows).
+    pub remote_available: bool,
+    /// The account's "Enable Remote Control for all sessions" is on: the host turns it on.
+    pub remote_auto: bool,
 }
 
 /// A plan usage window from `rate_limit_event`: how much is used (0..1) and when it resets.
@@ -225,6 +229,13 @@ pub enum Msg {
     ControlReply { request_id: String, body: Value },
     /// Output of a command the engine ran itself (`<local-command-stdout>` in a user message).
     LocalOutput(String),
+    /// A message that didn't come from this window: typed in the Claude app or on claude.ai
+    /// (Remote Control; `peer` None), or sent by another Claude session (`peer`: its name).
+    Elsewhere { peer: Option<String>, text: String },
+    /// Remote Control's connection: "ready", "connected", "reconnecting", "failed", …
+    Bridge(String),
+    /// The engine withdrew one of its requests (a permission or question answered elsewhere).
+    Cancelled(String),
     /// JSON-RPC for an MCP server Crud-Code serves in-process.
     Mcp { request_id: String, server: String, message: Value },
     Init { session_id: String, model: String, cwd: String, permission_mode: Option<String>, mcp_servers: Value },
@@ -348,6 +359,22 @@ pub fn parse(v: Value) -> Msg {
             if !results.is_empty() {
                 return Msg::ToolResults { results, parent: parent(&v) };
             }
+            // Messages from elsewhere come back as replays that say where they came from (our own
+            // come back with no origin).
+            if v.get("isReplay").and_then(Value::as_bool) == Some(true)
+                && let Some(o) = v.get("origin")
+            {
+                let plain = || match &v["message"]["content"] {
+                    Value::String(t) => t.clone(),
+                    Value::Array(parts) => parts.iter().filter_map(|p| p.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join("\n"),
+                    _ => String::new(),
+                };
+                return match o.get("kind").and_then(Value::as_str) {
+                    Some("peer") => Msg::Elsewhere { peer: Some(s(o, "name").unwrap_or_else(|| "another session".into())), text: s(o, "body").unwrap_or_else(plain) },
+                    Some("human") => Msg::Elsewhere { peer: None, text: plain() },
+                    _ => Msg::Other(v),
+                };
+            }
             // Compaction summaries and replays are the engine's business; command output is ours.
             if v.get("isSynthetic").and_then(Value::as_bool) == Some(true) || v.get("isReplay").and_then(Value::as_bool) == Some(true) {
                 return Msg::Other(v);
@@ -422,6 +449,8 @@ pub fn parse(v: Value) -> Msg {
                     output_style: s(b, "output_style"),
                     fast_mode: s(b, "fast_mode_state"),
                     capabilities: b.get("capabilities").and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
+                    remote_available: b.get("remote_control_available").and_then(Value::as_bool).unwrap_or(false),
+                    remote_auto: b.get("remote_control_auto_enable").and_then(Value::as_bool).unwrap_or(false),
                 });
             }
             Msg::ControlReply { request_id: rid, body: b.clone() }
@@ -438,6 +467,7 @@ pub fn parse(v: Value) -> Msg {
                 session_id: s(&v, "session_id").unwrap_or_default(),
             }
         }
+        "control_cancel_request" => Msg::Cancelled(s(&v, "request_id").unwrap_or_default()),
         "rate_limit_event" => {
             let w = &v["rate_limit_info"]["unifiedWindows"];
             Msg::RateLimit { five_hour: window(w.get("five_hour")), seven_day: window(w.get("seven_day")) }
@@ -454,6 +484,7 @@ pub fn parse(v: Value) -> Msg {
                 },
                 "status" => Msg::Status(s(&v, "status").unwrap_or_default()),
                 "thinking_tokens" => Msg::ThinkingTokens(n(&v, "estimated_tokens")),
+                "bridge_state" => Msg::Bridge(s(&v, "state").unwrap_or_default()),
                 _ => Msg::System { subtype: sub, raw: v },
             }
         }

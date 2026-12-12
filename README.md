@@ -71,6 +71,16 @@ to the tab that sent it.
   to send anything from work to personal: only you can.
 - Every step is logged to `~/.local/state/crud-code/handoffs.jsonl`.
 
+**Remote Control.** `/remote-control` in a tab turns on Claude Code's Remote Control for it:
+- The tab shows up in the Claude app and on claude.ai/code, so you can carry on from your phone.
+  What you type there, and the answers you give to its prompts, show in the tab too.
+- Claude in the tab can list and message your sessions on other devices (and they can message
+  it). Messages from elsewhere are marked with where they came from.
+- An account with "Enable Remote Control for all sessions" on in Claude Code turns it on in
+  every tab by itself. `/remote-control off` turns it off for that tab.
+- Claude Code makes the connection; Crud-Code never handles your sign-in. While it's on, the
+  conversation is also kept on claude.ai. Team and Enterprise plans need an Owner to allow it.
+
 ## Keys
 
 - **Tabs:** Ctrl+Tab and Alt+1…9 switch tabs, and Ctrl+Shift+W closes one. Drag tabs, or use

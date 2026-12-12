@@ -7,9 +7,12 @@ picks a scene by its first word:
   ask1   one question
   tasks  a background shell task that keeps running, then a hook's output
   edit   an edit to a file (so /rewind has code to put back)
+  remote messages from elsewhere, as with Remote Control on: one typed in the Claude app, one
+         from another session, and a permission request answered in the app
   (else) a short reply
 
-It also answers /rewind's, /tasks' and /btw's requests as the real one does.
+It also answers /rewind's, /tasks', /btw's and /remote-control's requests as the real one does
+(Remote Control is "available"; FAKE_RC_AUTO=1 says the account turns it on for every session).
 
 It answers every control request (initialize, usage, context, …) with an empty success. It
 reads and writes nothing but stdin and stdout.
@@ -100,6 +103,36 @@ def tasks():
     result("done")
 
 
+def replayed(text, origin):
+    """A message that came from elsewhere, as --replay-user-messages shows it."""
+    out({"type": "user", "session_id": SESSION, "isReplay": True, "isSynthetic": origin.get("kind") == "peer", "origin": origin,
+         "message": {"role": "user", "content": text}})
+
+
+def turn(text):
+    out({"type": "stream_event", "session_id": SESSION, "event": {"type": "message_start", "message": {}}, "parent_tool_use_id": None})
+    assistant([{"type": "text", "text": text}])
+    result("done")
+
+
+def remote():
+    assistant([{"type": "text", "text": "ok"}])
+    result("ok")
+    replayed("how far along are the tests?", {"kind": "human"})
+    turn("All 12 pass; I'm on the docs now.")
+    replayed("Another Claude session sent a message: …", {"kind": "peer", "name": "laptop · effects", "body": "Can you share the cache TTL you settled on?"})
+    turn("Sent it: five minutes.")
+    out({"type": "stream_event", "session_id": SESSION, "event": {"type": "message_start", "message": {}}, "parent_tool_use_id": None})
+    tid = "toolu_fake_" + uuid.uuid4().hex[:8]
+    assistant([{"type": "tool_use", "id": tid, "name": "Bash", "input": {"command": "cargo publish", "description": "Publish the crate"}}])
+    rid = "fake-" + uuid.uuid4().hex[:6]
+    out({"type": "control_request", "request_id": rid, "request": {"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "cargo publish"}, "tool_use_id": tid}})
+    out({"type": "control_cancel_request", "request_id": rid})
+    out({"type": "user", "session_id": SESSION, "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tid, "is_error": True, "content": "The user doesn't want to proceed with this tool use."}]}})
+    assistant([{"type": "text", "text": "Not publishing, then."}])
+    result("done")
+
+
 def leave_files():
     """Stand-in session files, as the real engine leaves them (only in a temp account)."""
     import os
@@ -130,7 +163,16 @@ def main():
         if t == "control_request":
             sub = m["request"].get("subtype")
             if sub == "initialize":
-                ok(m["request_id"], {"commands": [], "models": [], "account": {}, "claude_code_version": "fake"})
+                import os
+                ok(m["request_id"], {"commands": [], "models": [], "account": {}, "claude_code_version": "fake",
+                                     "remote_control_available": True, "remote_control_auto_enable": os.environ.get("FAKE_RC_AUTO") == "1"})
+            elif sub == "remote_control":
+                if m["request"].get("enabled"):
+                    system("bridge_state", state="ready")
+                    ok(m["request_id"], {"session_url": "https://claude.ai/code/session_fake01", "bridge_session_id": "cse_fake01"})
+                    system("bridge_state", state="connected", bridge_epoch=1)
+                else:
+                    ok(m["request_id"])
             elif sub == "get_task_output":
                 ok(m["request_id"], {"output": "running 12 tests\ntest result: ok. 12 passed\n", "total_bytes": 44, "truncated": False})
             elif sub == "rewind_files" and m["request"].get("dry_run"):
@@ -165,6 +207,8 @@ def main():
                 ask(QUESTIONS[:1], pending)
             elif word == "tasks":
                 tasks()
+            elif word == "remote":
+                remote()
             elif word == "essay":
                 parts = ["## How the cache works", ""]
                 for i in range(1, 31):

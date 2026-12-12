@@ -157,6 +157,22 @@ enum Req {
     Background,
     /// /btw: a side question, answered without joining the conversation.
     Side { question: String },
+    /// Remote Control on or off.
+    Remote { on: bool },
+}
+
+/// Remote Control for a tab: it shows in the Claude app and on claude.ai/code, and Claude in it
+/// can reach the account's sessions on other devices.
+#[derive(Clone, Debug, Default)]
+pub struct Remote {
+    /// Wanted on (asked for, or the account turns it on for every session); kept across restarts.
+    pub on: bool,
+    /// The user turned it off in this tab: the account's "for all sessions" doesn't turn it back on.
+    pub declined: bool,
+    /// The connection, as the engine reports it ("connected", "reconnecting", …); empty: off.
+    pub state: String,
+    /// The session's page on claude.ai.
+    pub url: Option<String>,
 }
 
 /// A task running in the background (a shell command, a subagent, …), as the engine lists them.
@@ -192,6 +208,7 @@ pub struct Session {
 
     // What the engine reports about itself.
     pub init: Option<InitReply>,
+    pub remote: Remote,
     pub session_id: String,
     /// The model id in use (from system/init, else resolved from the init reply).
     pub model: String,
@@ -293,6 +310,7 @@ impl Session {
             wake,
             alive: false,
             init: None,
+            remote: Remote::default(),
             session_id: String::new(),
             model: String::new(),
             permission_mode: String::new(),
@@ -372,6 +390,7 @@ impl Session {
             Req::StopTask { .. } => ("stop-task", None),
             Req::Background => ("background", None),
             Req::Side { .. } => ("side", None),
+            Req::Remote { .. } => ("remote", None),
         };
         let id = self.id(what);
         let v = match (&r, msg) {
@@ -385,6 +404,7 @@ impl Session {
             (Req::StopTask { id: t }, _) => protocol::control(&id, serde_json::json!({"subtype": "stop_task", "task_id": t})),
             (Req::Background, _) => protocol::control(&id, serde_json::json!({"subtype": "background_tasks", "tool_use_id": self.foreground.as_ref().map(|f| f.1.clone()).unwrap_or_default()})),
             (Req::Side { question }, _) => protocol::control(&id, serde_json::json!({"subtype": "side_question", "question": question, "history": self.side_history.iter().map(|(q, a)| serde_json::json!({"question": q, "response": a})).collect::<Vec<_>>()})),
+            (Req::Remote { on }, _) => protocol::control(&id, serde_json::json!({"subtype": "remote_control", "enabled": on})),
             _ => protocol::query(&id, "get_status"),
         };
         if self.send(&v) {
@@ -433,6 +453,20 @@ impl Session {
                 } else {
                     self.note(Kind::Sys, "Nothing could go to the background just then.");
                 }
+            }
+            Req::Remote { on: true } => {
+                self.remote.url = body.get("session_url").and_then(Value::as_str).map(String::from);
+                if self.remote.state.is_empty() {
+                    self.remote.state = "connecting".into();
+                }
+                let link = self.remote.url.as_deref().map(|u| format!("\n\nThis tab on claude.ai: {u}")).unwrap_or_default();
+                let scratch = if self.scratch { "\n\nA scratch chat's copy on claude.ai stays there after the tab deletes its files here." } else { "" };
+                self.note(Kind::Sys, format!("⇱ Remote Control is on. This tab is in the Claude app and on claude.ai/code, and Claude here can reach your sessions on other devices (`/remote-control off` stops it).{link}{scratch}"));
+            }
+            Req::Remote { on: false } => {
+                self.remote.state.clear();
+                self.remote.url = None;
+                self.note(Kind::Sys, "⇱ Remote Control is off for this tab.");
             }
             Req::Side { question } => {
                 let a = body.get("response").and_then(Value::as_str).unwrap_or("(no answer)").to_string();
@@ -784,6 +818,13 @@ impl Session {
                         self.model = want;
                     }
                 }
+                // Remote Control: back on after a restart, or on because the account wants it for
+                // every session (unless turned off in this tab).
+                if r.remote_available && (self.remote.on || (r.remote_auto && !self.remote.declined)) {
+                    self.remote.on = true;
+                    self.remote.state = "connecting".into();
+                    self.request(Req::Remote { on: true });
+                }
                 self.init = Some(r);
                 if !self.busy {
                     self.status = "idle".into();
@@ -800,11 +841,40 @@ impl Session {
                     Some(Req::RewindConversation { .. }) => self.note(Kind::Error, format!("The conversation couldn't be rewound: {error}")),
                     Some(Req::Background) => self.note(Kind::Sys, format!("Nothing could go to the background just then ({error}).")),
                     Some(Req::Side { .. }) => self.note(Kind::Error, format!("The side question failed: {error}")),
+                    Some(Req::Remote { on }) => {
+                        if on {
+                            self.remote.on = false;
+                            self.remote.state.clear();
+                        }
+                        self.note(Kind::Error, format!("Remote Control couldn't be turned {}: {error}", if on { "on" } else { "off" }));
+                    }
                     Some(Req::TaskOutput { .. } | Req::StopTask { .. }) => self.note(Kind::Error, format!("The task: {error}")),
                     _ => self.note(Kind::Error, format!("engine: {error}")),
                 }
             }
             Msg::ControlReply { request_id, body } => self.reply(&request_id, body),
+            Msg::Elsewhere { peer, text } => {
+                let (head, title) = match &peer {
+                    Some(name) => (format!("⇄ from {name}"), format!("Message from {name}")),
+                    None => ("⇱ from the Claude app".to_string(), "Message from the Claude app".to_string()),
+                };
+                self.push(Block::new(Kind::User, format!("{head}: {text}")));
+                self.attention = true;
+                self.notice = Some((title, text.lines().next().unwrap_or("").chars().take(140).collect()));
+            }
+            Msg::Bridge(state) => {
+                // (After it's turned off, a late "disconnected" doesn't bring the header back.)
+                if self.remote.on {
+                    self.remote.state = state;
+                }
+            }
+            Msg::Cancelled(id) => {
+                if self.perm.as_ref().is_some_and(|p| p.request_id == id) {
+                    self.perm = None;
+                    self.status = "responding".into();
+                    self.note(Kind::Sys, "⎿ Answered elsewhere (Remote Control).");
+                }
+            }
             Msg::LocalOutput(t) => {
                 // The engine's own /rename: the tab takes the name too.
                 if let Some(n) = t.strip_prefix("Session renamed to:").map(str::trim).filter(|n| !n.is_empty()) {
@@ -830,6 +900,12 @@ impl Session {
                 }
             }
             Msg::MessageStart { parent: None } => {
+                // A turn we didn't start (a message from the Claude app or another session).
+                if !self.busy {
+                    self.busy = true;
+                    self.turn_started = Some(Instant::now());
+                    self.in_flight = self.in_flight.max(1);
+                }
                 self.cur_text = None;
                 self.cur_think = None;
                 self.streamed = false;
@@ -1193,6 +1269,16 @@ impl Session {
         true
     }
 
+    /// /remote-control on or off.
+    pub fn set_remote(&mut self, on: bool) {
+        self.remote.on = on;
+        self.remote.declined = !on;
+        if on {
+            self.remote.state = "connecting".into();
+        }
+        self.request(Req::Remote { on });
+    }
+
     /// /btw: ask a side question, answered from the conversation so far without joining it.
     pub fn side_question(&mut self, q: &str) {
         self.request(Req::Side { question: q.to_string() });
@@ -1339,6 +1425,51 @@ mod tests {
 
     fn feed(s: &mut Session, v: Value) {
         s.apply(protocol::parse(v));
+    }
+
+    #[test]
+    fn remote_control_follows_the_account_and_messages_from_elsewhere_show() {
+        let mut s = session();
+        let init = |auto: bool| json!({"type": "control_response", "response": {"subtype": "success", "request_id": "i", "response": {"commands": [], "claude_code_version": "x", "remote_control_available": true, "remote_control_auto_enable": auto}}});
+        // The account wants it for every session: on by itself.
+        feed(&mut s, init(true));
+        assert!(s.remote.on);
+        feed(&mut s, json!({"type": "system", "subtype": "bridge_state", "state": "connected"}));
+        assert_eq!(s.remote.state, "connected");
+        // Turned off here: a restart (a new handshake) doesn't turn it back on.
+        s.set_remote(false);
+        s.remote.state.clear();
+        feed(&mut s, init(true));
+        assert!(!s.remote.on);
+        feed(&mut s, json!({"type": "system", "subtype": "bridge_state", "state": "disconnected"}));
+        assert!(s.remote.state.is_empty());
+        // Turned on by hand: back on after a restart, even when the account doesn't ask for it.
+        s.set_remote(true);
+        feed(&mut s, init(false));
+        assert!(s.remote.on);
+
+        // A prompt typed in the Claude app starts a turn here: shown, and the tab is busy.
+        feed(&mut s, json!({"type": "user", "isReplay": true, "origin": {"kind": "human"}, "message": {"role": "user", "content": "how far along?"}}));
+        assert_eq!(s.blocks.last().unwrap().text, "⇱ from the Claude app: how far along?");
+        assert!(!s.busy);
+        feed(&mut s, json!({"type": "stream_event", "event": {"type": "message_start", "message": {}}, "parent_tool_use_id": null}));
+        assert!(s.busy);
+        feed(&mut s, json!({"type": "result", "subtype": "success", "is_error": false, "result": "", "session_id": "s"}));
+        assert!(!s.busy);
+        // Another session's message; our own prompt echoed back is not shown twice.
+        feed(&mut s, json!({"type": "user", "isReplay": true, "isSynthetic": true, "origin": {"kind": "peer", "name": "laptop", "body": "ping"}, "message": {"role": "user", "content": "Another Claude session sent a message: …"}}));
+        assert_eq!(s.blocks.last().unwrap().text, "⇄ from laptop: ping");
+        let n = s.blocks.len();
+        feed(&mut s, json!({"type": "user", "isReplay": true, "message": {"role": "user", "content": "my own prompt"}}));
+        assert_eq!(s.blocks.len(), n);
+
+        // A permission answered in the app goes away here.
+        feed(&mut s, json!({"type": "control_request", "request_id": "p1", "request": {"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "ls"}, "tool_use_id": "t1"}}));
+        assert!(s.perm.is_some());
+        feed(&mut s, json!({"type": "control_cancel_request", "request_id": "other"}));
+        assert!(s.perm.is_some());
+        feed(&mut s, json!({"type": "control_cancel_request", "request_id": "p1"}));
+        assert!(s.perm.is_none());
     }
 
     #[test]
