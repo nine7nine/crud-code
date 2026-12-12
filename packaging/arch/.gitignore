@@ -1,0 +1,7 @@
+# makepkg output
+/src/
+/pkg/
+/crud-code/
+/SDL3-*.tar.gz
+/*.pkg.tar.*
+/*.log

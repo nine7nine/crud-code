@@ -36,7 +36,8 @@ pub fn notify(n: Note, clicked: impl FnOnce(Option<String>) + Send + 'static) {
         let Ok((rd, wr)) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC) else { return };
         let wr_raw = wr.as_raw_fd();
         let mut cmd = Command::new("notify-send");
-        cmd.args(["--app-name=Crud-Code", "--icon=utilities-terminal", "--print-id", "--action=default=Open", "--activation-token-fd=3"]);
+        cmd.args(["--app-name=Crud-Code", "--print-id", "--action=default=Open", "--activation-token-fd=3", "--hint=string:desktop-entry:crud-code"]);
+        cmd.arg(format!("--icon={}", notify_icon()));
         if let Some(id) = replace {
             cmd.arg(format!("--replace-id={id}"));
         }
@@ -77,6 +78,15 @@ pub fn notify(n: Note, clicked: impl FnOnce(Option<String>) + Send + 'static) {
 
 #[cfg(not(target_os = "linux"))]
 pub fn notify(_: Note, _: impl FnOnce(Option<String>) + Send + 'static) {}
+
+/// Crud-Code's own icon once it's installed (the package puts it in hicolor); a terminal's before.
+#[cfg(target_os = "linux")]
+fn notify_icon() -> &'static str {
+    let home = std::env::var_os("XDG_DATA_HOME").filter(|d| !d.is_empty()).map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")));
+    let dirs = std::env::var_os("XDG_DATA_DIRS").filter(|d| !d.is_empty()).unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+    let installed = home.into_iter().chain(std::env::split_paths(&dirs)).any(|d| d.join("icons/hicolor/scalable/apps/crud-code.svg").is_file());
+    if installed { "crud-code" } else { "utilities-terminal" }
+}
 
 /// The process `cmd` starts is killed the moment Crud-Code exits, however it goes (an engine, a
 /// login check).

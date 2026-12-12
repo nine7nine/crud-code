@@ -28,6 +28,16 @@ crud-code [dir] [--account <name>] [-c | -r <name|id>] [--model <m>] [--pick] [-
 Started with no folder (from `packaging/crud-code.desktop`, or with `--pick`), the window opens on
 the new-tab launcher.
 
+### Install on Arch Linux
+
+```sh
+cd packaging/arch
+makepkg -si               # builds what's committed on the checked-out branch, then installs it
+```
+
+It installs `crud-code`, its menu entry and its icon. The `claude` CLI comes from Anthropic's own
+installer.
+
 ## Accounts
 
 Accounts are Claude Code logins, each with its own config directory (`CLAUDE_CONFIG_DIR`).

@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <!-- Crud-Code: a dark tile with two tabs (personal blue, work amber) over a prompt and cursor. -->
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#252e3e"/>
+      <stop offset="1" stop-color="#11151c"/>
+    </linearGradient>
+  </defs>
+  <rect x="12" y="12" width="232" height="232" rx="52" fill="url(#tile)"/>
+  <rect x="12.5" y="12.5" width="231" height="231" rx="51.5" fill="none" stroke="#ffffff" stroke-opacity="0.1"/>
+  <rect x="44" y="46" width="78" height="22" rx="11" fill="#7d9bff"/>
+  <rect x="132" y="46" width="54" height="22" rx="11" fill="#e0a35a"/>
+  <path d="M60 116 L102 148 L60 180" fill="none" stroke="#7d9bff" stroke-width="20" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="124" y="124" width="32" height="56" rx="5" fill="#e8ecf8"/>
+</svg>

@@ -1,0 +1,67 @@
+# Crud-Code for Arch Linux, built from this repository's committed state (the branch checked out).
+#
+#   cd packaging/arch && makepkg -si      # build, then install with pacman
+#
+# Uncommitted changes aren't in the package: commit first. The `claude` CLI itself isn't a
+# dependency (it isn't in the official repositories): install it with Anthropic's installer.
+
+pkgname=crud-code
+pkgver=0.3.0
+pkgrel=1
+pkgdesc="Claude Code sessions for your personal and work accounts, in tabs (a desktop front-end for the claude CLI)"
+arch=('x86_64')
+url="https://github.com/nine7nine/crud-cli"
+license=('MIT')
+# SDL is built in, static (Wayland only); these are what it and Crud-Code use from the system.
+depends=('gcc-libs' 'glibc' 'wayland' 'libxkbcommon' 'libglvnd' 'fontconfig' 'ttf-font'
+         # work tabs run sandboxed, and won't start without it
+         'bubblewrap')
+makedepends=('cargo' 'cmake' 'git' 'pkgconf' 'patch' 'dbus')
+optdepends=('libnotify: a notification when a reply finishes or needs you'
+            'git: the branch in the header, /diff'
+            'gnupg: signed commits from inside the work sandbox')
+# makepkg's LTO would leave the static SDL as bytecode the Rust link can't use.
+options=('!lto')
+_sdl=3.4.20
+source=("$pkgname::git+file://$(git -C "$startdir" rev-parse --show-toplevel)"
+        "https://github.com/libsdl-org/SDL/releases/download/release-$_sdl/SDL3-$_sdl.tar.gz")
+sha256sums=('SKIP'
+            'f3bb06f55bed9557227a700af2ea62e49497ebdf58037732a731a5fb3ef8581f')
+
+pkgver() {
+  cd "$pkgname"
+  printf '%s.r%s.g%s' "$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)" \
+    "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+prepare() {
+  cd "$pkgname"
+  # The pinned SDL release plus our patch, where Cargo builds it from (in development,
+  # scripts/sdl.sh makes the same tree from SDL's git tag).
+  rm -rf third_party/SDL
+  cp -a "$srcdir/SDL3-$_sdl" third_party/SDL
+  patch -d third_party/SDL -p1 -s < patches/sdl-codename.patch
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
+}
+
+build() {
+  cd "$pkgname"
+  export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=target
+  cargo build --frozen --release
+}
+
+check() {
+  cd "$pkgname"
+  export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=target
+  cargo test --frozen --release
+}
+
+package() {
+  cd "$pkgname"
+  install -Dm755 target/release/crud-code "$pkgdir/usr/bin/crud-code"
+  install -Dm644 packaging/crud-code.desktop "$pkgdir/usr/share/applications/crud-code.desktop"
+  install -Dm644 packaging/crud-code.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/crud-code.svg"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+}
