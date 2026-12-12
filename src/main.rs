@@ -1945,8 +1945,8 @@ impl App {
         if let Some((path, line)) = fx.view {
             self.view_file(tab, &path, line, false);
         }
-        if let Some(changes) = fx.git {
-            self.open_git(tab, None, changes);
+        if let Some((dir, changes)) = fx.git {
+            self.open_git(tab, dir, changes);
         }
         if let Some(arg) = fx.add_dir {
             self.add_dir(tab, &arg);
@@ -2017,6 +2017,7 @@ impl App {
         let mut wants = false;
         let mut notes = Vec::new();
         let mut first_msgs = Vec::new();
+        let mut git_wanted = None;
         for (i, p) in self.panes.iter_mut().enumerate() {
             p.s.auto_continue = self.cfg.auto_continue;
             if !p.s.auto_continue {
@@ -2033,6 +2034,15 @@ impl App {
                 p.paste_text(&t);
                 first_msgs.push((i, p.key(Key::Enter, keys::Mods::default())));
                 self.dirty = true;
+            }
+            // Claude's show_git: opened over its tab if that's the one in view, else said there.
+            if let Some((dir, changes)) = p.s.git_wanted.take() {
+                if i == self.current {
+                    git_wanted = Some((i, dir, changes));
+                } else {
+                    let cmd = if changes { "/diff" } else { "/git" };
+                    p.s.note(session::Kind::Sys, format!("Claude showed you the git page for {}: {cmd} {} opens it.", config::tilde(&dir), config::tilde(&dir)));
+                }
             }
             let notice = p.s.notice.take();
             // A sign-in page the user asked for (an MCP server's, from /mcp).
@@ -2061,6 +2071,9 @@ impl App {
         }
         for (i, fx) in first_msgs {
             self.effects(fx, i);
+        }
+        if let Some((i, dir, changes)) = git_wanted {
+            self.open_git(i, Some(dir), changes);
         }
         // Working: busy and not waiting for an answer (a question left overnight shouldn't keep
         // the computer up).

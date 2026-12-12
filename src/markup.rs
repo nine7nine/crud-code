@@ -785,6 +785,10 @@ fn tool(o: &mut Out, b: &Block, expand: bool) {
         "AskUserQuestion" => named(&mut head, "Asked", &crate::ask::summary(&input)),
         "Skill" => named(&mut head, "Skill", &s("skill")),
         crate::thumbs::SHOW_TOOL => named(&mut head, "Show files", &sanitize(&crate::thumbs::summary(&input))),
+        crate::gitview::GIT_TOOL => {
+            let what = if input.get("changes").and_then(Value::as_bool) == Some(true) { "Show changes" } else { "Show git history" };
+            named(&mut head, what, &sanitize(&crate::config::tilde(std::path::Path::new(&s("path")))))
+        }
         _ => {
             let j = sanitize(&input.to_string()).replace('\n', " ");
             let j = if input.is_null() {
@@ -3555,6 +3559,15 @@ mod tests {
         b.tool = Some(name.into());
         b.input = Some(input);
         b
+    }
+
+    #[test]
+    fn claude_showing_the_git_page_says_which_and_where() {
+        let home = crate::config::home();
+        let path = home.join("Github/crud-cli");
+        let head = |input: Value| block_lines(&tool_block(crate::gitview::GIT_TOOL, input), 80, false)[0].text().trim_end().to_string();
+        assert_eq!(head(json!({"path": path})), "● Show git history ~/Github/crud-cli");
+        assert_eq!(head(json!({"path": path, "changes": true})), "● Show changes ~/Github/crud-cli");
     }
 
     fn texts(lines: &[Line]) -> Vec<String> {

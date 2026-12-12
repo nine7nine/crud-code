@@ -141,6 +141,21 @@ fn show_files_tool() -> Value {
     })
 }
 
+fn show_git_tool() -> Value {
+    serde_json::json!({
+        "name": "show_git",
+        "description": "Show the user a git repository's history in Crud-Code, the app this conversation runs in: a page like GitHub's, with the commits newest first by day, and each commit's message, files and changes (old and new line numbers, syntax highlighting). With `changes`, it opens on what isn't committed yet. Use it whenever the user wants to see a repository's history, commits, log or diff, instead of running git log or git diff yourself. Nothing of it is sent to you, so it costs almost nothing.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Absolute path of the repository, or of any folder in it."},
+                "changes": {"type": "boolean", "description": "Open on the changes not committed yet (like git diff), rather than the history."}
+            },
+            "required": ["path"]
+        }
+    })
+}
+
 fn ask_work_tool() -> Value {
     serde_json::json!({
         "name": "ask_work",
@@ -404,6 +419,8 @@ pub struct Session {
     sandbox_said: bool,
     /// `ask_work` calls for the window to handle.
     pub mcp_calls: Vec<McpCall>,
+    /// The git page Claude asked to show the user (show_git): the folder, and its changes first.
+    pub git_wanted: Option<(PathBuf, bool)>,
     /// JSON-RPC ids of calls the engine gave up on (the turn was interrupted).
     pub mcp_cancelled: Vec<Value>,
     /// The tag of the turn now running (a handoff's id), 0 for the user's own.
@@ -496,6 +513,7 @@ impl Session {
             blocked: None,
             sandbox_said: false,
             mcp_calls: Vec::new(),
+            git_wanted: None,
             mcp_cancelled: Vec::new(),
             cur_tag: 0,
             tagged_done: Vec::new(),
@@ -1056,7 +1074,7 @@ impl Session {
                 "serverInfo": {"name": "crud-code", "version": env!("CARGO_PKG_VERSION")}
             })),
             ("tools/list", _) => {
-                let mut tools = vec![show_files_tool()];
+                let mut tools = vec![show_files_tool(), show_git_tool()];
                 if self.handoff_tool {
                     tools.push(ask_work_tool());
                 }
@@ -1083,6 +1101,26 @@ impl Session {
                     text.push_str(&format!(" {} skipped (relative paths, or past {}).", given - paths.len(), crate::thumbs::MOST_SHOWN));
                 }
                 reply(serde_json::json!({"content": [{"type": "text", "text": text}], "isError": paths.len() == missing.len()}))
+            }
+            // The window opens it (only for the user to see).
+            ("tools/call", Some(_)) if m["params"]["name"] == "show_git" => {
+                let args = &m["params"]["arguments"];
+                let changes = args.get("changes").and_then(Value::as_bool).unwrap_or(false);
+                let path = args.get("path").and_then(Value::as_str).map(|p| crate::config::expand(p.trim())).filter(|p| p.is_absolute());
+                // A sandboxed engine isn't told what exists outside its sandbox.
+                let (text, bad) = match path {
+                    None => ("`path` must be an absolute path.".to_string(), true),
+                    Some(p) if self.sandbox.is_none() && !p.exists() => (format!("Not found: {}.", p.display()), true),
+                    Some(p) => {
+                        let dir = if p.is_file() { p.parent().map_or(p.clone(), std::path::Path::to_path_buf) } else { p.clone() };
+                        let what = if changes { "the changes not committed yet" } else { "the history" };
+                        let text = format!("Shown to the user: {what} of the repository at {}, on Crud-Code's git page. Nothing of it is sent to you.", dir.display());
+                        self.git_wanted = Some((dir, changes));
+                        self.version += 1;
+                        (text, false)
+                    }
+                };
+                reply(serde_json::json!({"content": [{"type": "text", "text": text}], "isError": bad}))
             }
             ("tools/call", Some(rpc_id)) => {
                 let args = &m["params"]["arguments"];
@@ -1341,8 +1379,8 @@ impl Session {
             }
             Msg::Mcp { request_id, server, message } => self.mcp(request_id, server, message),
             // Crud-Code's own tools are gated by Crud-Code (the handoff prompt), whatever the mode.
-            // (show_files only shows the user files: nothing to ask.)
-            Msg::Permission(p) if p.tool == crate::thumbs::SHOW_TOOL || (self.handoff_tool && p.tool.starts_with("mcp__crud__")) => {
+            // (show_files and show_git only show the user something: nothing to ask.)
+            Msg::Permission(p) if p.tool == crate::thumbs::SHOW_TOOL || p.tool == crate::gitview::GIT_TOOL || (self.handoff_tool && p.tool.starts_with("mcp__crud__")) => {
                 self.send(&protocol::allow(&p.request_id, &p.input, &[]));
             }
             Msg::Permission(p) => {
@@ -2026,6 +2064,32 @@ mod tests {
         s.alive = true;
         s.caps = vec!["interrupt_cancel_queued_v1".into()];
         s
+    }
+
+    #[test]
+    fn show_git_asks_the_window_for_the_page_and_sends_claude_none_of_it() {
+        let mut s = sinking();
+        let call = |s: &mut Session, method: &str, params: Value| -> String {
+            s.mcp("r1".into(), HANDOFF_SERVER.into(), serde_json::json!({"jsonrpc": "2.0", "id": 4, "method": method, "params": params}));
+            s.sink.as_mut().unwrap().pop().unwrap().to_string()
+        };
+        assert!(call(&mut s, "tools/list", Value::Null).contains("\"show_git\""), "every tab has it");
+        let show = |path: &str, changes: bool| serde_json::json!({"name": "show_git", "arguments": {"path": path, "changes": changes}});
+        // A file in a repository: its folder, on its changes.
+        let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let said = call(&mut s, "tools/call", show(&repo.join("Cargo.toml").to_string_lossy(), true));
+        assert_eq!(s.git_wanted.take(), Some((repo.clone(), true)));
+        assert!(said.contains("Shown to the user") && said.contains("\"isError\":false"), "{said}");
+        // Not a path it can use: said so, nothing opened.
+        assert!(call(&mut s, "tools/call", show("src/lib", false)).contains("absolute path"));
+        assert!(call(&mut s, "tools/call", show("/nonexistent/repo", false)).contains("Not found"));
+        assert_eq!(s.git_wanted, None);
+        // Sandboxed (work): not told whether something outside it exists; the page (git run in
+        // the sandbox) shows the user what it can.
+        s.sandbox = Some(crate::sandbox::Policy { kind: crate::sandbox::Kind::Allow, rw: vec![], ro: vec![], hide: vec![], gpg: None });
+        let said = call(&mut s, "tools/call", show("/nonexistent/repo", false));
+        assert!(!said.contains("Not found"), "{said}");
+        assert_eq!(s.git_wanted.take(), Some(("/nonexistent/repo".into(), false)));
     }
 
     #[test]

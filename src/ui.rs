@@ -82,8 +82,8 @@ const CLIENT_COMMANDS: &[(&str, &str)] = &[
     ("theme", "Change the look (Settings › Appearance)"),
     ("keybindings", "Show Crud-Code's keys"),
     ("release-notes", "What's new in the Claude Code version this tab runs"),
-    ("diff", "See the changes not committed yet, file by file (no Claude)"),
-    ("git", "Look through this repository's history: each commit and what it changed (no Claude)"),
+    ("diff", "See the changes not committed yet, file by file; or a folder's: /diff <folder> (no Claude)"),
+    ("git", "Look through this repository's history, or a folder's: /git <folder> (no Claude)"),
     ("send", "Send a message to another tab, any account; its reply comes back here (@work, @personal, @2…)"),
     ("config", "Open settings (accounts, models, permissions, handoffs…)"),
     ("help", "Show keys and commands"),
@@ -238,8 +238,9 @@ pub struct Fx {
     pub send: Option<(Option<String>, String)>,
     /// A link clicked in the conversation: open it with the desktop's handler.
     pub open_link: Option<String>,
-    /// The git page for this tab's folder (/git); its changes not committed first (/diff).
-    pub git: Option<bool>,
+    /// The git page (/git), for this folder (None: the tab's); its changes not committed first
+    /// (/diff).
+    pub git: Option<(Option<std::path::PathBuf>, bool)>,
     /// A file to look at (a path clicked in the conversation, /open), at this line: text in
     /// Crud-Code's viewer, a picture whole, anything else in its usual app.
     pub view: Option<(std::path::PathBuf, Option<u32>)>,
@@ -3589,6 +3590,21 @@ impl Pane {
         }
     }
 
+    /// `/git [folder]`, `/diff [folder]`: the git page for the tab's folder, or one named (a path,
+    /// or a name in this tab's folder or home, as /files finds them).
+    fn git_page(&mut self, arg: &str, changes: bool, fx: &mut Fx) {
+        let arg = arg.trim().trim_matches(|c| c == '"' || c == '\'');
+        if arg.is_empty() {
+            fx.git = Some((None, changes));
+            return;
+        }
+        match crate::browse::find(arg, &self.s.cwd) {
+            Some(p) if p.is_dir() => fx.git = Some((Some(p), changes)),
+            Some(p) => fx.git = Some((p.parent().map(Path::to_path_buf), changes)),
+            None => self.note(Kind::Sys, format!("No folder called {arg} here or in your home folder. /git with its path (~/… or /…) opens it.")),
+        }
+    }
+
     fn show_files(&mut self, arg: &str) {
         let arg = arg.trim().trim_matches(|c| c == '"' || c == '\'');
         let Some(path) = crate::browse::find(arg, &self.s.cwd) else {
@@ -3997,8 +4013,8 @@ impl Pane {
                 );
             }
             // The git page: the history, or first the changes not committed.
-            "/diff" => fx.git = Some(true),
-            "/git" => fx.git = Some(false),
+            "/diff" => self.git_page(arg, true, fx),
+            "/git" => self.git_page(arg, false, fx),
             "/export" => {
                 let name = history::export_file_name();
                 let md = history::export_markdown_with(&self.s.blocks, &self.s.model, &self.s.session_id);
@@ -4811,9 +4827,15 @@ mod tests {
         assert!(typed(&mut p, "/open src").view.is_none());
         assert!(p.s.blocks.last().unwrap().text.contains("is a folder"));
         assert!(p.s.blocks.iter().all(|b| b.kind != Kind::User), "nothing went to Claude");
-        // The git page: the history, or the changes not committed first.
-        assert_eq!(typed(&mut p, "/git").git, Some(false));
-        assert_eq!(typed(&mut p, "/diff").git, Some(true));
+        // The git page: the history, or the changes not committed first; of the tab's folder, or
+        // one named (a path, or a folder found as /files finds it; a file: its folder).
+        assert_eq!(typed(&mut p, "/git").git, Some((None, false)));
+        assert_eq!(typed(&mut p, "/diff").git, Some((None, true)));
+        assert_eq!(typed(&mut p, "/git src").git, Some((Some(d.join("src")), false)));
+        assert_eq!(typed(&mut p, &format!("/diff {}", d.join("src/net").display())).git, Some((Some(d.join("src/net")), true)));
+        assert_eq!(typed(&mut p, "/git src/lib.rs").git, Some((Some(d.join("src")), false)));
+        assert_eq!(typed(&mut p, "/git nowhere-at-all").git, None);
+        assert!(p.s.blocks.last().unwrap().text.contains("No folder called nowhere-at-all"));
         assert!(p.s.blocks.iter().all(|b| b.kind != Kind::User));
         std::fs::remove_dir_all(&d).unwrap();
     }

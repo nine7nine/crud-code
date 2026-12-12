@@ -24,6 +24,9 @@ use crate::keys::{Key, Mods};
 use crate::theme::ColourMap;
 use crate::ui::{Mouse, Pointer};
 
+/// Crud-Code's tool that opens this page (`show_git`), as the engine names it.
+pub const GIT_TOOL: &str = "mcp__crud__show_git";
+
 /// Commits asked for at a time (more as the list is scrolled to its end).
 const PAGE: usize = 200;
 /// Most lines of changes read for one commit: past it, the rest of its files are listed only.
