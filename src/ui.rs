@@ -67,9 +67,16 @@ const CLIENT_COMMANDS: &[(&str, &str)] = &[
     ("cost", "Show session cost and duration"),
     ("status", "Show account and session status"),
     ("login", "How to log this account in"),
+    ("logout", "Log this tab's account out of Claude Code (asks first)"),
     ("mcp", "Show MCP servers"),
     ("agents", "Show available agents"),
-    ("memory", "Show memory files and how to add to them"),
+    ("memory", "The memory files Claude reads here and what each costs; Enter opens one to edit"),
+    ("hooks", "Edit this account's hooks (settings.json, checked by Claude Code as you type)"),
+    ("permissions", "Edit this account's permission rules (settings.json, checked as you type)"),
+    ("statusline", "Have Claude set up a status line under the input box (say what to show)"),
+    ("theme", "Change the look (Settings › Appearance)"),
+    ("keybindings", "Show Crud-Code's keys"),
+    ("release-notes", "What's new in the Claude Code version this tab runs"),
     ("diff", "Show uncommitted changes (git)"),
     ("send", "Send a message to another tab, any account; its reply comes back here (@work, @personal, @2…)"),
     ("config", "Open settings (accounts, models, permissions, handoffs…)"),
@@ -3851,6 +3858,25 @@ fn release_notes_for(text: &str, running: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every command Crud-Code runs itself is in the / menu (or is another name for one).
+    #[test]
+    fn every_command_handled_here_is_in_the_menu() {
+        const OTHER_NAMES: &[&str] = &["sessions", "continue", "fork", "settings", "exit", "stats", "rc", "bashes"];
+        let src = include_str!("ui.rs");
+        let body = &src[src.find("fn command(&mut self").unwrap()..];
+        let body = &body[..body.find("\n    fn ").unwrap_or(body.len())];
+        let mut missing = Vec::new();
+        for line in body.lines().map(str::trim).filter(|l| l.starts_with("\"/") && l.contains("=>")) {
+            let arms = &line[..line.find("=>").unwrap()];
+            for name in arms.split('"').skip(1).step_by(2).filter_map(|t| t.strip_prefix('/')) {
+                if !CLIENT_COMMANDS.iter().any(|(n, _)| *n == name) && !OTHER_NAMES.contains(&name) && !missing.contains(&name) {
+                    missing.push(name);
+                }
+            }
+        }
+        assert!(missing.is_empty(), "not in CLIENT_COMMANDS: {missing:?}");
+    }
 
     #[test]
     fn release_notes_show_the_running_version_and_what_is_newer() {
