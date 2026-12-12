@@ -160,6 +160,11 @@ and each account's settings.json, CLAUDE.md and settings.local.json. Edit opens 
   until then. ↑ takes back the last one to edit it, and Esc puts back whatever Claude hasn't
   read. If the turn ends first, Claude answers it in a turn of its own. Commands and handoff tasks
   still wait for the turn's end.
+- **Search every conversation:** the Sessions page (Ctrl+T) has a "Search" tab that finds past
+  conversations on every account by what was said in them (what you typed and what Claude wrote
+  back; not tool output). Each result shows the words in context, its account and folder; Enter
+  reopens it in a new tab (or goes to its tab, or opens a copy if it's running elsewhere). The
+  first search reads every transcript, which takes a few seconds; after that only what's new.
 - **When the plan's limit is reached:** the tab says when it resets. With Settings › Appearance ›
   "Carry on by itself when the plan's limit resets" on (it's off unless you turn it on), the tab
   sends "continue" a minute after the reset, and what was queued follows. That uses plan usage, as

@@ -38,6 +38,7 @@ mod robot;
 mod running;
 mod sandbox;
 mod scratch;
+mod search;
 mod session;
 mod settings;
 mod shadow;
@@ -1090,6 +1091,9 @@ impl App {
                 } else if let Some((account, cwd, id)) = fx.copy {
                     self.page = None;
                     self.open_copy(account, cwd, &id);
+                } else if let Some((account, cwd, id)) = fx.resume {
+                    self.page = None;
+                    self.open_resumed(account, cwd, &id);
                 } else if fx.close {
                     self.page = None;
                 }
@@ -1569,6 +1573,27 @@ impl App {
         s.start(None, false);
         let mut p = Pane::new(s, self.waker.clone());
         p.copy_at_start(id);
+        self.panes.push(p);
+        self.switch(self.panes.len() - 1);
+        self.dirty = true;
+    }
+
+    /// A past session (found by searching), reopened in a new tab in its folder.
+    fn open_resumed(&mut self, account: config::Account, cwd: PathBuf, id: &str) {
+        if !cwd.is_dir() {
+            if let Some(p) = self.panes.get_mut(self.current) {
+                p.s.note(session::Kind::Error, format!("That conversation's folder, {}, isn't there any more, so it can't be reopened.", config::tilde(&cwd)));
+            }
+            return;
+        }
+        if self.record {
+            launcher::remember(&account.name, &cwd);
+        }
+        let mut s = Session::new(account, cwd, self.bin.clone(), self.waker.clone());
+        prepare(&mut s, &self.cfg);
+        s.start(None, false);
+        let mut p = Pane::new(s, self.waker.clone());
+        p.resume_at_start(Some(id));
         self.panes.push(p);
         self.switch(self.panes.len() - 1);
         self.dirty = true;

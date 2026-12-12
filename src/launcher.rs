@@ -181,14 +181,17 @@ pub struct LaunchFx {
     pub switch_to: Option<usize>,
     /// Open a copy of a running session: (its account, its folder, its session id).
     pub copy: Option<(Account, PathBuf, String)>,
+    /// Reopen a past session in a new tab: (its account, its folder, its session id).
+    pub resume: Option<(Account, PathBuf, String)>,
 }
 
 /// The Sessions page's tabs: folders to open a session in, the sessions already running on this
-/// computer, or each account's plan usage.
+/// computer, past conversations by what was said in them, or each account's plan usage.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum View {
     Folders,
     Running,
+    Search,
     Usage,
 }
 
@@ -197,7 +200,8 @@ impl View {
     fn next(self) -> View {
         match self {
             View::Folders => View::Running,
-            View::Running => View::Usage,
+            View::Running => View::Search,
+            View::Search => View::Usage,
             View::Usage => View::Folders,
         }
     }
@@ -206,6 +210,7 @@ impl View {
         match self {
             View::Folders => "folders",
             View::Running => "running",
+            View::Search => "search",
             View::Usage => "plan usage",
         }
     }
@@ -239,6 +244,8 @@ pub struct Launcher {
     /// The running sessions the filter keeps (indexes into the list), and the lit one.
     live_rows: Vec<usize>,
     live_sel: usize,
+    /// The lit search result.
+    found_sel: usize,
     /// This computer's name, for its group's title.
     host: Option<String>,
     cfg: Config,
@@ -275,6 +282,7 @@ pub struct Launcher {
 enum Hit {
     View(View),
     Live(usize),
+    Found(usize),
     Row(usize),
     Account(usize),
     Browse,
@@ -305,6 +313,7 @@ impl Launcher {
             run,
             live_rows: Vec::new(),
             live_sel: 0,
+            found_sel: 0,
             host: crate::platform::hostname(),
             cfg: cfg.clone(),
             here,
@@ -399,6 +408,11 @@ impl Launcher {
                 }
                 self.refilter_live();
             }
+            View::Search => {
+                // Read the conversations now, so the first words typed are found quickly.
+                self.found_sel = 0;
+                self.search_now();
+            }
             View::Usage => {
                 let at = self.run.borrow().plans_at;
                 if at.is_none_or(|t| t.elapsed() > PLANS_FRESH) {
@@ -406,6 +420,36 @@ impl Launcher {
                 }
             }
         }
+    }
+
+    /// Search for what's typed (every account's past conversations).
+    fn search_now(&mut self) {
+        let q = self.query.clone();
+        self.run.borrow_mut().search(&q, &self.cfg.accounts, self.wake.clone());
+        self.found_sel = 0;
+        self.scroll = 0.0;
+    }
+
+    /// Enter on a search result: its tab if it's open, a copy if it runs elsewhere, else
+    /// reopened in a new tab.
+    fn open_found(&mut self) -> LaunchFx {
+        let f = {
+            let r = self.run.borrow();
+            // Not a list for other words (a search still under way).
+            if r.found_for.trim() != self.query.trim() {
+                return LaunchFx::default();
+            }
+            r.found.get(self.found_sel).cloned()
+        };
+        let Some(f) = f else { return LaunchFx::default() };
+        if let Some(&(_, t)) = self.tabs.iter().find(|(s, _)| *s == f.id) {
+            return LaunchFx { switch_to: Some(t), ..LaunchFx::default() };
+        }
+        let Some(a) = self.cfg.accounts.get(f.account).cloned() else { return LaunchFx::default() };
+        if self.run.borrow().live.iter().any(|l| l.session == f.id) {
+            return LaunchFx { copy: Some((a, f.cwd, f.id)), ..LaunchFx::default() };
+        }
+        LaunchFx { resume: Some((a, f.cwd, f.id)), ..LaunchFx::default() }
     }
 
     fn load_plans(&mut self) {
@@ -642,6 +686,7 @@ impl Launcher {
         let sub = match self.view {
             View::Folders => "Pick a folder to work in, or a scratch chat. The account follows the folder.",
             View::Running => "Claude sessions running on this computer, on each account.",
+            View::Search => "Find a past conversation, on any account, by what was said in it.",
             View::Usage => "How much of each account's plan is used, and when it resets.",
         };
         d.text(x0, sub_y, sub, BODY, false, l.dim);
@@ -662,7 +707,7 @@ impl Launcher {
         // The page's tabs: what's listed.
         let mut tx = x0;
         let ty = y + d.u(10.0);
-        for (label, v) in [("Folders", View::Folders), ("Running", View::Running), ("Plan usage", View::Usage)] {
+        for (label, v) in [("Folders", View::Folders), ("Running", View::Running), ("Search", View::Search), ("Plan usage", View::Usage)] {
             let on = self.view == v;
             let tw = d.width(label, BODY, on);
             let hot = self.hover == Some(Hit::View(v));
@@ -678,6 +723,7 @@ impl Launcher {
         match self.view {
             View::Running => return self.draw_running(d, area, x0, x1, y),
             View::Usage => return self.draw_usage(d, area, x0, x1, y),
+            View::Search => return self.draw_search(d, area, x0, x1, y),
             View::Folders => {}
         }
 
@@ -1014,6 +1060,158 @@ impl Launcher {
         d.key_hints(x0, hy, &hints, x1);
     }
 
+    /// The "Search" tab, from `y` down: the words, then a card of the conversations that have them.
+    fn draw_search(&mut self, d: &mut Desk, area: Rect, x0: f32, x1: f32, mut y: f32) {
+        let l = d.look;
+        let w = x1 - x0;
+        let fr = Rect::new(x0, y, w, d.u(42.0));
+        d.field(fr, &self.query, "Words from a conversation: what you asked, or what Claude said", true, Some(self.query.chars().count()));
+        y = fr.b() + d.u(14.0);
+        let hint_h = d.u(40.0);
+        let view = Rect::new(x0, y, w, (area.b() - hint_h - d.u(10.0) - y).max(d.u(60.0)));
+        self.list_view = view;
+        let row_h = d.u(78.0);
+        self.row_h = row_h;
+        let edge = d.u(1.0);
+        let (found, found_for, searching) = {
+            let r = self.run.borrow();
+            (r.found.clone(), r.found_for.clone(), r.searching())
+        };
+        // What's shown is for the words typed (an older answer is cleared as they change).
+        let found = if found_for.trim() == self.query.trim() && !self.query.trim().is_empty() { found } else { Vec::new() };
+        let n = found.len();
+        self.found_sel = self.found_sel.min(n.saturating_sub(1));
+        let total = n.max(1) as f32 * row_h + 2.0 * edge;
+        if self.follow && n > 0 {
+            let top = self.found_sel as f32 * row_h;
+            if top < self.scroll {
+                self.scroll = top;
+            } else if top + row_h + 2.0 * edge > self.scroll + view.h {
+                self.scroll = top + row_h + 2.0 * edge - view.h;
+            }
+            self.follow = false;
+        }
+        self.scroll = self.scroll.clamp(0.0, (total - view.h).max(0.0));
+        let card = Rect::new(x0, view.y - self.scroll, w, total);
+        d.clip(Some(view));
+        d.card(card);
+        if n == 0 {
+            let say = if self.query.trim().is_empty() {
+                "Type words from a conversation. Every account's are searched: what was typed, and what Claude wrote back."
+            } else if searching {
+                "Searching… (the first search reads every conversation, which takes a few seconds)"
+            } else {
+                "No conversation has all of those words."
+            };
+            let say = d.fit(say, BODY, false, card.w - d.u(36.0));
+            d.text(card.x + d.u(18.0), card.y + edge + row_h / 2.0, &say, BODY, false, l.dim);
+        }
+        for (k, f) in found.iter().enumerate() {
+            let rr = Rect::new(card.x + edge, card.y + edge + k as f32 * row_h, card.w - 2.0 * edge, row_h);
+            if rr.b() < view.y || rr.y > view.b() {
+                continue;
+            }
+            self.draw_found(d, rr, f, k, k == 0, k + 1 == n);
+            self.hits.push((rr.and(&view), Hit::Found(k)));
+        }
+        d.clip(None);
+        d.scrollbar(view, total, view.h, self.scroll);
+        let hy = area.b() - hint_h / 2.0 - d.u(4.0);
+        let enter = match found.get(self.found_sel) {
+            Some(f) if self.tabs.iter().any(|(s, _)| *s == f.id) => "go to its tab",
+            Some(f) if self.run.borrow().live.iter().any(|l| l.session == f.id) => "open a copy (it's running)",
+            _ => "reopen it in a new tab",
+        };
+        let mut hints = vec![("Enter", enter), ("↑ ↓", "move"), ("Ctrl+Tab", self.view.next().label())];
+        hints.push(if self.closable { ("Esc", "back") } else { ("Ctrl+Q", "quit") });
+        d.key_hints(x0, hy, &hints, x1);
+    }
+
+    /// One search result, in `rr`: its name and when, the words in context, its account and folder.
+    fn draw_found(&mut self, d: &mut Desk, rr: Rect, f: &crate::search::Found, k: usize, first: bool, last: bool) {
+        let l = d.look;
+        let sel = k == self.found_sel;
+        let rad = d.u(11.0);
+        if sel {
+            d.fill(rr, if first || last { rad } else { 0.0 }, l.sel);
+            if first && !last {
+                d.fill(Rect::new(rr.x, rr.y + rr.h / 2.0, rr.w, rr.h / 2.0), 0.0, l.sel);
+            }
+            if last && !first {
+                d.fill(Rect::new(rr.x, rr.y, rr.w, rr.h / 2.0), 0.0, l.sel);
+            }
+        } else if !last && k + 1 != self.found_sel {
+            d.row_line(rr.x + d.u(18.0), rr.r() - d.u(18.0), rr.b() - d.u(1.0));
+        }
+        let pad = d.u(18.0);
+        let (x, right) = (rr.x + pad, rr.r() - pad);
+        let (y1, y2, y3) = (rr.y + d.u(20.0), rr.y + d.u(40.0), rr.y + d.u(59.0));
+        // Its name, and how long ago.
+        let ms = f.modified.duration_since(SystemTime::UNIX_EPOCH).map(|t| t.as_millis() as i64).unwrap_or(0);
+        let when = if ms > 0 { ago(ms) } else { String::new() };
+        let wx = d.text_right(right, y1, &when, SMALL, false, l.faint);
+        let name = d.fit(&f.label, BODY, true, wx - x - d.u(16.0));
+        d.text(x, y1, &name, BODY, true, l.fg);
+        // The words in context: what's before them kept short, so they show.
+        let room = right - x;
+        let (a, b) = (f.at.0.min(f.snippet.len()), f.at.1.min(f.snippet.len()));
+        let (before, mid, after) = (&f.snippet[..a], &f.snippet[a..b], &f.snippet[b..]);
+        let text_c = if sel { l.fg } else { l.dim };
+        let before = if d.width(before, SMALL, false) > room * 0.4 { d.fit_start(before, SMALL, false, room * 0.4) } else { before.to_string() };
+        let mut sx = x + d.text(x, y2, &before, SMALL, false, text_c);
+        let mid = d.fit(mid, SMALL, true, right - sx);
+        sx += d.text(sx, y2, &mid, SMALL, true, l.accent);
+        if right - sx > d.u(20.0) {
+            let after = d.fit(after, SMALL, false, right - sx);
+            d.text(sx, y2, &after, SMALL, false, text_c);
+        }
+        // Where: the account (its colour) and the folder; how many messages have the words.
+        let c = self.colour(f.account, d);
+        let rdot = d.u(4.0);
+        d.fill(Rect::new(x, y3 - rdot, rdot * 2.0, rdot * 2.0), rdot, c);
+        let account = self.cfg.accounts.get(f.account).map(|a| a.name.clone()).unwrap_or_default();
+        let mut wh = format!("{account} · {}", if f.cwd.as_os_str().is_empty() { "?".to_string() } else { tilde(&f.cwd) });
+        if f.hits > 1 {
+            wh.push_str(&format!(" · {} messages have the words", f.hits));
+        }
+        let wh = d.fit_start(&wh, SMALL, false, right - x - rdot * 2.0 - d.u(8.0));
+        d.text(x + rdot * 2.0 + d.u(8.0), y3, &wh, SMALL, false, l.faint);
+    }
+
+    /// Keys on the "Search" tab.
+    fn key_search(&mut self, k: Key, m: Mods) -> LaunchFx {
+        let n = self.run.borrow().found.len();
+        match k {
+            Key::Enter => return self.open_found(),
+            Key::Esc => {
+                if !self.query.is_empty() {
+                    self.query.clear();
+                    self.search_now();
+                } else if self.closable {
+                    return LaunchFx { close: true, ..LaunchFx::default() };
+                }
+            }
+            Key::Tab if m.ctrl => self.show(self.view.next()),
+            Key::Up => self.found_sel = self.found_sel.saturating_sub(1),
+            Key::Down => self.found_sel = (self.found_sel + 1).min(n.saturating_sub(1)),
+            Key::PgUp => self.found_sel = self.found_sel.saturating_sub(self.page()),
+            Key::PgDown => self.found_sel = (self.found_sel + self.page()).min(n.saturating_sub(1)),
+            Key::Home if m.ctrl => self.found_sel = 0,
+            Key::End if m.ctrl => self.found_sel = n.saturating_sub(1),
+            Key::Backspace => {
+                self.query.pop();
+                self.search_now();
+            }
+            Key::Char('u') if m.ctrl => {
+                self.query.clear();
+                self.search_now();
+            }
+            _ => {}
+        }
+        self.follow = true;
+        LaunchFx::default()
+    }
+
     /// Keys on the "Plan usage" tab.
     fn key_usage(&mut self, k: Key, m: Mods) -> LaunchFx {
         match k {
@@ -1147,6 +1345,7 @@ impl Launcher {
         match self.view {
             View::Running => return self.key_running(k, m),
             View::Usage => return self.key_usage(k, m),
+            View::Search => return self.key_search(k, m),
             View::Folders => {}
         }
         match k {
@@ -1286,6 +1485,10 @@ impl Launcher {
         }
         // "~" alone starts a path; so does "/".
         self.query.push_str(&t);
+        if self.view == View::Search {
+            self.search_now();
+            return;
+        }
         if self.view != View::Folders {
             self.refilter_live();
         } else {
@@ -1319,6 +1522,7 @@ impl Launcher {
                         self.moved = true;
                     }
                     Some(Hit::Live(i)) => self.live_sel = i,
+                    Some(Hit::Found(i)) => self.found_sel = i,
                     _ => {}
                 }
                 self.hover = h;
@@ -1328,6 +1532,10 @@ impl Launcher {
                 Some(Hit::Live(i)) => {
                     self.live_sel = i;
                     return self.open_live();
+                }
+                Some(Hit::Found(i)) => {
+                    self.found_sel = i;
+                    return self.open_found();
                 }
                 Some(Hit::Account(i)) => self.manual = Some(i),
                 Some(Hit::Browse) => self.start_browse(),
@@ -1392,15 +1600,67 @@ mod tests {
         assert_eq!(fx.copy, Some((cfg.accounts[1].clone(), PathBuf::from("/w/app"), "s1".to_string())));
         l.key(Key::Down, Mods::default());
         assert_eq!(l.key(Key::Enter, Mods::default()).switch_to, Some(3));
-        // Typing filters by name or folder; Ctrl+Tab goes on to plan usage (where typing does
-        // nothing), then back to the folders, with the filter empty.
+        // Typing filters by name or folder; Ctrl+Tab goes on to search, then plan usage (where
+        // typing does nothing), then back to the folders, with the filter empty.
         l.text("site");
         assert_eq!(l.live_rows, vec![1]);
+        l.key(Key::Tab, Mods { ctrl: true, ..Mods::default() });
+        assert_eq!((l.view, l.query.as_str()), (View::Search, ""));
         l.key(Key::Tab, Mods { ctrl: true, ..Mods::default() });
         l.text("x");
         assert_eq!((l.view, l.query.as_str()), (View::Usage, ""));
         l.key(Key::Tab, Mods { ctrl: true, ..Mods::default() });
         assert_eq!((l.view, l.query.as_str()), (View::Folders, ""));
+    }
+
+    #[test]
+    fn a_found_conversation_opens_where_it_is() {
+        let cfg = Config {
+            claude_bin: None,
+            accounts: vec![Account { name: "personal".into(), config_dir: None, work: false }, Account { name: "work".into(), config_dir: Some("/w".into()), work: true }],
+            default_account: "personal".into(),
+            folders: Vec::new(),
+            handoff: Default::default(),
+            sandbox: Default::default(),
+            theme: None,
+            font_size: None,
+            opacity: None,
+            reverse_scroll: false,
+            notifications: true,
+            keep_awake: true,
+            auto_continue: false,
+            window_size: None,
+        };
+        let run = crate::running::Running::shared();
+        let mut l = Launcher::new(&cfg, None, true, std::sync::Arc::new(|| {}), "/nonexistent/claude", vec![("open".into(), 2)], run.clone());
+        l.view = View::Search;
+        l.query = "cache".into();
+        let f = |account: usize, id: &str| crate::search::Found {
+            account,
+            id: id.into(),
+            cwd: "/w/app".into(),
+            label: id.into(),
+            modified: SystemTime::UNIX_EPOCH,
+            snippet: String::new(),
+            at: (0, 0),
+            hits: 1,
+        };
+        {
+            let mut r = run.borrow_mut();
+            r.found = vec![f(1, "past"), f(0, "open"), f(1, "live")];
+            r.found_for = "cache".into();
+            r.live = vec![Live { account: 1, session: "live".into(), name: String::new(), cwd: "/w/app".into(), kind: String::new(), status: "idle".into(), started: 1 }];
+        }
+        let enter = |l: &mut Launcher| l.key(Key::Enter, Mods::default());
+        assert_eq!(enter(&mut l).resume, Some((cfg.accounts[1].clone(), PathBuf::from("/w/app"), "past".to_string())), "reopened, on its account");
+        l.key(Key::Down, Mods::default());
+        assert_eq!(enter(&mut l).switch_to, Some(2), "open in a tab: go there");
+        l.key(Key::Down, Mods::default());
+        assert_eq!(enter(&mut l).copy.map(|c| c.2), Some("live".to_string()), "running elsewhere: a copy");
+        // A list for other words (the search for these still under way) doesn't open.
+        l.query = "cache stale".into();
+        let fx = enter(&mut l);
+        assert!(fx.resume.is_none() && fx.copy.is_none() && fx.switch_to.is_none());
     }
 
     #[test]

@@ -27,6 +27,14 @@ pub struct Running {
     pub plans: Vec<crate::usage::Plan>,
     pub plans_at: Option<Instant>,
     plans_loading: Option<Receiver<Vec<crate::usage::Plan>>>,
+    /// Full-text search of past conversations: what was found for which words, the index (kept
+    /// while the window runs; a search reads only what's new), the search under way, and the
+    /// words typed since it began.
+    pub found: Vec<crate::search::Found>,
+    pub found_for: String,
+    index: std::sync::Arc<std::sync::Mutex<crate::search::Index>>,
+    searching: Option<Receiver<(String, Vec<crate::search::Found>)>>,
+    search_next: Option<(String, Vec<crate::config::Account>, Waker)>,
     /// Counts changes: whatever keeps indexes into the list rebuilds them when it moves.
     pub version: u64,
 }
@@ -55,6 +63,28 @@ impl Running {
         self.version += 1;
     }
 
+    pub fn searching(&self) -> bool {
+        self.searching.is_some()
+    }
+
+    /// Search every account's past conversations for `words` (after the search under way, if
+    /// there is one; only the latest words wait).
+    pub fn search(&mut self, words: &str, accounts: &[crate::config::Account], wake: Waker) {
+        if self.searching.is_some() {
+            self.search_next = Some((words.to_string(), accounts.to_vec(), wake));
+            return;
+        }
+        let (tx, rx) = channel();
+        let (index, words, accounts) = (self.index.clone(), words.to_string(), accounts.to_vec());
+        std::thread::spawn(move || {
+            let found = index.lock().map(|mut i| i.search(&accounts, &words, 200)).unwrap_or_default();
+            let _ = tx.send((words, found));
+            wake();
+        });
+        self.searching = Some(rx);
+        self.version += 1;
+    }
+
     pub fn plans_loading(&self) -> bool {
         self.plans_loading.is_some()
     }
@@ -77,6 +107,23 @@ impl Running {
     /// Take what has arrived. True if anything changed.
     pub fn pump(&mut self) -> bool {
         let mut changed = false;
+        match self.searching.as_ref().map(|rx| rx.try_recv()) {
+            Some(Ok((words, found))) => {
+                self.searching = None;
+                self.found = found;
+                self.found_for = words;
+                self.version += 1;
+                changed = true;
+                if let Some((w, a, wake)) = self.search_next.take() {
+                    self.search(&w, &a, wake);
+                }
+            }
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                self.searching = None;
+                changed = true;
+            }
+            _ => {}
+        }
         match self.plans_loading.as_ref().map(|rx| rx.try_recv()) {
             Some(Ok(p)) => {
                 self.plans = p;

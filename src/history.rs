@@ -133,7 +133,7 @@ fn scan(path: &Path) -> Scan {
 }
 
 #[derive(Debug, PartialEq)]
-enum Line<'a> {
+pub(crate) enum Line<'a> {
     /// Session metadata, by type.
     Meta(&'a [u8]),
     User,
@@ -144,7 +144,7 @@ enum Line<'a> {
 }
 
 /// What a transcript line is, from its first and last bytes (no parsing).
-fn classify(line: &[u8]) -> Line<'_> {
+pub(crate) fn classify(line: &[u8]) -> Line<'_> {
     const META: &[u8] = b"{\"type\":\"";
     if let Some(rest) = line.strip_prefix(META) {
         let end = rest.iter().position(|&b| b == b'"').unwrap_or(0);
@@ -221,7 +221,7 @@ fn scan_line(s: &mut Scan, line: &[u8]) {
 
 /// A user entry's text if it's a prompt someone typed (not a tool result, command, injected
 /// notice or reminder).
-fn prompt_of(v: &Value) -> Option<String> {
+pub(crate) fn prompt_of(v: &Value) -> Option<String> {
     if flag(v, "isMeta") || flag(v, "isCompactSummary") || flag(v, "isSidechain") {
         return None;
     }
@@ -233,7 +233,7 @@ fn prompt_of(v: &Value) -> Option<String> {
     prompt_text(&v["message"]["content"])
 }
 
-fn queued_prompt(v: &Value) -> Option<String> {
+pub(crate) fn queued_prompt(v: &Value) -> Option<String> {
     let a = &v["attachment"];
     let human = flag(a, "humanTurn") && !flag(a, "isMeta") && a.get("commandMode").and_then(Value::as_str).is_none_or(|m| m == "prompt");
     if !human || flag(v, "isSidechain") {
@@ -276,7 +276,7 @@ fn prompt_text(c: &Value) -> Option<String> {
 
 /// A string field's value from a JSON line without parsing it: the first `"key":"…"` at or after
 /// byte `from` (`last`: the last one). Message text escapes its quotes, so only real keys match.
-fn raw_field(line: &[u8], key: &str, last: bool) -> Option<String> {
+pub(crate) fn raw_field(line: &[u8], key: &str, last: bool) -> Option<String> {
     let pat = format!("\"{key}\":\"");
     let p = pat.as_bytes();
     let at = if last { line.windows(p.len()).rposition(|w| w == p)? } else { find(line, p)? };
@@ -576,7 +576,7 @@ impl Loader {
 
 // --------------------------------------------------------------------------------- names ---
 
-fn read_names(dir: &Path) -> HashMap<String, String> {
+pub(crate) fn read_names(dir: &Path) -> HashMap<String, String> {
     std::fs::read_to_string(dir.join(NAMES_FILE))
         .map(|s| s.lines().filter_map(|l| l.split_once(' ')).map(|(id, n)| (id.to_string(), n.trim().to_string())).filter(|(_, n)| !n.is_empty()).collect())
         .unwrap_or_default()
@@ -740,7 +740,7 @@ fn flag(v: &Value, k: &str) -> bool {
     v.get(k).and_then(Value::as_bool).unwrap_or(false)
 }
 
-fn part_type(p: &Value) -> &str {
+pub(crate) fn part_type(p: &Value) -> &str {
     p.get("type").and_then(Value::as_str).unwrap_or("")
 }
 
@@ -833,13 +833,13 @@ fn strip_ansi(s: &str) -> String {
 }
 
 /// One line of at most `max` chars, whitespace collapsed.
-fn one_line(s: &str, max: usize) -> String {
+pub(crate) fn one_line(s: &str, max: usize) -> String {
     let flat = s.split_whitespace().collect::<Vec<_>>().join(" ");
     if flat.chars().count() > max { format!("{}…", flat.chars().take(max - 1).collect::<String>()) } else { flat }
 }
 
 /// Byte substring search.
-fn find(h: &[u8], n: &[u8]) -> Option<usize> {
+pub(crate) fn find(h: &[u8], n: &[u8]) -> Option<usize> {
     if n.is_empty() {
         return Some(0);
     }
