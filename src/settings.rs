@@ -391,6 +391,8 @@ enum Act {
     /// The text colours for this kind of theme (dark or light): 0 the theme's own, else
     /// theme::TEXT_COLOURS' n-th of that kind.
     TextColours(usize),
+    /// A colour of one's own theme or text colours: opens the colour picker.
+    Colour(config::Pick),
     Contrast,
     TerminalColours,
     FontSize,
@@ -474,6 +476,11 @@ enum Widget {
         unit: &'static str,
         act: Act,
     },
+    /// A colour: its swatch and hex; using it opens the colour picker.
+    Colour {
+        value: u32,
+        act: Act,
+    },
 }
 
 impl Widget {
@@ -485,7 +492,8 @@ impl Widget {
             | Widget::Button { act, .. }
             | Widget::Stepper { act, .. }
             | Widget::Radio { act, .. }
-            | Widget::Slider { act, .. } => act,
+            | Widget::Slider { act, .. }
+            | Widget::Colour { act, .. } => act,
         }
     }
     fn button(label: &str, act: Act) -> Widget {
@@ -664,6 +672,90 @@ enum Target {
     /// The open dropdown's items, and the rest of the page (a click there closes it).
     MenuItem(usize),
     MenuOutside,
+    /// The colour picker's parts.
+    Pick(PickPart),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PickPart {
+    /// Saturation across, brightness down.
+    Square,
+    Hue,
+    Hex,
+    Use,
+    Cancel,
+    /// The colour it had (a click goes back to it).
+    Was,
+    /// The rest of its card.
+    Card,
+    /// The page around it (a click there lets it go).
+    Outside,
+}
+
+/// The colour picker, open on one of one's own colours. The window shows the colour as it's
+/// picked; it's written when it's used, and Cancel (or Esc, or a click outside) leaves it as it was.
+#[derive(Clone, Debug)]
+struct Picker {
+    pick: config::Pick,
+    was: u32,
+    /// The colour now; `h`, `s` and `v` (each 0‥1) are where the strip and the square show it (the
+    /// hue stays put when it's grey).
+    col: u32,
+    h: f64,
+    s: f64,
+    v: f64,
+    /// The hex while it's being typed.
+    typing: Option<String>,
+    /// What the mouse is holding.
+    drag: Option<PickPart>,
+}
+
+impl Picker {
+    fn new(pick: config::Pick, col: u32) -> Picker {
+        let (h, s, v) = crate::theme::to_hsv(col);
+        Picker { pick, was: col, col, h, s, v, typing: None, drag: None }
+    }
+    fn set_hsv(&mut self, h: f64, s: f64, v: f64) {
+        (self.h, self.s, self.v) = (h.rem_euclid(1.0), s.clamp(0.0, 1.0), v.clamp(0.0, 1.0));
+        self.col = crate::theme::from_hsv(self.h, self.s, self.v);
+        self.typing = None;
+    }
+    /// A colour typed or pasted: kept as given; the square and strip follow (the hue too, unless
+    /// it's grey).
+    fn set(&mut self, c: u32) {
+        let (h, s, v) = crate::theme::to_hsv(c);
+        if s > 0.0 && v > 0.0 {
+            self.h = h;
+        }
+        (self.s, self.v, self.col) = (s, v, c);
+    }
+    /// Hex typed (`#` and digits; at most seven); a whole colour takes effect.
+    fn type_hex(&mut self, t: &str) {
+        let mut h = self.typing.take().unwrap_or_default();
+        for ch in t.chars().filter(|c| c.is_ascii_hexdigit() || *c == '#') {
+            if ch == '#' {
+                h.clear();
+            }
+            if h.chars().filter(char::is_ascii_hexdigit).count() < 6 {
+                h.push(ch.to_ascii_lowercase());
+            }
+        }
+        if !h.starts_with('#') {
+            h.insert(0, '#');
+        }
+        if h.len() == 7
+            && let Some(c) = crate::theme::parse_hex(&h)
+        {
+            self.set(c);
+        }
+        self.typing = Some(h);
+    }
+    fn title(&self) -> &'static str {
+        match self.pick {
+            config::Pick::Theme(n) => ["Background", "Title bar", "Accent"].get(n).copied().unwrap_or("Accent"),
+            config::Pick::Text { role, .. } => crate::theme::ROLE_NAMES.get(role).copied().unwrap_or(""),
+        }
+    }
 }
 
 /// An open dropdown: the widget's (row, widget), the item lit.
@@ -725,6 +817,12 @@ pub struct Settings {
     tracks: Vec<Track>,
     /// A slider held by the mouse: (row, widget, value so far). Saved when it's let go.
     slide: Option<(usize, usize, i32)>,
+    /// The colour picker, where the swatch it opened from was drawn, and its square and hue strip
+    /// as last drawn.
+    picker: Option<Picker>,
+    pick_anchor: Option<Rect>,
+    pick_square: Rect,
+    pick_hue: Rect,
     started: Instant,
     /// A file open in the editor (it takes the page's content side).
     fe: Option<Box<FileEditor>>,
@@ -833,6 +931,10 @@ impl Settings {
             dropdowns: Vec::new(),
             tracks: Vec::new(),
             slide: None,
+            picker: None,
+            pick_anchor: None,
+            pick_square: Rect::default(),
+            pick_hue: Rect::default(),
             started: Instant::now(),
             fe: None,
             claude_bin: cfg.claude_bin.clone().unwrap_or_else(|| "claude".into()),
@@ -994,8 +1096,26 @@ impl Settings {
     /// The chosen theme's own opacity (what the window has with no `opacity` set).
     /// The chosen theme, and whether it's a light one (its text colours are chosen apart).
     fn theme_now(&self) -> (&'static str, crate::theme::Appearance, bool) {
-        let (name, ap) = self.cfg.theme.as_deref().and_then(|t| PRESETS.iter().find(|(n, _)| n.eq_ignore_ascii_case(t))).copied().unwrap_or(PRESETS[0]);
+        let (name, ap) = match self.cfg.theme.as_deref() {
+            Some(t) if t.eq_ignore_ascii_case(crate::theme::CUSTOM) => (crate::theme::CUSTOM, self.cfg.custom_theme.unwrap_or_default()),
+            t => t.and_then(|t| PRESETS.iter().find(|(n, _)| n.eq_ignore_ascii_case(t))).copied().unwrap_or(PRESETS[0]),
+        };
         (name, ap, crate::theme::is_light(ap.background))
+    }
+
+    /// The text colours in use for this kind of theme, as a set (the theme's own when none is
+    /// chosen): where one's own start from.
+    fn text_now(&self, light: bool) -> crate::theme::TextColours {
+        let (name, ap, _) = self.theme_now();
+        let content = crate::theme::Content::of(name, &ap);
+        let chosen = if light { self.cfg.text_colours_light.as_deref() } else { self.cfg.text_colours_dark.as_deref() };
+        let custom = if light { &self.cfg.text_custom_light } else { &self.cfg.text_custom_dark };
+        crate::theme::chosen_text(chosen, light, content, custom).unwrap_or_else(|| crate::theme::TextColours::own(content, light))
+    }
+
+    /// The colour picker's colour, while it's open (the window shows it).
+    pub fn picking(&self) -> Option<(config::Pick, u32)> {
+        self.picker.as_ref().map(|p| (p.pick, p.col))
     }
 
     /// The text colours offered for this kind of theme.
@@ -1004,7 +1124,7 @@ impl Settings {
     }
 
     fn theme_opacity(&self) -> u8 {
-        self.cfg.theme.as_deref().and_then(crate::theme::Appearance::named).unwrap_or_default().opacity
+        self.cfg.theme.as_deref().and_then(|t| crate::theme::Appearance::of(t, self.cfg.custom_theme)).unwrap_or_default().opacity
     }
 
     fn acct_dir(&self, a: &Account) -> PathBuf {
@@ -1739,7 +1859,9 @@ impl Settings {
 
     fn rows_appearance(&self) -> Vec<Row> {
         let mut v = vec![Row::heading("Theme")];
-        let cur = self.cfg.theme.as_deref().and_then(|t| PRESETS.iter().position(|(n, _)| n.eq_ignore_ascii_case(t)));
+        let (name, ap, light) = self.theme_now();
+        let custom = name == crate::theme::CUSTOM;
+        let cur = if custom { Some(PRESETS.len()) } else { self.cfg.theme.as_deref().and_then(|t| PRESETS.iter().position(|(n, _)| n.eq_ignore_ascii_case(t))) };
         for (i, (name, ap)) in PRESETS.iter().enumerate() {
             let on = cur.unwrap_or(0) == i;
             let note = if i == 0 { "the default" } else { "" };
@@ -1752,10 +1874,29 @@ impl Settings {
                 .note(note, COL_HINT),
             );
         }
+        // One's own: it starts from the theme in use; once chosen, its three colours are picked.
+        let my_theme = self.cfg.custom_theme.unwrap_or(ap);
+        v.push(
+            Row::control(
+                "",
+                "theme Custom: your own colours (custom_theme). It starts from the theme you had; then pick each.",
+                vec![Widget::Radio { label: "Custom".into(), on: custom, swatch: [my_theme.background, my_theme.bars, my_theme.accent], act: Act::Theme(PRESETS.len()) }],
+            )
+            .note(if custom { "" } else { "your own colours" }, COL_HINT),
+        );
+        if custom {
+            let help = [
+                "custom_theme background: the window's glass, under the conversation. Enter (or a click) picks it.",
+                "custom_theme bars: the title bar and the tabs. Enter (or a click) picks it.",
+                "custom_theme accent: buttons, the selection, what's lit. Enter (or a click) picks it.",
+            ];
+            for (n, (label, c)) in [("Background", my_theme.background), ("Title bar", my_theme.bars), ("Accent", my_theme.accent)].into_iter().enumerate() {
+                v.push(Row::control(label, help[n], vec![Widget::Colour { value: c, act: Act::Colour(config::Pick::Theme(n)) }]));
+            }
+        }
         v.push(Row::gap());
         // Text colours are kept apart for dark themes and light ones, so going to a light theme
         // doesn't leave a dark palette on it.
-        let (name, ap, light) = self.theme_now();
         v.push(Row::heading("Text"));
         let chosen = if light { self.cfg.text_colours_light.as_deref() } else { self.cfg.text_colours_dark.as_deref() };
         let choices = Self::text_choices(light);
@@ -1767,7 +1908,7 @@ impl Settings {
             "",
             &help,
             vec![Widget::Radio {
-                label: format!("{name}'s own"),
+                label: if name == crate::theme::CUSTOM { "The theme's own".into() } else { format!("{name}'s own") },
                 on: cur == 0,
                 swatch: [crate::markup::HL_KW, crate::markup::HL_STR, crate::markup::HL_FN].map(|c| own.fg(c)),
                 act: Act::TextColours(0),
@@ -1776,6 +1917,34 @@ impl Settings {
         for (i, t) in choices.iter().enumerate() {
             v.push(Row::control("", &help, vec![Widget::Radio { label: t.name.to_string(), on: cur == i + 1, swatch: t.swatch(), act: Act::TextColours(i + 1) }]));
         }
+        // The terminal's sixteen as they are, and one's own.
+        let n = choices.len();
+        let is = |s: &str| chosen.is_some_and(|c| c.eq_ignore_ascii_case(s));
+        let (terminal, mine) = (is(crate::theme::TERMINAL), is(crate::theme::CUSTOM));
+        let cur = if terminal {
+            n + 1
+        } else if mine {
+            n + 2
+        } else {
+            cur
+        };
+        v.push(
+            Row::control(
+                "",
+                format!("text_colours_{kind} Terminal: the terminals' sixteen colours (your desktop terminal's), as a program in one would use them, drawn as they are: no theme, no contrast."),
+                vec![Widget::Radio { label: "Terminal's".into(), on: cur == n + 1, swatch: crate::theme::TextColours::terminal(light).swatch(), act: Act::TextColours(n + 1) }],
+            )
+            .note("as your terminal has them", COL_HINT),
+        );
+        let custom_text = crate::theme::TextColours::custom(self.text_now(light), if light { &self.cfg.text_custom_light } else { &self.cfg.text_custom_dark });
+        v.push(
+            Row::control(
+                "",
+                format!("text_colours_{kind} Custom: your own (text_colours_custom_{kind}). They start from the ones you had; then pick each."),
+                vec![Widget::Radio { label: "Custom".into(), on: cur == n + 2, swatch: (if mine { custom_text } else { self.text_now(light) }).swatch(), act: Act::TextColours(n + 2) }],
+            )
+            .note(if mine { "" } else { "your own colours" }, COL_HINT),
+        );
         let contrast = crate::theme::Contrast::named(self.cfg.contrast.as_deref());
         let sel = crate::theme::Contrast::ALL.iter().position(|(c, _, _)| *c == contrast);
         v.push(
@@ -1784,7 +1953,16 @@ impl Settings {
                 "contrast: how far text is held from the background. High: at least 4.5 : 1; Highest: at least 7 : 1. Colours that have it already stay as they are; lines and fills too.",
                 vec![Widget::Pills { opts: crate::theme::Contrast::ALL.iter().map(|(_, _, l)| l.to_string()).collect(), sel, act: Act::Contrast }],
             )
-            .note(if contrast == crate::theme::Contrast::Normal { "The colours as they are" } else { "" }, COL_HINT),
+            .note(
+                if terminal {
+                    "The terminal's colours stay as they are"
+                } else if contrast == crate::theme::Contrast::Normal {
+                    "The colours as they are"
+                } else {
+                    ""
+                },
+                COL_HINT,
+            ),
         );
         v.push(Row::hint(format!("These are for {kind} themes like this one; {} themes keep their own choice.", if light { "dark" } else { "light" })));
         let standard = self.cfg.terminal_standard();
@@ -1796,6 +1974,20 @@ impl Settings {
             )
             .note(if standard { "As your terminal has them" } else { "" }, COL_HINT),
         );
+        if mine {
+            // One's own text colours, each picked.
+            let roles = custom_text.roles();
+            v.push(Row::gap());
+            v.push(Row::heading(format!("Your text colours ({kind} themes)")));
+            for (i, label) in crate::theme::ROLE_NAMES.iter().enumerate() {
+                let key = crate::theme::ROLES[i];
+                v.push(Row::control(
+                    *label,
+                    format!("text_colours_custom_{kind} {key}: Enter (or a click) picks it."),
+                    vec![Widget::Colour { value: roles[i], act: Act::Colour(config::Pick::Text { light, role: i }) }],
+                ));
+            }
+        }
         v.push(Row::gap());
         v.push(Row::heading("Window"));
         let own = self.theme_opacity();
@@ -2000,6 +2192,9 @@ impl Settings {
             let out = f.key(k, m);
             return self.fe_out(out);
         }
+        if self.picker.is_some() {
+            return self.picker_key(k, m);
+        }
         if self.menu.is_some() {
             let rows = self.rows();
             let Some(menu) = self.menu.as_mut() else { return SetFx::default() };
@@ -2179,7 +2374,7 @@ impl Settings {
                     SetFx::default()
                 }
             },
-            Widget::Button { act, .. } | Widget::Radio { act, .. } => self.press(act),
+            Widget::Button { act, .. } | Widget::Radio { act, .. } | Widget::Colour { act, .. } => self.press(act),
             Widget::Slider { act, .. } => match part {
                 Part::Opt(v) => self.run(act, How::Pick(v)),
                 _ => SetFx::default(),
@@ -2206,6 +2401,10 @@ impl Settings {
     pub fn text(&mut self, t: &str) -> SetFx {
         if let Some(f) = self.fe.as_mut() {
             f.text_input(t);
+            return SetFx::default();
+        }
+        if let Some(p) = self.picker.as_mut() {
+            p.type_hex(t);
             return SetFx::default();
         }
         if let Some(e) = self.editing.as_mut() {
@@ -2241,6 +2440,11 @@ impl Settings {
     pub fn paste(&mut self, t: &str) {
         if let Some(f) = self.fe.as_mut() {
             f.paste(t);
+            return;
+        }
+        if let Some(p) = self.picker.as_mut() {
+            p.typing = None;
+            p.type_hex(t.trim());
             return;
         }
         if self.editing.is_none() {
@@ -2330,6 +2534,9 @@ impl Settings {
             let out = f.mouse(ev, x, y);
             return self.fe_out(out);
         }
+        if self.picker.is_some() {
+            return self.picker_mouse(ev, x, y);
+        }
         match ev {
             Mouse::Drag if self.slide.is_some() => {
                 let Some((row, w, _)) = self.slide else { return SetFx::default() };
@@ -2417,6 +2624,238 @@ impl Settings {
         }
     }
 
+    // -------------------------------------------------------------- the picker ---
+
+    fn picker_key(&mut self, k: Key, m: Mods) -> SetFx {
+        let Some(p) = self.picker.as_mut() else { return SetFx::default() };
+        let step = if m.shift { 0.1 } else { 0.02 };
+        let turn = if m.shift { 30.0 / 360.0 } else { 5.0 / 360.0 };
+        match k {
+            Key::Esc => self.picker = None,
+            Key::Enter => return self.use_picked(),
+            Key::Backspace => {
+                let mut h = p.typing.take().unwrap_or_else(|| crate::theme::hex(p.col));
+                h.pop();
+                p.typing = Some(h);
+            }
+            Key::Left if m.alt => p.set_hsv(p.h - turn, p.s, p.v),
+            Key::Right if m.alt => p.set_hsv(p.h + turn, p.s, p.v),
+            Key::PgUp => p.set_hsv(p.h - turn, p.s, p.v),
+            Key::PgDown => p.set_hsv(p.h + turn, p.s, p.v),
+            Key::Left => p.set_hsv(p.h, p.s - step, p.v),
+            Key::Right => p.set_hsv(p.h, p.s + step, p.v),
+            Key::Up => p.set_hsv(p.h, p.s, p.v + step),
+            Key::Down => p.set_hsv(p.h, p.s, p.v - step),
+            _ => {}
+        }
+        SetFx::default()
+    }
+
+    fn picker_mouse(&mut self, ev: Mouse, x: f32, y: f32) -> SetFx {
+        let hit = self.hit(x, y);
+        let held = self.picker.as_ref().and_then(|p| p.drag);
+        match ev {
+            Mouse::Drag if held.is_some() => self.pick_at(x, y),
+            Mouse::Hover | Mouse::Drag => self.hover = hit,
+            Mouse::Release => {
+                if let Some(p) = self.picker.as_mut() {
+                    p.drag = None;
+                }
+            }
+            Mouse::Wheel(n) => {
+                // Over the strip, the wheel turns the hue.
+                if hit == Some(Target::Pick(PickPart::Hue))
+                    && let Some(p) = self.picker.as_mut()
+                {
+                    p.set_hsv(p.h - f64::from(n) * 5.0 / 360.0, p.s, p.v);
+                }
+            }
+            Mouse::Press { .. } => match hit {
+                Some(Target::Pick(part @ (PickPart::Square | PickPart::Hue))) => {
+                    if let Some(p) = self.picker.as_mut() {
+                        p.drag = Some(part);
+                    }
+                    self.pick_at(x, y);
+                }
+                Some(Target::Pick(PickPart::Hex)) => {
+                    if let Some(p) = self.picker.as_mut()
+                        && p.typing.is_none()
+                    {
+                        p.typing = Some(crate::theme::hex(p.col));
+                    }
+                }
+                Some(Target::Pick(PickPart::Was)) => {
+                    if let Some(p) = self.picker.as_mut() {
+                        let was = p.was;
+                        p.set(was);
+                        p.typing = None;
+                    }
+                }
+                Some(Target::Pick(PickPart::Use)) => return self.use_picked(),
+                Some(Target::Pick(PickPart::Cancel | PickPart::Outside)) => self.picker = None,
+                _ => {}
+            },
+        }
+        SetFx::default()
+    }
+
+    /// The held square or strip follows the pointer.
+    fn pick_at(&mut self, x: f32, y: f32) {
+        let (sq, hue) = (self.pick_square, self.pick_hue);
+        let Some(p) = self.picker.as_mut() else { return };
+        let along = |r: Rect, x: f32| if r.w > 0.0 { f64::from(((x - r.x) / r.w).clamp(0.0, 1.0)) } else { 0.0 };
+        let down = |r: Rect, y: f32| if r.h > 0.0 { f64::from(((y - r.y) / r.h).clamp(0.0, 1.0)) } else { 0.0 };
+        match p.drag {
+            Some(PickPart::Square) => p.set_hsv(p.h, along(sq, x), 1.0 - down(sq, y)),
+            Some(PickPart::Hue) => p.set_hsv(along(hue, x).min(0.9999), p.s, p.v),
+            _ => {}
+        }
+    }
+
+    /// The picker's colour, written to config.json.
+    fn use_picked(&mut self) -> SetFx {
+        let Some(p) = self.picker.take() else { return SetFx::default() };
+        let c = crate::theme::hex(p.col);
+        let what = format!("{} {c}", p.title().to_lowercase());
+        match p.pick {
+            config::Pick::Theme(n) => {
+                let a = self.cfg.custom_theme.unwrap_or_else(|| self.theme_now().1);
+                let key = config::CUSTOM_THEME_KEYS.get(n).copied().unwrap_or("accent");
+                self.edit_config(&what, |m, _| {
+                    let o = m.entry("custom_theme").or_insert_with(|| json!({}));
+                    if !o.is_object() {
+                        *o = json!({});
+                    }
+                    if let Some(o) = o.as_object_mut() {
+                        for (k, v) in config::CUSTOM_THEME_KEYS.iter().zip([a.background, a.bars, a.accent]) {
+                            o.entry(*k).or_insert_with(|| json!(crate::theme::hex(v)));
+                        }
+                        o.insert(key.into(), json!(c));
+                    }
+                    Ok(())
+                })
+            }
+            config::Pick::Text { light, role } => {
+                let key = crate::theme::ROLES.get(role).copied().unwrap_or("text");
+                let set = format!("text_colours_custom_{}", if light { "light" } else { "dark" });
+                self.edit_config(&what, |m, _| {
+                    let o = m.entry(set).or_insert_with(|| json!({}));
+                    if !o.is_object() {
+                        *o = json!({});
+                    }
+                    if let Some(o) = o.as_object_mut() {
+                        o.insert(key.into(), json!(c));
+                    }
+                    Ok(())
+                })
+            }
+        }
+    }
+
+    /// The picker's card: what's picked, the square (saturation across, brightness down), the hue
+    /// strip, the colour it had and has, its hex, and Use it / Cancel. Under the swatch it opened
+    /// from (over it when there's no room below).
+    fn draw_picker(&mut self, d: &mut Desk, area: Rect) {
+        let Some(p) = self.picker.clone() else { return };
+        let l = d.look;
+        let pad = d.u(16.0);
+        let w = d.u(312.0);
+        let (title_h, sq_h, hue_h, line_h, gap) = (d.u(30.0), d.u(168.0), d.u(16.0), d.u(36.0), d.u(14.0));
+        let h = pad + title_h + sq_h + gap + hue_h + gap + d.u(4.0) + line_h + gap + line_h + pad;
+        let (x, y) = match self.pick_anchor {
+            Some(a) => {
+                let mut y = a.b() + d.u(6.0);
+                if y + h > area.b() - d.u(8.0) {
+                    y = a.y - d.u(6.0) - h;
+                }
+                (a.r() - w, y)
+            }
+            None => (area.x + (area.w - w) / 2.0, area.y + (area.h - h) / 2.0),
+        };
+        let x = x.clamp(area.x + d.u(8.0), (area.r() - w - d.u(8.0)).max(area.x + d.u(8.0))).round();
+        let y = y.clamp(area.y + d.u(8.0), (area.b() - h - d.u(8.0)).max(area.y + d.u(8.0))).round();
+        let card = Rect::new(x, y, w, h);
+        self.hits.push((area, Target::Pick(PickPart::Outside)));
+        self.hits.push((card, Target::Pick(PickPart::Card)));
+        d.shadow(card, d.u(12.0));
+        d.frame(card, d.u(12.0), if l.light { 0xffffff } else { mix(l.bg, l.fg, 0.08) }, l.card_line);
+        let (x0, iw) = (x + pad, w - pad * 2.0);
+        d.text(x0, y + pad + d.u(9.0), p.title(), BODY, true, l.fg);
+        let what = match p.pick {
+            config::Pick::Theme(_) => "Your theme".to_string(),
+            config::Pick::Text { light, .. } => format!("Your text, {} themes", if light { "light" } else { "dark" }),
+        };
+        d.text_right(x0 + iw, y + pad + d.u(9.0), &what, SMALL, false, l.dim);
+
+        // The square: cells a few pixels across, each its own colour exactly.
+        let sq = Rect::new(x0, y + pad + title_h, iw, sq_h);
+        let t = d.u(1.0).max(1.0);
+        d.fill(sq.inset(-t, -t), d.u(3.0), l.card_line);
+        let cell = d.u(4.0).max(2.0);
+        let (nx, ny) = ((sq.w / cell).ceil() as usize, (sq.h / cell).ceil() as usize);
+        let at = |i: usize, n: usize, from: f32, len: f32| from + (len * i as f32 / n as f32).round();
+        for j in 0..ny {
+            let (y0, y1) = (at(j, ny, sq.y, sq.h), at(j + 1, ny, sq.y, sq.h));
+            let v = 1.0 - (j as f64 + 0.5) / ny as f64;
+            for i in 0..nx {
+                let (c0, c1) = (at(i, nx, sq.x, sq.w), at(i + 1, nx, sq.x, sq.w));
+                d.fill(Rect::new(c0, y0, c1 - c0, y1 - y0), 0.0, crate::theme::from_hsv(p.h, (i as f64 + 0.5) / nx as f64, v));
+            }
+        }
+        let (mx, my) = (sq.x + sq.w * p.s as f32, sq.y + sq.h * (1.0 - p.v as f32));
+        d.ring_a(mx, my, d.u(9.0), d.u(1.5), 0x000000, 0.45);
+        d.ring(mx, my, d.u(8.0), d.u(2.5), 0xffffff);
+        d.fill(Rect::new(mx - d.u(5.5), my - d.u(5.5), d.u(11.0), d.u(11.0)), d.u(5.5), p.col);
+        self.pick_square = sq;
+        self.hits.push((sq.inset(-d.u(6.0), -d.u(6.0)), Target::Pick(PickPart::Square)));
+
+        // The hue strip.
+        let hr = Rect::new(x0, sq.b() + gap, iw, hue_h);
+        d.fill(hr.inset(-t, -t), d.u(3.0), l.card_line);
+        let n = (hr.w / d.u(3.0).max(1.0)).ceil() as usize;
+        for i in 0..n {
+            let (c0, c1) = (at(i, n, hr.x, hr.w), at(i + 1, n, hr.x, hr.w));
+            d.fill(Rect::new(c0, hr.y, c1 - c0, hr.h), 0.0, crate::theme::from_hsv((i as f64 + 0.5) / n as f64, 1.0, 1.0));
+        }
+        let kx = hr.x + hr.w * p.h as f32;
+        let knob = Rect::new(kx - d.u(5.0), hr.y - d.u(4.0), d.u(10.0), hr.h + d.u(8.0));
+        d.fill_a(knob.inset(-t, -t), d.u(4.0), 0x000000, 0.45);
+        d.frame(knob, d.u(4.0), crate::theme::from_hsv(p.h, 1.0, 1.0), 0xffffff);
+        d.fill(knob.inset(d.u(2.0), d.u(2.0)), d.u(2.5), crate::theme::from_hsv(p.h, 1.0, 1.0));
+        self.pick_hue = hr;
+        self.hits.push((Rect::new(hr.x - d.u(6.0), hr.y - d.u(6.0), hr.w + d.u(12.0), hr.h + d.u(12.0)), Target::Pick(PickPart::Hue)));
+
+        // What it had and has, and the hex.
+        let ly = hr.b() + gap + d.u(4.0);
+        let sw = d.u(44.0);
+        let was = Rect::new(x0, ly, sw, line_h);
+        let now = Rect::new(was.r() + d.u(4.0), ly, sw, line_h);
+        d.frame(was, d.u(8.0), p.was, l.card_line);
+        if self.hover == Some(Target::Pick(PickPart::Was)) && p.was != p.col {
+            let gw = d.width("↺", BODY, true);
+            d.text(was.x + (was.w - gw) / 2.0, was.cy(), "↺", BODY, true, if crate::theme::is_light(p.was) { 0x000000 } else { 0xffffff });
+        }
+        d.frame(now, d.u(8.0), p.col, l.card_line);
+        self.hits.push((was, Target::Pick(PickPart::Was)));
+        let fr = Rect::new(now.r() + d.u(12.0), ly, x0 + iw - now.r() - d.u(12.0), line_h);
+        match &p.typing {
+            Some(t) => d.field(fr, t, "#rrggbb", true, Some(t.chars().count())),
+            None => d.field(fr, &crate::theme::hex(p.col), "", false, None),
+        }
+        self.hits.push((fr, Target::Pick(PickPart::Hex)));
+
+        // Use it / Cancel.
+        let by = ly + line_h + gap;
+        let uw = d.button_w("Use it");
+        let cw = d.button_w("Cancel");
+        let ur = Rect::new(x0 + iw - uw, by, uw, line_h);
+        let cr = Rect::new(ur.x - d.u(8.0) - cw, by, cw, line_h);
+        d.button(cr, "Cancel", Btn::Normal, self.hover == Some(Target::Pick(PickPart::Cancel)));
+        d.button(ur, "Use it", Btn::Suggested, self.hover == Some(Target::Pick(PickPart::Use)));
+        self.hits.push((cr, Target::Pick(PickPart::Cancel)));
+        self.hits.push((ur, Target::Pick(PickPart::Use)));
+    }
+
     /// A held slider follows the pointer to `x`; the window previews an opacity.
     fn slide_to(&mut self, row: usize, w: usize, x: f32) -> SetFx {
         let Some(&(_, x0, x1, min, max)) = self.tracks.iter().find(|t| t.0 == (row, w)) else { return SetFx::default() };
@@ -2444,7 +2883,8 @@ impl Settings {
             return if matches!(self.hit(x, y), Some(Target::Nav(_))) { Pointer::Hand } else { f.pointer(x, y) };
         }
         match self.hit(x, y) {
-            None | Some(Target::MenuOutside) => Pointer::Arrow,
+            None | Some(Target::MenuOutside | Target::Pick(PickPart::Outside | PickPart::Card)) => Pointer::Arrow,
+            Some(Target::Pick(PickPart::Hex)) => Pointer::Text,
             Some(Target::W { row, w, part }) => match self.rows().get(row).and_then(|r| r.widgets.get(w)) {
                 Some(Widget::Field { .. }) => Pointer::Text,
                 Some(Widget::Stepper { .. }) if part == Part::Whole => Pointer::Text,
@@ -2596,6 +3036,22 @@ impl Settings {
                 let t = self.draft.sb.get(&(acct, list)).cloned().unwrap_or_default();
                 self.sb_path(acct, list, None, Some(t))
             }
+            Act::Theme(i) if i == PRESETS.len() => {
+                // One's own: it starts from the theme in use (its glass too, unless the opacity is
+                // set), so nothing changes until a colour is picked.
+                let (_, ap, _) = self.theme_now();
+                let opacity = self.cfg.opacity;
+                self.edit_config("theme Custom", |m, _| {
+                    if !m.get("custom_theme").is_some_and(Value::is_object) {
+                        m.insert("custom_theme".into(), json!({ "background": crate::theme::hex(ap.background), "bars": crate::theme::hex(ap.bars), "accent": crate::theme::hex(ap.accent) }));
+                        if opacity.is_none() && ap.opacity < 100 {
+                            m.insert("opacity".into(), json!(ap.opacity));
+                        }
+                    }
+                    m.insert("theme".into(), json!(crate::theme::CUSTOM));
+                    Ok(())
+                })
+            }
             Act::Theme(i) => {
                 let name = PRESETS.get(i).map(|(n, _)| *n).unwrap_or("Crud-Code");
                 self.edit_config(&format!("theme {name}"), |m, _| {
@@ -2605,17 +3061,53 @@ impl Settings {
             }
             Act::TextColours(i) => {
                 let (_, _, light) = self.theme_now();
-                let key = if light { "text_colours_light" } else { "text_colours_dark" };
-                match i.checked_sub(1).and_then(|k| Self::text_choices(light).get(k).copied()) {
+                let kind = if light { "light" } else { "dark" };
+                let key = format!("text_colours_{kind}");
+                let choices = Self::text_choices(light);
+                if i == choices.len() + 1 {
+                    return self.edit_config("text colours: the terminal's", |m, _| {
+                        m.insert(key, json!(crate::theme::TERMINAL));
+                        Ok(())
+                    });
+                }
+                if i == choices.len() + 2 {
+                    // One's own start from the ones in use.
+                    let now = self.text_now(light).roles();
+                    return self.edit_config("text colours: your own", |m, _| {
+                        let mine = format!("text_colours_custom_{kind}");
+                        if !m.get(&mine).is_some_and(Value::is_object) {
+                            let set: Map<String, Value> = crate::theme::ROLES.iter().zip(now).map(|(r, c)| (r.to_string(), json!(crate::theme::hex(c)))).collect();
+                            m.insert(mine, Value::Object(set));
+                        }
+                        m.insert(key, json!(crate::theme::CUSTOM));
+                        Ok(())
+                    });
+                }
+                match i.checked_sub(1).and_then(|k| choices.get(k).copied()) {
                     Some(t) => self.edit_config(&format!("text colours {}", t.name), |m, _| {
-                        m.insert(key.into(), json!(t.name));
+                        m.insert(key, json!(t.name));
                         Ok(())
                     }),
                     None => self.edit_config("text colours: the theme's own", |m, _| {
-                        m.shift_remove(key);
+                        m.shift_remove(&key);
                         Ok(())
                     }),
                 }
+            }
+            Act::Colour(p) => {
+                // Opens the picker on it (the colour is written when the picker's is used).
+                let now = match p {
+                    config::Pick::Theme(n) => {
+                        let a = self.cfg.custom_theme.unwrap_or_else(|| self.theme_now().1);
+                        [a.background, a.bars, a.accent].get(n).copied().unwrap_or(a.accent)
+                    }
+                    config::Pick::Text { light, role } => {
+                        crate::theme::TextColours::custom(self.text_now(light), if light { &self.cfg.text_custom_light } else { &self.cfg.text_custom_dark }).roles().get(role).copied().unwrap_or(0)
+                    }
+                };
+                self.picker = Some(Picker::new(p, now));
+                self.confirm = None;
+                SetFx::default()
             }
             Act::Contrast => {
                 let (c, name, label) = match how {
@@ -3239,6 +3731,7 @@ impl Settings {
         self.hits.clear();
         self.field_at = None;
         self.menu_anchor = None;
+        self.pick_anchor = None;
         self.dropdowns.clear();
         self.tracks.clear();
         if self.status.as_ref().is_some_and(|s| now.saturating_duration_since(s.2) > Duration::from_secs(10)) {
@@ -3436,6 +3929,11 @@ impl Settings {
             }
         }
 
+        // ---- the colour picker, over everything ----
+        if self.picker.is_some() {
+            self.draw_picker(d, area);
+        }
+
         // ---- the bottom: a message (or the focused row's help), and the keys ----
         let fy = area.b() - foot_h / 2.0;
         d.fill(Rect::new(area.x + if side { d.u(232.0) } else { 0.0 }, area.b() - foot_h, area.w, d.u(1.0).max(1.0)), 0.0, l.sep);
@@ -3459,6 +3957,9 @@ impl Settings {
     }
 
     fn keys_hint(&self, rows: &[Row]) -> Vec<(&'static str, &'static str)> {
+        if self.picker.is_some() {
+            return vec![("← → ↑ ↓", "shade"), ("PgUp PgDn", "hue"), ("#", "type it"), ("Enter", "use it"), ("Esc", "cancel")];
+        }
         if self.menu.is_some() {
             return vec![("↑ ↓", "choose"), ("Enter", "pick"), ("Esc", "close")];
         }
@@ -3478,6 +3979,7 @@ impl Settings {
             Some(Widget::Field { .. }) => vec![("Type", "to edit")],
             Some(Widget::Stepper { .. }) => vec![("← →", "step")],
             Some(Widget::Slider { .. }) => vec![("← →", "adjust"), ("Del", "reset")],
+            Some(Widget::Colour { .. }) => vec![("Enter", "pick")],
             _ => vec![("Enter", "press")],
         };
         v.push(("Tab", "next"));
@@ -3512,6 +4014,7 @@ impl Settings {
             Widget::Stepper { .. } => d.u(150.0),
             Widget::Slider { .. } => d.u(320.0),
             Widget::Radio { .. } => room.max(d.u(200.0)),
+            Widget::Colour { .. } => d.u(132.0),
         }
     }
 
@@ -3887,6 +4390,19 @@ impl Settings {
                     sx += sw + d.u(6.0);
                 }
                 push(self, row, Part::Whole);
+            }
+            Widget::Colour { value, act } => {
+                // Its swatch and hex (the picker's colour while it's open on it).
+                let open = self.picker.as_ref().filter(|p| Act::Colour(p.pick) == *act);
+                if open.is_some() {
+                    self.pick_anchor = Some(r);
+                }
+                let c = open.map_or(*value, |p| p.col);
+                d.frame(r, d.u(8.0), if hov(self, Part::Whole) || open.is_some() { l.hover } else { l.card }, l.card_line);
+                let s = d.u(22.0);
+                d.frame(Rect::new(r.x + d.u(7.0), r.cy() - s / 2.0, s, s), d.u(6.0), c, l.card_line);
+                d.text(r.x + d.u(7.0) + s + d.u(10.0), r.cy(), &crate::theme::hex(c), BODY, false, l.fg);
+                push(self, r, Part::Whole);
             }
         }
     }
@@ -4283,6 +4799,11 @@ pub(crate) fn check_config(v: &Value) -> Result<(), String> {
     is("keep_awake", Value::is_boolean)?;
     is("auto_continue", Value::is_boolean)?;
     is("tools", |t| t.as_object().is_some_and(|t| t.values().all(Value::is_boolean)))?;
+    // One's own colours: hex, #rrggbb (or #rgb).
+    let colours: fn(&Value) -> bool = |x| x.as_object().is_some_and(|o| o.values().all(|c| c.as_str().is_some_and(|c| crate::theme::parse_hex(c).is_some())));
+    is("custom_theme", colours)?;
+    is("text_colours_custom_dark", colours)?;
+    is("text_colours_custom_light", colours)?;
     is("folders", |f| f.as_object().is_some_and(|f| f.values().all(Value::is_string)))?;
     is("accounts", |a| {
         a.as_object().is_some_and(|a| {
@@ -4534,6 +5055,9 @@ mod tests {
             auto_continue: false,
             prompt_suggestions: false,
             tools_off: Vec::new(),
+            custom_theme: None,
+            text_custom_dark: Vec::new(),
+            text_custom_light: Vec::new(),
             window_size: None,
             graphics: crate::config::Graphics::Auto,
             text_colours_dark: None,
@@ -4656,6 +5180,97 @@ mod tests {
         s.cfg.terminal_colours = Some("standard".into());
         assert!(s.cfg.terminal_standard());
         assert_eq!(s.cfg.text_colours_dark.as_deref(), Some(dark[0].name));
+    }
+
+    #[test]
+    fn ones_own_theme_starts_from_the_one_in_use_and_a_picked_colour_is_kept_only_when_used() {
+        let (_t, mut s) = setup("customtheme");
+        let read = |s: &Settings| -> Value { serde_json::from_str(&fs::read_to_string(&s.paths.config).unwrap()).unwrap() };
+        let mid = PRESETS.iter().position(|(n, _)| *n == "Midnight").unwrap();
+        let ap = PRESETS[mid].1;
+        s.run(Act::Theme(mid), How::Press);
+        // Custom starts as Midnight was (its glass too), so nothing changes until a pick.
+        s.run(Act::Theme(PRESETS.len()), How::Press);
+        let v = read(&s);
+        assert_eq!(v["theme"], json!("Custom"));
+        assert_eq!(v["custom_theme"], json!({"background": crate::theme::hex(ap.background), "bars": crate::theme::hex(ap.bars), "accent": crate::theme::hex(ap.accent)}));
+        assert_eq!(v["opacity"], json!(ap.opacity));
+        assert_eq!(s.theme_now().0, crate::theme::CUSTOM);
+        // Its three colours are rows of their own now.
+        let rows = s.rows_appearance();
+        let picks: Vec<Act> = rows.iter().flat_map(|r| &r.widgets).filter(|w| matches!(w, Widget::Colour { .. })).map(|w| w.act().clone()).collect();
+        assert_eq!(picks, (0..3).map(|n| Act::Colour(config::Pick::Theme(n))).collect::<Vec<_>>());
+        // The picker shows a colour as it's picked; Esc leaves the file alone.
+        s.run(Act::Colour(config::Pick::Theme(2)), How::Press);
+        assert_eq!(s.picking(), Some((config::Pick::Theme(2), ap.accent)));
+        s.text("#ff8800");
+        assert_eq!(s.picking(), Some((config::Pick::Theme(2), 0xff8800)));
+        s.key(Key::Esc, Mods::default());
+        assert_eq!(s.picking(), None);
+        assert_eq!(read(&s)["custom_theme"]["accent"], json!(crate::theme::hex(ap.accent)));
+        // Keys move it in the square; Enter keeps it.
+        s.run(Act::Colour(config::Pick::Theme(0)), How::Press);
+        s.key(Key::Up, Mods::default());
+        let (_, c) = s.picking().unwrap();
+        assert!(crate::theme::to_hsv(c).2 > crate::theme::to_hsv(ap.background).2, "brighter");
+        let fx = s.key(Key::Enter, Mods::default());
+        assert!(fx.config_changed && s.picking().is_none());
+        assert_eq!(read(&s)["custom_theme"]["background"], json!(crate::theme::hex(c)));
+        assert_eq!(s.cfg.custom_theme.map(|a| a.background), Some(c));
+        // Choosing it again keeps what was picked.
+        s.run(Act::Theme(0), How::Press);
+        s.run(Act::Theme(PRESETS.len()), How::Press);
+        assert_eq!(read(&s)["custom_theme"]["background"], json!(crate::theme::hex(c)));
+    }
+
+    #[test]
+    fn ones_own_text_colours_start_from_the_set_in_use_and_the_terminals_are_a_choice() {
+        let (_t, mut s) = setup("customtext");
+        let read = |s: &Settings| -> Value { serde_json::from_str(&fs::read_to_string(&s.paths.config).unwrap()).unwrap() };
+        let n = Settings::text_choices(false).len();
+        s.run(Act::TextColours(n + 1), How::Press);
+        assert_eq!(read(&s)["text_colours_dark"], json!("Terminal"));
+        let term = crate::theme::TextColours::terminal(false);
+        assert_eq!(s.text_now(false), term);
+        // Custom: all seventeen, from the terminal's set it had.
+        s.run(Act::TextColours(n + 2), How::Press);
+        let v = read(&s);
+        assert_eq!(v["text_colours_dark"], json!("Custom"));
+        let set = v["text_colours_custom_dark"].as_object().unwrap();
+        assert_eq!(set.len(), 17);
+        assert_eq!(set["keyword"], json!(crate::theme::hex(term.keyword)));
+        let rows = s.rows_appearance();
+        assert_eq!(rows.iter().flat_map(|r| &r.widgets).filter(|w| matches!(w, Widget::Colour { .. })).count(), 17);
+        // A pick, by the hex typed, then a click on Use it.
+        s.run(Act::Colour(config::Pick::Text { light: false, role: 7 }), How::Press);
+        s.paste("  #A0b1C2 ");
+        assert_eq!(s.picking().map(|p| p.1), Some(0xa0b1c2));
+        assert!(s.use_picked().config_changed);
+        assert_eq!(read(&s)["text_colours_custom_dark"]["string"], json!("#a0b1c2"));
+        assert_eq!(s.text_now(false).string, 0xa0b1c2);
+        // Light themes keep theirs apart.
+        assert!(read(&s).get("text_colours_custom_light").is_none());
+        // A hand-edited colour that isn't one is refused, not written.
+        assert!(check_config(&json!({"custom_theme": {"accent": "orange"}})).is_err());
+        assert!(check_config(&json!({"text_colours_custom_light": {"text": "#fff"}})).is_ok());
+    }
+
+    #[test]
+    fn the_picker_takes_hex_a_digit_at_a_time_and_goes_back_to_what_it_had() {
+        let mut p = Picker::new(config::Pick::Theme(0), 0x336699);
+        p.type_hex("1");
+        assert_eq!((p.typing.as_deref(), p.col), (Some("#1"), 0x336699));
+        p.type_hex("2345");
+        assert_eq!(p.col, 0x336699, "not a colour yet");
+        p.type_hex("6789");
+        assert_eq!((p.typing.as_deref(), p.col), (Some("#123456"), 0x123456), "six digits at most");
+        // The hue stays where it was for a grey.
+        let h = p.h;
+        p.set(0x808080);
+        assert!((p.h - h).abs() < 1e-9 && p.s == 0.0);
+        p.set_hsv(1.2, 2.0, -1.0);
+        assert!((p.h - 0.2).abs() < 1e-9 && p.s == 1.0 && p.v == 0.0 && p.col == 0x000000);
+        assert_eq!(p.was, 0x336699);
     }
 
     #[test]
@@ -5033,7 +5648,7 @@ mod tests {
         s.go_sec(sec);
         s.nav = false;
         let mut f = crate::desk::test_fonts();
-        let area = Rect::new(0.0, 40.0, 1180.0, 1200.0);
+        let area = Rect::new(0.0, 40.0, 1180.0, 1800.0);
         s.draw(&mut desk(&mut f), area, Instant::now(), &crate::theme::ColourMap::new(crate::theme::Content::Own));
         let rows = s.rows();
         let (r, _) = s.hits.iter().find(|h| matches!(h.1, Target::W { row, w, .. } if matches!(rows[row].widgets.get(w), Some(Widget::Slider { .. })))).unwrap().clone();
@@ -5088,6 +5703,9 @@ mod tests {
             auto_continue: false,
             prompt_suggestions: false,
             tools_off: Vec::new(),
+            custom_theme: None,
+            text_custom_dark: Vec::new(),
+            text_custom_light: Vec::new(),
             window_size: None,
             graphics: crate::config::Graphics::Auto,
             text_colours_dark: None,

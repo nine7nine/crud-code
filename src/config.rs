@@ -15,6 +15,10 @@
 //!   "keep_awake": true,
 //!   "auto_continue": false,
 //!   "prompt_suggestions": false,
+//!   "theme": "Custom",
+//!   "custom_theme": { "background": "#1b2b4a", "bars": "#111a2c", "accent": "#62a0ea" },
+//!   "text_colours_dark": "Custom",
+//!   "text_colours_custom_dark": { "keyword": "#c678dd", "string": "#98c379" },
 //!   "tools": { "show_github": false },
 //!   "window_size": [1180, 820],
 //!   "graphics": "auto",
@@ -90,6 +94,8 @@ pub struct Config {
     pub sandbox: Sandbox,
     /// Theme preset and font size for the window (command-line flags override them).
     pub theme: Option<String>,
+    /// The colours of one's own theme ("theme": "Custom"): background, title bar and accent.
+    pub custom_theme: Option<crate::theme::Appearance>,
     pub font_size: Option<f32>,
     /// How solid the window is, in percent (unset: the theme's own).
     pub opacity: Option<u8>,
@@ -97,6 +103,10 @@ pub struct Config {
     /// the theme's own), and the contrast they're held to ("high", "highest"; unset: as they are).
     pub text_colours_dark: Option<String>,
     pub text_colours_light: Option<String>,
+    /// One's own text colours ("Custom"), for dark themes and light ones: (role, colour), by
+    /// theme::ROLES' names; the roles not given are the theme's own.
+    pub text_custom_dark: Vec<(String, u32)>,
+    pub text_custom_light: Vec<(String, u32)>,
     pub contrast: Option<String>,
     /// The terminals' colours: unset (or "standard"), the desktop terminal's palette, as programs
     /// ask, left alone by the theme, text colours and contrast; "crud-code": Crud-Code's, through
@@ -165,6 +175,48 @@ impl Graphics {
 /// Crud-Code's own tools for Claude that can be switched off (`tools`), in the settings' order.
 /// (`ask_work` goes with handoffs.)
 pub const TOOLS: &[&str] = &["show_files", "show_git", "show_github", "show_table", "show_report", "show_problems", "show_sanitizer", "show_profile", "show_processes"];
+
+/// One's own theme's colours (`custom_theme`).
+pub const CUSTOM_THEME_KEYS: [&str; 3] = ["background", "bars", "accent"];
+
+/// One's own text colours as config.json gives them: the roles it knows, with colours that read.
+fn custom_text(m: Option<BTreeMap<String, String>>) -> Vec<(String, u32)> {
+    m.unwrap_or_default().into_iter().filter(|(k, _)| crate::theme::ROLES.contains(&k.as_str())).filter_map(|(k, v)| Some((k, crate::theme::parse_hex(&v)?))).collect()
+}
+
+/// A colour being picked in Settings, shown before it's kept: one's own theme's (its
+/// CUSTOM_THEME_KEYS' `n`-th), or a role of one's own text colours (theme::ROLES' `role`-th) for
+/// light themes or dark ones.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pick {
+    Theme(usize),
+    Text { light: bool, role: usize },
+}
+
+impl Config {
+    /// As it would be with `c` picked for `p` (the window shows it while it's being picked).
+    pub fn with_colour(&self, p: Pick, c: u32) -> Config {
+        let mut cfg = self.clone();
+        match p {
+            Pick::Theme(n) => {
+                let mut a = cfg.custom_theme.unwrap_or(crate::theme::Appearance { opacity: 100, ..crate::theme::Appearance::default() });
+                match n {
+                    0 => a.background = c,
+                    1 => a.bars = c,
+                    _ => a.accent = c,
+                }
+                cfg.custom_theme = Some(a);
+            }
+            Pick::Text { light, role } => {
+                let list = if light { &mut cfg.text_custom_light } else { &mut cfg.text_custom_dark };
+                let key = crate::theme::ROLES.get(role).copied().unwrap_or("text");
+                list.retain(|(k, _)| k != key);
+                list.push((key.to_string(), c));
+            }
+        }
+        cfg
+    }
+}
 
 /// The window's size when nothing says otherwise.
 pub const DEFAULT_WINDOW: (u32, u32) = (1180, 820);
@@ -305,6 +357,13 @@ struct RawHandoff {
 }
 
 #[derive(Deserialize, Default)]
+struct RawCustomTheme {
+    background: Option<String>,
+    bars: Option<String>,
+    accent: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
 struct Raw {
     claude_bin: Option<String>,
     default_account: Option<String>,
@@ -317,6 +376,9 @@ struct Raw {
     opacity: Option<u8>,
     text_colours_dark: Option<String>,
     text_colours_light: Option<String>,
+    custom_theme: Option<RawCustomTheme>,
+    text_colours_custom_dark: Option<BTreeMap<String, String>>,
+    text_colours_custom_light: Option<BTreeMap<String, String>>,
     contrast: Option<String>,
     terminal_colours: Option<String>,
     reverse_scroll: Option<bool>,
@@ -345,6 +407,9 @@ pub fn known_keys(path: &[&str]) -> Option<&'static [&'static str]> {
             "opacity",
             "text_colours_dark",
             "text_colours_light",
+            "custom_theme",
+            "text_colours_custom_dark",
+            "text_colours_custom_light",
             "contrast",
             "terminal_colours",
             "reverse_scroll",
@@ -358,6 +423,8 @@ pub fn known_keys(path: &[&str]) -> Option<&'static [&'static str]> {
         ],
         ["accounts", _] => &["config_dir", "role"],
         ["tools"] => TOOLS,
+        ["custom_theme"] => &CUSTOM_THEME_KEYS,
+        ["text_colours_custom_dark"] | ["text_colours_custom_light"] => &crate::theme::ROLES,
         ["handoff"] => &["enabled", "approve_out", "approve_back", "returns"],
         ["sandbox"] => &["work", "allow", "allow_ro", "personal_hides_work", "sign_commits", "accounts"],
         ["sandbox", "accounts", _] => &["mode", "allow", "allow_ro", "hide", "sign_commits"],
@@ -535,6 +602,13 @@ impl Config {
             opacity: raw.opacity.map(|o| o.clamp(crate::theme::MIN_OPACITY, 100)),
             text_colours_dark: raw.text_colours_dark,
             text_colours_light: raw.text_colours_light,
+            custom_theme: raw.custom_theme.map(|m| {
+                let d = crate::theme::Appearance::default();
+                let at = |v: Option<String>, or: u32| v.as_deref().and_then(crate::theme::parse_hex).unwrap_or(or);
+                crate::theme::Appearance { background: at(m.background, d.background), bars: at(m.bars, d.bars), accent: at(m.accent, d.accent), opacity: 100 }
+            }),
+            text_custom_dark: custom_text(raw.text_colours_custom_dark),
+            text_custom_light: custom_text(raw.text_colours_custom_light),
             contrast: raw.contrast,
             terminal_colours: raw.terminal_colours,
             reverse_scroll: raw.reverse_scroll.unwrap_or(false),
@@ -616,6 +690,9 @@ mod tests {
             auto_continue: false,
             prompt_suggestions: false,
             tools_off: Vec::new(),
+            custom_theme: None,
+            text_custom_dark: Vec::new(),
+            text_custom_light: Vec::new(),
             window_size: None,
             graphics: crate::config::Graphics::Auto,
             text_colours_dark: None,
@@ -690,7 +767,41 @@ mod tests {
         check(&["handoff"], &|v| serde_json::json!({"handoff": v}));
         check(&["sandbox"], &|v| serde_json::json!({"sandbox": v}));
         check(&["sandbox", "accounts", "x"], &|v| serde_json::json!({"sandbox": {"accounts": {"x": v}}}));
+        check(&["custom_theme"], &|v| serde_json::json!({"custom_theme": v}));
+        // (One's own text colours are a map of colours: anything in it is read.)
+        for set in ["text_colours_custom_dark", "text_colours_custom_light"] {
+            for k in known_keys(&[set]).unwrap() {
+                assert!(parse_error(&serde_json::json!({ set: { *k: wrong.clone() } }).to_string()).is_some(), "{set}.{k} isn't read");
+            }
+        }
         assert!(known_keys(&["folders"]).is_none());
+    }
+
+    #[test]
+    fn ones_own_colours_load_and_a_pick_shows_before_its_kept() {
+        let dir = std::env::temp_dir().join(format!("crud-cfg-own-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("config.json");
+        std::fs::write(
+            &p,
+            r##"{"theme": "Custom", "custom_theme": {"background": "#202020", "accent": "#f80"},
+                "text_colours_custom_dark": {"keyword": "#123456", "string": "not a colour", "nonsense": "#ffffff"}}"##,
+        )
+        .unwrap();
+        let c = Config::load_from(&p);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let def = crate::theme::Appearance::default();
+        // What's missing or unreadable is left to the default.
+        assert_eq!(c.custom_theme, Some(crate::theme::Appearance { background: 0x202020, bars: def.bars, accent: 0xff8800, opacity: 100 }));
+        assert_eq!(c.text_custom_dark, vec![("keyword".to_string(), 0x123456)]);
+        assert!(c.text_custom_light.is_empty());
+        // A colour being picked: in a copy, over what's there.
+        let t = c.with_colour(Pick::Theme(1), 0x0a0b0c);
+        assert_eq!(t.custom_theme.map(|a| (a.background, a.bars)), Some((0x202020, 0x0a0b0c)));
+        let k = c.with_colour(Pick::Text { light: false, role: 4 }, 0x654321).with_colour(Pick::Text { light: true, role: 0 }, 0x010203);
+        assert_eq!(k.text_custom_dark, vec![("keyword".to_string(), 0x654321)]);
+        assert_eq!(k.text_custom_light, vec![("text".to_string(), 0x010203)]);
+        assert_eq!(c.text_custom_dark, vec![("keyword".to_string(), 0x123456)], "the config itself is as it was");
     }
 
     #[test]

@@ -18,6 +18,12 @@ pub struct Appearance {
 
 pub const MIN_OPACITY: u8 = 40;
 
+/// The theme (and the text colours) of one's own: config.json's `custom_theme` and
+/// `text_colours_custom_dark`/`_light`, picked in Settings.
+pub const CUSTOM: &str = "Custom";
+/// The text colours that are the terminal's.
+pub const TERMINAL: &str = "Terminal";
+
 /// Named starting points; the first is the default (Crud-Code's own blue). Then the stock Claude
 /// Code look, then AzVPNlx's presets, in its order.
 pub const PRESETS: &[(&str, Appearance)] = &[
@@ -57,11 +63,13 @@ impl Content {
 /// Colours for the conversation's text and code (and a file opened to read, and the git page),
 /// chosen apart from the window's theme: one set for dark themes, one for light. Well-known
 /// editor palettes (each MIT-licensed), mapped onto Crud-Code's text colours by role.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TextColours {
     pub name: &'static str,
     /// Made for a light background.
     pub light: bool,
+    /// Drawn as they are: the contrast leaves them be (the terminal's, as programs ask for them).
+    pub raw: bool,
     /// Claude's prose, code, a command's arguments.
     pub text: u32,
     /// Tool output.
@@ -121,6 +129,161 @@ impl TextColours {
     pub fn swatch(&self) -> [u32; 3] {
         [self.keyword, self.string, self.func]
     }
+
+    /// Its colours, in ROLES' order.
+    pub fn roles(&self) -> [u32; 17] {
+        [
+            self.text,
+            self.output,
+            self.dim,
+            self.comment,
+            self.keyword,
+            self.kind,
+            self.func,
+            self.string,
+            self.number,
+            self.var,
+            self.flag,
+            self.head,
+            self.icode,
+            self.add_bg,
+            self.del_bg,
+            self.add_fg,
+            self.del_fg,
+        ]
+    }
+
+    /// ROLES' `i`-th colour made `c`.
+    pub fn set_role(&mut self, i: usize, c: u32) {
+        let slot = match i {
+            0 => &mut self.text,
+            1 => &mut self.output,
+            2 => &mut self.dim,
+            3 => &mut self.comment,
+            4 => &mut self.keyword,
+            5 => &mut self.kind,
+            6 => &mut self.func,
+            7 => &mut self.string,
+            8 => &mut self.number,
+            9 => &mut self.var,
+            10 => &mut self.flag,
+            11 => &mut self.head,
+            12 => &mut self.icode,
+            13 => &mut self.add_bg,
+            14 => &mut self.del_bg,
+            15 => &mut self.add_fg,
+            16 => &mut self.del_fg,
+            _ => return,
+        };
+        *slot = c;
+    }
+
+    /// The theme's own colours (Crud-Code's, through the theme), as a set: where one's own
+    /// starts from.
+    pub fn own(content: Content, light: bool) -> TextColours {
+        use crate::markup::*;
+        let m = ColourMap::new(content);
+        let f = |c| m.fg(c);
+        TextColours {
+            name: "own",
+            light,
+            raw: false,
+            text: f(FG_ASSISTANT),
+            output: f(FG_OUTPUT),
+            dim: f(FG_THINKING),
+            comment: f(HL_COMMENT),
+            keyword: f(HL_KW),
+            kind: f(HL_TYPE),
+            func: f(HL_FN),
+            string: f(HL_STR),
+            number: f(HL_NUM),
+            var: f(HL_VAR),
+            flag: f(HL_FLAG),
+            head: f(HL_HEAD),
+            icode: f(HL_ICODE),
+            add_bg: m.bg(ADD_BG),
+            del_bg: m.bg(DEL_BG),
+            add_fg: f(ADD_GUT),
+            del_fg: f(DEL_GUT),
+        }
+    }
+
+    /// The terminal's: the sixteen colours the terminals have (the desktop terminal's), by role,
+    /// as a program in it would use them; its text white (black on a light theme), as the
+    /// terminals' is. Drawn as they are.
+    pub fn terminal(light: bool) -> TextColours {
+        let p = crate::terminal::palette(true);
+        TextColours {
+            name: TERMINAL,
+            light,
+            raw: true,
+            text: if light { 0x000000 } else { 0xffffff },
+            output: if light { p[0] } else { p[7] },
+            dim: p[8],
+            comment: p[8],
+            keyword: p[5],
+            // (Yellow can't be read on a light background: red there.)
+            kind: if light { p[1] } else { p[3] },
+            func: p[4],
+            string: p[2],
+            number: p[6],
+            var: p[1],
+            flag: p[6],
+            head: p[4],
+            icode: p[6],
+            // Rows' fills: its green and red, faint on the background.
+            add_bg: if light { 0xdcf5e3 } else { 0x1d3326 },
+            del_bg: if light { 0xfbdfe1 } else { 0x3b1d22 },
+            add_fg: p[2],
+            del_fg: p[1],
+        }
+    }
+
+    /// One's own: `base`, with the colours `custom` gives (by ROLES' names).
+    pub fn custom(base: TextColours, custom: &[(String, u32)]) -> TextColours {
+        let mut t = TextColours { name: CUSTOM, raw: false, ..base };
+        for (k, c) in custom {
+            if let Some(i) = ROLES.iter().position(|r| *r == k.as_str()) {
+                t.set_role(i, *c);
+            }
+        }
+        t
+    }
+}
+
+/// The text colours' roles, as config.json names them (`text_colours_custom_dark`/`_light`).
+pub const ROLES: [&str; 17] =
+    ["text", "output", "dim", "comment", "keyword", "type", "function", "string", "number", "variable", "option", "heading", "code", "added", "removed", "added_text", "removed_text"];
+
+/// What each role colours, as Settings names it.
+pub const ROLE_NAMES: [&str; 17] = [
+    "Text",
+    "Tool output",
+    "Thinking, notes, hints",
+    "Comments",
+    "Keywords",
+    "Types",
+    "Functions, commands, keys",
+    "Strings",
+    "Numbers, constants",
+    "Variables, attributes",
+    "A command's options",
+    "Headings, links",
+    "Inline code",
+    "Added rows",
+    "Removed rows",
+    "Added rows' + and text",
+    "Removed rows' − and text",
+];
+
+/// The text colours chosen for a kind of theme (`light` or dark, its colours `content`):
+/// `chosen` names a set, the terminal's or one's own (`custom`'s colours); None: the theme's own.
+pub fn chosen_text(chosen: Option<&str>, light: bool, content: Content, custom: &[(String, u32)]) -> Option<TextColours> {
+    match chosen? {
+        n if n.eq_ignore_ascii_case(TERMINAL) => Some(TextColours::terminal(light)),
+        n if n.eq_ignore_ascii_case(CUSTOM) => Some(TextColours::custom(TextColours::own(content, light), custom)),
+        n => TextColours::named(n, light).copied(),
+    }
 }
 
 macro_rules! text_colours {
@@ -128,6 +291,7 @@ macro_rules! text_colours {
         TextColours {
             name: $name,
             light: $light,
+            raw: false,
             text: $text,
             output: $output,
             dim: $dim,
@@ -294,7 +458,7 @@ pub const ON_FILL: u32 = 0x10131a;
 /// asked for against the window's background (`ground`).
 pub struct ColourMap {
     content: Content,
-    text: Option<&'static TextColours>,
+    text: Option<TextColours>,
     contrast: Contrast,
     ground: u32,
     memo: std::cell::RefCell<std::collections::HashMap<(u32, bool), u32>>,
@@ -333,11 +497,16 @@ impl ColourMap {
     /// Text with no colour of its own (`fg`, the theme's): the text colours' own text, held to
     /// the contrast asked for.
     pub fn plain(&self, fg: u32) -> u32 {
-        held_to(self.text.map_or(fg, |t| t.text), self.ground, self.contrast.ratio())
+        match self.text {
+            Some(t) if t.raw => t.text,
+            Some(t) => held_to(t.text, self.ground, self.contrast.ratio()),
+            None => held_to(fg, self.ground, self.contrast.ratio()),
+        }
     }
 
-    /// With text colours of its own (None: the theme's), held to `contrast` against `ground`.
-    pub fn with_text(mut self, text: Option<&'static TextColours>, contrast: Contrast, ground: u32) -> ColourMap {
+    /// With text colours of its own (None: the theme's), held to `contrast` against `ground`
+    /// (unless they're to be drawn as they are).
+    pub fn with_text(mut self, text: Option<TextColours>, contrast: Contrast, ground: u32) -> ColourMap {
         (self.text, self.contrast, self.ground) = (text, contrast, ground);
         self
     }
@@ -357,13 +526,15 @@ impl ColourMap {
         if let Some(v) = self.memo.borrow().get(&(c, bg)) {
             return *v;
         }
-        let v = match (self.text.and_then(|t| t.slot(c)), self.content) {
+        let slotted = self.text.as_ref().and_then(|t| t.slot(c));
+        let raw = slotted.is_some() && self.text.is_some_and(|t| t.raw);
+        let v = match (slotted, self.content) {
             (Some(v), _) => v,
             (None, Content::Own) => c,
             (None, Content::ClaudeCode) => claude_code(c),
             (None, Content::Light) => light(c, bg),
         };
-        let v = if bg || LINES.contains(&c) || c == ON_FILL { v } else { held_to(v, self.ground, self.contrast.ratio()) };
+        let v = if bg || raw || LINES.contains(&c) || c == ON_FILL { v } else { held_to(v, self.ground, self.contrast.ratio()) };
         let mut memo = self.memo.borrow_mut();
         // A terminal's program can draw in any of 16 million colours: kept to a few thousand.
         if memo.len() >= 4096 {
@@ -407,6 +578,11 @@ impl Default for Appearance {
 }
 
 impl Appearance {
+    /// A theme by name: a preset, or one's own (`custom`; unset: the default's colours).
+    pub fn of(name: &str, custom: Option<Appearance>) -> Option<Appearance> {
+        if name.eq_ignore_ascii_case(CUSTOM) { Some(custom.unwrap_or_default()) } else { Appearance::named(name) }
+    }
+
     /// A preset by name (case-insensitive).
     pub fn named(name: &str) -> Option<Appearance> {
         // The default theme was "crud-cli" before the app was Crud-Code.
@@ -490,6 +666,58 @@ pub(crate) fn from_hsl(h: f64, s: f64, l: f64) -> u32 {
     pack(hue(p, q, h + 1.0 / 3.0), hue(p, q, h), hue(p, q, h - 1.0 / 3.0))
 }
 
+/// `c` as #rrggbb.
+pub fn hex(c: u32) -> String {
+    format!("#{:06x}", c & 0xff_ffff)
+}
+
+/// #rrggbb (or rrggbb, or #rgb) → the colour.
+pub fn parse_hex(s: &str) -> Option<u32> {
+    let h = s.trim().trim_start_matches('#');
+    let full = match h.len() {
+        3 => h.chars().flat_map(|c| [c, c]).collect(),
+        6 => h.to_string(),
+        _ => return None,
+    };
+    if !full.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(&full, 16).ok()
+}
+
+/// Hue, saturation and value, each 0..1.
+pub fn to_hsv(c: u32) -> (f64, f64, f64) {
+    let [r, g, b] = channels(c);
+    let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+    let d = max - min;
+    let h = if d < 1e-9 {
+        0.0
+    } else if max == r {
+        ((g - b) / d).rem_euclid(6.0) / 6.0
+    } else if max == g {
+        ((b - r) / d + 2.0) / 6.0
+    } else {
+        ((r - g) / d + 4.0) / 6.0
+    };
+    (h, if max < 1e-9 { 0.0 } else { d / max }, max)
+}
+
+pub fn from_hsv(h: f64, s: f64, v: f64) -> u32 {
+    let h = h.rem_euclid(1.0) * 6.0;
+    let c = v * s;
+    let x = c * (1.0 - (h % 2.0 - 1.0).abs());
+    let (r, g, b) = match h as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = v - c;
+    pack(r + m, g + m, b + m)
+}
+
 /// Shift lightness and saturation (each -1..1), clamped.
 fn shade(c: u32, lightness: f64, saturation: f64) -> u32 {
     let (h, s, l) = to_hsl(c);
@@ -546,7 +774,7 @@ mod tests {
         let ground = 0x111617;
         let tokyo = TextColours::named("tokyo night", false).unwrap();
         assert!(TextColours::named("Tokyo Night", true).is_none(), "a dark palette isn't offered for light themes");
-        let m = ColourMap::new(Content::Own).with_text(Some(tokyo), Contrast::Normal, ground);
+        let m = ColourMap::new(Content::Own).with_text(Some(*tokyo), Contrast::Normal, ground);
         assert_eq!((m.fg(HL_KW), m.fg(HL_STR), m.fg(FG_ASSISTANT), m.bg(ADD_BG)), (0xbb9af7, 0x9ece6a, 0xc0caf5, 0x20303b));
         // What isn't text keeps the theme's colours: the brand, overlay titles (not the flags).
         assert_eq!(m.fg(0x7d9bff), 0x7d9bff);
@@ -557,7 +785,7 @@ mod tests {
         let comment = tokyo.comment;
         assert!(contrast_ratio(comment, ground) < 4.5);
         for (c, want) in [(Contrast::High, 4.5), (Contrast::Highest, 7.0)] {
-            let m = ColourMap::new(Content::Own).with_text(Some(tokyo), c, ground);
+            let m = ColourMap::new(Content::Own).with_text(Some(*tokyo), c, ground);
             let got = m.fg(crate::markup::HL_COMMENT);
             assert!(contrast_ratio(got, ground) >= want - 0.05, "{got:06x}");
             assert!(contrast_ratio(got, ground) < want + 0.5, "only as far as it takes: {got:06x}");
@@ -581,7 +809,7 @@ mod tests {
         for t in TEXT_COLOURS {
             let ground = if t.light { 0xf2eef6 } else { 0x111617 };
             assert!(contrast_ratio(t.text, ground) >= 4.5, "{}: text", t.name);
-            let high = ColourMap::new(if t.light { Content::Light } else { Content::Own }).with_text(Some(t), Contrast::High, ground);
+            let high = ColourMap::new(if t.light { Content::Light } else { Content::Own }).with_text(Some(*t), Contrast::High, ground);
             for c in [crate::markup::HL_KW, crate::markup::HL_STR, crate::markup::HL_FN, crate::markup::HL_COMMENT, crate::markup::COL_DIM] {
                 assert!(contrast_ratio(high.fg(c), ground) >= 4.45, "{}: {c:06x}", t.name);
             }
@@ -624,5 +852,66 @@ mod tests {
         let p = palette(&Appearance { opacity: 5, ..Appearance::default() });
         assert!((p.body_alpha - 0.40).abs() < 1e-6);
         assert!(p.bars_alpha > p.body_alpha);
+    }
+
+    #[test]
+    fn the_terminals_text_colours_are_drawn_as_they_are() {
+        use crate::markup::{ADD_BG, FG_ASSISTANT, HL_KW, HL_STR};
+        let p = crate::terminal::palette(true);
+        for (light, ground, content) in [(false, 0x111617, Content::Own), (true, 0xf2eef6, Content::Light)] {
+            let t = chosen_text(Some("terminal"), light, content, &[]).unwrap();
+            assert!(t.raw && t.name == TERMINAL);
+            // Highest contrast asked for, and still the terminal's own.
+            let m = ColourMap::new(content).with_text(Some(t), Contrast::Highest, ground);
+            assert_eq!((m.fg(HL_KW), m.fg(HL_STR)), (p[5], p[2]));
+            assert_eq!(m.plain(0xd0d0d0), if light { 0x000000 } else { 0xffffff });
+            assert_eq!(m.fg(FG_ASSISTANT), t.text);
+            assert_eq!(m.bg(ADD_BG), t.add_bg);
+        }
+    }
+
+    #[test]
+    fn ones_own_text_colours_start_from_a_set_and_take_their_roles() {
+        use crate::markup::{HL_KW, HL_STR};
+        let own = TextColours::own(Content::Own, false);
+        let mine = vec![("keyword".to_string(), 0x123456), ("removed_text".to_string(), 0xabcdef), ("nonsense".to_string(), 0x111111)];
+        let t = chosen_text(Some("Custom"), false, Content::Own, &mine).unwrap();
+        assert_eq!((t.keyword, t.del_fg, t.string, t.name, t.raw), (0x123456, 0xabcdef, own.string, CUSTOM, false));
+        // Every role in ROLES' order, and back.
+        let mut u = t;
+        for (i, c) in (0..17u32).map(|i| 0x010101 * (i + 1)).enumerate() {
+            u.set_role(i, c);
+        }
+        assert_eq!(u.roles().to_vec(), (0..17u32).map(|i| 0x010101 * (i + 1)).collect::<Vec<_>>());
+        // The theme's own, as a set, is what the theme draws.
+        let m = ColourMap::new(Content::Own);
+        assert_eq!((own.keyword, own.string), (m.fg(HL_KW), m.fg(HL_STR)));
+        assert!(chosen_text(None, false, Content::Own, &mine).is_none());
+        assert_eq!(chosen_text(Some(TEXT_COLOURS[0].name), TEXT_COLOURS[0].light, Content::Own, &[]), Some(TEXT_COLOURS[0]));
+    }
+
+    #[test]
+    fn hex_and_hsv_round_trips() {
+        assert_eq!(parse_hex("#1b2b4a"), Some(0x1b2b4a));
+        assert_eq!(parse_hex(" 1B2B4A "), Some(0x1b2b4a));
+        assert_eq!(parse_hex("#abc"), Some(0xaabbcc));
+        for bad in ["", "#12345", "#+12345", "#1234567", "#ggg", "blue"] {
+            assert_eq!(parse_hex(bad), None, "{bad}");
+        }
+        assert_eq!(hex(0x01ab0f), "#01ab0f");
+        for c in [0x68277f, 0x000000, 0xffffff, 0x3584e4, 0x161b26, 0x7f7f7f, 0xff0000, 0xff00ff] {
+            let (h, s, v) = to_hsv(c);
+            assert!((0.0..1.0).contains(&h) && (0.0..=1.0).contains(&s) && (0.0..=1.0).contains(&v));
+            assert_eq!(from_hsv(h, s, v), c, "{c:06x}");
+        }
+    }
+
+    #[test]
+    fn ones_own_theme_is_custom_and_defaults_to_crud_codes() {
+        let mine = Appearance { background: 0x202020, bars: 0x101010, accent: 0xff8800, opacity: 100 };
+        assert_eq!(Appearance::of("custom", Some(mine)), Some(mine));
+        assert_eq!(Appearance::of("Custom", None), Some(Appearance::default()));
+        assert_eq!(Appearance::of("Midnight", Some(mine)), Appearance::named("Midnight"));
+        assert_eq!(Appearance::of("nothing", Some(mine)), None);
     }
 }

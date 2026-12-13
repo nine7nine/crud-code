@@ -189,7 +189,7 @@ fn args() -> Args {
             "--sidebar" => a.sidebar = true,
             "-h" | "--help" => {
                 eprintln!("{USAGE}");
-                eprintln!("themes: {}", theme::PRESETS.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", "));
+                eprintln!("themes: {}, {} (your own, from Settings)", theme::PRESETS.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", "), theme::CUSTOM);
                 std::process::exit(0);
             }
             // The folder first (one that exists), then the words of a first message, as
@@ -266,7 +266,7 @@ fn layout(x: f32, w: f32, h: f32, scale: f32, m: &fonts::Metrics) -> (f32, f32, 
 /// the text colours and contrast chosen in `cfg`; and the terminals' colours left as they are
 /// (for terminal_colours "standard").
 fn themed(name: &str, opacity: Option<u8>, cfg: &Config) -> (theme::Palette, Theme, Theme) {
-    let mut appearance = Appearance::named(name).unwrap_or_else(|| {
+    let mut appearance = Appearance::of(name, cfg.custom_theme).unwrap_or_else(|| {
         eprintln!("crud-code: no theme \"{name}\"; using Crud-Code");
         Appearance::default()
     });
@@ -278,7 +278,7 @@ fn themed(name: &str, opacity: Option<u8>, cfg: &Config) -> (theme::Palette, The
     let fg = if content == theme::Content::Light { 0x2a2630 } else { 0xd0d0d0 };
     let light = theme::is_light(appearance.background);
     let chosen = if light { cfg.text_colours_light.as_deref() } else { cfg.text_colours_dark.as_deref() };
-    let text = chosen.and_then(|n| theme::TextColours::named(n, light));
+    let text = theme::chosen_text(chosen, light, content, if light { &cfg.text_custom_light } else { &cfg.text_custom_dark });
     let map = theme::ColourMap::new(content).with_text(text, theme::Contrast::named(cfg.contrast.as_deref()), appearance.background);
     // The terminals in the desktop terminal's colours: its own text, white (black on light).
     let raw = Theme { fg: if light { 0x000000 } else { 0xffffff }, map: theme::ColourMap::new(theme::Content::Own), generation: render::generation() };
@@ -518,6 +518,7 @@ fn main() {
         font_fixed: std::env::args().any(|x| x == "--font-size"),
         retheme: false,
         opacity_preview: None,
+        colour_preview: None,
         mru: Vec::new(),
         tab_drag: None,
         side_tab_drag: None,
@@ -876,8 +877,18 @@ fn main() {
             continue;
         }
         app.dirty = false;
+        // A colour being picked in Settings: the window shows it as it's picked.
+        let picking = match &app.page {
+            Some(Page::Settings(st)) => st.picking(),
+            _ => None,
+        };
+        if picking != app.colour_preview {
+            app.colour_preview = picking;
+            app.retheme = true;
+        }
         if std::mem::take(&mut app.retheme) {
-            (palette, grid_theme, raw_theme) = themed(&app.theme, app.opacity_preview.or(app.cfg.opacity), &app.cfg);
+            let previewed = app.colour_preview.map(|(p, c)| app.cfg.with_colour(p, c));
+            (palette, grid_theme, raw_theme) = themed(&app.theme, app.opacity_preview.or(app.cfg.opacity), previewed.as_ref().unwrap_or(&app.cfg));
             // Tool headers change shape with the stock look: lay everything out again.
             for p in &mut app.panes {
                 p.relayout();
@@ -1184,6 +1195,8 @@ struct App {
     retheme: bool,
     /// The opacity slider is being dragged: the window shows this until it's let go.
     opacity_preview: Option<u8>,
+    /// A colour being picked in Settings, shown until it's kept or let go.
+    colour_preview: Option<(config::Pick, u32)>,
     /// Tab ids, least recently shown first (handoffs go to the work tab used last).
     mru: Vec<u64>,
     /// A tab held by the mouse (dragging it reorders the tabs).
@@ -2358,9 +2371,24 @@ impl App {
         if fx.config_changed {
             let keep_bin = self.bin.clone();
             let was = (self.cfg.opacity, self.opacity_preview.take());
-            let text_was = (self.cfg.text_colours_dark.take(), self.cfg.text_colours_light.take(), self.cfg.contrast.take());
+            let text_was = (
+                self.cfg.text_colours_dark.take(),
+                self.cfg.text_colours_light.take(),
+                self.cfg.contrast.take(),
+                self.cfg.custom_theme.take(),
+                std::mem::take(&mut self.cfg.text_custom_dark),
+                std::mem::take(&mut self.cfg.text_custom_light),
+            );
             self.cfg = Config::load();
-            if text_was != (self.cfg.text_colours_dark.clone(), self.cfg.text_colours_light.clone(), self.cfg.contrast.clone()) {
+            let text_is = (
+                self.cfg.text_colours_dark.clone(),
+                self.cfg.text_colours_light.clone(),
+                self.cfg.contrast.clone(),
+                self.cfg.custom_theme,
+                self.cfg.text_custom_dark.clone(),
+                self.cfg.text_custom_light.clone(),
+            );
+            if text_was != text_is {
                 self.retheme = true;
             }
             self.bin = keep_bin;
