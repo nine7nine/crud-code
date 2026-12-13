@@ -164,7 +164,7 @@ struct Find {
 
 const FIND_BG: u32 = 0x4a4024;
 const FIND_CUR_BG: u32 = 0xe6c25a;
-const FIND_CUR_FG: u32 = 0x17130a;
+const FIND_CUR_FG: u32 = crate::theme::ON_FILL;
 
 /// A character as find compares it (one for one, so columns line up).
 fn fold(c: char) -> char {
@@ -328,12 +328,17 @@ pub struct HandoffAsk {
     pub tints: Vec<Option<bool>>,
 }
 
+/// A question's colours (AskUserQuestion), as PromptView's.
+const ASK_COLOURS: (u32, u32, u32, u32, u32, u32) = (0x171d2b, 0x4a5d8c, 0x9fb4ff, 0x6d86c4, crate::theme::ON_FILL, 0xd4dcef);
+/// A permission prompt's colours, as PromptView's.
+const PERM_COLOURS: (u32, u32, u32, u32, u32, u32) = (0x23221a, 0x6b5a26, 0xf2d765, 0xa3883e, crate::theme::ON_FILL, 0xe7dcb0);
+
 /// A handoff prompt's colours for an account kind (work, personal, neither), as PromptView's.
 fn tint_colours(t: Option<bool>) -> (u32, u32, u32, u32, u32, u32) {
     match t {
-        Some(true) => (0x231c15, COL_WORK_DIM, COL_WORK, 0xb7834a, 0x17120b, 0xeedcc4),
-        Some(false) => (0x171d2b, 0x4a5d8c, COL_BRAND, 0x6d86c4, 0x0d1220, 0xd4dcef),
-        None => (0x1c1e23, 0x555a64, 0xc9cdd5, 0x737985, 0x111317, 0xd6d9df),
+        Some(true) => (0x231c15, COL_WORK_DIM, COL_WORK, 0xb7834a, crate::theme::ON_FILL, 0xeedcc4),
+        Some(false) => (0x171d2b, 0x4a5d8c, COL_BRAND, 0x6d86c4, crate::theme::ON_FILL, 0xd4dcef),
+        None => (0x1c1e23, 0x555a64, 0xc9cdd5, 0x7b818d, crate::theme::ON_FILL, 0xd6d9df),
     }
 }
 
@@ -2310,7 +2315,7 @@ impl Pane {
                     let one = |s: &str| s.replace('\n', "⏎");
                     g.set_fg(0xe6e6e6);
                     let mut x = mx + g.put_cols_yx(i_top, mx, content_w - mx, &one(&m[..pre]));
-                    g.set_fg(0x17130a);
+                    g.set_fg(crate::theme::ON_FILL);
                     g.set_bg(COL_WARN);
                     x += g.put_cols_yx(i_top, x, content_w - x, &one(query));
                     g.set_bg_default();
@@ -2675,7 +2680,7 @@ impl Pane {
                 question,
                 options,
                 sel,
-                colours: (0x171d2b, 0x4a5d8c, 0x9fb4ff, 0x6d86c4, 0x0d1220, 0xd4dcef),
+                colours: ASK_COLOURS,
                 notes,
                 tabs: if a.qs.len() > 1 { a.tabs() } else { Vec::new() },
                 tab: a.cur,
@@ -2692,15 +2697,7 @@ impl Pane {
             let what = if p.description.is_empty() { perm_what(&p.tool, &p.input) } else { p.description.clone() };
             format!("▌ Allow {}?  {what}", p.tool)
         };
-        Some(PromptView {
-            key: p.request_id.clone(),
-            question,
-            options: self.s.perm_options(),
-            sel: self.s.perm_sel,
-            colours: (0x23221a, 0x6b5a26, 0xf2d765, 0xa3883e, 0x17130a, 0xe7dcb0),
-            tall: p.tool == "ExitPlanMode",
-            ..Default::default()
-        })
+        Some(PromptView { key: p.request_id.clone(), question, options: self.s.perm_options(), sel: self.s.perm_sel, colours: PERM_COLOURS, tall: p.tool == "ExitPlanMode", ..Default::default() })
     }
 
     /// Lay out the prompt's preview (once per prompt and width); its line count.
@@ -5930,6 +5927,31 @@ mod tests {
 
     fn screen(g: &Grid, rows: i32, cols: i32) -> Vec<String> {
         (0..rows).map(|y| (0..cols).map(|x| g.cell(y, x).ch).collect::<String>().trim_end().to_string()).collect()
+    }
+
+    #[test]
+    fn a_lit_option_and_its_page_read_on_their_pill_whatever_the_text_colours() {
+        use crate::theme::{ColourMap, Content, Contrast, TEXT_COLOURS, TextColours, contrast_ratio};
+        // Its dark text isn't held off the window's background (that lightened it to grey on
+        // the pill), whatever the theme, its text colours and the contrast asked for.
+        let (dark, light) = (0x111617, 0xf2eef6);
+        let mut maps = vec![ColourMap::new(Content::Own), ColourMap::new(Content::ClaudeCode)];
+        for c in [Contrast::Normal, Contrast::High, Contrast::Highest] {
+            maps.push(ColourMap::new(Content::Own).with_text(Some(TextColours::terminal(false)), c, dark));
+            maps.push(ColourMap::new(Content::Light).with_text(Some(TextColours::terminal(true)), c, light));
+            maps.push(ColourMap::new(Content::Light).with_text(None, c, light));
+            for t in TEXT_COLOURS {
+                maps.push(ColourMap::new(if t.light { Content::Light } else { Content::Own }).with_text(Some(*t), c, if t.light { light } else { dark }));
+            }
+        }
+        for (name, (.., pill, text, _)) in
+            [("a question", ASK_COLOURS), ("a permission", PERM_COLOURS), ("work", tint_colours(Some(true))), ("personal", tint_colours(Some(false))), ("neither", tint_colours(None))]
+        {
+            for m in &maps {
+                let r = contrast_ratio(m.fg(text), m.bg(pill));
+                assert!(r >= 4.5, "{name}: {:06x} on {:06x} is {r:.2} : 1", m.fg(text), m.bg(pill));
+            }
+        }
     }
 
     #[test]

@@ -520,7 +520,8 @@ impl ColourMap {
     }
 
     fn map(&self, c: u32, bg: bool) -> u32 {
-        if self.content == Content::Own && self.text.is_none() && self.contrast == Contrast::Normal {
+        // Dark on its own fill: every theme's fills under it are light (a light theme's too).
+        if self.content == Content::Own && self.text.is_none() && self.contrast == Contrast::Normal || c == ON_FILL && !bg {
             return c;
         }
         if let Some(v) = self.memo.borrow().get(&(c, bg)) {
@@ -534,7 +535,7 @@ impl ColourMap {
             (None, Content::ClaudeCode) => claude_code(c),
             (None, Content::Light) => light(c, bg),
         };
-        let v = if bg || raw || LINES.contains(&c) || c == ON_FILL { v } else { held_to(v, self.ground, self.contrast.ratio()) };
+        let v = if bg || raw || LINES.contains(&c) { v } else { held_to(v, self.ground, self.contrast.ratio()) };
         let mut memo = self.memo.borrow_mut();
         // A terminal's program can draw in any of 16 million colours: kept to a few thousand.
         if memo.len() >= 4096 {
