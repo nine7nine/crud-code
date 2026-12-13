@@ -2444,6 +2444,9 @@ impl Pane {
         }
 
         // ---- footer ----
+        // (What's drawn from here on goes over the working line: its spinner and light don't
+        // show through a toast, the / menu or a note.)
+        let under = g.panels().len();
         if r_footer >= 0 {
             self.draw_footer(g, r_footer, w, modecol, now);
         }
@@ -2456,6 +2459,7 @@ impl Pane {
             self.draw_overlay(g, box_top, hdr, w);
             cursor = None;
         }
+        g.cover(under);
         // Pictures go on their rows where nothing has been drawn over them since (a menu, a
         // question, a note), in what the transcript shows.
         for b in &mut bands {
@@ -5925,6 +5929,35 @@ mod tests {
         let col = |pat: &str| line[..line.find(pat).unwrap()].chars().count() as i32;
         assert_eq!(sheen.x0, 2, "from the word");
         assert_eq!(sheen.x1, col("  ("), "to the end of the tokens");
+    }
+
+    #[test]
+    fn the_working_line_doesnt_show_through_the_slash_menu() {
+        let account = crate::config::Account { name: "personal".into(), config_dir: Some("/nonexistent".into()), work: false };
+        let mut s = Session::new(account, "/tmp".into(), "true".into(), std::sync::Arc::new(|| {}));
+        let t0 = Instant::now();
+        s.blocks.push(Block::new(Kind::User, "go"));
+        (s.busy, s.turn_started, s.turn_bytes) = (true, Some(t0), 3600);
+        let mut p = Pane::bare(s, std::sync::Arc::new(|| {}));
+        let mut g = Grid::new(30, 100);
+        let text = |g: &Grid, y: i32| (0..100).map(|x| g.cell(y, x).ch).collect::<String>();
+        // Each of the turn's looks (some spin a drawn spinner, all light their words).
+        for k in 0..12 {
+            let at = t0 + Duration::from_secs_f64(1.0 + k as f64 * WORD_SECS);
+            p.draw(&mut g, at);
+            let row = (0..30).find(|&y| text(&g, y).contains("esc to interrupt")).expect("the working line");
+            assert!(g.sheens().iter().any(|s| s.y == row));
+            p.text("/");
+            p.draw(&mut g, at);
+            assert!(!text(&g, row).contains("esc to interrupt"), "the menu is over it: {}", text(&g, row));
+            let menu = *g.panels().iter().find(|m| m.y0 <= row as f32 && m.y1 >= (row + 1) as f32).expect("the menu's panel");
+            assert!(!g.spinners().iter().any(|s| s.y == row && (s.x as f32) >= menu.x0 && (s.x as f32) < menu.x1), "no spinner over it");
+            for s in g.sheens().iter().filter(|s| s.y == row) {
+                assert!(s.x1 as f32 <= menu.x0 || s.x0 as f32 >= menu.x1, "no light over it: {:?} under {menu:?}", (s.x0, s.x1));
+            }
+            p.key(Key::Esc, Mods::default());
+            p.ed.clear();
+        }
     }
 
     #[test]

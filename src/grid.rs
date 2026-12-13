@@ -248,6 +248,23 @@ impl Grid {
         &self.spinners
     }
 
+    /// The panels from the `from`th on are over what was drawn before them (a menu, a note): the
+    /// spinners under them go, and the lights along a row are cut back to what's beside them.
+    /// (Those are drawn after the cells, so they'd show through.)
+    pub fn cover(&mut self, from: usize) {
+        let over = &self.panels[from.min(self.panels.len())..];
+        let covers = |p: &Panel, y: i32, x0: i32, x1: i32| p.y0 < (y + 1) as f32 && p.y1 > y as f32 && p.x0 < x1 as f32 && p.x1 > x0 as f32;
+        self.spinners.retain(|s| !over.iter().any(|p| covers(p, s.y, s.x, s.x + 1)));
+        for p in over {
+            for s in self.sheens.iter_mut().filter(|s| covers(p, s.y, s.x0, s.x1)) {
+                // What's left of it on either side; the wider, if the panel is in the middle.
+                let (left, right) = ((s.x0, s.x1.min(p.x0.floor() as i32)), (s.x0.max(p.x1.ceil() as i32), s.x1));
+                (s.x0, s.x1) = if left.1 - left.0 >= right.1 - right.0 { left } else { right };
+            }
+        }
+        self.sheens.retain(|s| s.x1 > s.x0);
+    }
+
     /// Draw row `y` lower by `rows` of a row (what's drawn there, not where it's counted).
     pub fn nudge(&mut self, y: i32, rows: f32) {
         self.nudges.push((y, rows));
