@@ -308,6 +308,9 @@ pub enum Msg {
         /// limit that applies resets (epoch seconds; 0: not said).
         status: String,
         resets_at: i64,
+        /// Past the plan's limits, on extra usage (where Claude Code keeps the prompt cache for 5
+        /// minutes, not an hour). None: not said.
+        overage: Option<bool>,
     },
     ThinkingTokens(f64),
     /// Any other `system` message (api_retry, compact_boundary, hook events, …).
@@ -551,6 +554,7 @@ pub fn parse(v: Value) -> Msg {
                 seven_day: window(w.get("seven_day")),
                 status: s(info, "status").unwrap_or_default(),
                 resets_at: info.get("resetsAt").and_then(Value::as_i64).unwrap_or(0),
+                overage: info.get("isUsingOverage").and_then(Value::as_bool),
             }
         }
         "system" => {
@@ -604,7 +608,8 @@ mod tests {
     #[test]
     fn rate_limits_carry_both_windows() {
         let v: Value = serde_json::from_str(r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1797028800,"rateLimitType":"five_hour","unifiedWindows":{"five_hour":{"utilization":0.07,"resetsAt":1797028800,"status":"allowed"},"seven_day":{"utilization":0.68,"resetsAt":1797087600,"status":"allowed"}}}}"#).unwrap();
-        let Msg::RateLimit { five_hour, seven_day, status, resets_at } = parse(v) else { panic!() };
+        let Msg::RateLimit { five_hour, seven_day, status, resets_at, overage } = parse(v) else { panic!() };
+        assert_eq!(overage, None);
         assert_eq!((status.as_str(), resets_at), ("allowed", 1797028800));
         assert_eq!(five_hour, Some(Window { used: 0.07, resets_at: 1797028800 }));
         assert_eq!(seven_day.map(|w| w.used), Some(0.68));

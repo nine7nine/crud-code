@@ -42,6 +42,9 @@ pub(crate) const COL_WORK: u32 = crate::chrome::WORK_COLOUR;
 pub(crate) const COL_WORK_DIM: u32 = 0x8f6a3e;
 /// Remote Control, connected.
 const COL_REMOTE: u32 = 0x5fd7af;
+/// A conversation this big (tokens) is worth keeping in the prompt cache: below it, the footer
+/// doesn't count down (Claude Code's own instructions and tools are most of that).
+const CACHE_WORTH: u64 = 30_000;
 
 /// The commands Crud-Code runs itself, for the / palette (the engine's own are added from its
 /// init reply).
@@ -434,6 +437,8 @@ pub struct Pane {
     toast: Option<(String, Instant)>,
     /// Drawn again each moment until then (a panel's button saying "Copied" a while).
     pub redraw_until: Option<Instant>,
+    /// The prompt cache's time left as last drawn (drawn again when the minute changes).
+    cache_was: Option<(String, u32)>,
     /// A slow job's progress ("reading sessions…"), shown on the spinner row.
     status_line: Option<String>,
     /// The working line, while it shows.
@@ -1007,6 +1012,7 @@ impl Pane {
             jobs: Vec::new(),
             toast: None,
             redraw_until: None,
+            cache_was: None,
             status_line: None,
             working: None,
             arrivals: None,
@@ -1593,6 +1599,28 @@ impl Pane {
             self.sel.a.0 = self.view_index(a, self.sel.a.0);
             self.sel.c.0 = self.view_index(c, self.sel.c.0);
         }
+    }
+
+    /// The footer's word on the prompt cache, once a turn has ended in a conversation big enough
+    /// for it to matter: how long the next message still reads it cheaply ("cache 38m", amber
+    /// near the end), or that it's gone (the next one reads the whole conversation again).
+    fn cache_left(&self, now: i64) -> Option<(String, u32)> {
+        let s = &self.s;
+        if !s.alive || s.busy || s.context_tokens < CACHE_WORTH {
+            return None;
+        }
+        let ttl = s.cache_ttl();
+        let left = s.cache_until()? - now;
+        Some(if left <= 0 { ("cache gone".into(), COL_HINT) } else { (format!("cache {}m", (left + 59) / 60), if left <= (ttl / 5).min(600) { COL_WARN } else { COL_DIM }) })
+    }
+
+    /// Whether the footer's cache time has changed since it was drawn (the minute, or it ran
+    /// out): checked while idle, so it counts down with nothing else happening.
+    pub fn cache_tick(&mut self) -> bool {
+        let now = self.cache_left(crate::session::now_secs());
+        let moved = now != self.cache_was;
+        self.cache_was = now;
+        moved
     }
 
     /// Claude Code's showMessageTimestamps, when on: the times' format (from timeFormat) and
@@ -2891,11 +2919,22 @@ impl Pane {
         let stx = w - str_width(status);
         // Room for the status, however long it is ("carries on at Sat 15:01"). (The session's id
         // is in /status.)
-        let room_x = w - STATEW.max(str_width(status)) - 2;
+        let mut room_x = w - STATEW.max(str_width(status)) - 2;
         // (No money figure: a plan's use shows in the header's bars and /usage.)
         if stx > fx + 1 {
             g.set_fg(scol);
             g.put_str_yx(row, stx, status);
+            // The prompt cache's time left, beside it: "cache 38m · idle".
+            if let Some((t, col)) = self.cache_left(crate::session::now_secs()) {
+                let x = stx - 3 - str_width(&t);
+                if x > fx + 1 {
+                    g.set_fg(col);
+                    g.put_str_yx(row, x, &t);
+                    g.set_fg(COL_HINT);
+                    g.put_str_yx(row, stx - 2, "·");
+                    room_x = room_x.min(x - 2);
+                }
+            }
         }
         if let Some((t, until)) = &self.toast
             && now < *until
@@ -5769,6 +5808,72 @@ mod tests {
         // A format jiff can't use: no time rather than a crash.
         assert_eq!(stamp(at, "%H:%M %", &jiff::tz::TimeZone::UTC), "");
         assert_eq!(stamp(at, "%I:%M %p", &jiff::tz::TimeZone::UTC), "01:23 AM");
+    }
+
+    #[test]
+    fn the_footer_counts_down_the_prompt_cache_once_a_turn_has_ended() {
+        let account = crate::config::Account { name: "personal".into(), config_dir: Some("/nonexistent".into()), work: false };
+        let mut s = Session::new(account, "/tmp".into(), "true".into(), std::sync::Arc::new(|| {}));
+        s.blocks.push(Block::new(Kind::User, "hello"));
+        s.blocks.push(Block::new(Kind::Assistant, "Hi there."));
+        s.alive = true;
+        s.status = "idle".into();
+        s.context_tokens = 50_000;
+        let mut p = Pane::bare(s, std::sync::Arc::new(|| {}));
+        let mut g = Grid::new(24, 120);
+        let now = crate::session::now_secs();
+        let line = |g: &Grid, y: i32| (0..120).map(|x| g.cell(y, x).ch).collect::<String>();
+        let footer = |p: &mut Pane, g: &mut Grid| {
+            p.draw(g, Instant::now());
+            (0..24).map(|y| line(g, y)).find(|l| l.trim_end().ends_with("idle")).unwrap_or_default()
+        };
+        // The colour the time is drawn in.
+        let at = |g: &Grid| {
+            let y = (0..24).find(|&y| line(g, y).contains("cache"))?;
+            let x = line(g, y).chars().collect::<Vec<_>>().windows(5).position(|w| w.iter().collect::<String>() == "cache")?;
+            g.cell(y, x as i32).fg.get()
+        };
+        // Before any turn here (and nothing resumed with a time): nothing to count.
+        assert!(!footer(&mut p, &mut g).contains("cache"));
+        // Ten minutes after the turn, on a plan: fifty left, quietly.
+        p.s.cache_from = Some(now - 600);
+        let l = footer(&mut p, &mut g);
+        assert!(l.trim_end().ends_with("cache 50m · idle"), "{l:?}");
+        assert_eq!(at(&g), Some(COL_DIM));
+        // The last ten minutes, amber; then gone.
+        p.s.cache_from = Some(now - 3000);
+        let l = footer(&mut p, &mut g);
+        assert!(l.contains("cache 10m · idle"), "{l:?}");
+        assert_eq!(at(&g), Some(COL_WARN));
+        p.s.cache_from = Some(now - 3601);
+        let l = footer(&mut p, &mut g);
+        assert!(l.contains("cache gone · idle"), "{l:?}");
+        // Five minutes when Claude Code is set so, or on extra usage.
+        p.s.cache_from = Some(now - 60);
+        p.s.settings_detail = Some(json!({"effective": {"promptCacheTtl": "5m"}}));
+        assert!(footer(&mut p, &mut g).contains("cache 4m · idle"));
+        p.s.settings_detail = Some(json!({"effective": {"promptCacheTtl": "1h", "env": {"CLAUDE_CODE_PROMPT_CACHE_TTL": "5m"}}}));
+        assert!(footer(&mut p, &mut g).contains("cache 4m · idle"), "the variable wins");
+        p.s.settings_detail = None;
+        p.s.overage = true;
+        assert!(footer(&mut p, &mut g).contains("cache 4m · idle"));
+        p.s.overage = false;
+        // A conversation resumed: from Claude's last reply.
+        p.s.cache_from = None;
+        p.s.blocks[1].at = Some(now - 120);
+        assert!(footer(&mut p, &mut g).contains("cache 58m · idle"));
+        // Not while Claude works, nor for a small conversation.
+        p.s.context_tokens = 12_000;
+        assert!(!footer(&mut p, &mut g).contains("cache"));
+        p.s.context_tokens = 50_000;
+        p.s.busy = true;
+        assert_eq!(p.cache_left(now), None);
+        p.s.busy = false;
+        // Idle, it's drawn again when the minute changes, not before.
+        assert!(p.cache_tick());
+        assert!(!p.cache_tick());
+        p.s.blocks[1].at = Some(now - 180);
+        assert!(p.cache_tick());
     }
 
     #[test]

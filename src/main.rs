@@ -656,6 +656,12 @@ fn main() {
                 // from a thread (whose sleep would stop while the computer does).
                 app.pump_engines(&mut window);
                 app.dirty = true;
+            } else if app.page.is_none()
+                && let Some(p) = app.panes.get_mut(app.current)
+                && p.cache_tick()
+            {
+                // The footer's prompt cache time: a minute less (or gone).
+                app.dirty = true;
             }
         }
         while let Some(ev) = pump.poll_event() {

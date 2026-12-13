@@ -393,6 +393,11 @@ pub struct Session {
     // Usage, as the engine reports it (no tokens read, no usage endpoint).
     pub context_tokens: u64,
     pub context_window: Option<u64>,
+    /// When the last turn ended: Claude's prompt cache keeps the conversation from then (an hour
+    /// on a plan, 5 minutes on extra usage or if set so), and the next message reads it cheaply.
+    pub cache_from: Option<i64>,
+    /// On extra usage, past the plan's limits (the last rate_limit_event said so).
+    pub overage: bool,
     /// Where the engine compacts the conversation by itself (None: it doesn't).
     pub compact_at: Option<u64>,
     /// This tab's own limit (/context <size>). From 100k the engine compacts there; below, it
@@ -526,6 +531,8 @@ impl Session {
             perm: None,
             perm_sel: 0,
             context_tokens: 0,
+            cache_from: None,
+            overage: false,
             context_window: None,
             compact_at: None,
             ctx_limit: None,
@@ -915,6 +922,17 @@ impl Session {
                 if !self.session_id.is_empty() && !m.contains(&self.session_id) {
                     m.push_str(&format!("\n  {:<18} {}", "Session", self.session_id));
                 }
+                // What the footer's "cache 38m" means.
+                if let Some(until) = self.cache_until() {
+                    let kept = if self.cache_ttl() >= 3600 { "an hour" } else { "5 minutes" };
+                    let left = until - now_secs();
+                    let state = if left > 0 {
+                        format!("{} min left (it keeps the conversation {kept} after each reply, so the next message uses less of the plan)", (left + 59) / 60)
+                    } else {
+                        format!("gone (kept {kept} after each reply): the next message reads the whole conversation again")
+                    };
+                    m.push_str(&format!("\n  {:<18} {state}", "Prompt cache"));
+                }
                 m.push_str(&format!("\n  {:<18} {} ({})", "Crud-Code account", self.account.name, crate::config::tilde(&self.account.dir())));
                 self.note(Kind::Sys, m);
             }
@@ -1028,6 +1046,7 @@ impl Session {
         self.blocks = blocks;
         self.reindex();
         self.context_tokens = 0;
+        self.cache_from = None;
         self.cost = 0.0;
         self.duration_ms = 0.0;
         self.session_id = if fork { String::new() } else { id.clone() };
@@ -1085,6 +1104,23 @@ impl Session {
         self.version += 1;
     }
 
+    /// How long Claude's prompt cache keeps the conversation after a turn, in seconds (Claude
+    /// Code's promptCacheTtl, or CLAUDE_CODE_PROMPT_CACHE_TTL, which wins): an hour on a plan, 5
+    /// minutes if set so or on extra usage (where an hour isn't kept).
+    pub fn cache_ttl(&self) -> i64 {
+        let eff = self.settings_detail.as_ref().and_then(|d| d.get("effective"));
+        let from_env = |k: &str| eff.and_then(|e| e.get("env")).and_then(|e| e.get(k)).and_then(Value::as_str).map(String::from).or_else(|| std::env::var(k).ok());
+        let set = from_env("CLAUDE_CODE_PROMPT_CACHE_TTL").or_else(|| eff.and_then(|e| e.get("promptCacheTtl")).and_then(Value::as_str).map(String::from));
+        if self.overage || set.as_deref().map(str::trim) == Some("5m") { 300 } else { 3600 }
+    }
+
+    /// When the prompt cache lets the conversation go (epoch seconds): from the last turn's end,
+    /// or in a conversation resumed and not added to yet, Claude's last reply.
+    pub fn cache_until(&self) -> Option<i64> {
+        let from = self.cache_from.or_else(|| self.blocks.iter().rev().find(|b| b.kind == Kind::Assistant).and_then(|b| b.at))?;
+        Some(from + self.cache_ttl())
+    }
+
     /// A fresh conversation (/clear): transcript and counters gone, a new engine.
     pub fn clear(&mut self) {
         self.name = None;
@@ -1093,6 +1129,7 @@ impl Session {
         self.tool_names.clear();
         self.session_id.clear();
         self.context_tokens = 0;
+        self.cache_from = None;
         self.cost = 0.0;
         self.duration_ms = 0.0;
         self.start(None, false);
@@ -1652,6 +1689,7 @@ impl Session {
                 self.cur_text = None;
                 self.cur_think = None;
                 self.status = "idle".into();
+                self.cache_from = Some(now_secs());
                 self.nudge();
                 if self.cur_tag != 0 {
                     // A handoff's turn: its answer is the turn's final text.
@@ -1688,7 +1726,10 @@ impl Session {
                     self.notice = Some(if is_error { ("Turn stopped".into(), text.clone()) } else { ("Done".into(), first_line(&last)) });
                 }
             }
-            Msg::RateLimit { five_hour, seven_day, status, resets_at } => {
+            Msg::RateLimit { five_hour, seven_day, status, resets_at, overage } => {
+                if let Some(o) = overage {
+                    self.overage = o;
+                }
                 if five_hour.is_some() {
                     self.five_hour = five_hour;
                 }
@@ -2223,7 +2264,7 @@ fn at_limit_words(text: &str) -> bool {
     ["hit your limit", "hit your usage limit", "usage limit reached"].iter().any(|w| t.contains(w))
 }
 
-fn now_secs() -> i64 {
+pub fn now_secs() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
@@ -2457,8 +2498,18 @@ mod tests {
         assert_eq!((sent["type"].as_str(), c.as_str().or(c[0]["text"].as_str())), (Some("user"), Some("continue")));
         assert!(s.busy && s.continue_at.is_none() && s.status != "idle");
         feed(&mut s, json!({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "resetsAt": reset + 18000}}));
+        s.cache_from = None;
         feed(&mut s, json!({"type": "result", "subtype": "success", "is_error": false, "result": "", "session_id": "s"}));
         assert_eq!((s.continue_at, s.status.as_str()), (None, "idle"));
+        // The turn's end starts the prompt cache's clock; extra usage is said (and unsaid).
+        assert!(s.cache_from.is_some_and(|t| (now_secs() - t).abs() <= 2));
+        assert!(!s.overage);
+        feed(&mut s, json!({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "isUsingOverage": true}}));
+        assert!(s.overage);
+        feed(&mut s, json!({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed"}}));
+        assert!(s.overage, "kept while not said");
+        feed(&mut s, json!({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "isUsingOverage": false}}));
+        assert!(!s.overage);
 
         // Sending something yourself calls it off; so does turning the setting off (cancel).
         limit(&mut s, true);
@@ -2514,6 +2565,26 @@ mod tests {
         s.mcp_reconnect("postgres");
         fail(&mut s, "Connection closed");
         assert!(s.blocks.iter().any(|b| b.kind == Kind::Error && b.text == "postgres: Connection closed"));
+    }
+
+    #[test]
+    fn status_says_what_the_prompt_cache_keeps() {
+        let mut s = sinking();
+        let status = |s: &mut Session| {
+            s.show_status();
+            let rid = s.sink.as_ref().unwrap().last().unwrap()["request_id"].as_str().unwrap().to_string();
+            feed(
+                s,
+                json!({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {"sections": [{"title": "Status", "rows": [{"label": "Model", "value": "fable"}]}]}}}),
+            );
+            s.blocks.last().unwrap().text.clone()
+        };
+        assert!(!status(&mut s).contains("Prompt cache"), "no turn yet");
+        s.cache_from = Some(now_secs() - 600);
+        let t = status(&mut s);
+        assert!(t.contains("Prompt cache       50 min left (it keeps the conversation an hour after each reply"), "{t}");
+        s.overage = true;
+        assert!(status(&mut s).contains("Prompt cache       gone (kept 5 minutes after each reply): the next message reads the whole conversation again"));
     }
 
     #[test]
