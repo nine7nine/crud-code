@@ -2259,10 +2259,10 @@ impl Pane {
 
         // ---- input box ----
         if bx == 1 {
-            g.panel(outline(box_top, 0, box_bot, w, 0x1b1f29, bord));
+            g.panel(outline(box_top, 0, box_bot, w, crate::theme::INPUT_FILL, bord));
             if let Some(m) = &self.sending {
                 let label = if m.dest.is_empty() { " ⇄ send ".to_string() } else { format!(" ⇄ to {} ", m.dest) };
-                g.set_bg(0x1b1f29);
+                g.set_bg(crate::theme::INPUT_FILL);
                 g.set_fg(if m.work { COL_WORK } else { COL_BRAND });
                 g.put_cols_yx(box_top, 3, w - 6, &label);
                 g.set_bg_default();
@@ -6364,7 +6364,7 @@ mod tests {
             p.draw(&mut g, at);
             assert!(!text(&g, row).contains("esc to interrupt"), "the menu is over it: {}", text(&g, row));
             let menu = *g.panels().iter().find(|m| m.y0 <= row as f32 && m.y1 >= (row + 1) as f32).expect("the menu's panel");
-            let input = g.panels().iter().find(|b| b.fill == 0x1b1f29).expect("the input box");
+            let input = g.panels().iter().find(|b| b.fill == crate::theme::INPUT_FILL).expect("the input box");
             assert_eq!((menu.x0, menu.x1), (input.x0, input.x1), "the menu's sides are the input box's");
             assert!(!g.spinners().iter().any(|s| s.y == row && (s.x as f32) >= menu.x0 && (s.x as f32) < menu.x1), "no spinner over it");
             for s in g.sheens().iter().filter(|s| s.y == row) {

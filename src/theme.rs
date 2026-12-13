@@ -452,6 +452,23 @@ const LINES: [u32; 5] = [0x39435a, 0x59657e, 0x6f86b8, 0x6f5a9e, 0x2f5fb0];
 /// off its fill, not the window's background, so contrast leaves it be too.
 pub const ON_FILL: u32 = 0x10131a;
 
+/// The input box's fill: drawn as the window's background a little raised (its hue, toned down to
+/// a tinted grey), so it goes with any theme; the permission mode shows in its border.
+pub const INPUT_FILL: u32 = 0x1b1f29;
+
+/// [`INPUT_FILL`] on a window whose background is `ground`.
+fn input_fill(ground: u32) -> u32 {
+    let (h, s, l) = to_hsl(ground);
+    let l = if !is_light(ground) {
+        l + 0.05
+    } else if l < 0.96 {
+        l + 0.03
+    } else {
+        l - 0.035
+    };
+    from_hsl(h, s.min(0.2), l.clamp(0.0, 1.0))
+}
+
 /// The conversation's colours for a theme: Crud-Code's palette in, the theme's out — separately for
 /// text (`fg`) and fills (`bg`), since one colour can be both (a diff gutter's text and an error).
 /// Text colours chosen apart from the theme take their places, and text is held to the contrast
@@ -520,6 +537,9 @@ impl ColourMap {
     }
 
     fn map(&self, c: u32, bg: bool) -> u32 {
+        if bg && c == INPUT_FILL {
+            return input_fill(self.ground);
+        }
         // Dark on its own fill: every theme's fills under it are light (a light theme's too).
         if self.content == Content::Own && self.text.is_none() && self.contrast == Contrast::Normal || c == ON_FILL && !bg {
             return c;
@@ -752,6 +772,25 @@ pub fn palette(a: &Appearance) -> Palette {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_input_box_is_the_themes_own_background_a_little_raised() {
+        for (name, a) in PRESETS {
+            let m = ColourMap::new(Content::of(name, a)).with_text(None, Contrast::Normal, a.background);
+            let fill = m.bg(INPUT_FILL);
+            let (h, s, l) = to_hsl(fill);
+            let (gh, _, gl) = to_hsl(a.background);
+            assert!(s <= 0.21, "{name}: a tinted grey ({fill:06x})");
+            assert!((0.02..0.06).contains(&(l - gl).abs()), "{name}: a little off its background ({fill:06x} on {:06x})", a.background);
+            if to_hsl(a.background).1 > 0.05 {
+                assert!((h - gh).abs() < 0.02 || (h - gh).abs() > 0.98, "{name}: its background's hue");
+            }
+        }
+        // Not a colour of its own: a purple theme's box is a purple-grey, a green one's green-grey.
+        let on = |bg: u32| ColourMap::new(Content::Own).with_text(None, Contrast::Normal, bg).bg(INPUT_FILL);
+        assert_ne!(on(0x2a1d3b), on(0x1d3b2a));
+        assert_eq!(ColourMap::new(Content::Own).bg(0x1b1f2a), 0x1b1f2a, "other fills as they were");
+    }
 
     #[test]
     fn claude_code_and_light_maps() {
