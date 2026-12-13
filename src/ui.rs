@@ -2026,18 +2026,22 @@ impl Pane {
                 const LABEL: &str = " copy ";
                 let x0 = w - LABEL.len() as i32 - 2;
                 if str_width(line.text().trim_end()) + markup::COPY_BUTTON_W - LABEL.len() as i32 - 2 <= x0 {
+                    // A pill in the accent, brighter under the pointer. (Panels go under the
+                    // cells' backgrounds: its cells are left clear, the block's colour put back
+                    // behind it first.)
                     let hot = self.hover_copy == Some(y);
-                    g.set_fg(if hot { COL_LINK } else { 0x8a93a6 });
-                    match line.spans.last().and_then(|s| s.bg) {
-                        Some(b) => g.set_bg(b),
-                        None => g.set_bg_default(),
+                    let under = line.spans.last().and_then(|s| s.bg);
+                    let ground = under.unwrap_or(COL_OV_BG);
+                    let (x0f, x1f) = (x0 as f32, (x0 + LABEL.len() as i32) as f32);
+                    let yf = y as f32;
+                    if let Some(b) = under {
+                        g.panel(Panel { y0: yf, x0: x0f, y1: yf + 1.0, x1: x1f, fill: b, border: None, shadow: false, radius: 0.0 });
                     }
-                    if hot {
-                        g.set_styles(crate::grid::UNDERLINE);
-                    }
-                    g.put_cols_yx(y, x0, LABEL.len() as i32, LABEL);
-                    g.set_styles(0);
+                    let (fill, ink) = if hot { (crate::desk::mix(ground, COL_BRAND, 0.75), 0xffffff) } else { (crate::desk::mix(ground, COL_BRAND, 0.48), 0xeef2ff) };
+                    g.panel(Panel { y0: yf, x0: x0f, y1: yf + 1.0, x1: x1f, fill, border: None, shadow: false, radius: 0.5 });
                     g.set_bg_default();
+                    g.set_fg(ink);
+                    g.put_cols_yx(y, x0, LABEL.len() as i32, LABEL);
                     btns.push((y, x0, x0 + LABEL.len() as i32, code.clone()));
                 }
             }
@@ -6167,6 +6171,10 @@ mod tests {
         p.mouse(Mouse::Drag, end - 1, cols - 1);
         let fx = p.mouse(Mouse::Release, end - 1, cols - 1);
         assert_eq!(fx.primary.as_deref(), Some(cmd));
+        // Ctrl+C copies what's selected (it stays selected after the mouse lets go), and only that.
+        let fx = p.key(Key::Char('c'), Mods { ctrl: true, ..Mods::default() });
+        assert_eq!(fx.copy.as_deref(), Some(cmd));
+        assert!(!p.s.busy && p.overlay.is_none(), "not a stop or a quit");
         // Held past the bottom edge: it keeps scrolling while held, then stops.
         p.mouse(Mouse::Press { clicks: 1 }, top, 0);
         p.mouse(Mouse::Drag, rows + 2, 3);
