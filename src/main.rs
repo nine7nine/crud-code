@@ -653,7 +653,7 @@ fn main() {
         }
         // Spinners tick while a turn runs; otherwise sleep until something happens.
         // The bar's animations (and the sidebar waiting on the window) draw every frame.
-        if app.chrome.animating() || matches!(app.side, Side::Opening | Side::Growing { .. } | Side::Shrinking { .. }) {
+        if app.chrome.animating() || app.close_ask.as_ref().is_some_and(closing::Ask::animating) || matches!(app.side, Side::Opening | Side::Growing { .. } | Side::Shrinking { .. }) {
             app.dirty = true;
         }
         let busy = app.panes.iter().any(|p| p.animating())
@@ -1046,7 +1046,7 @@ fn main() {
                 let ops = d.ops;
                 desk::play(&ops, &mut r, &mut app.fonts);
             }
-            // Closing something, asked: the card under it, over everything.
+            // Closing something, asked: the tab slid out, over everything.
             if app.close_ask.is_some() {
                 let anchor = app.close_anchor();
                 let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), app.scale);
@@ -1066,6 +1066,10 @@ fn main() {
             // The bar's clickable things (and the keys sheet's search box there) don't move the window.
             let mut controls = app.chrome.controls();
             if let Some(f) = app.keys.as_ref().and_then(|k| k.bar_field()) {
+                controls.push(chrome::Rect { x0: f.x, y0: f.y, x1: f.r(), y1: f.b() });
+            }
+            // (A tab sliding out to ask about closing: its buttons are there.)
+            if let Some(f) = app.close_ask.as_ref().and_then(closing::Ask::card) {
                 controls.push(chrome::Rect { x0: f.x, y0: f.y, x1: f.r(), y1: f.b() });
             }
             *g = HitGeom { w: pw as f32, h: ph as f32, bar_h: (chrome::BAR_H * app.scale).round(), controls, density: app.density, scale: app.scale, maximized: app.maximized };
@@ -2268,12 +2272,12 @@ impl App {
         }
     }
 
-    /// Closing terminal `i`, asked first (a card under its pill says what's running in it).
+    /// Closing terminal `i`, asked first (its pill slides out, saying what's running in it).
     fn ask_close_terminal(&mut self, i: usize, from: closing::From) {
         self.dirty = true;
         let Some(t) = self.terms.tabs.get(i) else { return };
-        let notes = t.running().map(|prog| (format!("{prog} is running in it: closing stops it."), true)).into_iter().collect();
-        self.close_ask = Some(closing::Ask::new(closing::What::Shell(t.id), from, &t.label(), notes));
+        let warns = t.running().map(|prog| format!("stops {prog}")).into_iter().collect();
+        self.close_ask = Some(closing::Ask::new(closing::What::Shell(t.id), from, &t.label(), warns));
     }
 
     /// Close terminal `i` (asked already); with none of its tab's left, back to the conversation.
@@ -3424,24 +3428,26 @@ impl App {
         self.close_tab_now(i);
     }
 
-    /// Closing tab `i`, asked first: a card under it (in the bar or the sidebar) says what else
-    /// that ends.
+    /// Closing tab `i`, asked first: it slides out (in the bar or the sidebar), saying in a word
+    /// what else that ends.
     fn ask_close_tab(&mut self, i: usize, from: closing::From) {
         self.dirty = true;
         let Some(p) = self.panes.get(i) else { return };
-        let mut notes = Vec::new();
+        let mut stops: Vec<String> = Vec::new();
         if p.s.busy {
-            notes.push(("Claude is working in it: closing stops it.".to_string(), true));
+            stops.push("Claude".into());
         }
         if let Some(prog) = self.terms.running_in(Some(p.id)) {
-            notes.push((format!("{prog} is running in its terminal: closing stops it."), true));
+            stops.push(prog);
+        }
+        let mut warns = Vec::new();
+        if !stops.is_empty() {
+            warns.push(format!("stops {}", stops.join(" and ")));
         }
         if p.s.scratch && !p.s.kept {
-            notes.push(("A scratch chat: closing deletes it (/keep saves it).".to_string(), true));
-        } else if notes.is_empty() && p.s.blocks.iter().any(|b| b.kind == session::Kind::User) {
-            notes.push(("Its conversation is kept: Sessions (Ctrl+T) opens it again.".to_string(), false));
+            warns.push("deletes the scratch chat".to_string());
         }
-        self.close_ask = Some(closing::Ask::new(closing::What::Tab(p.id), from, &p.s.title(), notes));
+        self.close_ask = Some(closing::Ask::new(closing::What::Tab(p.id), from, &p.s.title(), warns));
     }
 
     /// What was asked about, closed (if it's still there).

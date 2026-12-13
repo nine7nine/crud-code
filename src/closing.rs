@@ -1,8 +1,11 @@
-//! Closing a tab or a terminal asks first: a small card under it (its tab in the bar, its row in
-//! the sidebar, the terminal's pill), with Close and Cancel, by pointer or by keyboard. What else
-//! closing it ends is said there: a program running, Claude at work, a scratch chat deleted.
+//! Closing a tab or a terminal asks first: the tab itself (its pill in the bar or the terminal
+//! strip, its row in the sidebar) lights up and slides out, over its neighbours (which stay put),
+//! with Cancel and Close in it, by pointer or by keyboard. What else closing it ends is said there
+//! in a word: Claude at work, a program running, a scratch chat deleted.
 
-use crate::desk::{BODY, Btn, Desk, Rect, SMALL};
+use std::time::{Duration, Instant};
+
+use crate::desk::{BODY, Btn, Desk, Rect, SMALL, mix};
 use crate::keys::{Key, Mods};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -13,13 +16,13 @@ pub enum What {
     Shell(u64),
 }
 
-/// Where the close was asked from: the card goes under it.
+/// Where the close was asked from: that's what slides out.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum From {
     Bar,
     Sidebar,
     Strip,
-    /// A key: under the thing, wherever it shows.
+    /// A key: the thing, wherever it shows.
     Keys,
 }
 
@@ -37,26 +40,37 @@ enum Choice {
     Cancel,
 }
 
+/// How long it takes to slide out, and its light to settle.
+const GROW: Duration = Duration::from_millis(170);
+const GLOW: Duration = Duration::from_millis(700);
+
 pub struct Ask {
     pub what: What,
     pub from: From,
-    title: String,
-    /// What else closing it ends, a line each; `true`: said as a warning.
-    notes: Vec<(String, bool)>,
+    name: String,
+    /// What else closing it ends, a few words each ("stops vim").
+    warns: Vec<String>,
     /// The button with the keyboard.
     focus: Choice,
     hot: Option<Choice>,
     hits: Vec<(Rect, Choice)>,
     card: Option<Rect>,
+    born: Instant,
 }
 
 impl Ask {
-    pub fn new(what: What, from: From, name: &str, notes: Vec<(String, bool)>) -> Ask {
-        let title = match what {
-            What::Tab(_) => format!("Close “{name}”?"),
-            What::Shell(_) => format!("Close the terminal “{name}”?"),
-        };
-        Ask { what, from, title, notes, focus: Choice::Close, hot: None, hits: Vec::new(), card: None }
+    pub fn new(what: What, from: From, name: &str, warns: Vec<String>) -> Ask {
+        Ask { what, from, name: name.to_string(), warns, focus: Choice::Close, hot: None, hits: Vec::new(), card: None, born: Instant::now() }
+    }
+
+    /// Still sliding out or its light settling: a frame is due.
+    pub fn animating(&self) -> bool {
+        self.born.elapsed() < GLOW
+    }
+
+    /// Where it was drawn last (in the bar, it's a control: a press there doesn't move the window).
+    pub fn card(&self) -> Option<Rect> {
+        self.card
     }
 
     /// A key: Enter the button lit, Esc cancels, Tab and the arrows go between the buttons. The
@@ -86,7 +100,7 @@ impl Ask {
         }
     }
 
-    /// A press: on a button, it; on the card, nothing; anywhere else, it's put away.
+    /// A press: on a button, it; on the rest of it, nothing; anywhere else, it's put away.
     pub fn press(&mut self, x: f32, y: f32) -> Out {
         match self.hits.iter().find(|h| h.0.contains(x, y)) {
             Some(&(_, c)) => self.choose(c),
@@ -108,74 +122,89 @@ impl Ask {
         }
     }
 
-    /// Draw it under `anchor` (above it if there's no room below; none: under the title bar's
-    /// middle), within `win`.
+    /// Draw it out of `anchor`, the pill or row being closed (none: a pill of its own at the top
+    /// of `win`): the same height, from the same left end, grown to the right over what's beside
+    /// it (to the left at the window's edge); a sidebar row keeps its width.
     pub fn draw(&mut self, d: &mut Desk, anchor: Option<Rect>, win: Rect) {
         self.hits.clear();
         let l = d.look;
-        let (pad, gap, m) = (d.u(10.0), d.u(6.0), d.u(8.0));
-        let (title_h, note_h, bh) = (d.u(18.0), d.u(16.0), d.u(26.0));
-        let most = d.u(360.0).min(win.w - 2.0 * m);
+        let a = anchor.unwrap_or_else(|| {
+            let w = d.u(180.0);
+            Rect::new((win.x + (win.w - w) / 2.0).round(), win.y + d.u(10.0), w, d.u(30.0))
+        });
+        let row = self.from == From::Sidebar && anchor.is_some();
+        // Where its mark and its name are in each kind of pill (chrome.rs, terminal.rs, sidebar.rs).
+        let (mark_x, name_x) = match self.from {
+            From::Bar => (19.0, 32.0),
+            From::Strip => (18.0, 30.0),
+            From::Sidebar => (15.0, 30.0),
+            From::Keys => (18.0, 31.0),
+        };
+        let (mark_x, name_x) = (d.u(mark_x), d.u(name_x));
+        let h = a.h;
+        let bh = (h - d.u(8.0)).clamp(d.u(20.0), d.u(28.0));
+        let inset = ((h - bh) / 2.0).round().max(d.u(3.0));
+        let gap = d.u(6.0);
         let close_w = d.width("Close", BODY, true) + d.u(20.0);
         let cancel_w = d.width("Cancel", BODY, true) + d.u(20.0);
-        let buttons_w = close_w + gap + cancel_w;
-        // Nothing more to say: the question and its buttons on one row.
-        let one_row = self.notes.is_empty();
-        let title = d.fit(&self.title, BODY, true, if one_row { most - 2.0 * pad - buttons_w - d.u(14.0) } else { most - 2.0 * pad });
-        let mut lines: Vec<(String, bool)> = Vec::new();
-        for (n, warn) in &self.notes {
-            lines.extend(d.wrap(n, SMALL, false, most - 2.0 * pad).into_iter().map(|s| (s, *warn)));
+        let buttons_w = cancel_w + gap + close_w;
+        let warn = self.warns.join(" · ");
+        let warn_w = if warn.is_empty() { 0.0 } else { d.width(&warn, SMALL, false).min(d.u(240.0)) + d.u(12.0) };
+        let name_w = d.width(&self.name, BODY, true).min((a.w - name_x - d.u(12.0)).max(d.u(48.0)));
+        let m = d.u(6.0);
+        let most = (win.w - 2.0 * m).max(a.w);
+        let full = if row { a.w } else { (name_x + name_w + d.u(12.0) + warn_w + buttons_w + inset).max(a.w).min(most).round() };
+        // Its left end stays put, unless that would take it out of the window.
+        let x_full = if a.x + full > win.r() - m { (win.r() - m - full).max(win.x + m) } else { a.x };
+        let t = (self.born.elapsed().as_secs_f32() / GROW.as_secs_f32()).min(1.0);
+        let e = 1.0 - (1.0 - t).powi(3);
+        let w = (a.w + (full - a.w) * e).round();
+        let x = (a.x + (x_full - a.x) * e).round();
+        let pill = Rect::new(x, a.y, w, h);
+        let rad = if row { d.u(8.0) } else { h / 2.0 };
+
+        // Lit: a red light that settles, a ring, and a shadow over what's beside it.
+        let g = (self.born.elapsed().as_secs_f32() / GLOW.as_secs_f32()).min(1.0);
+        let glow = d.u(5.0);
+        d.fill_a(pill.inset(-glow, -glow), rad + glow, l.err, 0.32 * (1.0 - g) * (1.0 - g));
+        d.shadow(pill, rad);
+        let ring = d.u(1.5).max(1.0);
+        let ground = mix(l.card, l.err, 0.10);
+        d.fill(pill, rad, mix(l.err, ground, 0.25 * g));
+        d.fill(pill.inset(ring, ring), (rad - ring).max(0.0), ground);
+
+        // Cancel, then Close at the end (they come out with its end); the keyboard's ringed.
+        let by = (a.y + (h - bh) / 2.0).round();
+        let close = Rect::new(pill.r() - inset - close_w, by, close_w, bh);
+        let cancel = Rect::new(close.x - gap - cancel_w, by, cancel_w, bh);
+        // Its mark, the × asked for, and its name (the buttons slide over its end).
+        let cy = pill.cy();
+        let mx = pill.x + mark_x;
+        d.fill_a(Rect::new(mx - d.u(10.0), cy - d.u(10.0), d.u(20.0), d.u(20.0)), d.u(10.0), l.err, 0.18);
+        d.cross(mx, cy, l.err);
+        let warn_room = if warn.is_empty() { 0.0 } else { warn_w.min((cancel.x - pill.x - name_x - d.u(12.0)).max(0.0)) };
+        let name_end = cancel.x - warn_room - d.u(8.0);
+        if name_end - (pill.x + name_x) > d.u(16.0) {
+            d.clip(Some(Rect::new(pill.x, pill.y, name_end - pill.x, h)));
+            let name = d.fit(&self.name, BODY, true, name_w.max(name_end - pill.x - name_x));
+            d.text(pill.x + name_x, cy, &name, BODY, true, l.fg);
+            d.clip(None);
         }
-        let title_w = d.width(&title, BODY, true);
-        let inner = if one_row {
-            title_w + d.u(14.0) + buttons_w
-        } else {
-            let mut widest = title_w.max(buttons_w);
-            for (s, _) in &lines {
-                widest = widest.max(d.width(s, SMALL, false));
-            }
-            widest
-        };
-        let w = (inner + 2.0 * pad).min(most).round();
-        let h = if one_row { pad + bh + pad } else { pad + title_h + d.u(2.0) + lines.len() as f32 * note_h + d.u(8.0) + bh + pad };
-        let (x, y) = match anchor {
-            Some(a) => {
-                let x = (a.x + a.w / 2.0 - w / 2.0).clamp(win.x + m, (win.r() - m - w).max(win.x + m));
-                let (below, above) = (a.b() + d.u(6.0), a.y - d.u(6.0) - h);
-                (x, if below + h > win.b() - m && above >= win.y { above } else { below })
-            }
-            None => (win.x + (win.w - w) / 2.0, win.y + d.u(12.0)),
-        };
-        let card = Rect::new(x.round(), y.round(), w, h);
-        d.shadow(card, d.u(10.0));
-        d.card(card);
-        let tx = card.x + pad;
-        if one_row {
-            d.text(tx, card.y + pad + bh / 2.0, &title, BODY, true, l.fg);
-        } else {
-            let mut top = card.y + pad;
-            d.text(tx, top + title_h / 2.0, &title, BODY, true, l.fg);
-            top += title_h + d.u(2.0);
-            for (s, warn) in &lines {
-                d.text(tx, top + note_h / 2.0, s, SMALL, false, if *warn { l.warn } else { l.dim });
-                top += note_h;
-            }
+        if warn_room > d.u(24.0) {
+            let shown = d.fit(&warn, SMALL, false, warn_room - d.u(12.0));
+            d.text(cancel.x - warn_room, cy, &shown, SMALL, false, l.warn);
         }
-        // Cancel, then Close at the end; the keyboard's ringed in the accent.
-        let by = card.b() - pad - bh;
-        let mut bx = card.r() - pad;
-        for (c, label, kind, bw) in [(Choice::Close, "Close", Btn::Danger, close_w), (Choice::Cancel, "Cancel", Btn::Normal, cancel_w)] {
-            bx -= bw;
-            let r = Rect::new(bx, by, bw, bh);
+        d.clip(Some(pill));
+        for (c, label, kind, r) in [(Choice::Cancel, "Cancel", Btn::Normal, cancel), (Choice::Close, "Close", Btn::Danger, close)] {
             if self.focus == c {
                 let t = d.u(1.5).max(1.0);
                 d.fill(r.inset(-t, -t), d.u(8.0) + t, l.accent);
             }
             d.button(r, label, kind, self.hot == Some(c));
-            self.hits.push((r, c));
-            bx -= gap;
+            self.hits.push((r.and(&pill), c));
         }
-        self.card = Some(card);
+        d.clip(None);
+        self.card = Some(pill);
     }
 }
 
@@ -184,10 +213,12 @@ mod tests {
     use super::*;
     use crate::desk::{Look, test_fonts};
 
+    /// Drawn once it's out.
     fn drawn(ask: &mut Ask, anchor: Option<Rect>, win: Rect) -> Rect {
         let mut f = test_fonts();
         let look = Look::new(&crate::theme::palette(&crate::theme::Appearance::default()));
         let mut d = Desk::new(&mut f, look, 1.0);
+        ask.born = Instant::now() - Duration::from_secs(2);
         ask.draw(&mut d, anchor, win);
         ask.card.unwrap()
     }
@@ -215,40 +246,69 @@ mod tests {
     }
 
     #[test]
-    fn it_sits_under_what_it_closes_and_the_pointer_answers_it() {
+    fn the_tab_slides_out_over_its_neighbours_and_the_pointer_answers_it() {
         let win = Rect::new(0.0, 0.0, 1200.0, 800.0);
         let tab = Rect::new(600.0, 6.0, 160.0, 30.0);
-        let mut a = Ask::new(What::Tab(1), From::Bar, "beta", vec![("vim is running in its terminal: closing stops it.".into(), true)]);
-        let card = drawn(&mut a, Some(tab), win);
-        assert!(card.y >= tab.b() && card.y - tab.b() < 10.0, "{card:?} under {tab:?}");
-        assert!(((card.x + card.w / 2.0) - (tab.x + tab.w / 2.0)).abs() < 1.0, "centred on it");
+        let mut a = Ask::new(What::Tab(1), From::Bar, "beta", vec!["stops vim".into()]);
+        let pill = drawn(&mut a, Some(tab), win);
+        // Its own place and height, grown to the right (what's beside it isn't moved: it's drawn over).
+        assert_eq!((pill.x, pill.y, pill.h), (tab.x, tab.y, tab.h));
+        assert!(pill.w > tab.w + 100.0, "{pill:?}");
         let close = a.hits.iter().find(|h| h.1 == Choice::Close).unwrap().0;
         let cancel = a.hits.iter().find(|h| h.1 == Choice::Cancel).unwrap().0;
-        assert!(cancel.r() < close.x && close.r() <= card.r(), "Close at the end");
-        assert!(a.motion(close.x + 4.0, close.cy()) && !a.motion(card.x + 4.0, card.y + 4.0));
-        assert_eq!(a.press(card.x + 4.0, card.y + 4.0), Out::Stay, "on the card");
+        assert!(cancel.r() < close.x && close.r() <= pill.r() && cancel.x > tab.x + 60.0, "Cancel, then Close at the end");
+        assert!(close.y >= pill.y && close.b() <= pill.b(), "within its height");
+        assert!(a.motion(close.x + 4.0, close.cy()) && !a.motion(pill.x + 4.0, pill.cy()));
+        assert_eq!(a.press(pill.x + 4.0, pill.cy()), Out::Stay, "on it");
         assert_eq!(a.press(cancel.x + 4.0, cancel.cy()), Out::Cancel);
         assert_eq!(a.press(close.x + 4.0, close.cy()), Out::Close);
         assert_eq!(a.press(5.0, 700.0), Out::Cancel, "a press elsewhere puts it away");
-        // At the window's edge it stays in; a row near the bottom has it above.
-        let edge = drawn(&mut a, Some(Rect::new(1150.0, 6.0, 50.0, 30.0)), win);
-        assert!(edge.r() <= win.r() - 7.0);
-        let low = Rect::new(8.0, 740.0, 260.0, 44.0);
-        let above = drawn(&mut a, Some(low), win);
-        assert!(above.b() <= low.y, "{above:?} above {low:?}");
-        // Nothing to go under: under the bar's middle.
+        // At the window's edge it grows to the left instead, and stays in.
+        let edge_tab = Rect::new(1120.0, 6.0, 70.0, 30.0);
+        let edge = drawn(&mut a, Some(edge_tab), win);
+        assert!(edge.r() <= win.r() - 5.0 && edge.x < edge_tab.x && edge.w > edge_tab.w);
+        // A sidebar row keeps its size; its buttons come in at its end.
+        let row = Rect::new(8.0, 300.0, 260.0, 44.0);
+        let mut s = Ask::new(What::Tab(1), From::Sidebar, "beta", Vec::new());
+        let r = drawn(&mut s, Some(row), win);
+        assert_eq!((r.x, r.y, r.w, r.h), (row.x, row.y, row.w, row.h));
+        assert!(s.hits.iter().all(|h| h.0.r() <= row.r() && h.0.x > row.x + 60.0));
+        // Nothing to grow from: a pill of its own at the top, in the middle.
         let mid = drawn(&mut a, None, win);
-        assert!(((mid.x + mid.w / 2.0) - 600.0).abs() < 1.0);
+        assert!(((mid.x + 90.0) - 600.0).abs() < 1.0 && mid.w > 180.0);
     }
 
     #[test]
-    fn long_notes_wrap_within_it() {
+    fn it_slides_out_quickly_and_settles() {
         let win = Rect::new(0.0, 0.0, 1200.0, 800.0);
-        let long = "A scratch chat: closing deletes it, with everything said in it, unless /keep keeps it first (it's then in Sessions).";
-        let mut short = Ask::new(What::Shell(3), From::Strip, "bash", Vec::new());
-        let mut wordy = Ask::new(What::Tab(3), From::Bar, "notes", vec![(long.into(), true), ("Claude is working in it: closing stops it.".into(), true)]);
-        let (s, w) = (drawn(&mut short, None, win), drawn(&mut wordy, None, win));
-        assert!(w.w <= 400.0 && w.h > s.h + 40.0, "{s:?} {w:?}");
-        assert!(short.title.starts_with("Close the terminal"));
+        let tab = Rect::new(100.0, 6.0, 140.0, 30.0);
+        let mut a = Ask::new(What::Shell(3), From::Strip, "bash", Vec::new());
+        let mut f = test_fonts();
+        let look = Look::new(&crate::theme::palette(&crate::theme::Appearance::default()));
+        let mut d = Desk::new(&mut f, look, 1.0);
+        a.born = Instant::now();
+        a.draw(&mut d, Some(tab), win);
+        let start = a.card.unwrap();
+        assert!(a.animating() && start.w < tab.w + 20.0, "it starts as the tab: {start:?}");
+        let out = drawn(&mut a, Some(tab), win);
+        assert!(!a.animating() && out.w > start.w + 60.0);
+    }
+
+    #[test]
+    fn what_closing_ends_is_said_in_it_and_a_long_name_gives_way() {
+        let win = Rect::new(0.0, 0.0, 1200.0, 800.0);
+        let tab = Rect::new(100.0, 6.0, 220.0, 30.0);
+        let long = "a very long conversation title that goes on and on well past its pill";
+        let mut quiet = Ask::new(What::Tab(3), From::Bar, long, Vec::new());
+        let mut warned = Ask::new(What::Tab(3), From::Bar, long, vec!["stops Claude and vim".into(), "deletes the scratch chat".into()]);
+        let (q, w) = (drawn(&mut quiet, Some(tab), win), drawn(&mut warned, Some(tab), win));
+        assert!(w.w > q.w + 100.0, "the warning has its room: {q:?} {w:?}");
+        assert!(q.w < tab.w + 220.0, "the name keeps the room it had: {q:?}");
+        let mut f = test_fonts();
+        let look = Look::new(&crate::theme::palette(&crate::theme::Appearance::default()));
+        let mut d = Desk::new(&mut f, look, 1.0);
+        warned.draw(&mut d, Some(tab), win);
+        let texts: Vec<String> = d.ops.iter().filter_map(|o| if let crate::desk::Op::Text { s, .. } = o { Some(s.clone()) } else { None }).collect();
+        assert!(texts.iter().any(|t| t.starts_with("stops Claude and vim · deletes")), "{texts:?}");
     }
 }
