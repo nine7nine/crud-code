@@ -15,6 +15,8 @@ pub enum Panel {
     Report(crate::report::Report),
     /// show_sanitizer: a log's problems.
     Sanitizer(crate::sanitizer::Shown),
+    /// show_github: repositories, or one.
+    Github(crate::github::Shown),
     /// show_processes: processes, live.
     Processes(std::sync::Arc<crate::procs::Live>),
     /// show_profile: a flame graph and the hottest functions.
@@ -40,6 +42,8 @@ pub enum Act {
     /// A sanitizer log's place, to open: the problem, the stack (`u16::MAX`: UBSan's own place)
     /// and the frame.
     Place(u32, u16, u16),
+    /// A page on GitHub to open in the browser (a GitHub panel's link).
+    Link(u32),
 }
 
 /// A panel as tall as what it shows. Its text is measured when it's drawn, so the rows it needs
@@ -81,6 +85,7 @@ impl Panel {
         match self {
             Panel::Report(r) => r.fit.changes(),
             Panel::Sanitizer(s) => s.fit.changes(),
+            Panel::Github(g) => g.fit.changes(),
             Panel::Processes(_) | Panel::Profile(_) => 0,
         }
     }
@@ -122,6 +127,11 @@ pub fn draw(
                     refit |= s.fit.found(rows);
                 }
             }
+            Some(Panel::Github(g)) => {
+                if let Some(rows) = crate::github::draw(d, band, g, at, cell, mouse, &mut hits) {
+                    refit |= g.fit.found(rows);
+                }
+            }
             None => {}
         }
     }
@@ -134,8 +144,15 @@ pub fn act(blocks: &[crate::session::Block], h: &Hit) {
         Some(Panel::Processes(live)) => live.stop(h.act == Act::Stop),
         Some(Panel::Profile(p)) => crate::profile::act(p, h.act),
         Some(Panel::Sanitizer(s)) => crate::sanitizer::act(s, h.act),
+        Some(Panel::Github(g)) => crate::github::act(g, h.act),
         _ => {}
     }
+}
+
+/// The page a click on a link in a panel opens (GitHub's only).
+pub fn link(blocks: &[crate::session::Block], h: &Hit) -> Option<String> {
+    let (Some(Panel::Github(g)), Act::Link(k)) = (blocks.get(h.block).and_then(|b| b.panel.as_deref()), h.act) else { return None };
+    crate::github::link(g, k).map(str::to_string)
 }
 
 /// The file and line a click on a place in a panel opens (a relative one is in `cwd`).

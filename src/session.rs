@@ -146,7 +146,7 @@ fn keeps_input(tool: Option<&str>) -> bool {
 
 /// Crud-Code's tools that only show the user something, asking nothing of them.
 pub fn only_shows(tool: &str) -> bool {
-    matches!(tool, crate::thumbs::SHOW_TOOL | crate::gitview::GIT_TOOL | crate::report::TOOL | crate::sanitizer::TOOL | crate::procs::TOOL | crate::profile::TOOL)
+    matches!(tool, crate::thumbs::SHOW_TOOL | crate::gitview::GIT_TOOL | crate::report::TOOL | crate::sanitizer::TOOL | crate::procs::TOOL | crate::profile::TOOL | crate::github::TOOL)
 }
 
 fn show_files_tool() -> Value {
@@ -1144,7 +1144,15 @@ impl Session {
                 "serverInfo": {"name": "crud-code", "version": env!("CARGO_PKG_VERSION")}
             })),
             ("tools/list", _) => {
-                let mut tools = vec![show_files_tool(), show_git_tool(), crate::report::definition(), crate::sanitizer::definition(), crate::procs::definition(), crate::profile::definition()];
+                let mut tools = vec![
+                    show_files_tool(),
+                    show_git_tool(),
+                    crate::report::definition(),
+                    crate::sanitizer::definition(),
+                    crate::procs::definition(),
+                    crate::profile::definition(),
+                    crate::github::definition(),
+                ];
                 if self.handoff_tool {
                     tools.push(ask_work_tool());
                 }
@@ -1203,6 +1211,17 @@ impl Session {
                 self.start_job(request_id, rpc_id.clone(), "show_processes", &args, move || {
                     let live = crate::procs::Live::new(spec, wake);
                     crate::panel::Done { text: live.reply(), is_error: false, panel: Some(crate::panel::Panel::Processes(std::sync::Arc::new(live))) }
+                });
+                return;
+            }
+            // gh run off the window's thread: in a work tab, inside its sandbox, as its own login.
+            ("tools/call", Some(rpc_id)) if m["params"]["name"] == "show_github" => {
+                let args = m["params"]["arguments"].clone();
+                let ctx = crate::github::Ctx { sandbox: self.opts.sandbox.clone(), gh_dir: self.opts.env.iter().find(|(k, _)| k == "GH_CONFIG_DIR").map(|(_, v)| v.clone()) };
+                let input = args.clone();
+                self.start_job(request_id, rpc_id.clone(), "show_github", &args, move || {
+                    let (text, is_error, shown) = crate::github::run(&input, &ctx);
+                    crate::panel::Done { text, is_error, panel: shown.map(crate::panel::Panel::Github) }
                 });
                 return;
             }

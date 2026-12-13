@@ -588,6 +588,10 @@ fn result(o: &mut Out, b: &Block, expand: bool) {
             o.panel(s.fit.rows(|| s.guess()));
             return;
         }
+        Some(crate::panel::Panel::Github(g)) => {
+            o.panel(g.fit.rows(|| g.guess()));
+            return;
+        }
         Some(crate::panel::Panel::Processes(live)) => {
             o.panel(live.height());
             return;
@@ -826,6 +830,10 @@ fn tool(o: &mut Out, b: &Block, expand: bool) {
         crate::thumbs::SHOW_TOOL => named(&mut head, "Show files", &sanitize(&crate::thumbs::summary(&input))),
         crate::report::TOOL => named(&mut head, "Report", &sanitize(&crate::report::title(&input))),
         crate::sanitizer::TOOL => named(&mut head, "Sanitizer log", &sanitize(&crate::config::tilde(std::path::Path::new(&s("path"))))),
+        crate::github::TOOL => {
+            let what = [s("repo"), s("owner")].into_iter().find(|v| !v.is_empty()).unwrap_or_else(|| "your repositories".into());
+            named(&mut head, "GitHub", &sanitize(&what))
+        }
         crate::profile::TOOL => named(&mut head, "Profile", &sanitize(&crate::config::tilde(std::path::Path::new(&s("path"))))),
         crate::procs::TOOL => {
             let list =

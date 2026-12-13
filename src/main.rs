@@ -23,6 +23,7 @@ mod engine;
 mod filecheck;
 mod fileedit;
 mod fonts;
+mod github;
 mod gitview;
 mod grid;
 mod handoff;
@@ -1380,6 +1381,13 @@ impl App {
             Input::Press { x, y, button: 1, .. } if self.panel_hits.iter().any(|h| h.r.contains(x, y)) => {
                 if let Some(h) = self.panel_hits.iter().find(|h| h.r.contains(x, y)).copied() {
                     // What was clicked stays under the pointer while the panel grows or shrinks.
+                    // A link in it: the page in the browser.
+                    if let panel::Act::Link(_) = h.act {
+                        if let Some(url) = panel::link(&self.panes[cur].s.blocks, &h) {
+                            platform::open(std::ffi::OsStr::new(&url));
+                        }
+                        return;
+                    }
                     // A place in it: its file, at the line.
                     if let panel::Act::Place(..) = h.act {
                         let s = &self.panes[cur].s;

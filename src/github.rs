@@ -1,0 +1,964 @@
+//! show_github: GitHub repositories as a panel in the conversation, from the GitHub CLI's JSON:
+//! someone's (or your) repositories, each with its language, stars, forks and when it changed;
+//! or one repository: its figures, languages, recent commits and workflow runs. A click opens it
+//! on GitHub. A work tab runs `gh` inside its sandbox, logged in as the work account (its own
+//! GH_CONFIG_DIR), never with your token.
+
+use std::io::Read;
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+use crate::desk::{self, Desk, Rect};
+use crate::pics::Band;
+
+pub const TOOL: &str = "mcp__crud__show_github";
+/// Repositories listed at most, and shown before "Show more".
+const MOST_REPOS: u64 = 100;
+const SHOWN: usize = 15;
+/// `gh` given this long a call.
+const MOST_TIME: Duration = Duration::from_secs(40);
+
+/// Where `gh` runs: a work tab's sandbox (bwrap's arguments), its own login.
+#[derive(Clone, Debug, Default)]
+pub struct Ctx {
+    pub sandbox: Option<Vec<String>>,
+    pub gh_dir: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Repo {
+    pub name: String,
+    /// owner/name.
+    pub full: String,
+    pub description: String,
+    pub fork: bool,
+    pub private: bool,
+    pub archived: bool,
+    pub stars: u64,
+    pub forks: u64,
+    pub language: Option<String>,
+    /// Last pushed to (seconds; else updated): what GitHub lists them by.
+    pub when: i64,
+    pub url: String,
+    /// What it's a fork of (owner/name).
+    pub parent: Option<String>,
+}
+
+impl Repo {
+    /// The line under its name: what it's forked from, its description.
+    pub fn line(&self) -> String {
+        match &self.parent {
+            Some(p) if self.description.is_empty() => format!("Forked from {p}"),
+            Some(p) => format!("Forked from {p} · {}", self.description),
+            None => self.description.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Commit {
+    pub sha: String,
+    pub message: String,
+    pub author: String,
+    pub when: i64,
+}
+
+#[derive(Clone, Debug)]
+pub struct Run {
+    /// Passed, failed; none: still running (or queued).
+    pub ok: Option<bool>,
+    pub workflow: String,
+    pub title: String,
+    pub branch: String,
+    pub when: i64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Detail {
+    pub repo: Repo,
+    pub watchers: u64,
+    pub issues: u64,
+    pub prs: u64,
+    /// By bytes, most first.
+    pub languages: Vec<(String, u64)>,
+    pub release: Option<(String, i64)>,
+    pub license: Option<String>,
+    pub topics: Vec<String>,
+    pub branch: String,
+    pub size_kb: u64,
+    pub commits: Vec<Commit>,
+    pub runs: Vec<Run>,
+}
+
+#[derive(Debug)]
+pub enum Data {
+    List { owner: String, repos: Vec<Repo>, cut: bool },
+    One(Box<Detail>),
+}
+
+/// What's shown, and what's clicked in it: `links[0]` the owner's or repository's page, then
+/// the repositories (or commits) in order.
+#[derive(Debug)]
+pub struct Shown {
+    pub data: Data,
+    pub links: Vec<String>,
+    pub all: std::sync::atomic::AtomicBool,
+    pub fit: crate::panel::Fit,
+}
+
+// ------------------------------------------------------------------------------- reading ---
+
+fn time(v: &Value) -> i64 {
+    v.as_str().and_then(|s| s.parse::<jiff::Timestamp>().ok()).map_or(0, |t| t.as_second())
+}
+
+fn text(v: &Value) -> String {
+    v.as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn repo(v: &Value) -> Repo {
+    let full = text(&v["nameWithOwner"]);
+    Repo {
+        name: text(&v["name"]),
+        description: text(&v["description"]),
+        fork: v["isFork"].as_bool().unwrap_or(false),
+        private: v["isPrivate"].as_bool().unwrap_or(false),
+        archived: v["isArchived"].as_bool().unwrap_or(false),
+        stars: v["stargazerCount"].as_u64().unwrap_or(0),
+        forks: v["forkCount"].as_u64().unwrap_or(0),
+        language: v["primaryLanguage"]["name"].as_str().map(str::to_string),
+        when: Some(time(&v["pushedAt"])).filter(|&t| t > 0).unwrap_or_else(|| time(&v["updatedAt"])),
+        url: v["url"].as_str().map_or_else(|| format!("https://github.com/{full}"), str::to_string),
+        // (gh gives a parent's name and owner: {"name": "element", "owner": {"login": "kushview"}}.)
+        parent: match (v["parent"]["owner"]["login"].as_str(), v["parent"]["name"].as_str()) {
+            (Some(o), Some(n)) => Some(format!("{o}/{n}")),
+            (None, Some(n)) => Some(n.to_string()),
+            _ => None,
+        },
+        full,
+    }
+}
+
+/// `gh repo list`'s JSON.
+pub fn list(json: &str, owner: &str, limit: u64) -> Result<Data, String> {
+    let v: Value = serde_json::from_str(json).map_err(|e| format!("gh said something unexpected: {e}."))?;
+    let mut repos: Vec<Repo> = v.as_array().into_iter().flatten().map(repo).collect();
+    repos.sort_by_key(|r| std::cmp::Reverse(r.when));
+    let owner = repos.first().and_then(|r| r.full.split_once('/')).map_or(owner.to_string(), |(o, _)| o.to_string());
+    let cut = repos.len() as u64 >= limit;
+    Ok(Data::List { owner, repos, cut })
+}
+
+/// `gh repo view`'s JSON, with `gh api …/commits` and `gh run list` (when they answered).
+pub fn detail(json: &str, commits: Option<&str>, runs: Option<&str>) -> Result<Data, String> {
+    let v: Value = serde_json::from_str(json).map_err(|e| format!("gh said something unexpected: {e}."))?;
+    let mut languages: Vec<(String, u64)> = v["languages"].as_array().into_iter().flatten().filter_map(|l| Some((l["node"]["name"].as_str()?.to_string(), l["size"].as_u64()?))).collect();
+    languages.sort_by_key(|l| std::cmp::Reverse(l.1));
+    let commits = commits
+        .and_then(|c| serde_json::from_str::<Value>(c).ok())
+        .and_then(|c| c.as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .map(|c| Commit {
+            sha: c["sha"].as_str().unwrap_or("").chars().take(7).collect(),
+            message: c["commit"]["message"].as_str().unwrap_or("").lines().next().unwrap_or("").trim().to_string(),
+            author: c["author"]["login"].as_str().or_else(|| c["commit"]["author"]["name"].as_str()).unwrap_or("").to_string(),
+            when: time(&c["commit"]["author"]["date"]),
+        })
+        .collect();
+    let runs = runs
+        .and_then(|r| serde_json::from_str::<Value>(r).ok())
+        .and_then(|r| r.as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .map(|r| Run {
+            ok: (r["status"].as_str() == Some("completed")).then(|| r["conclusion"].as_str() == Some("success")),
+            workflow: text(&r["workflowName"]),
+            title: text(&r["displayTitle"]),
+            branch: text(&r["headBranch"]),
+            when: time(&r["createdAt"]),
+        })
+        .collect();
+    Ok(Data::One(Box::new(Detail {
+        repo: repo(&v),
+        watchers: v["watchers"]["totalCount"].as_u64().unwrap_or(0),
+        issues: v["issues"]["totalCount"].as_u64().unwrap_or(0),
+        prs: v["pullRequests"]["totalCount"].as_u64().unwrap_or(0),
+        languages,
+        release: v["latestRelease"]["tagName"].as_str().map(|t| (t.to_string(), time(&v["latestRelease"]["publishedAt"]))),
+        license: v["licenseInfo"]["name"].as_str().filter(|n| !n.is_empty()).map(str::to_string),
+        topics: v["repositoryTopics"].as_array().into_iter().flatten().filter_map(|t| t["name"].as_str().or_else(|| t["topic"]["name"].as_str()).map(str::to_string)).collect(),
+        branch: text(&v["defaultBranchRef"]["name"]),
+        size_kb: v["diskUsage"].as_u64().unwrap_or(0),
+        commits,
+        runs,
+    })))
+}
+
+impl Shown {
+    pub fn new(data: Data) -> Shown {
+        let links = match &data {
+            Data::List { owner, repos, .. } => std::iter::once(format!("https://github.com/{owner}")).chain(repos.iter().map(|r| r.url.clone())).collect(),
+            Data::One(d) => std::iter::once(d.repo.url.clone()).chain(d.commits.iter().map(|c| format!("{}/commit/{}", d.repo.url, c.sha))).collect(),
+        };
+        Shown { data, links, all: Default::default(), fit: crate::panel::Fit::default() }
+    }
+
+    /// Rows it might take before it's drawn and known.
+    pub fn guess(&self) -> usize {
+        match &self.data {
+            Data::List { repos, .. } => {
+                let n = if self.all.load(std::sync::atomic::Ordering::Relaxed) { repos.len() } else { repos.len().min(SHOWN) };
+                (4.0 + repos.iter().take(n).map(|r| if r.line().is_empty() { 1.8 } else { 2.5 }).sum::<f32>() + if n < repos.len() { 1.8 } else { 0.0 }).ceil() as usize
+            }
+            Data::One(d) => (9.5 + if d.languages.is_empty() { 0.0 } else { 4.0 } + d.commits.len() as f32 * 1.6 + 2.0 + d.runs.len() as f32 * 1.6 + 2.0).ceil() as usize,
+        }
+    }
+
+    /// What Claude hears: short, the panel says the rest.
+    pub fn reply(&self) -> String {
+        let n = count;
+        match &self.data {
+            Data::List { owner, repos, cut } => {
+                let stars: u64 = repos.iter().map(|r| r.stars).sum();
+                let forks = repos.iter().filter(|r| r.fork).count();
+                let names: Vec<&str> = repos.iter().take(8).map(|r| r.name.as_str()).collect();
+                format!(
+                    "Shown to the user: {owner}'s {}{} ({} in all{}). Most recently changed: {}. They see the list (each with its description, language, stars and when it changed), so there's no need to repeat it.",
+                    if *cut { "most recent " } else { "" },
+                    n(repos.len() as u64, "repository"),
+                    n(stars, "star"),
+                    if forks > 0 { format!(", {forks} of them forks") } else { String::new() },
+                    names.join(", ")
+                )
+            }
+            Data::One(d) => {
+                let r = &d.repo;
+                let total: u64 = d.languages.iter().map(|l| l.1).sum::<u64>().max(1);
+                let langs: Vec<String> = d.languages.iter().take(4).map(|(l, b)| format!("{l} {:.0}%", *b as f64 * 100.0 / total as f64)).collect();
+                let mut s = format!(
+                    "Shown to the user: {}: {}, {}, {} open issue{}, {} open pull request{}",
+                    r.full,
+                    n(r.stars, "star"),
+                    n(r.forks, "fork"),
+                    d.issues,
+                    if d.issues == 1 { "" } else { "s" },
+                    d.prs,
+                    if d.prs == 1 { "" } else { "s" }
+                );
+                if let Some((t, _)) = &d.release {
+                    s.push_str(&format!(", latest release {t}"));
+                }
+                if !langs.is_empty() {
+                    s.push_str(&format!("; {}", langs.join(", ")));
+                }
+                if let Some(c) = d.commits.first() {
+                    s.push_str(&format!("; last commit \"{}\"", c.message));
+                }
+                if let Some(run) = d.runs.first() {
+                    s.push_str(&format!(
+                        "; last workflow run {}",
+                        match run.ok {
+                            Some(true) => "passed",
+                            Some(false) => "failed",
+                            None => "still running",
+                        }
+                    ));
+                }
+                s.push_str(". They see it all, so there's no need to repeat it.");
+                s
+            }
+        }
+    }
+}
+
+/// "1 star", "3 stars", "2 repositories".
+fn count(k: u64, one: &str) -> String {
+    let many = match one.strip_suffix('y') {
+        Some(stem) => format!("{stem}ies"),
+        None => format!("{one}s"),
+    };
+    format!("{k} {}", if k == 1 { one } else { &many })
+}
+
+// ----------------------------------------------------------------------------- the tool ---
+
+/// What Claude is told about it (tools/list).
+pub fn definition() -> Value {
+    serde_json::json!({
+        "name": "show_github",
+        "description": "Show the user GitHub repositories in Crud-Code, the app this conversation runs in, as a neat panel: someone's (by default the user's own) repositories with their descriptions, languages, stars, forks and when they last changed; or one repository's figures (stars, forks, watchers, open issues and pull requests, latest release), languages, recent commits and workflow runs. Use it whenever the user asks about their GitHub, their repositories or a repository's stats, instead of running gh or git yourself. Crud-Code runs the GitHub CLI for it, logged in as this tab's account. You get back a short summary; the user sees the rest, so don't repeat it.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "repo": {"type": "string", "description": "One repository to show: owner/name (or a name of the user's own)."},
+                "owner": {"type": "string", "description": "Whose repositories to list (a user or an organisation); left out: the user's own."},
+                "limit": {"type": "number", "description": "Repositories listed at most (30 if left out, up to 100)."}
+            }
+        }
+    })
+}
+
+/// A user, organisation or repository name GitHub could have (and `gh` can't take for an option).
+fn name_ok(s: &str, slash: bool) -> bool {
+    !s.is_empty()
+        && s.len() <= 140
+        && !s.starts_with(['-', '.', '/'])
+        && s.matches('/').count() <= usize::from(slash)
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/'))
+}
+
+/// `gh` with `args`: what it printed, or why not.
+fn gh(ctx: &Ctx, args: &[&str]) -> Result<String, String> {
+    let mut cmd = match &ctx.sandbox {
+        Some(bw) => {
+            let mut c = std::process::Command::new("bwrap");
+            c.args(bw);
+            // The work account's own login, never a token from this desktop's environment.
+            for k in ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"] {
+                c.args(["--unsetenv", k]);
+            }
+            if let Some(dir) = &ctx.gh_dir {
+                c.args(["--setenv", "GH_CONFIG_DIR", dir]);
+            }
+            c.args(["--", "gh"]);
+            c
+        }
+        None => {
+            let mut c = std::process::Command::new("gh");
+            if let Some(dir) = &ctx.gh_dir {
+                c.env("GH_CONFIG_DIR", dir);
+            }
+            c
+        }
+    };
+    cmd.args(args).env("GH_PROMPT_DISABLED", "1").env("NO_COLOR", "1").env("GH_NO_UPDATE_NOTIFIER", "1");
+    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { "The GitHub CLI (gh) isn't installed.".to_string() } else { format!("Couldn't run gh: {e}.") })?;
+    let read = |s: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut v = Vec::new();
+            if let Some(mut s) = s {
+                let _ = s.by_ref().take(16 << 20).read_to_end(&mut v);
+            }
+            v
+        })
+    };
+    let out = read(child.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>));
+    let err = read(child.stderr.take().map(|s| Box::new(s) as Box<dyn Read + Send>));
+    let deadline = Instant::now() + MOST_TIME;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break Some(s),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let (out, err) = (out.join().unwrap_or_default(), err.join().unwrap_or_default());
+    match status {
+        None => Err(format!("gh didn't answer in {} s.", MOST_TIME.as_secs())),
+        Some(s) if s.success() => Ok(String::from_utf8_lossy(&out).into_owned()),
+        Some(_) => {
+            let e = String::from_utf8_lossy(&err);
+            let said = e.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("gh failed.");
+            Err(if !(said.contains("gh auth login") || said.contains("not logged")) {
+                said.to_string()
+            } else if ctx.sandbox.is_some() {
+                "This account isn't logged in to GitHub: log it in under Settings.".to_string()
+            } else {
+                "Not logged in to GitHub: run gh auth login.".to_string()
+            })
+        }
+    }
+}
+
+/// The call's work, off the window's thread: what Claude hears, whether it's an error, and
+/// what's shown.
+pub fn run(input: &Value, ctx: &Ctx) -> (String, bool, Option<Shown>) {
+    let repo_arg = input.get("repo").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let owner_arg = input.get("owner").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let got = if let Some(r) = repo_arg {
+        let r = r.trim_start_matches("https://github.com/").trim_end_matches('/').trim_end_matches(".git");
+        if !name_ok(r, true) {
+            return (format!("Not a repository name: {r}."), true, None);
+        }
+        let view = gh(
+            ctx,
+            &[
+                "repo",
+                "view",
+                r,
+                "--json",
+                "name,nameWithOwner,description,url,stargazerCount,forkCount,watchers,issues,pullRequests,languages,latestRelease,pushedAt,updatedAt,licenseInfo,defaultBranchRef,repositoryTopics,isPrivate,isFork,isArchived,parent,primaryLanguage,diskUsage",
+            ],
+        );
+        view.and_then(|v| {
+            let full = serde_json::from_str::<Value>(&v).ok().and_then(|j| j["nameWithOwner"].as_str().map(str::to_string)).unwrap_or_else(|| r.to_string());
+            let commits = gh(ctx, &["api", &format!("repos/{full}/commits?per_page=8")]).ok();
+            let runs = gh(ctx, &["run", "list", "-R", &full, "--limit", "5", "--json", "status,conclusion,workflowName,displayTitle,headBranch,createdAt"]).ok();
+            detail(&v, commits.as_deref(), runs.as_deref())
+        })
+    } else {
+        if owner_arg.is_some_and(|o| !name_ok(o, false)) {
+            return (format!("Not a GitHub user or organisation: {}.", owner_arg.unwrap_or("")), true, None);
+        }
+        let limit = input.get("limit").and_then(Value::as_u64).unwrap_or(30).clamp(1, MOST_REPOS);
+        let limit_s = limit.to_string();
+        let mut args = vec!["repo", "list"];
+        args.extend(owner_arg);
+        args.extend(["--limit", &limit_s, "--json", "name,nameWithOwner,description,isFork,isPrivate,isArchived,stargazerCount,forkCount,primaryLanguage,updatedAt,pushedAt,url,parent"]);
+        gh(ctx, &args).and_then(|v| list(&v, owner_arg.unwrap_or("you"), limit))
+    };
+    match got {
+        Ok(data) => {
+            let s = Shown::new(data);
+            (s.reply(), false, Some(s))
+        }
+        Err(e) => (e, true, None),
+    }
+}
+
+// ------------------------------------------------------------------------------- drawing ---
+
+/// GitHub's colour for a language (its own list's), else one of its own.
+fn lang_colour(name: &str) -> u32 {
+    match name {
+        "Rust" => 0xdea584,
+        "C" => 0x555555,
+        "C++" => 0xf34b7d,
+        "C#" => 0x178600,
+        "Python" => 0x3572a5,
+        "Shell" => 0x89e051,
+        "JavaScript" => 0xf1e05a,
+        "TypeScript" => 0x3178c6,
+        "Go" => 0x00add8,
+        "Java" => 0xb07219,
+        "Kotlin" => 0xa97bff,
+        "Swift" => 0xf05138,
+        "Lua" => 0x000080,
+        "HTML" => 0xe34c26,
+        "CSS" => 0x563d7c,
+        "QML" => 0x44a51c,
+        "Makefile" => 0x427819,
+        "CMake" => 0xda3434,
+        "Meson" => 0x007800,
+        "Zig" => 0xec915c,
+        "Nix" => 0x7e7eff,
+        "Vala" => 0xa56de2,
+        "Assembly" => 0x6e4c13,
+        "Dockerfile" => 0x384d54,
+        "Ruby" => 0x701516,
+        "PHP" => 0x4f5d95,
+        "Objective-C" => 0x438eff,
+        "Haskell" => 0x5e5086,
+        "Dart" => 0x00b4ab,
+        "Perl" => 0x0298c3,
+        "PowerShell" => 0x012456,
+        "GLSL" => 0x5686a5,
+        "Vim Script" => 0x199f4b,
+        "Emacs Lisp" => 0xc065db,
+        "Jupyter Notebook" => 0xda5b0b,
+        "Roff" => 0xecdebe,
+        _ => {
+            let h = name.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
+            crate::theme::from_hsl((h % 360) as f64 / 360.0, 0.55, 0.55)
+        }
+    }
+}
+
+/// A click: every repository listed.
+pub fn act(s: &Shown, a: crate::panel::Act) {
+    if a == crate::panel::Act::More {
+        s.all.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The page a click opens (GitHub's only).
+pub fn link(s: &Shown, k: u32) -> Option<&str> {
+    s.links.get(k as usize).map(String::as_str).filter(|u| u.starts_with("https://github.com/"))
+}
+
+/// The panel over its band: the rows it needs (none if none of it is on screen).
+pub fn draw(d: &mut Desk, band: &Band, s: &Shown, at: (f32, f32), cell: (f32, f32), mouse: (f32, f32), hits: &mut Vec<crate::panel::Hit>) -> Option<usize> {
+    let (cw, ch) = cell;
+    let x = at.0 + band.col as f32 * cw;
+    let top = at.1 + band.row as f32 * ch;
+    let full = band.cols as f32 * cw;
+    let w = (full - d.u(10.0)).min(d.u(1000.0)).max(d.u(160.0));
+    let mut h = None;
+    for &(y0, y1) in &band.open {
+        let clip = Rect::new(x - 2.0, at.1 + y0 as f32 * ch, full + 4.0, (y1 - y0) as f32 * ch);
+        d.clip(Some(clip));
+        let m = clip.contains(mouse.0, mouse.1).then_some(mouse);
+        let mut hit = |r: Rect, act: crate::panel::Act| {
+            let r = r.and(&clip);
+            if r.w > 0.0 && r.h > 0.0 {
+                hits.push(crate::panel::Hit { r, block: band.block, act });
+            }
+        };
+        h = Some(lay(d, s, x, top, w, m, &mut hit));
+        d.clip(None);
+    }
+    h.map(|h| (h / ch).ceil() as usize)
+}
+
+/// A rounded label from `x`: its width.
+fn tag(d: &mut Desk, x: f32, cy: f32, text: &str, c: u32) -> f32 {
+    let l = d.look;
+    let h = d.u(20.0);
+    let w = d.width(text, desk::SMALL, false) + d.u(16.0);
+    let r = Rect::new(x, (cy - h / 2.0).round(), w, h);
+    d.frame(r, h / 2.0, desk::mix(l.card, c, 0.08), desk::mix(l.card, c, 0.35));
+    d.text(r.x + d.u(8.0), cy, text, desk::SMALL, false, c);
+    w
+}
+
+/// A fork's icon (two rings joined, down to one) from `x`, its middle at `cy`: its width.
+fn fork_icon(d: &mut Desk, x: f32, cy: f32, c: u32) -> f32 {
+    let (w, r, t) = (d.u(11.0), d.u(2.2).max(2.0), d.u(1.2).max(1.0));
+    let (top, bottom) = (cy - d.u(4.0), cy + d.u(4.0));
+    let (lx, rx, mx) = (x + r, x + w - r, x + w / 2.0);
+    d.ring(lx, top, r, t, c);
+    d.ring(rx, top, r, t, c);
+    d.ring(mx, bottom, r, t, c);
+    let join = cy - d.u(0.5);
+    d.fill(Rect::new(lx - t / 2.0, top + r - t / 2.0, t, join - top - r + t), 0.0, c);
+    d.fill(Rect::new(rx - t / 2.0, top + r - t / 2.0, t, join - top - r + t), 0.0, c);
+    d.fill(Rect::new(lx - t / 2.0, join, rx - lx + t, t), 0.0, c);
+    d.fill(Rect::new(mx - t / 2.0, join, t, bottom - r - join + t / 2.0), 0.0, c);
+    w
+}
+
+/// A language's dot and name from `x`: its width.
+fn language(d: &mut Desk, x: f32, cy: f32, name: &str, c: u32) -> f32 {
+    let r = d.u(4.5);
+    d.fill(Rect::new(x, (cy - r).round(), 2.0 * r, 2.0 * r), r, lang_colour(name));
+    2.0 * r + d.u(6.0) + d.text(x + 2.0 * r + d.u(6.0), cy, name, desk::SMALL, false, c)
+}
+
+/// The header card: a disc with `initial`, the title (`owner/` dim before it), what's under
+/// it, and an "Open on GitHub" button: its height.
+#[allow(clippy::too_many_arguments)]
+fn header(
+    d: &mut Desk,
+    x: f32,
+    y: f32,
+    w: f32,
+    initial: &str,
+    owner: &str,
+    title: &str,
+    sub: &[String],
+    tags: &[String],
+    mouse: Option<(f32, f32)>,
+    hit: &mut dyn FnMut(Rect, crate::panel::Act),
+) -> f32 {
+    let l = d.look;
+    let (pad, vp, icon) = (d.u(16.0), d.u(14.0), d.u(17.0));
+    let tp = crate::report::pitch(d, desk::BIG);
+    let bp = crate::report::pitch(d, desk::BODY);
+    let tag_h = if tags.is_empty() { 0.0 } else { d.u(28.0) };
+    let text_h = tp + sub.len() as f32 * bp + tag_h;
+    let h = vp * 2.0 + text_h.max(icon * 2.0);
+    d.card(Rect::new(x, y, w, h));
+    let (cx, cy) = (x + pad + icon, y + vp + icon);
+    d.fill(Rect::new(cx - icon, cy - icon, 2.0 * icon, 2.0 * icon), icon, desk::mix(l.card, l.accent, if l.light { 0.18 } else { 0.28 }));
+    let iw = d.width(initial, desk::BIG, true);
+    d.text(cx - iw / 2.0, cy, initial, desk::BIG, true, l.accent);
+    let tx = x + pad + icon * 2.0 + d.u(14.0);
+    let ty = y + vp + ((icon * 2.0 - text_h).max(0.0) / 2.0).round();
+    let label = "Open on GitHub";
+    let bw = d.width(label, desk::BODY, true) + d.u(26.0);
+    let q = Rect::new(x + w - pad - bw, (ty + tp / 2.0 - d.u(15.0)).round(), bw, d.u(30.0));
+    d.button(q, label, desk::Btn::Normal, mouse.is_some_and(|(mx, my)| q.contains(mx, my)));
+    hit(q, crate::panel::Act::Link(0));
+    let room = q.x - d.u(12.0) - tx;
+    let mut px = tx;
+    if !owner.is_empty() {
+        let o = format!("{owner}/");
+        px += d.text(px, ty + tp / 2.0, &o, desk::BIG, false, l.dim);
+    }
+    let t = d.fit(title, desk::BIG, true, (room - (px - tx)).max(d.u(30.0)));
+    d.text(px, ty + tp / 2.0, &t, desk::BIG, true, l.fg);
+    for (k, line) in sub.iter().enumerate() {
+        let t = d.fit(line, desk::BODY, false, x + w - pad - tx);
+        d.text(tx, ty + tp + k as f32 * bp + bp / 2.0, &t, desk::BODY, false, l.dim);
+    }
+    // Its topics, as many as fit.
+    let mut gx = tx;
+    let cy = ty + tp + sub.len() as f32 * bp + tag_h / 2.0 + d.u(2.0);
+    for t in tags {
+        if gx + d.width(t, desk::SMALL, false) + d.u(16.0) > x + w - pad {
+            break;
+        }
+        gx += tag(d, gx, cy, t, l.accent) + d.u(6.0);
+    }
+    h
+}
+
+/// The panel drawn from (x, top), `w` wide: its height.
+fn lay(d: &mut Desk, s: &Shown, x: f32, top: f32, w: f32, mouse: Option<(f32, f32)>, hit: &mut dyn FnMut(Rect, crate::panel::Act)) -> f32 {
+    use crate::panel::Act;
+    let l = d.look;
+    let pad = d.u(16.0);
+    let gap = d.u(10.0);
+    let under = |r: &Rect| mouse.is_some_and(|(mx, my)| r.contains(mx, my));
+    let now = jiff::Timestamp::now().as_second();
+    let ago = |t: i64| if t > 0 { crate::gitview::ago(t, now) } else { String::new() };
+    let n = count;
+    let mut y = top + d.u(4.0);
+    match &s.data {
+        Data::List { owner, repos, cut } => {
+            let stars: u64 = repos.iter().map(|r| r.stars).sum();
+            let forks: u64 = repos.iter().map(|r| r.forks).sum();
+            let sub = format!("{}{} · {} · {}", if *cut { "Latest " } else { "" }, n(repos.len() as u64, "repository"), n(stars, "star"), n(forks, "fork"));
+            let initial = owner.chars().next().map_or("?".into(), |c| c.to_uppercase().to_string());
+            y += header(d, x, y, w, &initial, "", owner, &[sub], &[], mouse, hit) + gap;
+            if repos.is_empty() {
+                return y - top;
+            }
+            let shown = if s.all.load(std::sync::atomic::Ordering::Relaxed) { repos.len() } else { repos.len().min(SHOWN) };
+            let mark = d.ops.len();
+            let card_top = y;
+            let (ix, ir) = (x + pad, x + w - pad);
+            // The right-hand columns: language, stars, forks, when; as wide as their widest.
+            let when_w = repos[..shown].iter().map(|r| d.width(&ago(r.when), desk::SMALL, false)).fold(0.0, f32::max);
+            let lang_w = repos[..shown].iter().filter_map(|r| r.language.as_deref()).map(|n| d.width(n, desk::SMALL, false) + d.u(15.0)).fold(0.0, f32::max);
+            let star_w = d.width("★ 0000", desk::SMALL, false);
+            let x_when = ir - when_w;
+            let x_fork = x_when - d.u(18.0) - star_w * 0.8;
+            let x_star = x_fork - d.u(10.0) - star_w;
+            let x_lang = x_star - d.u(14.0) - lang_w;
+            let wide = x_lang > ix + d.u(260.0);
+            for (k, r) in repos[..shown].iter().enumerate() {
+                if k > 0 {
+                    d.row_line(x + d.u(1.0), x + w - d.u(1.0), y);
+                }
+                let below = r.line();
+                let rh = if below.is_empty() { d.u(42.0) } else { d.u(56.0) };
+                let q = Rect::new(x + d.u(5.0), y + d.u(3.0), w - d.u(10.0), rh - d.u(6.0));
+                if under(&q) {
+                    d.fill(q, d.u(7.0), l.hover);
+                }
+                hit(q, Act::Link(k as u32 + 1));
+                let line1 = if below.is_empty() { y + rh / 2.0 } else { y + d.u(19.0) };
+                let name_room = if wide { x_lang - d.u(16.0) } else { ir - when_w - d.u(16.0) } - ix;
+                let name = d.fit(&r.name, desk::BODY, true, name_room.max(d.u(40.0)));
+                let mut nx = ix + d.text(ix, line1, &name, desk::BODY, true, l.accent) + d.u(8.0);
+                for (on, t, c) in [(r.private, "Private", l.warn), (r.fork, "Fork", l.dim), (r.archived, "Archived", l.err)] {
+                    if on && nx + d.u(70.0) < ix + name_room {
+                        nx += tag(d, nx, line1, t, c) + d.u(6.0);
+                    }
+                }
+                if !below.is_empty() {
+                    let room = if wide { x_lang - d.u(16.0) } else { ir } - ix;
+                    let t = d.fit(&below, desk::SMALL, false, room);
+                    d.text(ix, y + d.u(39.0), &t, desk::SMALL, false, l.dim);
+                }
+                if wide {
+                    if let Some(lang) = &r.language {
+                        language(d, x_lang, line1, lang, l.dim);
+                    }
+                    d.text(x_star, line1, &format!("★ {}", r.stars), desk::SMALL, false, if r.stars > 0 { l.fg } else { l.faint });
+                    let c = if r.forks > 0 { l.fg } else { l.faint };
+                    let iw = fork_icon(d, x_fork, line1, c);
+                    d.text(x_fork + iw + d.u(5.0), line1, &r.forks.to_string(), desk::SMALL, false, c);
+                }
+                d.text_right(ir, line1, &ago(r.when), desk::SMALL, false, l.faint);
+                y += rh;
+            }
+            if shown < repos.len() {
+                d.row_line(x + d.u(1.0), x + w - d.u(1.0), y);
+                let rh = d.u(40.0);
+                let q = Rect::new(x + d.u(5.0), y + d.u(3.0), w - d.u(10.0), rh - d.u(6.0));
+                if under(&q) {
+                    d.fill(q, d.u(7.0), l.hover);
+                }
+                hit(q, Act::More);
+                d.text(ix, y + rh / 2.0, &format!("Show {} more", repos.len() - shown), desk::BODY, true, l.accent);
+                y += rh;
+            }
+            crate::report::under_card(d, mark, Rect::new(x, card_top, w, y - card_top));
+            y += d.u(6.0);
+        }
+        Data::One(dt) => {
+            let r = &dt.repo;
+            let (owner, name) = r.full.split_once('/').unwrap_or(("", &r.full));
+            let mut sub = Vec::new();
+            if !r.description.is_empty() {
+                sub.push(r.description.clone());
+            }
+            let mut facts = vec![if r.private { "Private".to_string() } else { "Public".to_string() }];
+            if let Some(p) = &r.parent {
+                facts.push(format!("fork of {p}"));
+            }
+            if r.archived {
+                facts.push("archived".into());
+            }
+            if let Some(lic) = &dt.license {
+                facts.push(lic.clone());
+            }
+            if !dt.branch.is_empty() {
+                facts.push(format!("{} branch", dt.branch));
+            }
+            if dt.size_kb > 0 {
+                facts.push(if dt.size_kb >= 1024 { format!("{:.1} MB", dt.size_kb as f64 / 1024.0) } else { format!("{} KB", dt.size_kb) });
+            }
+            facts.push(format!("pushed {}", ago(r.when)));
+            sub.push(facts.join(" · "));
+            let initial = name.chars().next().map_or("?".into(), |c| c.to_uppercase().to_string());
+            y += header(d, x, y, w, &initial, owner, name, &sub, &dt.topics, mouse, hit) + gap;
+            // Its figures, as tiles.
+            let mut tiles: Vec<(String, String, Option<u32>)> = vec![
+                (r.stars.to_string(), "Stars".into(), None),
+                (r.forks.to_string(), "Forks".into(), None),
+                (dt.watchers.to_string(), "Watching".into(), None),
+                (dt.issues.to_string(), "Open issues".into(), (dt.issues > 0).then_some(l.warn)),
+                (dt.prs.to_string(), "Open pull requests".into(), (dt.prs > 0).then_some(l.accent)),
+            ];
+            if let Some((t, when)) = &dt.release {
+                tiles.push((t.clone(), format!("Released {}", ago(*when)), Some(l.ok)));
+            }
+            let tp = d.u(14.0);
+            let vh = crate::report::pitch(d, desk::TITLE);
+            let lh = crate::report::pitch(d, desk::SMALL);
+            let most = tiles.iter().map(|(v, lab, _)| d.width(v, desk::TITLE, true).max(d.width(lab, desk::SMALL, false)) + 2.0 * tp).fold(0.0, f32::max);
+            let mut per = tiles.len();
+            while per > 1 && (w - gap * (per - 1) as f32) / (per as f32) < most {
+                per -= 1;
+            }
+            // Rows as even as they can be, each as wide as the panel.
+            let rows = tiles.len().div_ceil(per);
+            let per = tiles.len().div_ceil(rows);
+            let th = tp + vh + lh + d.u(10.0);
+            for (k, (v, lab, c)) in tiles.iter().enumerate() {
+                let (row, col) = (k / per, k % per);
+                let here = (tiles.len() - row * per).min(per);
+                let tw = ((w - gap * (here - 1) as f32) / here as f32).floor();
+                let q = Rect::new(x + col as f32 * (tw + gap), y + row as f32 * (th + gap), if col + 1 == here { w - col as f32 * (tw + gap) } else { tw }, th);
+                d.card(q);
+                let vcy = q.y + tp + vh / 2.0;
+                let v = d.fit(v, desk::TITLE, true, tw - 2.0 * tp);
+                d.text(q.x + tp, vcy, &v, desk::TITLE, true, c.unwrap_or(l.fg));
+                let lab = d.fit(lab, desk::SMALL, false, tw - 2.0 * tp);
+                d.text(q.x + tp, vcy + vh / 2.0 + lh / 2.0, &lab, desk::SMALL, false, l.dim);
+            }
+            y += rows as f32 * th + (rows - 1) as f32 * gap + gap;
+            let bp = crate::report::pitch(d, desk::BODY);
+            let section = |d: &mut Desk, y: &mut f32, t: &str| {
+                *y += d.u(6.0);
+                d.text(x + d.u(4.0), *y + bp / 2.0, t, desk::BODY, true, l.accent);
+                *y += bp + d.u(6.0);
+            };
+            // Languages: a bar of them, by bytes, and their shares.
+            if !dt.languages.is_empty() {
+                section(d, &mut y, "Languages");
+                let mark = d.ops.len();
+                let card_top = y;
+                let total: u64 = dt.languages.iter().map(|l| l.1).sum::<u64>().max(1);
+                let (ix, iw) = (x + pad, w - 2.0 * pad);
+                y += d.u(16.0);
+                let bh = d.u(10.0);
+                d.fill(Rect::new(ix, y, iw, bh), bh / 2.0, desk::mix(l.card, l.fg, 0.1));
+                // Square pieces between round ends: the first's and last's colours.
+                let (lo, hi) = (ix + bh / 2.0, ix + iw - bh / 2.0);
+                if let (Some((first, _)), Some((last, _))) = (dt.languages.first(), dt.languages.last()) {
+                    d.fill(Rect::new(ix, y, bh, bh), bh / 2.0, lang_colour(first));
+                    d.fill(Rect::new(ix + iw - bh, y, bh, bh), bh / 2.0, lang_colour(last));
+                }
+                let mut bx = ix;
+                for (lang, bytes) in &dt.languages {
+                    let sw = iw * *bytes as f32 / total as f32;
+                    let (a, b) = (bx.max(lo), (bx + sw).min(hi));
+                    if b - a >= 0.5 {
+                        d.fill(Rect::new(a, y, (b - a).max(1.0), bh), 0.0, lang_colour(lang));
+                    }
+                    bx += sw;
+                }
+                y += bh + d.u(14.0);
+                let mut lx = ix;
+                let lp = crate::report::pitch(d, desk::SMALL);
+                for (lang, bytes) in &dt.languages {
+                    let pct = *bytes as f64 * 100.0 / total as f64;
+                    let label = if pct < 0.1 { "<0.1%".to_string() } else { format!("{pct:.1}%") };
+                    let lw = d.width(lang, desk::SMALL, true) + d.width(&label, desk::SMALL, false) + d.u(15.0 + 6.0 + 22.0);
+                    if lx + lw > ix + iw && lx > ix {
+                        lx = ix;
+                        y += lp;
+                    }
+                    let cy = y + lp / 2.0;
+                    let dot = d.u(4.5);
+                    d.fill(Rect::new(lx, (cy - dot).round(), 2.0 * dot, 2.0 * dot), dot, lang_colour(lang));
+                    let mut tx = lx + 2.0 * dot + d.u(6.0);
+                    tx += d.text(tx, cy, lang, desk::SMALL, true, l.fg) + d.u(6.0);
+                    d.text(tx, cy, &label, desk::SMALL, false, l.dim);
+                    lx += lw;
+                }
+                y += lp + d.u(12.0);
+                crate::report::under_card(d, mark, Rect::new(x, card_top, w, y - card_top));
+                y += gap;
+            }
+            // Recent commits: a click opens one.
+            if !dt.commits.is_empty() {
+                section(d, &mut y, "Recent commits");
+                let mark = d.ops.len();
+                let card_top = y;
+                let (ix, ir) = (x + pad, x + w - pad);
+                let sha_w = d.width("0000000", desk::SMALL, false) + d.u(14.0);
+                let meta_w = dt.commits.iter().map(|c| d.width(&format!("{} · {}", c.author, ago(c.when)), desk::SMALL, false)).fold(0.0, f32::max).min(w * 0.35);
+                for (k, c) in dt.commits.iter().enumerate() {
+                    if k > 0 {
+                        d.row_line(x + d.u(1.0), x + w - d.u(1.0), y);
+                    }
+                    let rh = d.u(38.0);
+                    let q = Rect::new(x + d.u(5.0), y + d.u(3.0), w - d.u(10.0), rh - d.u(6.0));
+                    if under(&q) {
+                        d.fill(q, d.u(7.0), l.hover);
+                    }
+                    hit(q, Act::Link(k as u32 + 1));
+                    let cy = y + rh / 2.0;
+                    d.text(ix, cy, &c.sha, desk::SMALL, false, l.faint);
+                    let m = d.fit(&c.message, desk::BODY, false, ir - meta_w - d.u(16.0) - ix - sha_w);
+                    d.text(ix + sha_w, cy, &m, desk::BODY, false, l.fg);
+                    let meta = d.fit(&format!("{} · {}", c.author, ago(c.when)), desk::SMALL, false, meta_w);
+                    d.text_right(ir, cy, &meta, desk::SMALL, false, l.dim);
+                    y += rh;
+                }
+                crate::report::under_card(d, mark, Rect::new(x, card_top, w, y - card_top));
+                y += gap;
+            }
+            // Workflow runs: passed, failed, running.
+            if !dt.runs.is_empty() {
+                section(d, &mut y, "Workflow runs");
+                let mark = d.ops.len();
+                let card_top = y;
+                let (ix, ir) = (x + pad, x + w - pad);
+                for (k, run) in dt.runs.iter().enumerate() {
+                    if k > 0 {
+                        d.row_line(x + d.u(1.0), x + w - d.u(1.0), y);
+                    }
+                    let rh = d.u(38.0);
+                    let cy = y + rh / 2.0;
+                    let (m, c) = match run.ok {
+                        Some(true) => ("✓", l.ok),
+                        Some(false) => ("✗", l.err),
+                        None => ("◐", l.accent),
+                    };
+                    let r9 = d.u(9.0);
+                    d.fill(Rect::new(ix, (cy - r9).round(), 2.0 * r9, 2.0 * r9), r9, desk::mix(l.card, c, if l.light { 0.16 } else { 0.24 }));
+                    let mw = d.width(m, desk::SMALL, true);
+                    d.text(ix + r9 - mw / 2.0, cy, m, desk::SMALL, true, c);
+                    let when = ago(run.when);
+                    let when_w = d.width(&when, desk::SMALL, false);
+                    let mut tx = ix + d.u(28.0);
+                    let wf = d.fit(&run.workflow, desk::BODY, true, (ir - when_w - tx) * 0.45);
+                    tx += d.text(tx, cy, &wf, desk::BODY, true, l.fg) + d.u(10.0);
+                    if !run.branch.is_empty() && tx + d.u(80.0) < ir - when_w {
+                        tx += tag(d, tx, cy, &run.branch, l.dim) + d.u(10.0);
+                    }
+                    let t = d.fit(&run.title, desk::BODY, false, (ir - when_w - d.u(16.0) - tx).max(0.0));
+                    d.text(tx, cy, &t, desk::BODY, false, l.dim);
+                    d.text_right(ir, cy, &when, desk::SMALL, false, l.faint);
+                    y += rh;
+                }
+                crate::report::under_card(d, mark, Rect::new(x, card_top, w, y - card_top));
+                y += gap;
+            }
+        }
+    }
+    y - top
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LIST: &str = r#"[{"description":"","forkCount":0,"isArchived":false,"isFork":false,"isPrivate":false,"name":"crud-code","nameWithOwner":"nine7nine/crud-code","parent":null,"primaryLanguage":{"name":"Rust"},"pushedAt":"2026-12-12T22:07:58Z","stargazerCount":0,"updatedAt":"2026-12-12T06:52:12Z","url":"https://github.com/nine7nine/crud-code","visibility":"PUBLIC"},{"description":"FFWebapps - Run any website as a native Linux app","forkCount":1,"isArchived":false,"isFork":true,"isPrivate":false,"name":"ffwebapps","nameWithOwner":"nine7nine/ffwebapps","parent":{"name":"upstream","owner":{"login":"someone"}},"primaryLanguage":{"name":"Rust"},"pushedAt":"2026-12-12T21:19:53Z","stargazerCount":3,"updatedAt":"2026-11-05T18:05:50Z","url":"https://github.com/nine7nine/ffwebapps"}]"#;
+    const VIEW: &str = r#"{"defaultBranchRef":{"name":"main"},"description":"","diskUsage":6555,"forkCount":0,"isFork":false,"isPrivate":false,"issues":{"totalCount":2},"languages":[{"size":1849282,"node":{"name":"Rust"}},{"size":8005,"node":{"name":"Shell"}},{"size":28632,"node":{"name":"Python"}}],"latestRelease":{"name":"Crud-Code 0.4.0","tagName":"v0.4.0","url":"https://github.com/nine7nine/crud-code/releases/tag/v0.4.0","publishedAt":"2026-12-12T20:30:43Z"},"licenseInfo":{"key":"mit","name":"MIT License","nickname":""},"name":"crud-code","nameWithOwner":"nine7nine/crud-code","parent":null,"primaryLanguage":{"name":"Rust"},"pullRequests":{"totalCount":0},"pushedAt":"2026-12-12T22:07:58Z","repositoryTopics":null,"stargazerCount":4,"url":"https://github.com/nine7nine/crud-code","watchers":{"totalCount":1}}"#;
+    const COMMITS: &str =
+        r#"[{"sha":"6a0ce6f0123456789","commit":{"message":"Text colours and contrast\n\nMore.","author":{"name":"J","date":"2026-12-12T22:04:37Z"}},"author":{"login":"nine7nine"}}]"#;
+    const RUNS: &str = r#"[{"conclusion":"success","createdAt":"2026-12-12T21:19:54Z","displayTitle":"pages build and deployment","headBranch":"main","status":"completed","workflowName":"pages-build-deployment"},{"conclusion":"","createdAt":"2026-12-12T21:20:54Z","displayTitle":"ci","headBranch":"dev","status":"in_progress","workflowName":"CI"}]"#;
+
+    #[test]
+    fn a_list_of_repositories_is_read_and_told_short() {
+        let Ok(Data::List { owner, repos, cut }) = list(LIST, "you", 30) else { panic!() };
+        assert_eq!((owner.as_str(), repos.len(), cut), ("nine7nine", 2, false));
+        assert_eq!((repos[1].stars, repos[1].fork, repos[1].parent.as_deref()), (3, true, Some("someone/upstream")));
+        assert_eq!(repos[0].when, "2026-12-12T22:07:58Z".parse::<jiff::Timestamp>().unwrap().as_second(), "pushed, the later");
+        let s = Shown::new(Data::List { owner, repos, cut });
+        assert_eq!(s.links, ["https://github.com/nine7nine", "https://github.com/nine7nine/crud-code", "https://github.com/nine7nine/ffwebapps"]);
+        let said = s.reply();
+        assert!(said.starts_with("Shown to the user: nine7nine's 2 repositories (3 stars in all, 1 of them forks). Most recently changed: crud-code, ffwebapps."), "{said}");
+    }
+
+    #[test]
+    fn a_repository_is_read_with_its_commits_and_runs() {
+        let Ok(Data::One(d)) = detail(VIEW, Some(COMMITS), Some(RUNS)) else { panic!() };
+        assert_eq!((d.repo.stars, d.watchers, d.issues, d.prs, d.size_kb), (4, 1, 2, 0, 6555));
+        assert_eq!(d.languages.iter().map(|l| l.0.as_str()).collect::<Vec<_>>(), ["Rust", "Python", "Shell"], "most first");
+        assert_eq!((d.release.as_ref().map(|r| r.0.as_str()), d.license.as_deref()), (Some("v0.4.0"), Some("MIT License")));
+        assert_eq!((d.commits[0].sha.as_str(), d.commits[0].message.as_str(), d.commits[0].author.as_str()), ("6a0ce6f", "Text colours and contrast", "nine7nine"));
+        assert_eq!((d.runs[0].ok, d.runs[1].ok), (Some(true), None));
+        let s = Shown::new(Data::One(d));
+        assert_eq!(s.links[1], "https://github.com/nine7nine/crud-code/commit/6a0ce6f");
+        let said = s.reply();
+        assert!(said.contains("nine7nine/crud-code: 4 stars, 0 forks, 2 open issues, 0 open pull requests, latest release v0.4.0; Rust 98%"), "{said}");
+        assert!(said.contains("last commit \"Text colours and contrast\"; last workflow run passed"), "{said}");
+    }
+
+    #[test]
+    fn names_that_could_be_options_or_paths_are_refused() {
+        assert!(name_ok("nine7nine/crud-code", true) && name_ok("crud-code", true) && name_ok("Vicinity-Team", false));
+        for bad in ["--help", "-R", "a/b/c", "../x", "/etc", "a b", "a;b", ""] {
+            assert!(!name_ok(bad, true), "{bad}");
+        }
+        assert!(!name_ok("a/b", false), "an owner has no slash");
+        let (said, bad, _) = run(&serde_json::json!({"repo": "--version"}), &Ctx::default());
+        assert!(bad && said.starts_with("Not a repository"), "{said}");
+        assert_eq!(link(&Shown::new(Data::List { owner: "x".into(), repos: vec![Repo { url: "file:///etc/passwd".into(), ..Repo::default() }], cut: false }), 1), None, "GitHub's pages only");
+    }
+
+    #[test]
+    fn a_work_tab_runs_gh_in_its_sandbox_as_its_own_login() {
+        if crate::sandbox::which("bwrap").is_none() || crate::sandbox::which("gh").is_none() {
+            return;
+        }
+        // The account's own gh folder (here, never logged in): not this desktop's login or tokens.
+        let dir = std::env::temp_dir().join(format!("crud-gh-box-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut bw: Vec<String> =
+            ["--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib", "/lib64", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"]
+                .map(String::from)
+                .to_vec();
+        bw.extend(["--bind".into(), dir.display().to_string(), dir.display().to_string(), "--unshare-net".into()]);
+        let ctx = Ctx { sandbox: Some(bw), gh_dir: Some(dir.display().to_string()) };
+        let (said, bad, shown) = run(&serde_json::json!({}), &ctx);
+        assert!(bad && shown.is_none(), "{said}");
+        assert_eq!(said, "This account isn't logged in to GitHub: log it in under Settings.");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn both_draw_and_say_what_they_should() {
+        let mut f = desk::test_fonts();
+        let look = desk::Look::new(&crate::theme::palette(&crate::theme::Appearance::default()));
+        for (data, want) in [
+            (list(LIST, "you", 30).unwrap(), vec!["nine7nine", "crud-code", "Fork", "★ 3", "Open on GitHub"]),
+            (detail(VIEW, Some(COMMITS), Some(RUNS)).unwrap(), vec!["crud-code", "Stars", "Open issues", "v0.4.0", "Languages", "Rust", "6a0ce6f", "pages-build-deployment"]),
+        ] {
+            let s = Shown::new(data);
+            let mut d = Desk::new(&mut f, look, 1.0);
+            let mut links = 0;
+            let h = lay(&mut d, &s, 0.0, 0.0, 900.0, None, &mut |_, a| links += usize::from(matches!(a, crate::panel::Act::Link(_))));
+            let t: Vec<String> = d.ops.iter().filter_map(|o| if let desk::Op::Text { s, .. } = o { Some(s.clone()) } else { None }).collect();
+            for w in want {
+                assert!(t.iter().any(|s| s.contains(w)), "{w} in {t:?}");
+            }
+            assert!(h > 100.0 && links >= 2, "{h} {links}");
+        }
+    }
+}

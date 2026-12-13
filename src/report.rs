@@ -496,7 +496,7 @@ fn draw_line(d: &mut Desk, x: f32, cy: f32, line: &Line, pt: f32, fg: u32) {
 }
 
 /// Text's line pitch at `pt`.
-fn pitch(d: &mut Desk, pt: f32) -> f32 {
+pub(crate) fn pitch(d: &mut Desk, pt: f32) -> f32 {
     (d.line_h(pt) * 1.32).round()
 }
 
@@ -598,7 +598,7 @@ fn draw_val(d: &mut Desk, x: f32, cy: f32, w: f32, v: &Val, right: bool, fg: u32
 }
 
 /// What's drawn since `mark` goes over a card at `r` (drawn now, under it).
-fn under_card(d: &mut Desk, mark: usize, r: Rect) {
+pub(crate) fn under_card(d: &mut Desk, mark: usize, r: Rect) {
     let over: Vec<desk::Op> = d.ops.drain(mark..).collect();
     d.card(r);
     d.ops.extend(over);

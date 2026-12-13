@@ -429,7 +429,7 @@ fn day_of(t: i64) -> (i64, String) {
 }
 
 /// "3 hours ago", "yesterday", "on Nov 2".
-fn ago(t: i64, now: i64) -> String {
+pub(crate) fn ago(t: i64, now: i64) -> String {
     let s = (now - t).max(0);
     let n = |v: i64, w: &str| format!("{v} {w}{} ago", if v == 1 { "" } else { "s" });
     match s {

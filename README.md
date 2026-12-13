@@ -232,6 +232,15 @@ it too.
   the runtime's and system's frames faint; **Show stacks** shows them all. A click on a place
   opens the file at that line. Claude gets back a short list of the distinct problems and where
   they are, not the log. A work tab's log is read inside its sandbox.
+- **GitHub repositories:** ask about your GitHub, your repositories or one repository's stats
+  and Claude uses Crud-Code's `show_github` tool rather than running `gh` itself. Your (or
+  someone's) repositories in a panel, latest first: each with its description, what it's forked
+  from, its language, stars, forks and when it was last pushed to. Or one repository: its
+  stars, forks, watchers, open issues and pull requests and latest release, its topics, a bar of
+  its languages, its recent commits and its workflow runs (passed, failed or running). A click
+  on a repository or commit opens it on GitHub. Claude hears a short summary. Crud-Code runs the
+  GitHub CLI for it; a work tab runs it inside its sandbox, logged in as the work account
+  (Settings), never with your own login.
 - **Files and folders to look through:** ask Claude to show you a folder or some files ("show
   me my Downloads") and it uses Crud-Code's own `show_files` tool: a small file browser in the
   conversation. A path bar (a click on a folder in it goes there), then the folders and files,
