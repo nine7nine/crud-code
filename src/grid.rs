@@ -232,6 +232,11 @@ impl Grid {
         &self.panels
     }
 
+    /// The panel drawn last, to change its shape.
+    pub fn last_panel(&mut self) -> Option<&mut Panel> {
+        self.panels.last_mut()
+    }
+
     pub fn sheen(&mut self, s: Sheen) {
         self.sheens.push(s);
     }

@@ -3026,6 +3026,10 @@ impl Pane {
             m.items.len()
         );
         overlay_frame(g, ptop, px, pbot, pw, &title, "");
+        // Its sides on the input box's: the outer edges of the first and last columns.
+        if let Some(f) = g.last_panel() {
+            (f.x0, f.x1) = (px as f32, (px + pw) as f32);
+        }
         let mut row = ptop + 1;
         for idx in mb..m.items.len() {
             if row > pbot - 1 {
@@ -5951,6 +5955,8 @@ mod tests {
             p.draw(&mut g, at);
             assert!(!text(&g, row).contains("esc to interrupt"), "the menu is over it: {}", text(&g, row));
             let menu = *g.panels().iter().find(|m| m.y0 <= row as f32 && m.y1 >= (row + 1) as f32).expect("the menu's panel");
+            let input = g.panels().iter().find(|b| b.fill == 0x1b1f29).expect("the input box");
+            assert_eq!((menu.x0, menu.x1), (input.x0, input.x1), "the menu's sides are the input box's");
             assert!(!g.spinners().iter().any(|s| s.y == row && (s.x as f32) >= menu.x0 && (s.x as f32) < menu.x1), "no spinner over it");
             for s in g.sheens().iter().filter(|s| s.y == row) {
                 assert!(s.x1 as f32 <= menu.x0 || s.x0 as f32 >= menu.x1, "no light over it: {:?} under {menu:?}", (s.x0, s.x1));
