@@ -80,6 +80,7 @@ pub enum Op {
         r: f32,
         w: f32,
         c: u32,
+        a: f32,
     },
     /// Text in the terminal's cell font, one character per cell (two for wide ones), with the
     /// row's top at `top`.
@@ -206,7 +207,14 @@ impl<'a> Desk<'a> {
 
     /// A ring around (cx, cy): outer radius `r`, `w` wide (its middle shows what's under it).
     pub fn ring(&mut self, cx: f32, cy: f32, r: f32, w: f32, c: u32) {
-        self.ops.push(Op::Ring { cx, cy, r, w, c });
+        self.ring_a(cx, cy, r, w, c, 1.0);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ring_a(&mut self, cx: f32, cy: f32, r: f32, w: f32, c: u32, a: f32) {
+        if a > 0.0 {
+            self.ops.push(Op::Ring { cx, cy, r, w, c, a });
+        }
     }
 
     pub fn clip(&mut self, r: Option<Rect>) {
@@ -505,7 +513,7 @@ pub fn play(ops: &[Op], r: &mut Renderer, fonts: &mut Fonts) {
             Op::Text { x, base, s, pt, bold, c, a } => {
                 r.text_at(fonts, *x, *base, s, *pt, *bold, rgba(*c, *a));
             }
-            Op::Ring { cx, cy, r: rad, w, c } => r.ring(*cx, *cy, *rad, *w, rgba(*c, 1.0)),
+            Op::Ring { cx, cy, r: rad, w, c, a } => r.ring(*cx, *cy, *rad, *w, rgba(*c, *a)),
             Op::Clip(c) => r.clip(c.map(|q| [q.x, q.y, q.r(), q.b()])),
             Op::Mono { x, top, s, c } => {
                 let cw = fonts.m.cw as f32;

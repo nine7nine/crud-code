@@ -582,6 +582,8 @@ fn main() {
         video.text_input().start(&window);
     }
     let mut pump = sdl.event_pump().expect("event pump");
+    // The animations' clock starts with the window.
+    chrome::clock();
     let snap_deadline = Instant::now() + Duration::from_secs(if a.send.is_some() { 120 } else { 8 });
     let mut sent: Option<Instant> = None;
     // CRUD_SNAP_AFTER=<ms>: with --send, the snapshot that long after sending, turn over or not
@@ -626,8 +628,10 @@ fn main() {
                 Some(Page::Git(g)) => g.animating(),
                 None => false,
             };
-        // The working line's shimmer, where it can be seen, moves at 25 frames a second.
-        let shimmer = app.page.is_none() && app.panes.get(app.current).is_some_and(|p| p.shimmering) && !window.is_minimized();
+        // The working line's light, where it can be seen, and a busy tab's breathing dot move at 25
+        // frames a second.
+        let shimmer = !window.is_minimized()
+            && ((app.page.is_none() && app.panes.get(app.current).is_some_and(|p| p.shimmering)) || app.panes.iter().enumerate().any(|(i, p)| p.activity(i == app.current).moves()));
         if !app.dirty {
             let wait = match (shimmer, busy) {
                 (true, _) => 40,
@@ -810,13 +814,15 @@ fn main() {
         let tabs: Vec<Tab> = app
             .panes
             .iter()
-            .map(|p| Tab {
+            .enumerate()
+            .map(|(i, p)| Tab {
                 title: p.s.title(),
                 account: p.s.account.name.clone(),
                 work: p.s.account.is_work(),
                 scratch: p.s.scratch && !p.s.kept,
                 named: app.cfg.colour_shared(&p.s.account),
                 attention: p.s.attention,
+                activity: p.activity(i == app.current),
             })
             .collect();
         let now = Instant::now();
@@ -831,7 +837,7 @@ fn main() {
         app.chrome.tick(now, app.scale);
         let (cx, cw, side_w) = app.content_span(pw as f32);
         app.side_w = side_w;
-        let side_tabs: Vec<sidebar::TabInfo> = if side_w > 0.0 { app.panes.iter().map(|p| p.sidebar_info()).collect() } else { Vec::new() };
+        let side_tabs: Vec<sidebar::TabInfo> = if side_w > 0.0 { app.panes.iter().enumerate().map(|(i, p)| p.sidebar_info(i == app.current)).collect() } else { Vec::new() };
         loop {
             r.begin(pw, ph);
             app.chrome.draw(&mut r, &mut app.fonts, &palette, pw as f32, ph as f32, app.scale, app.maximized, &tabs, app.current, side_w);

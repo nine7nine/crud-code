@@ -33,8 +33,10 @@ pub struct TabInfo {
     /// A scratch chat that isn't kept.
     pub scratch: bool,
     pub cwd: PathBuf,
-    /// "needs you", "working", or "".
+    /// "needs you", "working", "done", or "".
     pub state: &'static str,
+    /// What its dot shows.
+    pub activity: crate::chrome::Activity,
     pub session: String,
 }
 
@@ -101,7 +103,7 @@ enum Mark {
 
 enum Entry {
     Title(String),
-    Row { act: Act, mark: Mark, name: String, sub: String, badge: String, hot: bool, current: bool, path: bool },
+    Row { act: Act, mark: Mark, name: String, sub: String, badge: String, hot: bool, current: bool, path: bool, activity: crate::chrome::Activity },
     Note(String),
 }
 
@@ -250,7 +252,7 @@ impl Sidebar {
                         let t = d.fit(t, SMALL, false, x1 - x0 - d.u(8.0));
                         d.text(x0 + d.u(8.0), y + note_h / 2.0, &t, SMALL, false, l.faint);
                     }
-                    Entry::Row { act, mark, name, sub, badge, hot, current, path } => {
+                    Entry::Row { act, mark, name, sub, badge, hot, current, path, activity } => {
                         let rr = Rect::new(x0, y + d.u(1.0), x1 - x0, row_h - d.u(2.0));
                         let over = self.hover.is_some_and(|h| h == *act || matches!((h, act), (Act::Close(a), Act::Tab(b)) if a == *b));
                         if *current {
@@ -264,7 +266,7 @@ impl Sidebar {
                             d.fill(Rect::new(rr.x + d.u(3.0), rr.y + d.u(10.0), d.u(3.0), rr.h - d.u(20.0)), d.u(1.5), l.accent);
                         }
                         let (cx, cy) = (rr.x + d.u(15.0), rr.cy());
-                        draw_mark(d, mark, cx, cy);
+                        draw_mark(d, mark, *activity, cx, cy);
                         let tx = rr.x + d.u(30.0);
                         let right = rr.r() - d.u(10.0);
                         // A tab's ×, under the pointer (where its badge is otherwise).
@@ -284,7 +286,15 @@ impl Sidebar {
                         } else if badge.is_empty() {
                             right
                         } else {
-                            d.text_right(right, cy - d.u(8.0), badge, SMALL, *hot, if *hot { l.accent } else { l.faint })
+                            // ("working" must read on the current tab's wash too: as its other lines.)
+                            let c = if *hot {
+                                l.accent
+                            } else if *current {
+                                l.fg
+                            } else {
+                                l.dim
+                            };
+                            d.text_right(right, cy - d.u(8.0), badge, SMALL, *hot, c)
                         };
                         let name = d.fit(name, BODY, *current, bx - tx - d.u(8.0));
                         d.text(tx, cy - d.u(8.0), &name, BODY, *current, l.fg);
@@ -318,9 +328,20 @@ impl Sidebar {
                 hot: t.state == "needs you",
                 current: i == current,
                 path: !t.scratch,
+                activity: t.activity,
             });
         }
-        v.push(Entry::Row { act: Act::New, mark: Mark::Plus, name: "New tab…".into(), sub: "A folder, or a scratch chat".into(), badge: String::new(), hot: false, current: false, path: false });
+        v.push(Entry::Row {
+            act: Act::New,
+            mark: Mark::Plus,
+            name: "New tab…".into(),
+            sub: "A folder, or a scratch chat".into(),
+            badge: String::new(),
+            hot: false,
+            current: false,
+            path: false,
+            activity: Default::default(),
+        });
 
         v.push(Entry::Title("Running on this computer".into()));
         let mut here = 0;
@@ -341,7 +362,17 @@ impl Sidebar {
                 "idle" | "" => String::new(),
                 o => o.to_string(),
             };
-            v.push(Entry::Row { act: Act::Here(crate::running::key(&s.session)), mark: Mark::Ring(colour(work)), name, sub, badge, hot: false, current: false, path: true });
+            v.push(Entry::Row {
+                act: Act::Here(crate::running::key(&s.session)),
+                mark: Mark::Ring(colour(work)),
+                name,
+                sub,
+                badge,
+                hot: false,
+                current: false,
+                path: true,
+                activity: Default::default(),
+            });
         }
         if here == 0 {
             v.push(Entry::Note(if run.live_loading() && !run.live_loaded { "Looking…" } else { "Nothing else is running here." }.into()));
@@ -362,12 +393,20 @@ pub fn panel(l: &crate::desk::Look) -> u32 {
 }
 
 /// A row's mark at (cx, cy).
-fn draw_mark(d: &mut Desk, m: &Mark, cx: f32, cy: f32) {
+fn draw_mark(d: &mut Desk, m: &Mark, act: crate::chrome::Activity, cx: f32, cy: f32) {
+    use crate::chrome::DotPart;
     let l = d.look;
     let r = d.u(5.0);
     match m {
-        Mark::Dot(c) => d.fill(Rect::new(cx - r, cy - r, r * 2.0, r * 2.0), r, *c),
-        Mark::Ring(c) => d.ring(cx, cy, r, d.u(2.0), *c),
+        // As the tab bar's: what the tab is doing.
+        Mark::Dot(c) | Mark::Ring(c) => {
+            for part in crate::chrome::dot_parts(act, matches!(m, Mark::Ring(_)), r, crate::chrome::clock(), d.u(1.0)) {
+                match part {
+                    DotPart::Disc { r, a } => d.fill_a(Rect::new(cx - r, cy - r, r * 2.0, r * 2.0), r, *c, a),
+                    DotPart::Ring { r, w, a } => d.ring_a(cx, cy, r, w, *c, a),
+                }
+            }
+        }
         Mark::Plus => {
             let (arm, t) = (d.u(6.0), d.u(2.0));
             d.fill(Rect::new(cx - arm, cy - t / 2.0, arm * 2.0, t), t / 2.0, l.accent);

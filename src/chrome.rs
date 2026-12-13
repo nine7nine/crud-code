@@ -70,6 +70,64 @@ pub struct Tab {
     pub named: bool,
     /// Something happened in it while it wasn't the current tab.
     pub attention: bool,
+    /// What its dot shows.
+    pub activity: Activity,
+}
+
+/// What a tab's dot shows (the tab bar's and the sidebar's alike).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Activity {
+    #[default]
+    Still,
+    /// Claude is working: the dot breathes, a soft ring leaving it now and then.
+    Working,
+    /// A question or permission waits, in a tab not in front: rings pulse out of the dot.
+    Needs,
+    /// Finished (or asking, in front) since it was last looked at: a still ring round the dot.
+    Done,
+}
+
+impl Activity {
+    /// It moves (the window draws often for it).
+    pub fn moves(self) -> bool {
+        matches!(self, Activity::Working | Activity::Needs)
+    }
+}
+
+/// One shape of a tab's dot: a disc or a ring (`w` wide) of radius `r`, at `a` opacity.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DotPart {
+    Disc { r: f32, a: f32 },
+    Ring { r: f32, w: f32, a: f32 },
+}
+
+/// A tab's dot, of radius `r` (`hollow`: a ring, for a scratch chat), showing `act` at `t` seconds
+/// on the clock; `px` a pixel at this scale.
+pub fn dot_parts(act: Activity, hollow: bool, r: f32, t: f32, px: f32) -> Vec<DotPart> {
+    use std::f32::consts::TAU;
+    let body = |r: f32, a: f32| if hollow { DotPart::Ring { r, w: 2.0 * px, a } } else { DotPart::Disc { r, a } };
+    let out = |q: f32| 1.0 - (1.0 - q).powi(2);
+    match act {
+        Activity::Still => vec![body(r, 1.0)],
+        Activity::Working => {
+            let breath = 0.5 + 0.5 * (t / 2.2 * TAU).sin();
+            let q = (t / 2.2).fract();
+            vec![DotPart::Ring { r: r * (1.0 + 0.8 * out(q)), w: 1.2 * px, a: 0.45 * (1.0 - q).powf(1.6) }, body(r * (0.9 + 0.1 * breath), 0.6 + 0.4 * breath)]
+        }
+        Activity::Needs => {
+            let q = (t / 1.3).fract();
+            vec![DotPart::Ring { r: r * (1.05 + 0.9 * out(q)), w: 1.5 * px, a: 0.75 * (1.0 - q).powf(1.3) }, body(r, 1.0)]
+        }
+        Activity::Done => vec![DotPart::Ring { r: r * 1.75, w: 1.2 * px, a: 0.55 }, body(r, 1.0)],
+    }
+}
+
+/// Seconds on the window's clock, for animations that should keep in step wherever they're drawn
+/// (a tab's dot in the bar and in the sidebar).
+pub fn clock() -> f32 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    // (Wrapping once a day keeps an f32's steps small; every period divides it near enough.)
+    (START.get_or_init(Instant::now).elapsed().as_secs_f64() % 86_400.0) as f32
 }
 
 impl Tab {
@@ -567,11 +625,12 @@ impl Chrome {
         }
         let mark = if t.work { WORK_COLOUR } else { p.accent };
         let tx = x + TAB_PAD * scale;
-        if t.scratch {
-            // Not kept: the account's colour, hollow.
-            r.ring(tx + dot / 2.0, cy, dot / 2.0, 2.0 * scale, rgba(mark, fade));
-        } else {
-            r.circle(tx + dot / 2.0, cy, dot / 2.0, rgba(mark, fade));
+        // The account's colour (hollow: a scratch chat not kept), showing what the tab is doing.
+        for part in dot_parts(t.activity, t.scratch, dot / 2.0, clock(), scale) {
+            match part {
+                DotPart::Disc { r: rad, a } => r.circle(tx + dot / 2.0, cy, rad, rgba(mark, a * fade)),
+                DotPart::Ring { r: rad, w, a } => r.ring(tx + dot / 2.0, cy, rad, w, rgba(mark, a * fade)),
+            }
         }
         let fg_a = if i == current {
             1.0
@@ -777,6 +836,30 @@ fn elide(fonts: &mut Fonts, text: &str, bold: bool, max: f32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dot_moves_only_while_working_or_asking() {
+        let at = |act, t| dot_parts(act, false, 5.0, t, 1.0);
+        assert_eq!(at(Activity::Still, 0.0), vec![DotPart::Disc { r: 5.0, a: 1.0 }]);
+        // Finished: a ring round it, the same whenever drawn.
+        assert_eq!(at(Activity::Done, 0.3), at(Activity::Done, 1.7));
+        assert!(matches!(at(Activity::Done, 0.0)[0], DotPart::Ring { r, .. } if r > 5.0));
+        for act in [Activity::Working, Activity::Needs] {
+            assert!(act.moves());
+            assert_ne!(at(act, 0.3), at(act, 0.9), "{act:?}");
+            // Its rings stay near the dot, and fade as they leave.
+            for i in 0..50 {
+                for part in at(act, i as f32 * 0.1) {
+                    if let DotPart::Ring { r, a, .. } = part {
+                        assert!(r <= 5.0 * 2.0 && (0.0..=1.0).contains(&a));
+                    }
+                }
+            }
+        }
+        assert!(!Activity::Done.moves() && !Activity::Still.moves());
+        // A scratch chat's is hollow.
+        assert!(matches!(dot_parts(Activity::Still, true, 5.0, 0.0, 1.0)[0], DotPart::Ring { .. }));
+    }
 
     #[test]
     fn a_dragged_tab_passes_a_neighbour_at_its_middle() {

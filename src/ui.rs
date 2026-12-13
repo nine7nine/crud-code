@@ -435,6 +435,8 @@ pub struct Pane {
     status_line: Option<String>,
     /// The working line, while it shows.
     working: Option<Working>,
+    /// Claude's words as they stream in, to fade in the newest.
+    arrivals: Option<Arrivals>,
     /// The working line moved in the last frame drawn (the window draws more often for it).
     pub shimmering: bool,
     /// The account's own status line (settings.json `statusLine`), under the input box.
@@ -554,11 +556,83 @@ const SWEEP_HALF: f32 = 3.5;
 /// Where the light's middle is in words `n` columns wide, `t` seconds into the turn (columns from
 /// the first): it sweeps left to right from off one end to off the other, rests, goes again.
 fn sweep(n: usize, t: f64) -> f32 {
-    const SPEED: f64 = 15.0; // columns a second
-    const REST: f64 = 0.9; // seconds between passes
-    let half = SWEEP_HALF as f64;
-    let pass = (n as f64 + 2.0 * half) / SPEED;
-    ((t % (pass + REST)) * SPEED - half) as f32
+    sweep_at(n as f32, SWEEP_HALF, 15.0, 0.9, t)
+}
+
+/// The same for any light: `half` wide each side, `speed` columns a second, `rest` seconds between.
+fn sweep_at(n: f32, half: f32, speed: f64, rest: f64, t: f64) -> f32 {
+    let pass = (n as f64 + 2.0 * half as f64) / speed;
+    ((t % (pass + rest)) * speed - half as f64) as f32
+}
+
+/// The working line's spinner: the star glyph, or one drawn as shapes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum SpinLook {
+    Star,
+    Drawn(crate::grid::Spin),
+}
+
+/// The light on the working line's words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Letters {
+    /// A band of light sweeping through.
+    Sweep,
+    /// The same, the letters rising as it passes.
+    Lift,
+    /// Swells rolling through, the letters riding them a little.
+    Waves,
+    /// All of it glowing up and down, slowly.
+    Breathe,
+}
+
+const SPIN_LOOKS: [SpinLook; 5] = {
+    use crate::grid::Spin::*;
+    [SpinLook::Star, SpinLook::Drawn(Pulse), SpinLook::Drawn(Petals), SpinLook::Drawn(Orbit), SpinLook::Drawn(Morph)]
+};
+const LETTERS: [Letters; 4] = [Letters::Sweep, Letters::Lift, Letters::Waves, Letters::Breathe];
+
+/// The working line's look for turn (or words) `n`, changing with its word: the spinners in turn,
+/// and the letters' light on its own count (five and four: every pair comes, in twenty turns).
+fn look(n: usize) -> (SpinLook, Letters) {
+    (SPIN_LOOKS[n % SPIN_LOOKS.len()], LETTERS[n % LETTERS.len()])
+}
+
+/// Where the light is on words `n` columns wide from column `x0`, and how far lit letters rise
+/// (cell heights), `t` seconds in.
+fn letters_light(l: Letters, x0: f32, n: usize, t: f64) -> (crate::grid::Light, f32) {
+    use crate::grid::Light;
+    match l {
+        Letters::Sweep => (Light::Band { at: x0 + sweep(n, t), half: SWEEP_HALF }, 0.0),
+        Letters::Lift => (Light::Band { at: x0 + sweep(n, t), half: SWEEP_HALF }, 0.11),
+        Letters::Waves => (Light::Waves { at: x0 + (t * 7.0 % 1e6) as f32, every: 8.0 }, 0.07),
+        Letters::Breathe => (Light::Even((0.5 - 0.5 * (t * std::f64::consts::TAU / 2.6).cos()) as f32), 0.0),
+    }
+}
+
+/// How long words take to fade in as they stream.
+const FADE_IN: Duration = Duration::from_millis(240);
+
+/// Words streaming into a block: how many characters (not counting blanks) it had, when; for the
+/// newest to fade in.
+struct Arrivals {
+    block: usize,
+    bytes: usize,
+    chars: usize,
+    seen: Vec<(usize, Instant)>,
+}
+
+impl Arrivals {
+    /// How faded the `k`-th last character (not counting blanks) is: 0 solid … 1 just came.
+    fn fade(&self, k: usize, now: Instant) -> f32 {
+        let Some(c) = self.chars.checked_sub(1 + k) else { return 0.0 };
+        let Some(&(_, at)) = self.seen.iter().find(|(n, _)| *n > c) else { return 0.0 };
+        (1.0 - now.saturating_duration_since(at).as_secs_f32() / FADE_IN.as_secs_f32()).clamp(0.0, 1.0)
+    }
+}
+
+/// Characters in `s`, not counting blanks (as many as the cells they draw, near enough).
+fn solid(s: &str) -> usize {
+    s.chars().filter(|c| !c.is_whitespace()).count()
 }
 
 /// The working line's colours: dim (its words outside the light), the pink (the glyph, the
@@ -802,6 +876,7 @@ impl Pane {
             redraw_until: None,
             status_line: None,
             working: None,
+            arrivals: None,
             shimmering: false,
             sl: Default::default(),
             sl_size: None,
@@ -1160,15 +1235,30 @@ impl Pane {
     }
 
     /// What the sidebar shows of this tab.
-    pub fn sidebar_info(&self) -> crate::sidebar::TabInfo {
-        let state = if self.s.perm.is_some() || self.handoff.is_some() || self.s.attention {
+    /// What this tab's dot shows (`front`: it's the tab in front).
+    pub fn activity(&self, front: bool) -> crate::chrome::Activity {
+        use crate::chrome::Activity;
+        let asks = self.s.perm.is_some() || self.handoff.is_some();
+        match () {
+            _ if asks && !front && !self.calm() => Activity::Needs,
+            _ if asks || (self.s.attention && !self.s.busy) => Activity::Done,
+            _ if self.s.busy && !self.calm() => Activity::Working,
+            _ => Activity::Still,
+        }
+    }
+
+    pub fn sidebar_info(&self, front: bool) -> crate::sidebar::TabInfo {
+        let state = if self.s.perm.is_some() || self.handoff.is_some() {
             "needs you"
         } else if self.s.busy {
             "working"
+        } else if self.s.attention {
+            "done"
         } else {
             ""
         };
         crate::sidebar::TabInfo {
+            activity: self.activity(front),
             title: self.s.title(),
             account: self.s.account.name.clone(),
             work: self.s.account.is_work(),
@@ -1176,6 +1266,41 @@ impl Pane {
             cwd: self.s.cwd.clone(),
             state,
             session: self.s.session_id.clone(),
+        }
+    }
+
+    /// Claude Code's own setting for less movement (any of its settings files): the working line
+    /// stays still, words don't fade in, the tab's dot doesn't breathe.
+    pub fn calm(&self) -> bool {
+        self.s.settings_detail.as_ref().and_then(|d| d.pointer("/effective/prefersReducedMotion")).and_then(Value::as_bool) == Some(true)
+    }
+
+    /// Note how much of the block Claude is writing has come, and when (for the fade-in).
+    fn note_arrivals(&mut self, now: Instant) {
+        let i = self.s.blocks.len().wrapping_sub(1);
+        let streaming = self.s.busy && !self.calm() && self.s.blocks.get(i).is_some_and(|b| matches!(b.kind, Kind::Assistant | Kind::Thinking));
+        if !streaming {
+            self.arrivals = None;
+            return;
+        }
+        let text = &self.s.blocks[i].text;
+        match &mut self.arrivals {
+            Some(a) if a.block == i && text.len() >= a.bytes && text.is_char_boundary(a.bytes) => {
+                if text.len() > a.bytes {
+                    a.chars += solid(&text[a.bytes..]);
+                    a.bytes = text.len();
+                    a.seen.push((a.chars, now));
+                }
+                // Only what's still fading matters, and where the rest had got to.
+                while a.seen.len() > 1 && now.saturating_duration_since(a.seen[1].1) >= FADE_IN {
+                    a.seen.remove(0);
+                }
+            }
+            // First seen (or not as it was): what's there came before.
+            _ => {
+                let chars = solid(text);
+                self.arrivals = Some(Arrivals { block: i, bytes: text.len(), chars, seen: vec![(chars, now.checked_sub(FADE_IN).unwrap_or(now))] });
+            }
         }
     }
 
@@ -1535,6 +1660,7 @@ impl Pane {
         };
 
         // ---- transcript ----
+        self.note_arrivals(now);
         // Scrolled up, the top line stays put whatever changes above or below it (output arriving,
         // a resize, blocks catching up); at the bottom, the bottom does.
         if self.anchor.is_none() && self.scroll > 0 {
@@ -1586,6 +1712,10 @@ impl Pane {
             self.sel = Selection { on: true, drag: false, a: (total.saturating_sub(n), 0), c: (total - 1, i32::MAX / 2) };
         }
         let selr = self.sel.on.then(|| self.sel.ordered());
+        // The rows of the block Claude is writing (each to where its text ends), and whether its
+        // end is in view: its newest words fade in.
+        let streaming = self.arrivals.as_ref().map(|a| a.block);
+        let (mut stream_rows, mut stream_end) = (Vec::new(), false);
         let mut btns: Vec<(i32, i32, i32, std::sync::Arc<str>)> = Vec::new();
         let mut bands: Vec<crate::pics::Band> = Vec::new();
         for r in 0..body {
@@ -1625,6 +1755,12 @@ impl Pane {
                     None => g.set_bg_default(),
                 }
                 x += g.put_cols_yx(y, x, w - x, &sp.text);
+            }
+            if let ViewRef::Line(bi, ln) = self.view[li]
+                && Some(bi) == streaming
+            {
+                stream_rows.push((y, x));
+                stream_end |= ln + 1 == self.cache[bi].as_ref().map_or(0, |c| c.lines.len());
             }
             g.set_styles(0);
             g.set_bg_default();
@@ -1681,6 +1817,26 @@ impl Pane {
             }
         }
         self.geo.copy_btns = btns;
+        // Claude's newest words fading in: counted back from the end of its text.
+        if let Some(a) = &self.arrivals
+            && stream_end
+        {
+            let mut k = 0;
+            'rows: for &(y, end) in stream_rows.iter().rev() {
+                for x in (0..end.min(w)).rev() {
+                    let c = g.cell(y, x);
+                    if c.wide == 1 || c.ch.is_whitespace() {
+                        continue;
+                    }
+                    let f = a.fade(k, now);
+                    if f <= 0.0 {
+                        break 'rows;
+                    }
+                    g.fade(y, x, (f * 255.0).round() as u8);
+                    k += 1;
+                }
+            }
+        }
         // A slim scrollbar when there's more than fits; wider while it's being dragged.
         self.geo.sb = None;
         if total > body as usize && body >= 3 {
@@ -1919,8 +2075,7 @@ impl Pane {
             wk.moved = now;
         }
         if spin == 1 {
-            // Claude Code's own setting for less movement (any of its settings files).
-            let calm = self.s.settings_detail.as_ref().and_then(|d| d.pointer("/effective/prefersReducedMotion")).and_then(Value::as_bool) == Some(true);
+            let calm = self.calm();
             let (turn, progress) = (self.s.turn_started, (self.s.turn_bytes, self.s.blocks.len(), self.s.think_est.to_bits()));
             let wk = self.working.get_or_insert(Working { since: turn.unwrap_or(now), turn, progress, moved: now, toks: 0.0, drawn: now });
             if wk.turn != turn {
@@ -1944,25 +2099,41 @@ impl Pane {
             }
             let shown = wk.toks;
             let own = self.s.settings_detail.as_ref().and_then(|d| d.pointer("/effective/spinnerVerbs"));
-            let word = if self.s.busy {
-                spin_word(self.turn_number(), own)
-            } else if let Some(sl) = &self.status_line {
-                sl.as_str()
+            let (word, seed) = if self.s.busy {
+                (spin_word(self.turn_number(), own), self.turn_number())
             } else {
-                "Running"
+                let w = self.status_line.as_deref().unwrap_or("Running");
+                (w, w.bytes().map(usize::from).sum())
             };
+            // Each turn its own look, changing with its word.
+            let (spinner, letters) = look(seed);
             let ramp = ramp(stall);
             g.set_bg_default();
             g.set_styles(0);
             g.set_fg(ramp[1]);
-            g.put_char_yx(spin_top, 0, if calm { '✻' } else { SPIN[(t / SPIN_STEP) as usize % SPIN.len()] });
+            match spinner {
+                _ if calm => _ = g.put_char_yx(spin_top, 0, '✻'),
+                SpinLook::Star => _ = g.put_char_yx(spin_top, 0, SPIN[(t / SPIN_STEP) as usize % SPIN.len()]),
+                SpinLook::Drawn(kind) => {
+                    g.put_char_yx(spin_top, 0, ' ');
+                    g.spinner(crate::grid::Spinner { y: spin_top, x: 0, kind, t: t as f32, colour: ramp[1] });
+                }
+            }
             let words = format!("{word}…");
             g.put_cols_yx(spin_top, 1, 1, " ");
             g.set_fg(if calm { ramp[1] } else { ramp[0] });
             let n = g.put_cols_yx(spin_top, -1, w - 2, &words);
             let mut left = w - 2 - n;
             if !calm {
-                g.sheen(crate::grid::Sheen { y: spin_top, x0: 2, x1: 2 + n, at: 2.0 + sweep(n as usize, t), half: SWEEP_HALF, ramp });
+                let (light, lift) = letters_light(letters, 2.0, n as usize, t);
+                g.sheen(crate::grid::Sheen { y: spin_top, x0: 2, x1: 2 + n, light, lift, ramp });
+                // A faint light along the line above, slower and wider than the words'.
+                if r_status >= 0 {
+                    let half = (w as f32 * 0.14).max(8.0);
+                    let glow = [COL_SEP, crate::desk::mix(COL_SEP, ramp[1], 0.4), crate::desk::mix(COL_SEP, ramp[1], 0.75)];
+                    let light = crate::grid::Light::Band { at: sweep_at(w as f32, half, w as f64 / 2.4, 1.6, t), half };
+                    g.sheen(crate::grid::Sheen { y: r_status, x0: 0, x1: w, light, lift: 0.0, ramp: glow });
+                }
                 self.shimmering = true;
             }
             let edit = if self.s.waiting.is_empty() { "" } else { " · ↑ to edit what you sent" };
@@ -4712,11 +4883,108 @@ mod tests {
         assert!(sweep(n, pass + 0.5) >= n as f32 + SWEEP_HALF);
         assert!((sweep(n, 0.6) - sweep(n, pass + 0.9 + 0.6)).abs() < 1e-3);
         // A soft band: brightest in the middle, nothing past its edges.
-        let s = crate::grid::Sheen { y: 0, x0: 0, x1: n as i32, at: 5.0, half: SWEEP_HALF, ramp: ramp(0.0) };
+        let s = crate::grid::Sheen { y: 0, x0: 0, x1: n as i32, light: crate::grid::Light::Band { at: 5.0, half: SWEEP_HALF }, lift: 0.0, ramp: ramp(0.0) };
         assert_eq!(s.lit(5.0), 1.0);
         assert!(s.lit(6.0) < 1.0 && s.lit(6.0) > s.lit(7.0) && s.lit(7.0) > 0.0);
         assert_eq!(s.lit(5.0 + SWEEP_HALF), 0.0);
         assert_eq!(s.lit(4.0), s.lit(6.0));
+    }
+
+    #[test]
+    fn every_light_stays_in_its_range() {
+        use crate::grid::Light;
+        for l in LETTERS {
+            for i in 0..200 {
+                let t = i as f64 * 0.037;
+                let (light, lift) = letters_light(l, 2.0, 12, t);
+                let s = crate::grid::Sheen { y: 0, x0: 2, x1: 14, light, lift, ramp: ramp(0.0) };
+                for x in 0..40 {
+                    let v = s.lit(x as f32 * 0.5);
+                    assert!((0.0..=1.0).contains(&v), "{l:?} at {t}: {v}");
+                }
+                // Letters rise a few pixels at most.
+                assert!((0.0..=0.15).contains(&lift));
+            }
+        }
+        // Swells repeat along the row; an even light is the same everywhere.
+        let waves = crate::grid::Sheen { y: 0, x0: 0, x1: 30, light: Light::Waves { at: 3.0, every: 8.0 }, lift: 0.0, ramp: ramp(0.0) };
+        assert!((waves.lit(3.0) - 1.0).abs() < 1e-6 && (waves.lit(11.0) - 1.0).abs() < 1e-4 && waves.lit(7.0) < 1e-4);
+        let even = crate::grid::Sheen { light: Light::Even(0.3), ..waves };
+        assert_eq!((even.lit(0.0), even.lit(17.5)), (0.3, 0.3));
+    }
+
+    #[test]
+    fn each_turn_has_its_own_look() {
+        // Over a couple of dozen turns: every spinner and every light, and no turn like the last.
+        let looks: Vec<_> = (0..24).map(look).collect();
+        for sp in SPIN_LOOKS {
+            assert!(looks.iter().any(|l| l.0 == sp), "{sp:?}");
+        }
+        for le in LETTERS {
+            assert!(looks.iter().any(|l| l.1 == le), "{le:?}");
+        }
+        assert!(looks.windows(2).all(|w| w[0] != w[1]));
+        let pairs: std::collections::HashSet<_> = looks.iter().collect();
+        assert_eq!(pairs.len(), SPIN_LOOKS.len() * LETTERS.len(), "every pair comes");
+    }
+
+    #[test]
+    fn claudes_newest_words_fade_in() {
+        let account = crate::config::Account { name: "personal".into(), config_dir: Some("/nonexistent".into()), work: false };
+        let mut s = Session::new(account, "/tmp".into(), "true".into(), std::sync::Arc::new(|| {}));
+        s.blocks.push(Block::new(Kind::User, "go"));
+        s.blocks.push(Block::new(Kind::Assistant, "Hello there"));
+        let t0 = Instant::now();
+        (s.busy, s.turn_started) = (true, Some(t0));
+        let mut p = Pane::bare(s, std::sync::Arc::new(|| {}));
+        let mut g = Grid::new(30, 100);
+        let fades = |g: &Grid, word: &str| {
+            let y = (0..30).find(|&y| (0..100).map(|x| g.cell(y, x).ch).collect::<String>().contains(word)).expect(word);
+            let row: String = (0..100).map(|x| g.cell(y, x).ch).collect();
+            let x0 = row[..row.find(word).unwrap()].chars().count() as i32;
+            (x0..x0 + word.chars().count() as i32).map(|x| g.cell(y, x).fade).collect::<Vec<u8>>()
+        };
+        // What was there when it was first seen came before: solid.
+        p.draw(&mut g, t0);
+        assert!(fades(&g, "Hello").iter().all(|&f| f == 0));
+        // New words: faded, the newest most; the old ones solid.
+        p.s.blocks[1].text.push_str(" and more words");
+        p.draw(&mut g, t0 + Duration::from_millis(20));
+        let new = fades(&g, "words");
+        assert!(new.iter().all(|&f| f > 150), "{new:?}");
+        assert!(fades(&g, "Hello").iter().all(|&f| f == 0));
+        p.s.blocks[1].text.push_str(" yes");
+        p.draw(&mut g, t0 + Duration::from_millis(140));
+        let (older, newest) = (fades(&g, "words"), fades(&g, "yes"));
+        assert!(older.iter().all(|&f| f > 0) && older[0] < newest[0], "{older:?} {newest:?}");
+        // A moment later all of it is solid.
+        p.draw(&mut g, t0 + Duration::from_millis(600));
+        assert!(fades(&g, "words").iter().chain(&fades(&g, "yes")).all(|&f| f == 0));
+        // The turn over: nothing fades.
+        p.s.busy = false;
+        p.s.blocks[1].text.push_str(" end");
+        p.draw(&mut g, t0 + Duration::from_millis(620));
+        assert!(fades(&g, "end").iter().all(|&f| f == 0));
+    }
+
+    #[test]
+    fn a_tabs_dot_shows_what_it_is_doing() {
+        use crate::chrome::Activity;
+        let account = crate::config::Account { name: "personal".into(), config_dir: Some("/nonexistent".into()), work: false };
+        let s = Session::new(account, "/tmp".into(), "true".into(), std::sync::Arc::new(|| {}));
+        let mut p = Pane::bare(s, std::sync::Arc::new(|| {}));
+        assert_eq!(p.activity(false), Activity::Still);
+        p.s.busy = true;
+        assert_eq!((p.activity(true), p.sidebar_info(true).state), (Activity::Working, "working"));
+        // Finished while elsewhere: a still ring, "done" (not "needs you": nothing's asked).
+        (p.s.busy, p.s.attention) = (false, true);
+        assert_eq!((p.activity(false), p.sidebar_info(false).state), (Activity::Done, "done"));
+        // Less movement asked for: still, but finished still shows.
+        p.s.settings_detail = Some(json!({"effective": {"prefersReducedMotion": true}}));
+        assert_eq!(p.activity(false), Activity::Done);
+        p.s.attention = false;
+        p.s.busy = true;
+        assert_eq!(p.activity(false), Activity::Still);
     }
 
     #[test]

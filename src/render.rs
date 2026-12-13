@@ -274,6 +274,77 @@ impl Renderer {
         }
     }
 
+    /// A rounded box turned `angle` radians about its middle (cx, cy), `hw` by `hh` from it;
+    /// `kind` as rounded_kind's (1 filled, 4 + w an outline w pixels wide).
+    #[allow(clippy::too_many_arguments)]
+    fn rounded_turned(&mut self, cx: f32, cy: f32, hw: f32, hh: f32, radius: f32, angle: f32, c: [f32; 4], kind: f32) {
+        let w = WHITE_UV;
+        let radius = radius.min(hw).min(hh).max(0.0);
+        let p = [c[0] * c[3], c[1] * c[3], c[2] * c[3], c[3]];
+        let (sin, cos) = angle.sin_cos();
+        // The corners turn; the shape's own coordinates (what the shader measures) don't. A pixel
+        // of margin for the antialiased edge, as rounded_kind.
+        for (lx, ly) in [(-hw - 1.0, -hh - 1.0), (hw + 1.0, -hh - 1.0), (hw + 1.0, hh + 1.0), (-hw - 1.0, hh + 1.0)] {
+            let (x, y) = (cx + lx * cos - ly * sin, cy + lx * sin + ly * cos);
+            self.v.extend_from_slice(&[x, y, w[0], w[1], p[0], p[1], p[2], p[3], lx, ly, hw, hh, radius, kind]);
+        }
+    }
+
+    /// A drawn spinner around (cx, cy), `r` pixels from its middle to its edge, in `rgb`.
+    fn spinner(&mut self, s: &crate::grid::Spinner, cx: f32, cy: f32, r: f32, rgb: [f32; 4]) {
+        use crate::grid::Spin;
+        use std::f32::consts::{PI, TAU};
+        let c = |a: f32| [rgb[0], rgb[1], rgb[2], a.clamp(0.0, 1.0)];
+        let t = s.t;
+        let ease = |x: f32| 0.5 - 0.5 * (x * PI).cos();
+        match s.kind {
+            Spin::Pulse => {
+                // Every 1.6 s the dot swells and settles; rings leave it, growing and fading.
+                let p = (t / 1.6).fract();
+                let swell = (p * PI).sin().powi(2);
+                self.circle(cx, cy, r * (0.34 + 0.12 * swell), c(0.7 + 0.3 * swell));
+                for k in 0..2 {
+                    let q = (p + k as f32 * 0.5).fract();
+                    let grow = 1.0 - (1.0 - q).powi(2);
+                    self.ring(cx, cy, r * (0.38 + 0.62 * grow), (r * 0.12).max(1.0), c(0.6 * (1.0 - q).powf(1.6)));
+                }
+            }
+            Spin::Petals => {
+                // Six petals, each blooming a moment after the last, the flower slowly turning.
+                for i in 0..6 {
+                    let a = t * 0.8 + i as f32 * TAU / 6.0;
+                    let bloom = 0.5 + 0.5 * (t * TAU / 1.4 - i as f32 * TAU / 6.0).sin();
+                    let (inner, len, half) = (r * 0.16, r * (0.36 + 0.48 * bloom), r * 0.14);
+                    let d = inner + len / 2.0;
+                    self.rounded_turned(cx + a.cos() * d, cy + a.sin() * d, len / 2.0, half, half, a, c(0.4 + 0.6 * bloom), 1.0);
+                }
+            }
+            Spin::Orbit => {
+                // Two comets round a faint track, tails fading behind them.
+                let track = r * 0.68;
+                self.ring(cx, cy, track, (r * 0.07).max(0.8), c(0.16));
+                for k in 0..2 {
+                    let head = t * TAU / 1.2 + k as f32 * PI;
+                    for j in 0..7 {
+                        let (a, f) = (head - j as f32 * 0.24, 1.0 - j as f32 / 7.0);
+                        self.circle(cx + a.cos() * track, cy + a.sin() * track, r * (0.08 + 0.16 * f), c(f * f));
+                    }
+                }
+            }
+            Spin::Morph => {
+                // A quarter turn every 1.2 s, easing in and out, its corners melting round and
+                // back; inside, a smaller square turning the other way, the other way round.
+                let q = t / 1.2;
+                let a = (q.floor() + ease(q.fract())) * PI / 2.0;
+                let round = ease((t / 2.4).fract() * 2.0);
+                let h = r * 0.66;
+                self.rounded_turned(cx, cy, h, h, h * (0.2 + 0.8 * round), a, c(0.9), 4.0 + (r * 0.13).max(1.0));
+                let h2 = r * 0.28;
+                self.rounded_turned(cx, cy, h2, h2, h2 * (1.0 - 0.8 * round), -a * 1.5, c(0.85), 1.0);
+            }
+        }
+    }
+
     pub fn circle(&mut self, cx: f32, cy: f32, r: f32, c: [f32; 4]) {
         self.rounded(cx - r, cy - r, cx + r, cy + r, r, c);
     }
@@ -347,14 +418,16 @@ impl Renderer {
                     continue;
                 }
                 let cells = if cell.wide == 2 { 2 } else { 1 };
-                let fg = rgba(theme.map.fg(cell.fg.unwrap_or(theme.fg)), 1.0);
+                let fg = rgba(theme.map.fg(cell.fg.unwrap_or(theme.fg)), 1.0 - cell.fade as f32 / 255.0);
                 if let Some(g) = fonts.glyph(cell.ch, cell.styles & (crate::grid::BOLD | crate::grid::ITALIC), cells) {
                     match grid.sheens().iter().find(|s| s.y == r && (s.x0..s.x1).contains(&c)) {
-                        // Its colours mapped once each, blended after (the theme sees three).
+                        // Its colours mapped once each, blended after (the theme sees three). A lit
+                        // letter rises (by whole pixels: it stays sharp).
                         Some(s) => {
-                            let [lo, mid, hi] = s.ramp.map(|c| rgba(theme.map.fg(c), 1.0));
+                            let [lo, mid, hi] = s.ramp.map(|c| rgba(theme.map.fg(c), fg[3]));
                             let mix = |a: [f32; 4], b: [f32; 4], t: f32| std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t);
-                            self.glyph_shaded(x0 + c as f32 * cw, y, &g, |px| {
+                            let lift = (s.lift * ch * s.lit(c as f32 + cells as f32 / 2.0)).round();
+                            self.glyph_shaded(x0 + c as f32 * cw, y - lift, &g, |px| {
                                 let t = s.lit((px - x0) / cw);
                                 if t < 0.5 { mix(lo, mid, t * 2.0) } else { mix(mid, hi, t * 2.0 - 1.0) }
                             });
@@ -368,6 +441,12 @@ impl Renderer {
                     self.rect(x, uy, x + cw * cells as f32, uy + t, fg);
                 }
             }
+        }
+        // Spinners drawn as shapes: in their two cells, a little left of the middle (clear of the
+        // words after them).
+        for s in grid.spinners() {
+            let (cx, cy) = (x0 + s.x as f32 * cw + cw * 0.9, y0 + s.y as f32 * ch + ch / 2.0);
+            self.spinner(s, cx, cy, (cw * 0.85).min(ch * 0.44), rgba(theme.map.fg(s.colour), 1.0));
         }
     }
 

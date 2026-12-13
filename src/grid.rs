@@ -25,10 +25,12 @@ pub struct Cell {
     pub styles: u8,
     /// 0: a one-cell character. 2: the first cell of a two-cell character. 1: its continuation.
     pub wide: u8,
+    /// How faded its character is: 0 solid, 255 not there yet (words fading in as they come).
+    pub fade: u8,
 }
 
 impl Cell {
-    pub const BLANK: Cell = Cell { ch: ' ', fg: None, bg: None, styles: 0, wide: 0 };
+    pub const BLANK: Cell = Cell { ch: ' ', fg: None, bg: None, styles: 0, wide: 0, fade: 0 };
 }
 
 /// A rounded panel drawn under the cells (what a terminal can't: overlays, prompts and
@@ -47,28 +49,68 @@ pub struct Panel {
     pub radius: f32,
 }
 
-/// Light sweeping through text in a row (the working line's shimmer), what a terminal can't do:
-/// shaded smoothly across each glyph, not a letter at a time. Outside the band the text is
-/// `ramp[0]`; it brightens through `ramp[1]` to `ramp[2]` at the band's middle.
+/// Light on text in a row (the working line's words, the line above them), what a terminal can't
+/// do: shaded smoothly across each glyph, not a letter at a time, and lit letters can rise. Unlit,
+/// the text is `ramp[0]`; it brightens through `ramp[1]` to `ramp[2]` where fully lit.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sheen {
     /// The row, and its columns x0..x1.
     pub y: i32,
     pub x0: i32,
     pub x1: i32,
-    /// The band's middle and half-width, in columns (fractions allowed; the middle may be off
-    /// either end).
-    pub at: f32,
-    pub half: f32,
+    pub light: Light,
+    /// How far a fully lit letter rises, in cell heights.
+    pub lift: f32,
     pub ramp: [u32; 3],
 }
 
+/// Where a [`Sheen`]'s light is, in columns of the grid (fractions allowed).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Light {
+    /// A soft band: its middle (which may be off either end) and half-width.
+    Band { at: f32, half: f32 },
+    /// Soft swells `every` columns apart, one of them at `at`.
+    Waves { at: f32, every: f32 },
+    /// All of it, this much (0 to 1).
+    Even(f32),
+}
+
 impl Sheen {
-    /// How lit column position `x` is (0 to 1): a soft, cosine-shaped band.
+    /// How lit column position `x` is (0 to 1).
     pub fn lit(&self, x: f32) -> f32 {
-        let d = (x - self.at).abs() / self.half;
-        if d < 1.0 { 0.5 + 0.5 * (d * std::f32::consts::PI).cos() } else { 0.0 }
+        use std::f32::consts::PI;
+        match self.light {
+            Light::Band { at, half } => {
+                let d = (x - at).abs() / half;
+                if d < 1.0 { 0.5 + 0.5 * (d * PI).cos() } else { 0.0 }
+            }
+            Light::Waves { at, every } => (0.5 + 0.5 * ((x - at) / every * 2.0 * PI).cos()).powi(3),
+            Light::Even(v) => v.clamp(0.0, 1.0),
+        }
     }
+}
+
+/// A spinner drawn as shapes, not a character: two cells wide, at (y, x).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Spinner {
+    pub y: i32,
+    pub x: i32,
+    pub kind: Spin,
+    /// Seconds into its animation.
+    pub t: f32,
+    pub colour: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Spin {
+    /// A dot that swells and settles, a ring rippling out from it and fading.
+    Pulse,
+    /// Petals around a middle, blooming one after another as the flower turns.
+    Petals,
+    /// Two comets chasing round a faint track.
+    Orbit,
+    /// A square turning, its corners melting round and back; a smaller one turning the other way.
+    Morph,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -84,6 +126,7 @@ pub struct Grid {
     cells: Vec<Cell>,
     panels: Vec<Panel>,
     sheens: Vec<Sheen>,
+    spinners: Vec<Spinner>,
     pen: Pen,
     cy: i32,
     cx: i32,
@@ -92,7 +135,7 @@ pub struct Grid {
 impl Grid {
     pub fn new(rows: i32, cols: i32) -> Grid {
         let (rows, cols) = (rows.max(1), cols.max(1));
-        Grid { rows, cols, cells: vec![Cell::BLANK; (rows * cols) as usize], panels: Vec::new(), sheens: Vec::new(), pen: Pen::default(), cy: 0, cx: 0 }
+        Grid { rows, cols, cells: vec![Cell::BLANK; (rows * cols) as usize], panels: Vec::new(), sheens: Vec::new(), spinners: Vec::new(), pen: Pen::default(), cy: 0, cx: 0 }
     }
 
     /// (rows, cols), as notcurses_term_dim_yx.
@@ -125,6 +168,21 @@ impl Grid {
 
     pub fn sheens(&self) -> &[Sheen] {
         &self.sheens
+    }
+
+    pub fn spinner(&mut self, s: Spinner) {
+        self.spinners.push(s);
+    }
+
+    pub fn spinners(&self) -> &[Spinner] {
+        &self.spinners
+    }
+
+    /// Fade the character at (y, x) (0 solid … 255 gone); off-grid is ignored.
+    pub fn fade(&mut self, y: i32, x: i32, fade: u8) {
+        if (0..self.rows).contains(&y) && (0..self.cols).contains(&x) {
+            self.cells[(y * self.cols + x) as usize].fade = fade;
+        }
     }
 
     /// Recolour the background of cells already drawn (selection highlight); off-grid is ignored.
@@ -162,6 +220,7 @@ impl Grid {
         self.cells.fill(Cell::BLANK);
         self.panels.clear();
         self.sheens.clear();
+        self.spinners.clear();
         self.pen = Pen::default();
         self.cy = 0;
         self.cx = 0;
@@ -227,9 +286,9 @@ impl Grid {
         }
         let p = self.pen;
         let i = (y * self.cols + x) as usize;
-        self.cells[i] = Cell { ch, fg: p.fg, bg: p.bg, styles: p.styles, wide: if w == 2 { 2 } else { 0 } };
+        self.cells[i] = Cell { ch, fg: p.fg, bg: p.bg, styles: p.styles, wide: if w == 2 { 2 } else { 0 }, fade: 0 };
         if w == 2 {
-            self.cells[i + 1] = Cell { ch: ' ', fg: p.fg, bg: p.bg, styles: p.styles, wide: 1 };
+            self.cells[i + 1] = Cell { ch: ' ', fg: p.fg, bg: p.bg, styles: p.styles, wide: 1, fade: 0 };
         }
         true
     }
