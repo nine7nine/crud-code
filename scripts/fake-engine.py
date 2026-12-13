@@ -485,6 +485,9 @@ def main():
             elif word == "code":
                 assistant([{"type": "text", "text": "Clean up old logs (a dry run first):\n\n```powershell\nGet-ChildItem -Path C:\\Logs -Recurse -Filter *.log | Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-30) } | Remove-Item -WhatIf\n```\n\nAnd the script for the nightly job:\n\n```powershell\n$ErrorActionPreference = 'Stop'\nforeach ($f in Get-ChildItem C:\\Logs -Filter *.log) {\n    if ($f.Length -gt 1MB) {\n        Compress-Archive -Path $f.FullName -DestinationPath \"$($f.FullName).zip\" -Force\n        Remove-Item $f.FullName\n    }\n}\nWrite-Host 'done'\n```"}])
                 result("done")
+            elif word == "shell":
+                assistant([{"type": "text", "text": "That needs root, so run it yourself:\n\n```bash\nsudo perf record -g --call-graph dwarf -o /tmp/perf.data -- ./target/release/bench\n```\n\nThen, to check what it caught:\n\n```console\n$ perf report -i /tmp/perf.data --stdio | head\n# Samples: 12K of event 'cycles'\n```"}])
+                result("done")
             elif word == "paras":
                 assistant([{"type": "text", "text": "No, that isn't confirmed. What we know is that the PC can't reach the server on port 445 and can't resolve the name. It could be:\n\n- **The firewall policy** (our side). That would be a policy change.\n- **The tunnel's selectors.** This is a tunnel change.\n\nDNS is a separate issue.\n\nA more accurate version:\n\n> Making it work would need network changes somewhere between the office and the datacenter, and possibly coordination with them.\n\nIf you want to say for sure, run the packet sniffer from earlier."}])
                 result("done")

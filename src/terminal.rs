@@ -193,6 +193,42 @@ pub struct Shell {
     master: Option<File>,
     /// What's in front while the shell waits at its prompt: the shell, and what started it.
     idle: Vec<String>,
+    /// A command to put at its prompt once it's ready (Terminals::put).
+    queued: Option<String>,
+    born: Instant,
+}
+
+/// How long a new shell gets to come up before a command is put at its prompt, if it doesn't say
+/// it's ready by taking pastes whole.
+const READY: Duration = Duration::from_millis(1500);
+
+/// A shell block's code as a command for the prompt: without the blank lines around it, and a
+/// console transcript's commands only, their "$ " taken off (when it starts with one).
+pub fn command_text(code: &str) -> String {
+    let lines: Vec<&str> = code.lines().collect();
+    let (a, b) = (lines.iter().position(|l| !l.trim().is_empty()), lines.iter().rposition(|l| !l.trim().is_empty()));
+    let (Some(a), Some(b)) = (a, b) else { return String::new() };
+    let mut lines = lines[a..=b].to_vec();
+    if let Some(last) = lines.last_mut() {
+        *last = last.trim_end();
+    }
+    if !lines[0].starts_with("$ ") {
+        return lines.join("\n");
+    }
+    // A transcript: the "$ " lines (and their continuations), not what they printed.
+    let mut out: Vec<&str> = Vec::new();
+    let mut more = false;
+    for l in &lines {
+        if let Some(c) = l.strip_prefix("$ ") {
+            out.push(c);
+        } else if more {
+            out.push(l);
+        } else {
+            continue;
+        }
+        more = l.ends_with('\\');
+    }
+    out.join("\n")
 }
 
 static SHELL_IDS: AtomicU64 = AtomicU64::new(1);
@@ -218,7 +254,7 @@ impl Shell {
         // Its thread ends when the shell does, or when this is dropped (Shutdown).
         let _ = ev.spawn();
         let id = SHELL_IDS.fetch_add(1, Ordering::Relaxed);
-        Ok(Shell { id, owner, account, cwd, title: String::new(), sandboxed: launch.sandboxed, term, tx, rx, size, cell, exited: false, used: 0, master, idle })
+        Ok(Shell { id, owner, account, cwd, title: String::new(), sandboxed: launch.sandboxed, term, tx, rx, size, cell, exited: false, used: 0, master, idle, queued: None, born: Instant::now() })
     }
 
     fn send(&self, bytes: Vec<u8>) {
@@ -289,6 +325,35 @@ impl Shell {
 
     fn mode(&self) -> TermMode {
         *self.term.lock().mode()
+    }
+
+    /// Pasted text: bracketed when the program asks (so it's taken as text, not typed keys).
+    fn paste(&mut self, t: &str) {
+        self.back_down();
+        let bytes = if self.mode().contains(TermMode::BRACKETED_PASTE) {
+            // Its own end marker inside would end the paste early: taken out.
+            format!("\x1b[200~{}\x1b[201~", t.replace("\x1b[201~", "")).into_bytes()
+        } else {
+            t.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
+        };
+        self.send(bytes);
+    }
+
+    /// Put the queued command at the prompt once the shell's ready for it: taking pastes whole,
+    /// or a moment after it started. Never run: a shell that would run each line of one that has
+    /// several doesn't get it (Err: why). None: nothing to put, or not yet.
+    fn deliver(&mut self) -> Option<Result<(), String>> {
+        self.queued.as_ref()?;
+        let whole = self.mode().contains(TermMode::BRACKETED_PASTE);
+        if !whole && self.born.elapsed() < READY {
+            return None;
+        }
+        let t = self.queued.take()?;
+        if !whole && t.contains('\n') {
+            return Some(Err("This shell would run each line as it's pasted, so the command wasn't put in: copy it instead.".into()));
+        }
+        self.paste(&t);
+        Some(Ok(()))
     }
 }
 
@@ -484,10 +549,20 @@ impl Terminals {
     pub fn pump(&mut self) -> Pumped {
         let mut out = Pumped::default();
         let pal = palette(self.standard);
+        let mut warn = None;
         for (i, t) in self.tabs.iter_mut().enumerate() {
             let (changed, copy) = t.pump(pal);
             out.changed |= changed && i == self.current;
             out.copy = copy.or(out.copy);
+            match t.deliver() {
+                Some(Err(e)) => warn = Some(e),
+                Some(Ok(())) => out.changed |= i == self.current,
+                None => {}
+            }
+        }
+        if let Some(w) = warn {
+            self.warn(w);
+            out.changed = true;
         }
         if self.tabs.iter().any(|t| t.exited) {
             let front = self.shown().map(|t| t.id);
@@ -673,15 +748,30 @@ impl Terminals {
 
     /// Pasted text: bracketed when the program asks (so it's taken as text, not typed keys).
     pub fn paste(&mut self, t: &str) {
-        let Some(sh) = self.cur() else { return };
-        sh.back_down();
-        let bytes = if sh.mode().contains(TermMode::BRACKETED_PASTE) {
-            // Its own end marker inside would end the paste early: taken out.
-            format!("\x1b[200~{}\x1b[201~", t.replace("\x1b[201~", "")).into_bytes()
-        } else {
-            t.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
-        };
-        sh.send(bytes);
+        if let Some(sh) = self.cur() {
+            sh.paste(t);
+        }
+    }
+
+    /// Put `cmd` at the prompt of one of tab `owner`'s terminals, the one used last that isn't
+    /// running a program, and bring it to the front: pasted once its shell is ready, never run
+    /// (Enter is yours). False: none of them is free (open one, then put).
+    pub fn put(&mut self, owner: Option<u64>, cmd: &str) -> bool {
+        let free = self.tabs.iter().enumerate().filter(|(_, t)| t.owner == owner && !t.exited && t.running().is_none()).max_by_key(|(_, t)| t.used).map(|(i, _)| i);
+        let Some(i) = free else { return false };
+        self.group = owner;
+        self.focus(i);
+        let t = &mut self.tabs[i];
+        t.queued = Some(cmd.to_string());
+        if let Some(Err(e)) = t.deliver() {
+            self.warn(e);
+        }
+        true
+    }
+
+    /// A command waits for its shell to be ready.
+    pub fn waiting(&self) -> bool {
+        self.tabs.iter().any(|t| t.queued.is_some())
     }
 
     /// The wheel, `n` lines (up positive): to a program that asked for the mouse, as arrow keys
@@ -1141,6 +1231,64 @@ mod tests {
         assert!(t.show(None));
         assert_eq!(t.shown().unwrap().id, home);
         assert!(!t.show(Some(9)) && t.shown().is_none(), "a tab with none");
+    }
+
+    #[test]
+    fn a_shell_blocks_command_is_its_commands_only() {
+        assert_eq!(command_text("\n  sudo pacman -U /tmp/x.pkg.tar.zst  \n\n"), "  sudo pacman -U /tmp/x.pkg.tar.zst");
+        assert_eq!(command_text("cd /srv\nmake -j8\n"), "cd /srv\nmake -j8");
+        // A heredoc keeps its lines as they are.
+        assert_eq!(command_text("cat > f <<'EOF'\n  a  \nEOF"), "cat > f <<'EOF'\n  a  \nEOF");
+        // A console transcript: the commands, not what they printed; continued lines go along.
+        assert_eq!(command_text("$ uname -r\n7.3.8-rt2\n$ perf record -g \\\n    ./bench\n[ perf record: Woken up 1 times ]"), "uname -r\nperf record -g \\\n    ./bench");
+        assert_eq!(command_text("  \n "), "");
+    }
+
+    #[test]
+    fn a_command_goes_to_the_prompt_and_is_never_run() {
+        let mut t = Terminals::new(Arc::new(|| {}));
+        let (personal, _) = accounts();
+        let dir = std::env::temp_dir();
+        let l = Launch { program: "/bin/bash".into(), args: vec!["--norc".into(), "--noprofile".into(), "-i".into()], sandboxed: false };
+        let mut sh = Shell::start(Some(5), personal.clone(), dir.clone(), l, (60, 12), (10, 20), Arc::new(|| {})).expect("a shell");
+        sh.idle = vec!["bash".into()];
+        t.tabs.push(sh);
+        // Put as soon as it's there: it waits for the prompt, then two lines go in whole.
+        assert!(t.put(Some(5), "echo o''ne\necho t''wo"));
+        assert!(t.waiting() || screen(&t).contains("echo o''ne"));
+        assert!(until(&mut t, |t| !t.waiting() && screen(t).contains("echo t''wo")), "{}", screen(&t));
+        std::thread::sleep(Duration::from_millis(300));
+        t.pump();
+        let s = screen(&t);
+        assert!(!s.lines().any(|l| l.trim_end() == "one" || l.trim_end() == "two"), "nothing ran:\n{s}");
+        // Enter is yours: then both run.
+        t.key(Key::Enter, Mods::default());
+        assert!(
+            until(&mut t, |t| {
+                let s = screen(t);
+                s.lines().any(|l| l.trim_end() == "one") && s.lines().any(|l| l.trim_end() == "two")
+            }),
+            "{}",
+            screen(&t)
+        );
+        // Busy with a program: not that one (the window starts another).
+        t.text("sleep 30\r");
+        assert!(until(&mut t, |t| t.running_in(Some(5)).as_deref() == Some("sleep")));
+        assert!(!t.put(Some(5), "ls"), "no free terminal");
+        assert!(!t.put(Some(6), "ls"), "another tab's aren't used");
+        t.key(Key::Char('c'), ctrl());
+        // A program that doesn't take pastes whole: one line is typed in (no Enter); several
+        // aren't, and the strip says why.
+        let l = Launch { program: "/bin/cat".into(), args: vec![], sandboxed: false };
+        let mut cat = Shell::start(Some(8), personal, dir, l, (60, 12), (10, 20), Arc::new(|| {})).expect("cat");
+        cat.born -= READY;
+        t.tabs.push(cat);
+        assert!(t.put(Some(8), "one line"));
+        assert!(!t.waiting());
+        assert!(until(&mut t, |t| screen(t).contains("one line")), "{}", screen(&t));
+        assert!(t.put(Some(8), "a\nb"));
+        assert!(!t.waiting() && t.warning(), "refused, and said");
+        assert!(!screen(&t).lines().any(|l| l.trim_end() == "a"));
     }
 
     #[test]

@@ -157,6 +157,7 @@ static MOUSE: Section = Section {
         (&["Middle-click"], "paste what's selected anywhere"),
         (&["Click"], "a link: open it · \"+N lines\": all of it · a tool's name: fold it"),
         (&["Click copy"], "on a code block: copy it"),
+        (&["Click >_"], "on a shell block: put the command at the prompt of the tab's terminal (not run: Enter is yours)"),
         (&["Click a picture"], "see it whole (a Read of an image, a screenshot, one you attached)"),
         (&["Click a file shown"], "a folder: go in · a picture: see it whole · any other: open it in its usual app"),
         (&["Click the path bar", "‹ ›", "Shift+wheel"], "files shown: another folder · along the files"),

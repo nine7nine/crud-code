@@ -21,6 +21,8 @@ pub struct Span {
 
 /// Columns a code block's copy button takes at the right of its first row (" copy " and a gap).
 pub const COPY_BUTTON_W: i32 = 10;
+/// And a shell block's terminal button, left of it (" >_ " and a gap).
+pub const RUN_BUTTON_W: i32 = 5;
 
 /// One drawn row of the transcript.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -33,6 +35,8 @@ pub struct Line {
     /// A code block's rows: the block's code as written (tabs and all), for its copy button
     /// (shared by all of them, so the button can sit on whichever is in view).
     pub code: Option<std::sync::Arc<str>>,
+    /// A shell block's rows (```sh, bash, console, …): its code can go to the tab's terminal.
+    pub run: bool,
     /// One of the rows the block's pictures are drawn over.
     pub pic: Option<PicRow>,
 }
@@ -298,7 +302,7 @@ fn to_line(cells: &[Cell], row_bg: Option<u32>) -> Line {
             }
         }
     }
-    Line { spans, row_bg, copy: None, code: None, pic: None }
+    Line { spans, row_bg, copy: None, code: None, run: false, pic: None }
 }
 
 /// The text a selection covers: rows `first..=last` (None: a gap between blocks), from column
@@ -1601,11 +1605,12 @@ fn markdown(o: &mut Out, text: &str, base: Sty) {
     let mut fence: Option<Fence> = None;
     // The open code block: its first row, and its code so far.
     let mut code_at: Option<(usize, Vec<String>)> = None;
-    let finish = |o: &mut Out, at: Option<(usize, Vec<String>)>| {
+    let finish = |o: &mut Out, at: Option<(usize, Vec<String>)>, run: bool| {
         if let Some((row, code)) = at {
             let code: std::sync::Arc<str> = std::sync::Arc::from(code.join("\n"));
             for l in o.lines.iter_mut().skip(row) {
                 l.code = Some(code.clone());
+                l.run = run;
             }
         }
     };
@@ -1615,8 +1620,8 @@ fn markdown(o: &mut Out, text: &str, base: Sty) {
         let line = lines[i];
         if let Some(f) = &fence {
             if fence_closes(line, f) {
-                fence = None;
-                finish(o, code_at.take());
+                let run = fence.take().is_some_and(|f| f.lang == Lang::Shell);
+                finish(o, code_at.take(), run);
             } else {
                 let mut first = false;
                 if let Some((_, code)) = &mut code_at {
@@ -1627,8 +1632,12 @@ fn markdown(o: &mut Out, text: &str, base: Sty) {
                 let st = Sty::new(CODE_FG);
                 let cells = highlight(code, f.lang, &mut hl, st);
                 let pad = [(' ', st.on(Some(COL_CODEBG)))];
-                // The block's first line leaves room at the right for its copy button.
-                o.reserve = if first { COPY_BUTTON_W } else { 0 };
+                // The block's first line leaves room at the right for its buttons.
+                o.reserve = match (first, f.lang) {
+                    (false, _) => 0,
+                    (true, Lang::Shell) => COPY_BUTTON_W + RUN_BUTTON_W,
+                    (true, _) => COPY_BUTTON_W,
+                };
                 o.put(&pad, &pad, &cells, Some(COL_CODEBG), None);
                 o.reserve = 0;
             }
@@ -1716,7 +1725,7 @@ fn markdown(o: &mut Out, text: &str, base: Sty) {
         i += 1;
     }
     // A block still coming in (no closing fence yet) can be copied too.
-    finish(o, code_at);
+    finish(o, code_at, fence.is_some_and(|f| f.lang == Lang::Shell));
 }
 
 fn strip_indent(line: &str, n: usize) -> &str {

@@ -664,7 +664,9 @@ fn main() {
                 // (A warning in its strip goes after a moment.)
                 Some(Page::Terminal) => app.terms.warning(),
                 None => false,
-            };
+            }
+            // (A command waiting for its new shell's prompt.)
+            || app.terms.waiting();
         // The working line's light, where it can be seen, and a busy tab's breathing dot move at 25
         // frames a second.
         let shimmer = !window.is_minimized()
@@ -1057,14 +1059,21 @@ fn main() {
             }
             *g = HitGeom { w: pw as f32, h: ph as f32, bar_h: (chrome::BAR_H * app.scale).round(), controls, density: app.density, scale: app.scale, maximized: app.maximized };
         }
-        // A snapshot waits for the pictures it shows, and for the bar to settle.
-        if a.snapshot.is_some() && (!app.pics.idle() || app.chrome.animating() || app.refit) && Instant::now() < snap_deadline {
+        // A snapshot waits for the pictures it shows, for the bar to settle, and for a command to
+        // reach its terminal.
+        if a.snapshot.is_some() && (!app.pics.idle() || app.chrome.animating() || app.refit || app.terms.waiting()) && Instant::now() < snap_deadline {
             continue;
         }
         // CRUD_CLICK=<x,y>: a click there once it's drawn (what's to click is known then), then
         // drawn again. <x,y>x2,y2>: pressed there and dragged to x2,y2, still held. Steps
-        // separated by ; are taken a frame apart.
+        // separated by ; are taken a frame apart; wait:<ms> lets that long go by.
         if let Some(v) = clicks.pop() {
+            if let Some(ms) = v.trim().strip_prefix("wait:").and_then(|m| m.parse().ok()) {
+                std::thread::sleep(Duration::from_millis(ms));
+                app.pump_engines(&mut window);
+                app.dirty = true;
+                continue;
+            }
             let point = |p: &str| p.split_once(',').and_then(|(x, y)| Some((x.trim().parse::<f32>().ok()?, y.trim().parse::<f32>().ok()?)));
             let (from, to) = match v.split_once('>') {
                 Some((a, b)) => (point(a), point(b)),
@@ -2185,6 +2194,24 @@ impl App {
         }
     }
 
+    /// A shell block's terminal button: its command at the prompt of the tab's terminal (the
+    /// one used last that isn't running a program, else a new one in its folder, its account's
+    /// and in its sandbox), not run: Enter is yours.
+    fn command_to_terminal(&mut self, i: usize, code: &str) {
+        self.dirty = true;
+        let cmd = terminal::command_text(code);
+        if cmd.is_empty() || self.page_kept() {
+            return;
+        }
+        let Some((id, a, cwd)) = self.panes.get(i).map(|p| (p.id, p.s.account.clone(), p.s.cwd.clone())) else { return };
+        if i != self.current {
+            self.switch(i);
+        }
+        if self.terms.put(Some(id), &cmd) || (self.open_terminal(&a, &cwd, Some(id)) && self.terms.put(Some(id), &cmd)) {
+            self.show_terminals();
+        }
+    }
+
     fn show_terminals(&mut self) {
         self.keys = None;
         self.viewer = None;
@@ -2398,6 +2425,9 @@ impl App {
         if let Some(t) = fx.copy {
             let _ = self.clipboard.set_clipboard_text(&t);
             let _ = self.clipboard.set_primary_selection_text(&t);
+        }
+        if let Some(code) = fx.to_terminal {
+            self.command_to_terminal(tab, &code);
         }
         if let Some(t) = fx.primary {
             let _ = self.clipboard.set_primary_selection_text(&t);

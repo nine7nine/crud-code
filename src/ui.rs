@@ -218,6 +218,8 @@ struct Geo {
     sb: Option<(i32, i32)>,
     /// Code blocks' copy buttons: (row, first column, end column, the code).
     copy_btns: Vec<(i32, i32, i32, std::sync::Arc<str>)>,
+    /// Shell blocks' terminal buttons, the same way.
+    run_btns: Vec<(i32, i32, i32, std::sync::Arc<str>)>,
     /// Blocks' pictures on screen, for the window to draw over their rows.
     bands: Vec<crate::pics::Band>,
 }
@@ -226,6 +228,8 @@ struct Geo {
 #[derive(Default)]
 pub struct Fx {
     pub copy: Option<String>,
+    /// A shell block's code, for the tab's terminal (put at its prompt, not run).
+    pub to_terminal: Option<String>,
     /// A finished selection, for the primary selection (middle-click paste elsewhere).
     pub primary: Option<String>,
     /// Ctrl+V: paste an image if the clipboard has one, else text.
@@ -466,8 +470,8 @@ pub struct Pane {
     find: Option<Find>,
     /// The link under the mouse: (view row, first column, end column), underlined.
     hover_link: Option<(usize, i32, i32)>,
-    /// The row of the code block copy button under the mouse.
-    hover_copy: Option<i32>,
+    /// The code block button under the mouse: its row and first column.
+    hover_copy: Option<(i32, i32)>,
     /// A selection being dragged past the conversation's top (-1) or bottom (1) edge: it keeps
     /// scrolling while held there (the column, and when it last moved).
     drag_edge: (i32, i32, Instant),
@@ -1974,6 +1978,7 @@ impl Pane {
         let streaming = self.arrivals.as_ref().map(|a| a.block);
         let (mut stream_rows, mut stream_end) = (Vec::new(), false);
         let mut btns: Vec<(i32, i32, i32, std::sync::Arc<str>)> = Vec::new();
+        let mut runs: Vec<(i32, i32, i32, std::sync::Arc<str>)> = Vec::new();
         let mut bands: Vec<crate::pics::Band> = Vec::new();
         for r in 0..body {
             let li = first + r as usize;
@@ -2037,21 +2042,24 @@ impl Pane {
             }
             g.set_styles(0);
             g.set_bg_default();
-            // A code block's copy button: at the right of its first row in view with room for it.
+            // A code block's copy button (and a shell block's terminal button, left of it): at the
+            // right of its first row in view with room for them.
             if let Some(code) = &line.code
                 && !btns.iter().any(|b| std::sync::Arc::ptr_eq(&b.3, code))
             {
                 const LABEL: &str = " copy ";
+                const RUN: &str = " >_ ";
                 let x0 = w - LABEL.len() as i32 - 2;
-                if str_width(line.text().trim_end()) + markup::COPY_BUTTON_W - LABEL.len() as i32 - 2 <= x0 {
-                    // A pill in the accent, brighter under the pointer. (Panels go under the
-                    // cells' backgrounds: its cells are left clear, the block's colour put back
-                    // behind it first.)
-                    let hot = self.hover_copy == Some(y);
-                    let under = line.spans.last().and_then(|s| s.bg);
-                    let ground = under.unwrap_or(COL_OV_BG);
-                    let (x0f, x1f) = (x0 as f32, (x0 + LABEL.len() as i32) as f32);
-                    let yf = y as f32;
+                let xr = x0 - markup::RUN_BUTTON_W;
+                let text_w = str_width(line.text().trim_end());
+                // A pill in the accent, brighter under the pointer. (Panels go under the cells'
+                // backgrounds: its cells are left clear, the block's colour put back behind it
+                // first.)
+                let under = line.spans.last().and_then(|s| s.bg);
+                let ground = under.unwrap_or(COL_OV_BG);
+                let pill = |g: &mut Grid, x: i32, label: &str| {
+                    let hot = self.hover_copy == Some((y, x));
+                    let (x0f, x1f, yf) = (x as f32, (x + label.len() as i32) as f32, y as f32);
                     if let Some(b) = under {
                         g.panel(Panel { y0: yf, x0: x0f, y1: yf + 1.0, x1: x1f, fill: b, border: None, shadow: false, radius: 0.0 });
                     }
@@ -2059,8 +2067,15 @@ impl Pane {
                     g.panel(Panel { y0: yf, x0: x0f, y1: yf + 1.0, x1: x1f, fill, border: None, shadow: false, radius: 0.5 });
                     g.set_bg_default();
                     g.set_fg(ink);
-                    g.put_cols_yx(y, x0, LABEL.len() as i32, LABEL);
+                    g.put_cols_yx(y, x, label.len() as i32, label);
+                };
+                if text_w + markup::COPY_BUTTON_W - LABEL.len() as i32 - 2 <= x0 {
+                    pill(g, x0, LABEL);
                     btns.push((y, x0, x0 + LABEL.len() as i32, code.clone()));
+                    if line.run && text_w + markup::COPY_BUTTON_W - LABEL.len() as i32 - 2 <= xr {
+                        pill(g, xr, RUN);
+                        runs.push((y, xr, xr + RUN.len() as i32, code.clone()));
+                    }
                 }
             }
             if let Some(((sl, sc), (el, ec))) = selr
@@ -2094,6 +2109,7 @@ impl Pane {
             }
         }
         self.geo.copy_btns = btns;
+        self.geo.run_btns = runs;
         // Claude's newest words fading in: counted back from the end of its text.
         if let Some(a) = &self.arrivals
             && stream_end
@@ -3939,6 +3955,10 @@ impl Pane {
                     self.sel.on = false;
                     return fx;
                 }
+                if let Some(code) = self.run_btn_at(row, col) {
+                    self.sel.on = false;
+                    return Fx { to_terminal: Some(code.to_string()), ..fx };
+                }
                 if let Some(code) = self.copy_btn_at(row, col) {
                     let n = code.lines().count();
                     self.toast(format!("✓ copied the code ({n} line{})", if n == 1 { "" } else { "s" }));
@@ -3958,7 +3978,8 @@ impl Pane {
             }
             Mouse::Hover => {
                 self.hover_link = self.link_at(row, col).map(|(li, a, b, _)| (li, a, b));
-                self.hover_copy = self.copy_btn_at(row, col).map(|_| row);
+                self.hover_copy =
+                    self.geo.copy_btns.iter().chain(&self.geo.run_btns).find(|b| b.0 == row && col >= b.1 && col < b.2).filter(|_| self.overlay.is_none() && self.menu.is_none()).map(|b| (row, b.1));
                 // Over a handoff's options: the box takes that option's account colour.
                 self.prompt_hover = match (&self.handoff, &self.overlay, &self.menu) {
                     (Some(_), None, None) => self.geo.click.get(row.max(0) as usize).copied().flatten(),
@@ -4028,6 +4049,14 @@ impl Pane {
             return None;
         }
         self.geo.copy_btns.iter().find(|b| b.0 == row && col >= b.1 && col < b.2).map(|b| b.3.clone())
+    }
+
+    /// A shell block's terminal button at a cell: the block's code.
+    fn run_btn_at(&self, row: i32, col: i32) -> Option<std::sync::Arc<str>> {
+        if self.overlay.is_some() || self.menu.is_some() {
+            return None;
+        }
+        self.geo.run_btns.iter().find(|b| b.0 == row && col >= b.1 && col < b.2).map(|b| b.3.clone())
     }
 
     /// The link at a cell of the conversation: (view row, first column, end column, target). A
@@ -4123,7 +4152,7 @@ impl Pane {
         if self.geo.click.get(row.max(0) as usize).is_some_and(|c| c.is_some()) {
             return Pointer::Hand;
         }
-        if self.copy_btn_at(row, col).is_some() {
+        if self.copy_btn_at(row, col).is_some() || self.run_btn_at(row, col).is_some() {
             return Pointer::Hand;
         }
         if self.link_at(row, col).is_some() {
@@ -6405,6 +6434,34 @@ mod tests {
     }
 
     #[test]
+    fn a_shell_block_goes_to_the_terminal_by_its_button() {
+        let account = crate::config::Account { name: "personal".into(), config_dir: Some("/nonexistent".into()), work: false };
+        let mut s = Session::new(account, "/tmp".into(), "true".into(), std::sync::Arc::new(|| {}));
+        let cmd = "sudo perf record -g --call-graph dwarf -o /tmp/perf.data ./target/release/bench";
+        s.blocks.push(Block::new(Kind::Assistant, format!("Run this:\n\n```bash\n{cmd}\n```\n\nAnd:\n\n```rust\nfn main() {{}}\n```")));
+        let mut p = Pane::bare(s, std::sync::Arc::new(|| {}));
+        let (rows, cols) = (24, 60);
+        let mut g = Grid::new(rows, cols);
+        p.draw(&mut g, Instant::now());
+        let lines = screen(&g, rows, cols);
+        let top = lines.iter().position(|l| l.contains("sudo perf")).unwrap();
+        // Beside its copy button, clear of the code (which wraps short of both).
+        let (run, copy) = (lines[top].find(">_").expect("a terminal button") as i32, lines[top].find("copy").unwrap() as i32);
+        assert!(run < copy && lines[top][..run as usize].trim_end().len() + 2 <= run as usize, "{:?}", lines[top]);
+        assert_eq!(p.pointer(top as i32, run), Pointer::Hand);
+        let fx = p.mouse(Mouse::Press { clicks: 1 }, top as i32, run);
+        assert_eq!(fx.to_terminal.as_deref(), Some(cmd));
+        assert!(fx.copy.is_none());
+        p.mouse(Mouse::Release, top as i32, run);
+        let fx = p.mouse(Mouse::Press { clicks: 1 }, top as i32, copy + 1);
+        assert_eq!(fx.copy.as_deref(), Some(cmd));
+        p.mouse(Mouse::Release, top as i32, copy + 1);
+        // Rust's block: copy only.
+        let rust = lines.iter().position(|l| l.contains("fn main")).unwrap();
+        assert!(lines[rust].contains("copy") && !lines[rust].contains(">_"), "{:?}", lines[rust]);
+    }
+
+    #[test]
     fn a_long_command_copies_whole_by_its_button_or_a_selection() {
         let account = crate::config::Account { name: "personal".into(), config_dir: Some("/nonexistent".into()), work: false };
         let mut s = Session::new(account, "/tmp".into(), "true".into(), std::sync::Arc::new(|| {}));
@@ -6421,6 +6478,7 @@ mod tests {
         assert!(end > top + 1, "the command wraps: {lines:#?}");
         // The button: on the block's first row, a hand; a click copies the code as written.
         let at = lines[top as usize].find("copy").expect("a copy button") as i32 + 1;
+        assert!(!lines[top as usize].contains(">_"), "PowerShell isn't the terminal's shell");
         assert_eq!(p.pointer(top, at), Pointer::Hand);
         let fx = p.mouse(Mouse::Press { clicks: 1 }, top, at);
         assert_eq!(fx.copy.as_deref(), Some(format!("{cmd}\n\tWrite-Host done").as_str()));
