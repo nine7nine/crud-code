@@ -120,6 +120,20 @@ pub struct Look {
     pub light: bool,
 }
 
+/// Crud-Code's colours besides the accent, for things told apart by colour (the working line's
+/// words, the keys' sections). None of them red: that's for trouble.
+pub mod hue {
+    pub const PINK: u32 = 0xe08aa6;
+    pub const VIOLET: u32 = 0xb69cee;
+    pub const BLUE: u32 = 0x86a8f0;
+    pub const TEAL: u32 = 0x5cc4b8;
+    pub const GREEN: u32 = 0x92cc84;
+    pub const SAND: u32 = 0xd8b46e;
+    pub const SKY: u32 = 0x74bce8;
+    pub const ORCHID: u32 = 0xcc8ee0;
+    pub const MINT: u32 = 0x7ad2a8;
+}
+
 pub fn mix(a: u32, b: u32, t: f32) -> u32 {
     let ch = |c: u32, s: u32| ((c >> s) & 0xff) as f32;
     let m = |s: u32| ((ch(a, s) + (ch(b, s) - ch(a, s)) * t).round().clamp(0.0, 255.0) as u32) << s;
@@ -127,6 +141,12 @@ pub fn mix(a: u32, b: u32, t: f32) -> u32 {
 }
 
 impl Look {
+    /// One of the [`hue`]s, soft on this page: a little toward the text on a dark one, deepened
+    /// on a light one (where the pale ones wouldn't read).
+    pub fn soft(&self, h: u32) -> u32 {
+        if self.light { mix(h, 0x000000, 0.42) } else { mix(mix(h, self.fg, 0.16), self.bg, 0.08) }
+    }
+
     pub fn new(p: &Palette) -> Look {
         let light = crate::theme::is_light(p.background);
         let (bg, fg) = (p.background, p.fg);

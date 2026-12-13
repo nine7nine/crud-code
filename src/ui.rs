@@ -546,22 +546,24 @@ fn spin_word(n: usize, own: Option<&Value>) -> &str {
 /// The working line's glyph, growing and shrinking (a step every `SPIN_STEP` ms).
 const SPIN: [char; 10] = ['·', '✢', '✳', '✶', '✻', '✽', '✻', '✶', '✳', '✢'];
 const SPIN_STEP: f64 = 0.12;
-const SPIN_PINK: u32 = 0xe08aa6;
 /// The working line's colours, two for each word in turn: the words', and the light's passing
 /// through them (and along the line above). Pinks, purples, blues, greens, a sand; no red: that's
 /// for quiet. Nine: sharing no factor with the turns' step (11), each turn starts somewhere new.
 #[rustfmt::skip]
-const TONES: [(u32, u32); 9] = [
-    (SPIN_PINK, 0xb69cee), // pink, violet
-    (0xb69cee, 0x7cc0ec),  // violet, sky
-    (0x86a8f0, 0x78d4b0),  // blue, mint
-    (0x5cc4b8, 0x9ea4f4),  // teal, periwinkle
-    (0x92cc84, 0xdcbc72),  // green, sand
-    (0xd8b46e, 0xe08aa6),  // sand, pink
-    (0x74bce8, 0xcfa4ee),  // sky, lilac
-    (0xcc8ee0, 0x5cc4b8),  // orchid, teal
-    (0x7ad2a8, 0x86a8f0),  // mint, blue
-];
+const TONES: [(u32, u32); 9] = {
+    use crate::desk::hue::*;
+    [
+        (PINK, VIOLET),
+        (VIOLET, 0x7cc0ec),   // sky, a little lighter
+        (BLUE, 0x78d4b0),     // mint, a little greener
+        (TEAL, 0x9ea4f4),     // periwinkle
+        (GREEN, 0xdcbc72),    // sand, a little lighter
+        (SAND, PINK),
+        (SKY, 0xcfa4ee),      // lilac
+        (ORCHID, TEAL),
+        (MINT, BLUE),
+    ]
+};
 /// How long a new word's colour and lights take to come in; the colour in steps (the theme
 /// remembers every colour it maps: a blend mustn't make new ones each frame).
 const CHANGE_SECS: f64 = 1.5;
@@ -5188,7 +5190,7 @@ mod tests {
         // The theme remembers every colour it maps: the line mustn't make new ones each frame.
         let seen: std::collections::HashSet<u32> = (0..=1000).flat_map(|i| ramp(TONES[0], i as f32 / 1000.0)).collect();
         assert!(seen.len() <= 3 * 7, "{}", seen.len());
-        assert_eq!(ramp(TONES[0], 0.0)[1], SPIN_PINK, "the glyph and the light's edges: the word's colour");
+        assert_eq!(ramp(TONES[0], 0.0)[1], crate::desk::hue::PINK, "the glyph and the light's edges: the word's colour");
         assert_eq!(ramp(TONES[2], 1.0)[1], STALL_RED, "quiet: red, whatever the colour was");
         let [lo, mid, hi] = ramp(TONES[0], 0.0);
         assert!(lo != mid && mid != hi);

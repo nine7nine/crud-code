@@ -2,7 +2,7 @@
 //! part for where you are first. Typing (into a search box in the title bar) narrows it to the rows
 //! that have all the words.
 
-use crate::desk::{BIG, BODY, Desk, Rect, SMALL, TITLE};
+use crate::desk::{BIG, BODY, Desk, Rect, SMALL, TITLE, hue};
 use crate::keys::{Key, Mods};
 use crate::ui::Mouse;
 
@@ -26,11 +26,14 @@ pub enum Place {
 type Row = (&'static [&'static str], &'static str);
 
 pub struct Section {
+    /// Its colour (soft, one of the app's), so sections side by side are told apart.
+    pub hue: u32,
     pub title: &'static str,
     pub rows: &'static [Row],
 }
 
 static WRITING: Section = Section {
+    hue: hue::BLUE,
     title: "Writing a message",
     rows: &[
         (&["Enter"], "send it"),
@@ -60,6 +63,7 @@ static WRITING: Section = Section {
 };
 
 static WORKING: Section = Section {
+    hue: hue::PINK,
     title: "While Claude works",
     rows: &[
         (&["Enter"], "tell Claude now: it reads it at its next step"),
@@ -71,6 +75,7 @@ static WORKING: Section = Section {
 };
 
 static READING: Section = Section {
+    hue: hue::TEAL,
     title: "Reading the conversation",
     rows: &[
         (&["PgUp", "PgDn"], "scroll"),
@@ -85,6 +90,7 @@ static READING: Section = Section {
 };
 
 static LISTS: Section = Section {
+    hue: hue::SAND,
     title: "Questions and lists",
     rows: &[
         (&["↑ ↓", "Tab"], "choose"),
@@ -99,6 +105,7 @@ static LISTS: Section = Section {
 };
 
 static TABS: Section = Section {
+    hue: hue::VIOLET,
     title: "Tabs and the window",
     rows: &[
         (&["F1", "Ctrl+/"], "these keys, from anywhere"),
@@ -118,6 +125,7 @@ static TABS: Section = Section {
 };
 
 static MOUSE: Section = Section {
+    hue: hue::ORCHID,
     title: "The mouse",
     rows: &[
         (&["Drag a tab"], "move it along the bar (to an end: the others scroll)"),
@@ -137,11 +145,13 @@ static MOUSE: Section = Section {
 };
 
 static PICTURE: Section = Section {
+    hue: hue::SKY,
     title: "A picture, whole",
     rows: &[(&["← →", "Wheel"], "the conversation's other pictures"), (&["Home", "End"], "its first or last"), (&["Esc", "Enter", "Q"], "back to the conversation")],
 };
 
 static SIDEBAR: Section = Section {
+    hue: hue::GREEN,
     title: "The sidebar",
     rows: &[
         (&["↑ ↓", "Home End", "PgUp PgDn"], "choose a tab, or what's running here"),
@@ -153,6 +163,7 @@ static SIDEBAR: Section = Section {
 };
 
 static SESSIONS: Section = Section {
+    hue: hue::MINT,
     title: "Sessions page",
     rows: &[
         (&["Ctrl+Tab"], "the next view: Folders, Running, Search, Plan usage"),
@@ -172,6 +183,7 @@ static SESSIONS: Section = Section {
 };
 
 static BROWSE: Section = Section {
+    hue: hue::PINK,
     title: "Browsing for a folder",
     rows: &[
         (&["↑ ↓", "PgUp", "PgDn", "Home", "End"], "move"),
@@ -186,6 +198,7 @@ static BROWSE: Section = Section {
 };
 
 static SETTINGS: Section = Section {
+    hue: hue::BLUE,
     title: "Settings",
     rows: &[
         (&["Ctrl+Tab", "Ctrl+PgDn"], "the next section"),
@@ -201,6 +214,7 @@ static SETTINGS: Section = Section {
 };
 
 static FILE: Section = Section {
+    hue: hue::SAND,
     title: "Editing a file",
     rows: &[
         (&["Ctrl+E"], "edit a file opened to look at (/open, a path clicked)"),
@@ -219,6 +233,7 @@ static FILE: Section = Section {
 };
 
 static GIT: Section = Section {
+    hue: hue::GREEN,
     title: "A repository's history (/git, /diff)",
     rows: &[
         (&["↑ ↓", "j k"], "the commit before or after"),
@@ -447,6 +462,7 @@ impl Keys {
             h: f32,
         }
         struct Laid {
+            hue: u32,
             title: &'static str,
             rows: Vec<LaidRow>,
             h: f32,
@@ -480,7 +496,7 @@ impl Keys {
             }
             shown += rows.len();
             if !rows.is_empty() {
-                laid.push(Laid { title: sec.title, rows, h: h + d.u(22.0) });
+                laid.push(Laid { hue: sec.hue, title: sec.title, rows, h: h + d.u(22.0) });
             }
         }
         let mut col_y = vec![d.u(8.0); cols];
@@ -496,10 +512,6 @@ impl Keys {
         self.step = line * 2.0;
         self.page = (view.h - line * 2.0).max(line);
 
-        // The keys' caps: the accent washed into the page, the key in the accent.
-        let cap_fill = crate::desk::mix(l.bg, l.accent, if l.light { 0.10 } else { 0.16 });
-        let cap_line = crate::desk::mix(l.bg, l.accent, if l.light { 0.30 } else { 0.38 });
-        let cap_text = if l.light { l.accent } else { crate::desk::mix(l.accent, l.fg, 0.3) };
         d.clip(Some(view));
         if laid.is_empty() {
             let msg = format!("No key does “{}”.", self.query.trim());
@@ -512,7 +524,13 @@ impl Keys {
             if y > view.b() || y + s.h < view.y {
                 continue;
             }
-            d.text(cx, y + head_h / 2.0, s.title, BIG, true, l.accent);
+            // Each section in its own colour, soft: its name, and its keys' caps (the colour washed
+            // into the page, the key in it).
+            let tone = l.soft(s.hue);
+            let cap_fill = crate::desk::mix(l.bg, tone, if l.light { 0.10 } else { 0.15 });
+            let cap_line = crate::desk::mix(l.bg, tone, if l.light { 0.30 } else { 0.36 });
+            let cap_text = if l.light { tone } else { crate::desk::mix(tone, l.fg, 0.3) };
+            d.text(cx, y + head_h / 2.0, s.title, BIG, true, tone);
             y += head_h;
             for LaidRow { caps, text, h: rh } in &s.rows {
                 if y < view.b() && y + rh > view.y {
@@ -547,6 +565,18 @@ impl Keys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_section_has_a_colour_unlike_the_next() {
+        let all = [hue::PINK, hue::VIOLET, hue::BLUE, hue::TEAL, hue::GREEN, hue::SAND, hue::SKY, hue::ORCHID, hue::MINT];
+        for place in [Place::Tab, Place::Sessions, Place::Browse, Place::Settings, Place::File, Place::Git, Place::Picture, Place::Sidebar] {
+            let v = sections(place);
+            assert!(v.iter().all(|s| all.contains(&s.hue)), "{place:?}: one of the app's colours");
+            for p in v.windows(2) {
+                assert_ne!(p[0].hue, p[1].hue, "{place:?}: {} and {} alike", p[0].title, p[1].title);
+            }
+        }
+    }
 
     const NO: Mods = Mods { ctrl: false, shift: false, alt: false, sup: false };
     const CTRL: Mods = Mods { ctrl: true, shift: false, alt: false, sup: false };
