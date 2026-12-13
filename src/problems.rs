@@ -2273,8 +2273,10 @@ pub fn summary(input: &Value) -> String {
 // ------------------------------------------------------------------------------- copying ---
 
 /// What a copy button puts on the clipboard: formatted (0), or Markdown (1).
-pub fn clip(s: &Shown, k: u8) -> Clip {
-    if k == 1 { Clip::Text(markdown(&s.found)) } else { Clip::Rich { html: html(&s.found), plain: plain(&s.found) } }
+/// What Copy puts on the clipboard: HTML for mail and chat, plain text for a terminal or an editor.
+/// (No Markdown: build errors are pasted as they are.)
+pub fn clip(s: &Shown, _k: u8) -> Clip {
+    Clip::Rich { html: html(&s.found), plain: plain(&s.found) }
 }
 
 /// The groups the problems are in: (heading, first problem, end).
@@ -2311,38 +2313,6 @@ fn said_lines(f: &Found) -> Vec<String> {
 /// The code kept with an error, as a block (at most 12 lines).
 fn code_of(p: &Problem) -> Vec<&str> {
     p.lines.iter().filter(|l| l.code).take(12).map(|l| l.text.as_str()).collect()
-}
-
-fn markdown(f: &Found) -> String {
-    let mut out = format!("**{}**", f.name());
-    for l in said_lines(f) {
-        out.push_str(&format!("  \n{l}"));
-    }
-    for (name, a, b) in groups(f) {
-        out.push_str(&format!("\n\n`{name}`"));
-        for p in &f.problems[a..b] {
-            out.push_str(&format!("\n- **{}**", p.sev.word()));
-            if let Some(at) = p.at.as_ref().map(Place::short).filter(|s| !s.is_empty()) {
-                out.push_str(&format!(" `{at}`"));
-            }
-            out.push_str(&format!(" {}", p.msg));
-            if let Some(c) = &p.code {
-                out.push_str(&format!(" (`{c}`)"));
-            }
-            if p.count > 1 {
-                out.push_str(&format!(" ×{}", p.count));
-            }
-            let code = code_of(p);
-            if p.sev == Sev::Error && !code.is_empty() {
-                out.push_str("\n  ```\n");
-                for l in code {
-                    out.push_str(&format!("  {l}\n"));
-                }
-                out.push_str("  ```");
-            }
-        }
-    }
-    out
 }
 
 fn plain(f: &Found) -> String {
@@ -2642,7 +2612,7 @@ fn lay(d: &mut crate::desk::Desk, s: &Shown, x: f32, top: f32, w: f32, mouse: Op
     let ty = y + vp + ((icon * 2.0 - text_h).max(0.0) / 2.0).round();
     let by = (ty + tp / 2.0 - d.u(15.0)).round();
     if !f.problems.is_empty() {
-        right = copy::buttons(d, right, by, copied, mouse, hit) - d.u(8.0);
+        right = copy::buttons(d, right, by, copied, mouse, false, hit) - d.u(8.0);
         // The view's switches, while there's room for them and a title.
         let has_code = f.problems.iter().any(Problem::opens);
         let mut toggles: Vec<(&str, Act)> = Vec::new();
@@ -3626,9 +3596,10 @@ NameError: name 'undefined_name' is not defined
         for want in ["make -k", "2 errors, 4 warnings in 3 files", "Failed: main.o", "main.c", "util.h", "7:13", "-Wint-conversion", "×2", "Copy", "Errors only", "Show code"] {
             assert!(texts.iter().any(|t| t.contains(want)), "{want} in {texts:?}");
         }
-        for a in [Act::Copy(0), Act::Copy(1), Act::Filter, Act::Stacks, Act::Open(0), Act::Place(0, 0, 0)] {
+        for a in [Act::Copy(0), Act::Filter, Act::Stacks, Act::Open(0), Act::Place(0, 0, 0)] {
             assert!(acts.iter().any(|x| x.1 == a), "{a:?}");
         }
+        assert!(!acts.iter().any(|x| x.1 == Act::Copy(1)) && !texts.iter().any(|t| t == "Markdown"), "no Markdown for build errors");
         assert_eq!(place(&s, 0, 0, 0).unwrap().show(), "src/main.c:7:13");
         // Open: taller, its code shown; errors only: shorter.
         act(&s, Act::Open(0));
@@ -3639,12 +3610,9 @@ NameError: name 'undefined_name' is not defined
         let (only_h, _, texts) = draw(&mut f, 1100.0);
         assert!(only_h < h && !texts.iter().any(|t| t.contains("unused variable ‘z’")) && texts.iter().any(|t| t == "All problems"));
         // Narrow: the switches give way to the title; Copy stays.
-        let (_, acts, _) = draw(&mut f, 520.0);
+        let (_, acts, _) = draw(&mut f, 400.0);
         assert!(acts.iter().any(|x| x.1 == Act::Copy(0)) && !acts.iter().any(|x| x.1 == Act::Stacks));
-        // Copied: Markdown with the errors' code; HTML for mail and chat.
-        let Clip::Text(md) = clip(&s, 1) else { panic!() };
-        assert!(md.starts_with("**make -k**  \n2 errors, 4 warnings in 3 files  \nFailed: main.o\n\n`src/main.c`\n- **error** `7:13` initialization of"), "{md}");
-        assert!(md.contains("  ```\n      7 |     int x = \"text\";\n"), "{md}");
+        // Copied: HTML for mail and chat, plain text for the rest.
         let Clip::Rich { html, plain } = clip(&s, 0) else { panic!() };
         assert!(html.contains("<pre style=") && html.contains(">error</span>") && html.contains("src/main.c"));
         assert!(plain.contains("\nerror src/main.c:7:13: initialization of"), "{plain}");

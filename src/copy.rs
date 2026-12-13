@@ -130,10 +130,13 @@ pub fn md_table(cols: &[(String, bool)], rows: &[Row]) -> Vec<String> {
     out
 }
 
-/// Copy (formatted) and Markdown, as buttons ending at `right` from `y`: where they start.
-pub fn buttons(d: &mut Desk, right: f32, y: f32, copied: Option<(Instant, u8)>, mouse: Option<(f32, f32)>, hit: &mut dyn FnMut(Rect, Act)) -> f32 {
+/// Copy (formatted) and, with `md`, Markdown, as buttons ending at `right` from `y`: where they
+/// start.
+#[allow(clippy::too_many_arguments)]
+pub fn buttons(d: &mut Desk, right: f32, y: f32, copied: Option<(Instant, u8)>, mouse: Option<(f32, f32)>, md: bool, hit: &mut dyn FnMut(Rect, Act)) -> f32 {
     let mut bx = right;
-    for (k, label) in [(1u8, "Markdown"), (0u8, "Copy")] {
+    let kinds: &[(u8, &str)] = if md { &[(1, "Markdown"), (0, "Copy")] } else { &[(0, "Copy")] };
+    for &(k, label) in kinds {
         let done = copied.is_some_and(|(at, which)| which == k && at.elapsed() < COPIED_FOR);
         let label = if done { "Copied ✓" } else { label };
         let bw = d.width(label, desk::BODY, true) + d.u(26.0);

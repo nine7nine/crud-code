@@ -1001,7 +1001,7 @@ fn lay(d: &mut Desk, rep: &Report, x: f32, top: f32, w: f32, mouse: Option<(f32,
     }
     // Under it all: copy it, formatted for mail, Teams and documents, or as Markdown.
     let copied = rep.copied.lock().ok().and_then(|c| *c);
-    copy::buttons(d, x + w, y, copied, mouse, hit);
+    copy::buttons(d, x + w, y, copied, mouse, true, hit);
     y + d.u(34.0) - top
 }
 

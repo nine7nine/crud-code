@@ -722,7 +722,7 @@ fn lay(d: &mut Desk, t: &Table, x: f32, top: f32, w: f32, most_h: f32, mouse: Op
     let mut y = y0 + pad;
     // The title, its note, and the copy buttons.
     let by = y + d.u(1.0);
-    let bx = copy::buttons(d, x + w - pad, by, copied, mouse, hit);
+    let bx = copy::buttons(d, x + w - pad, by, copied, mouse, true, hit);
     let room = bx - d.u(20.0) - (x + pad);
     let n = t.rows.len() + t.cut;
     let count = format!("{n} row{} · {} column{}", if n == 1 { "" } else { "s" }, t.columns.len(), if t.columns.len() == 1 { "" } else { "s" });
