@@ -337,6 +337,30 @@ impl<'a> Desk<'a> {
         out
     }
 
+    /// "label · path" cut to `max` pixels: the label kept whole, the path shortened from its
+    /// start, a folder at a time ("personal · …/Github/ingen", "personal · …/ingen"), then within
+    /// its last name. Without a " · ", or with no room left for a path, as `fit_start` and `fit`.
+    pub fn fit_path(&mut self, s: &str, pt: f32, bold: bool, max: f32) -> String {
+        if self.width(s, pt, bold) <= max {
+            return s.to_string();
+        }
+        let Some((label, path)) = s.split_once(" · ") else {
+            return self.fit_start(s, pt, bold, max);
+        };
+        let head = format!("{label} · ");
+        let room = max - self.width(&head, pt, bold);
+        if room < self.width("…/ab", pt, bold) {
+            return self.fit(s, pt, bold, max);
+        }
+        for (i, _) in path.match_indices('/') {
+            let tail = format!("…{}", &path[i..]);
+            if self.width(&tail, pt, bold) <= room {
+                return head + &tail;
+            }
+        }
+        head + &self.fit_start(path, pt, bold, room)
+    }
+
     /// Lines of `s` wrapped to `max` pixels.
     pub fn wrap(&mut self, s: &str, pt: f32, bold: bool, max: f32) -> Vec<String> {
         let mut out = Vec::new();
@@ -574,6 +598,20 @@ mod tests {
         let start = d.fit_start("~/Github/crud-cli/target/debug", BODY, false, full / 2.0);
         assert!(start.starts_with('…') && start.ends_with("debug"));
         assert_eq!(d.fit("short", BODY, false, 1000.0), "short");
+        let sub = "personal · ~/Github/crud-cli/target";
+        let w = |d: &mut Desk, s: &str| d.width(s, BODY, false);
+        let room = w(&mut d, sub);
+        assert_eq!(d.fit_path(sub, BODY, false, room), sub, "what fits stays");
+        let room = w(&mut d, "personal · …/crud-cli/target") + 1.0;
+        assert_eq!(d.fit_path(sub, BODY, false, room), "personal · …/crud-cli/target", "folders go from the start");
+        let room = w(&mut d, "personal · …/target") + 1.0;
+        assert_eq!(d.fit_path(sub, BODY, false, room), "personal · …/target");
+        let room = w(&mut d, "personal · …/tar");
+        let cut = d.fit_path(sub, BODY, false, room);
+        assert!(cut.starts_with("personal · …") && cut.ends_with("get"), "{cut}");
+        let room = w(&mut d, "pers");
+        let cut = d.fit_path(sub, BODY, false, room);
+        assert!(cut.starts_with("pe") && cut.ends_with("…") && !cut.contains(" · "), "no room for a path: cut at the end ({cut})");
         let max = d.width("one two three", BODY, false) + 1.0;
         let lines = d.wrap("one two three four five six", BODY, false, max);
         assert_eq!(lines[0], "one two three");

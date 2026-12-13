@@ -1296,7 +1296,7 @@ impl Launcher {
         let room = bx.min(wx) - tx - d.u(16.0);
         let name = d.fit(&name, BODY, true, room);
         d.text(tx, rr.cy() - d.u(9.0), &name, BODY, true, l.fg);
-        let sub = d.fit_start(&sub, SMALL, false, room);
+        let sub = d.fit_path(&sub, SMALL, false, room);
         d.text(tx, rr.cy() + d.u(10.0), &sub, SMALL, false, if sel { l.fg } else { l.dim });
         self.hits.push((rr.and(&view), Hit::Live(k)));
     }

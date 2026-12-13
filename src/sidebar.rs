@@ -299,7 +299,7 @@ impl Sidebar {
                         let name = d.fit(name, BODY, *current, bx - tx - d.u(8.0));
                         d.text(tx, cy - d.u(8.0), &name, BODY, *current, l.fg);
                         // A folder keeps its end; anything else, its start.
-                        let sub = if *path { d.fit_start(sub, SMALL, false, bx - tx) } else { d.fit(sub, SMALL, false, bx - tx) };
+                        let sub = if *path { d.fit_path(sub, SMALL, false, bx - tx) } else { d.fit(sub, SMALL, false, bx - tx) };
                         d.text(tx, cy + d.u(10.0), &sub, SMALL, false, if *current { l.fg } else { l.dim });
                         self.hits.push((rr.and(&view), *act));
                     }
