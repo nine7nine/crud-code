@@ -793,6 +793,23 @@ fn main() {
                 {
                     f.key(keys::Key::Char('e'), keys::Mods { ctrl: true, ..Default::default() });
                 }
+                // CRUD_VIEW_FIND=<text>: found (CRUD_VIEW_REPLACE=<text>: to be replaced by it);
+                // CRUD_VIEW_LINE=1: going to a line.
+                if let Some(Page::File(f, _)) = app.page.as_mut() {
+                    let ctrl = keys::Mods { ctrl: true, ..Default::default() };
+                    if let Ok(what) = std::env::var("CRUD_VIEW_FIND") {
+                        f.key(keys::Key::Char('f'), ctrl);
+                        f.text_input(&what);
+                        if let Ok(with) = std::env::var("CRUD_VIEW_REPLACE") {
+                            f.key(keys::Key::Char('h'), ctrl);
+                            f.text_input(&with);
+                        }
+                    }
+                    if std::env::var_os("CRUD_VIEW_LINE").is_some() {
+                        f.key(keys::Key::Char('g'), ctrl);
+                        f.text_input("12");
+                    }
+                }
             }
             // CRUD_GIT=<folder>: its git page (CRUD_GIT_CHANGES=1: the changes not committed first);
             // CRUD_GIT_DOWN=<n>: the nth commit down chosen; CRUD_GIT_SCROLL=<px>: its changes along.

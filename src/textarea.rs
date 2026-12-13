@@ -1,6 +1,8 @@
 //! The file editor's text: a multi-line field with desktop keys (Shift+arrows select, Ctrl+C/X,
 //! Ctrl+Z/Y, Ctrl+A), soft-wrapped rows, undo that groups typing, and indentation that follows
 //! the file (Enter keeps the line's indent and opens a { or [ ; Tab and Shift+Tab move lines).
+//! The line keys most editors share: Ctrl+L selects a line, Ctrl+Shift+K deletes it,
+//! Ctrl+Shift+D (or Alt+Shift+arrows) copies it, Alt+arrows move it, Ctrl+Enter opens one.
 //!
 //! Not the prompt's editor (editor.rs): that one is readline and vim, for a line or two.
 
@@ -273,6 +275,46 @@ impl TextArea {
         Did::Changed
     }
 
+    pub fn can_undo(&self) -> bool {
+        !self.read_only && !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.read_only && !self.redo.is_empty()
+    }
+
+    /// `a..b` replaced by `s` (a match replaced), its own undo step; the cursor after it.
+    pub fn replace_at(&mut self, a: usize, b: usize, s: &str) -> Did {
+        if self.read_only || b > self.text.len() || a > b {
+            return Did::Moved;
+        }
+        self.grp = None;
+        self.replace(a, b, s, None);
+        Did::Changed
+    }
+
+    /// Every one of `ranges` (in order, apart) replaced by `s`, as one undo step; the cursor
+    /// stays by the text it was at.
+    pub fn replace_all(&mut self, ranges: &[(usize, usize)], s: &str) -> Did {
+        if self.read_only || ranges.is_empty() {
+            return Did::Moved;
+        }
+        let mut out = String::with_capacity(self.text.len());
+        let mut at = 0;
+        for &(a, b) in ranges {
+            out.push_str(&self.text[at..a]);
+            out.push_str(s);
+            at = b;
+        }
+        out.push_str(&self.text[at..]);
+        let c = self.cursor;
+        let moved: isize = ranges.iter().filter(|r| r.1 <= c).map(|r| s.len() as isize - (r.1 - r.0) as isize).sum();
+        let len = self.text.len();
+        self.replace(0, len, &out, None);
+        self.cursor = floor_char(&self.text, ((c as isize + moved).max(0) as usize).min(self.text.len()));
+        Did::Changed
+    }
+
     // ----------------------------------------------------------------- movement ---
 
     fn prev(&self, at: usize) -> usize {
@@ -386,6 +428,8 @@ impl TextArea {
             }
             Key::Left => self.go(if m.ctrl { self.word_left(c) } else { self.prev(c) }, ext),
             Key::Right => self.go(if m.ctrl { self.word_right(c) } else { self.next(c) }, ext),
+            Key::Up | Key::Down if m.alt && m.shift => self.edit(|t| t.duplicate(k == Key::Down)),
+            Key::Up | Key::Down if m.alt => self.edit(|t| t.move_lines(k == Key::Down)),
             Key::Up => self.vertical(-1, ext),
             Key::Down => self.vertical(1, ext),
             Key::PgUp => self.vertical(-(page.max(1) as i64), ext),
@@ -421,6 +465,19 @@ impl TextArea {
             Key::Char('z') if m.ctrl && m.shift => self.edit(|t| t.redo()),
             Key::Char('z') if m.ctrl => self.edit(|t| t.undo()),
             Key::Char('y') if m.ctrl => self.edit(|t| t.redo()),
+            Key::Char('l') if m.ctrl => {
+                // The line; again (whole lines selected), the next one too.
+                let (a, b) = self.selection().unwrap_or((c, c));
+                let whole = self.selection().is_some() && a == self.line_start(a) && b == self.line_start(b);
+                let to = if whole && b == self.text.len() { b } else { (self.line_end(b) + 1).min(self.text.len()) };
+                self.select(self.line_start(a), to);
+                Did::Moved
+            }
+            Key::Char('k') if m.ctrl && m.shift => self.edit(|t| t.delete_lines()),
+            Key::Char('d') if m.ctrl && m.shift => self.edit(|t| t.duplicate(true)),
+            Key::Char(']') if m.ctrl => self.edit(|t| t.shift_lines(true)),
+            Key::Char('[') if m.ctrl => self.edit(|t| t.shift_lines(false)),
+            Key::Enter if m.ctrl => self.edit(|t| t.open_line(!m.shift)),
             Key::Backspace | Key::Del | Key::Enter | Key::Tab if self.read_only => Did::Moved,
             Key::Backspace => {
                 if let Some((a, b)) = self.selection() {
@@ -503,11 +560,7 @@ impl TextArea {
     /// Indent (or outdent) every line the selection touches (or the cursor's line); the lines
     /// end up selected.
     fn shift_lines(&mut self, indent: bool) -> Did {
-        let (a, b) = self.selection().unwrap_or((self.cursor, self.cursor));
-        let first = self.line_start(a);
-        // A selection ending at a line's start doesn't take that line.
-        let b = if b > a && b == self.line_start(b) { b - 1 } else { b };
-        let last = self.line_end(b);
+        let (first, last) = self.line_span();
         let mut out = String::new();
         for (i, l) in self.text[first..last].split('\n').enumerate() {
             if i > 0 {
@@ -530,6 +583,128 @@ impl TextArea {
         self.select(first, first + out.len());
         Did::Changed
     }
+
+    /// The lines the selection touches (or the cursor's): from the first's start to the last's
+    /// end (not its newline).
+    fn line_span(&self) -> (usize, usize) {
+        let (a, b) = self.selection().unwrap_or((self.cursor, self.cursor));
+        // A selection ending at a line's start doesn't take that line.
+        let b = if b > a && b == self.line_start(b) { b - 1 } else { b };
+        (self.line_start(a), self.line_end(b))
+    }
+
+    /// The selection's lines (or the cursor's) gone, with their newline.
+    fn delete_lines(&mut self) -> Did {
+        let (first, last) = self.line_span();
+        // The newline after them; the last line's, the one before.
+        let (a, b) = if last < self.text.len() { (first, last + 1) } else { (first.saturating_sub(1), last) };
+        if a == b {
+            return Did::Moved;
+        }
+        self.replace(a, b, "", None);
+        self.cursor = self.line_start(a.min(self.text.len()));
+        Did::Changed
+    }
+
+    /// The selection's lines (or the cursor's) twice; the cursor and selection go with the lower
+    /// copy (`down`) or stay with the upper.
+    fn duplicate(&mut self, down: bool) -> Did {
+        let (first, last) = self.line_span();
+        let (c, anchor) = (self.cursor, self.anchor);
+        let copy = format!("{}\n", &self.text[first..last]);
+        self.replace(first, first, &copy, None);
+        let by = if down { copy.len() } else { 0 };
+        self.cursor = c + by;
+        self.anchor = anchor.map(|a| a + by);
+        Did::Changed
+    }
+
+    /// The selection's lines (or the cursor's) swapped with the line above or below; the
+    /// cursor and selection go with them.
+    fn move_lines(&mut self, down: bool) -> Did {
+        let (first, last) = self.line_span();
+        let (c, anchor) = (self.cursor, self.anchor);
+        let lines = self.text[first..last].to_string();
+        if down {
+            if last >= self.text.len() {
+                return Did::Moved;
+            }
+            let end = self.line_end(last + 1);
+            let next = self.text[last + 1..end].to_string();
+            self.replace(first, end, &format!("{next}\n{lines}"), None);
+            self.cursor = c + next.len() + 1;
+            self.anchor = anchor.map(|a| a + next.len() + 1);
+        } else {
+            if first == 0 {
+                return Did::Moved;
+            }
+            let start = self.line_start(first - 1);
+            let prev = self.text[start..first - 1].to_string();
+            self.replace(start, last, &format!("{lines}\n{prev}"), None);
+            self.cursor = c - prev.len() - 1;
+            self.anchor = anchor.map(|a| a - prev.len() - 1);
+        }
+        Did::Changed
+    }
+
+    /// A new line below the cursor's (or above), indented as it is; the cursor on it.
+    fn open_line(&mut self, below: bool) -> Did {
+        let c = self.cursor;
+        let (ls, le) = (self.line_start(c), self.line_end(c));
+        let indent: String = self.text[ls..le].chars().take_while(|ch| *ch == ' ' || *ch == '\t').collect();
+        if below {
+            self.replace(le, le, &format!("\n{indent}"), None);
+        } else {
+            self.replace(ls, ls, &format!("{indent}\n"), None);
+            self.cursor = ls + indent.len();
+        }
+        Did::Changed
+    }
+}
+
+/// Where `what` is in `text`, in order and apart: as typed (`case`), or upper and lower case
+/// alike.
+pub fn find_all(text: &str, what: &str, case: bool) -> Vec<(usize, usize)> {
+    if what.is_empty() {
+        return Vec::new();
+    }
+    if case {
+        return text.match_indices(what).map(|(i, m)| (i, i + m.len())).collect();
+    }
+    let mut v = Vec::new();
+    if what.is_ascii() {
+        // Byte by byte: an ASCII byte is never part of a longer character.
+        let (t, w) = (text.as_bytes(), what.as_bytes());
+        let mut i = 0;
+        while i + w.len() <= t.len() {
+            if t[i..i + w.len()].eq_ignore_ascii_case(w) {
+                v.push((i, i + w.len()));
+                i += w.len();
+            } else {
+                i += 1;
+            }
+        }
+        return v;
+    }
+    let w: Vec<char> = what.chars().collect();
+    let mut i = 0;
+    while i < text.len() {
+        let mut j = i;
+        let whole = w.iter().all(|wc| match text[j..].chars().next() {
+            Some(tc) if tc == *wc || tc.to_lowercase().eq(wc.to_lowercase()) => {
+                j += tc.len_utf8();
+                true
+            }
+            _ => false,
+        });
+        if whole {
+            v.push((i, j));
+            i = j;
+        } else {
+            i += text[i..].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    v
 }
 
 /// 1-based line and column (in characters) of `at` in `text`.
@@ -729,5 +904,80 @@ mod tests {
         assert_eq!(&s[at..at + 2], "é");
         assert_eq!(line_col(s, at), (2, 4));
         assert_eq!(offset_of(s, 9, 1), s.len());
+    }
+
+    #[test]
+    fn the_line_keys_select_delete_copy_move_and_open_lines() {
+        let alt = Mods { alt: true, ..NO };
+        let alt_shift = Mods { alt: true, shift: true, ..NO };
+        // Ctrl+L: the line, then the next too.
+        let mut t = TextArea::new("one\ntwo\nthree");
+        t.select(1, 1);
+        t.key(Key::Char('l'), CTRL, 1);
+        assert_eq!(t.selected(), Some("one\n"));
+        t.key(Key::Char('l'), CTRL, 1);
+        assert_eq!(t.selected(), Some("one\ntwo\n"));
+        // Alt+Down moves the cursor's line, and the cursor with it; Alt+Up back.
+        t.select(5, 5);
+        t.key(Key::Down, alt, 1);
+        assert_eq!(t.text(), "one\nthree\ntwo");
+        assert_eq!(&t.text()[t.cursor()..], "wo");
+        t.key(Key::Up, alt, 1);
+        assert_eq!(t.text(), "one\ntwo\nthree");
+        t.select(1, 1);
+        assert_eq!(t.key(Key::Up, alt, 1), Did::Moved, "the first line goes no higher");
+        // Ctrl+Shift+D (or Alt+Shift+Down): a copy below, the cursor in it; Alt+Shift+Up: in the upper.
+        t.select(5, 5);
+        t.key(Key::Char('d'), CTRL_SHIFT, 1);
+        assert_eq!(t.text(), "one\ntwo\ntwo\nthree");
+        assert_eq!(t.line_col(), (3, 2));
+        t.key(Key::Up, alt_shift, 1);
+        assert_eq!(t.text(), "one\ntwo\ntwo\ntwo\nthree");
+        assert_eq!(t.line_col(), (3, 2));
+        // Ctrl+Shift+K: the line goes; the last one takes the newline before it.
+        t.key(Key::Char('k'), CTRL_SHIFT, 1);
+        t.key(Key::Char('k'), CTRL_SHIFT, 1);
+        assert_eq!(t.text(), "one\ntwo\nthree");
+        t.key(Key::End, CTRL, 1);
+        t.key(Key::Char('k'), CTRL_SHIFT, 1);
+        assert_eq!(t.text(), "one\ntwo");
+        // Ctrl+Enter: a line below, indented as this one; Ctrl+Shift+Enter: above.
+        let mut t = TextArea::new("fn x() {\n    a();\n}");
+        t.select(15, 15);
+        t.key(Key::Enter, CTRL, 1);
+        t.insert("b();");
+        t.key(Key::Enter, CTRL_SHIFT, 1);
+        t.insert("c();");
+        assert_eq!(t.text(), "fn x() {\n    a();\n    c();\n    b();\n}");
+        // Ctrl+] and Ctrl+[: indent and outdent.
+        t.key(Key::Char(']'), CTRL, 1);
+        assert!(t.text().contains("\n        c();"));
+        t.key(Key::Char('['), CTRL, 1);
+        assert!(t.text().contains("\n    c();"));
+        // None of it in a file that's only looked at.
+        let mut t = TextArea::new("one\ntwo");
+        t.read_only = true;
+        for (k, m) in [(Key::Down, alt), (Key::Char('d'), CTRL_SHIFT), (Key::Char('k'), CTRL_SHIFT), (Key::Enter, CTRL)] {
+            t.key(k, m, 1);
+        }
+        assert_eq!(t.text(), "one\ntwo");
+    }
+
+    #[test]
+    fn finding_ignores_case_unless_asked_and_replacing_all_is_one_undo() {
+        let text = "Foo foo FOO föö FÖÖ";
+        assert_eq!(find_all(text, "foo", true), vec![(4, 7)]);
+        assert_eq!(find_all(text, "foo", false), vec![(0, 3), (4, 7), (8, 11)]);
+        assert_eq!(find_all(text, "föö", false), vec![(12, 17), (18, 23)]);
+        assert_eq!(find_all(text, "", false), vec![]);
+        assert_eq!(find_all("aaaa", "aa", false), vec![(0, 2), (2, 4)], "apart, not overlapping");
+        let mut t = TextArea::new(text);
+        t.select(text.len(), text.len());
+        let found = find_all(text, "foo", false);
+        t.replace_all(&found, "x");
+        assert_eq!(t.text(), "x x x föö FÖÖ");
+        assert_eq!(&t.text()[t.cursor()..], "", "the cursor stays by its text");
+        t.key(Key::Char('z'), CTRL, 1);
+        assert_eq!(t.text(), text);
     }
 }
