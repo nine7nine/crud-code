@@ -583,7 +583,10 @@ fn main() {
     }
     let mut pump = sdl.event_pump().expect("event pump");
     let snap_deadline = Instant::now() + Duration::from_secs(if a.send.is_some() { 120 } else { 8 });
-    let mut sent = false;
+    let mut sent: Option<Instant> = None;
+    // CRUD_SNAP_AFTER=<ms>: with --send, the snapshot that long after sending, turn over or not
+    // (the working line mid-turn).
+    let snap_after = std::env::var("CRUD_SNAP_AFTER").ok().and_then(|v| v.parse().ok()).map(Duration::from_millis);
     let mut typed_at: Option<Instant> = None;
     let mut clicked = false;
     while !app.quit {
@@ -623,11 +626,17 @@ fn main() {
                 Some(Page::Git(g)) => g.animating(),
                 None => false,
             };
+        // The working line's shimmer, where it can be seen, moves at 25 frames a second.
+        let shimmer = app.page.is_none() && app.panes.get(app.current).is_some_and(|p| p.shimmering) && !window.is_minimized();
         if !app.dirty {
-            let wait = if busy { 100 } else { 500 };
+            let wait = match (shimmer, busy) {
+                (true, _) => 40,
+                (_, true) => 100,
+                _ => 500,
+            };
             if let Some(ev) = pump.wait_event_timeout(Duration::from_millis(wait)) {
                 app.handle(ev, &mut window, keyboard.mod_state(), &pending);
-            } else if busy || app.live_shown() || app.panes.iter().any(|p| p.s.continue_at.is_some()) {
+            } else if busy || shimmer || app.live_shown() || app.panes.iter().any(|p| p.s.continue_at.is_some()) {
                 // Timers (the file editor's check, auto-continue) run on this tick, not on a wake
                 // from a thread (whose sleep would stop while the computer does).
                 app.pump_engines(&mut window);
@@ -649,16 +658,17 @@ fn main() {
                 && !matches!(&app.page, Some(Page::Git(g)) if g.loading())
                 && !(!matches!(app.side, Side::Closed) && app.running.borrow().live_loading());
             if ready
-                && !sent
+                && sent.is_none()
                 && let Some(t) = &a.send
             {
                 // As if typed and entered, so Crud-Code's own commands run too.
                 app.panes[0].paste_text(t);
                 let fx = app.panes[0].key(Key::Enter, keys::Mods::default());
                 app.effects(fx, 0);
-                sent = true;
+                sent = Some(Instant::now());
             }
-            let done = a.send.is_none() || (sent && app.panes.iter().all(|p| !p.animating() || p.s.perm.is_some() || p.handoff.is_some()));
+            let now_please = sent.is_some_and(|t| snap_after.is_some_and(|d| t.elapsed() >= d));
+            let done = a.send.is_none() || sent.is_some() && app.panes.iter().all(|p| !p.animating() || p.s.perm.is_some() || p.handoff.is_some());
             // After --type, give what it started (an answer sent, a menu) a moment to land.
             let typed_settled = typed_at.is_none_or(|t| t.elapsed() > Duration::from_millis(600));
             let done = done && typed_settled;
@@ -707,7 +717,7 @@ fn main() {
                 }
                 continue;
             }
-            if !(ready && done) && Instant::now() < snap_deadline {
+            if !(ready && done) && !now_please && Instant::now() < snap_deadline {
                 // Nothing is drawn until then: wait on events rather than spin.
                 app.dirty = false;
                 continue;

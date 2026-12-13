@@ -622,6 +622,21 @@ impl Session {
         self.init.is_some() && self.pending.is_empty()
     }
 
+    /// A tool is running: one of this turn's calls has no result yet (Claude isn't quiet, it's
+    /// waiting on the tool).
+    pub fn tool_running(&self) -> bool {
+        let mut answered: Vec<&str> = Vec::new();
+        for b in self.blocks.iter().rev() {
+            match b.kind {
+                Kind::User if !b.queued => return false,
+                Kind::Result => answered.extend(b.tool_use_id.as_deref()),
+                Kind::Tool if b.tool_use_id.as_deref().is_some_and(|id| !answered.contains(&id)) => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+
     /// /usage: plan limits, printed when the engine answers.
     pub fn show_usage(&mut self) {
         self.request(Req::Usage { show: true });
@@ -2636,6 +2651,27 @@ mod tests {
         assert_eq!(s.blocks[2].tool.as_deref(), Some("Bash"));
         assert!(!s.busy);
         assert_eq!(s.session_id, "s1");
+    }
+
+    #[test]
+    fn a_tool_runs_until_its_result_comes() {
+        // (The working line doesn't redden while Claude waits on a tool.)
+        let mut s = session();
+        assert!(!s.tool_running());
+        s.push(Block::new(Kind::User, "list it twice"));
+        let call = |id: &str| json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":id,"name":"Bash","input":{"command":"ls"}}]},"parent_tool_use_id":null});
+        let result = |id: &str| json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":id,"content":"a","is_error":false}]},"parent_tool_use_id":null});
+        feed(&mut s, call("t1"));
+        assert!(s.tool_running());
+        feed(&mut s, call("t2"));
+        feed(&mut s, result("t1"));
+        assert!(s.tool_running(), "t2 still runs");
+        feed(&mut s, result("t2"));
+        assert!(!s.tool_running());
+        // An earlier turn's call that never got its result (interrupted) doesn't count.
+        feed(&mut s, call("t3"));
+        s.push(Block::new(Kind::User, "never mind"));
+        assert!(!s.tool_running());
     }
 
     #[test]

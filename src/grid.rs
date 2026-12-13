@@ -47,6 +47,30 @@ pub struct Panel {
     pub radius: f32,
 }
 
+/// Light sweeping through text in a row (the working line's shimmer), what a terminal can't do:
+/// shaded smoothly across each glyph, not a letter at a time. Outside the band the text is
+/// `ramp[0]`; it brightens through `ramp[1]` to `ramp[2]` at the band's middle.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sheen {
+    /// The row, and its columns x0..x1.
+    pub y: i32,
+    pub x0: i32,
+    pub x1: i32,
+    /// The band's middle and half-width, in columns (fractions allowed; the middle may be off
+    /// either end).
+    pub at: f32,
+    pub half: f32,
+    pub ramp: [u32; 3],
+}
+
+impl Sheen {
+    /// How lit column position `x` is (0 to 1): a soft, cosine-shaped band.
+    pub fn lit(&self, x: f32) -> f32 {
+        let d = (x - self.at).abs() / self.half;
+        if d < 1.0 { 0.5 + 0.5 * (d * std::f32::consts::PI).cos() } else { 0.0 }
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct Pen {
     fg: Option<u32>,
@@ -59,6 +83,7 @@ pub struct Grid {
     cols: i32,
     cells: Vec<Cell>,
     panels: Vec<Panel>,
+    sheens: Vec<Sheen>,
     pen: Pen,
     cy: i32,
     cx: i32,
@@ -67,7 +92,7 @@ pub struct Grid {
 impl Grid {
     pub fn new(rows: i32, cols: i32) -> Grid {
         let (rows, cols) = (rows.max(1), cols.max(1));
-        Grid { rows, cols, cells: vec![Cell::BLANK; (rows * cols) as usize], panels: Vec::new(), pen: Pen::default(), cy: 0, cx: 0 }
+        Grid { rows, cols, cells: vec![Cell::BLANK; (rows * cols) as usize], panels: Vec::new(), sheens: Vec::new(), pen: Pen::default(), cy: 0, cx: 0 }
     }
 
     /// (rows, cols), as notcurses_term_dim_yx.
@@ -92,6 +117,14 @@ impl Grid {
 
     pub fn panels(&self) -> &[Panel] {
         &self.panels
+    }
+
+    pub fn sheen(&mut self, s: Sheen) {
+        self.sheens.push(s);
+    }
+
+    pub fn sheens(&self) -> &[Sheen] {
+        &self.sheens
     }
 
     /// Recolour the background of cells already drawn (selection highlight); off-grid is ignored.
@@ -128,6 +161,7 @@ impl Grid {
     pub fn erase(&mut self) {
         self.cells.fill(Cell::BLANK);
         self.panels.clear();
+        self.sheens.clear();
         self.pen = Pen::default();
         self.cy = 0;
         self.cx = 0;

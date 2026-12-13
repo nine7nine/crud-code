@@ -287,6 +287,13 @@ const CC_KEYS: &[CcKey] = &[
     CcKey { group: "Behaviour", label: "Spinner tips", path: &["spinnerTipsEnabled"], kind: Ck::Bool { default: true, invert: false }, help: "spinnerTipsEnabled: tips under the working spinner." },
     CcKey {
         group: "Behaviour",
+        label: "Reduce motion",
+        path: &["prefersReducedMotion"],
+        kind: Ck::Bool { default: false, invert: false },
+        help: "prefersReducedMotion: the working line stays still (no shimmer, no turning glyph, the token count not running up), in Crud-Code and in Claude Code.",
+    },
+    CcKey {
+        group: "Behaviour",
         label: "Keep transcripts (days)",
         path: &["cleanupPeriodDays"],
         kind: Ck::Number { min: 1, placeholder: "30 (default)" },

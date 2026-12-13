@@ -95,7 +95,11 @@ const COL_WARN: u32 = 0xe6c25a;
 const COL_ERR: u32 = 0xf38ba8;
 const COL_CODEBG: u32 = 0x1c1c1c;
 const COL_USER_BG: u32 = 0x2a2f3a;
-const COL_USER: u32 = 0x9db4d6;
+/// Your messages: the logo's colour, blue (orange in a work account's tab). A step off the logo's
+/// own values, so a theme recolouring the logo (Claude Code's colours) can treat them apart.
+pub(crate) const COL_USER: u32 = 0x7d9cff;
+pub(crate) const COL_USER_WORK: u32 = 0xe0a35b;
+const COL_WORK: u32 = crate::chrome::WORK_COLOUR;
 const COL_QUEUED: u32 = 0x6b7a99;
 const COL_QUOTE_BAR: u32 = 0x59657e;
 pub(crate) const FG_ASSISTANT: u32 = 0xf4f4f4;
@@ -490,6 +494,12 @@ impl Out {
 /// The rows block `b` draws at `width` columns; `expand` (Ctrl+O) shows collapsed tool output in
 /// full. Empty: the block isn't shown (TodoWrite's result, a subagent's tool results, …).
 pub fn block_lines(b: &Block, width: i32, expand: bool) -> Vec<Line> {
+    block_lines_on(b, width, expand, false)
+}
+
+/// The same in a `work` account's tab: your messages in its colour (as its logo), not the blue.
+pub fn block_lines_on(b: &Block, width: i32, expand: bool, work: bool) -> Vec<Line> {
+    let (mark, you) = if work { (COL_WORK, COL_USER_WORK) } else { (COL_BRAND, COL_USER) };
     let mut o = Out::new(width);
     match b.kind {
         Kind::User => {
@@ -500,12 +510,12 @@ pub fn block_lines(b: &Block, width: i32, expand: bool) -> Vec<Line> {
                     o.text(l, Sty::new(COL_QUEUED).ital());
                 }
             } else {
-                o.lead("> ", Sty::new(COL_BRAND).bold());
+                o.lead("> ", Sty::new(mark).bold());
                 // Its pictures shown: not "[2 images]" too.
                 let text = if b.pics.is_empty() { text.as_str() } else { crate::session::strip_image_note(&text) };
                 if !text.is_empty() || b.pics.is_empty() {
                     for l in text.split('\n') {
-                        o.put(&[], &[], &cells_of(l, Sty::new(COL_USER)), None, Some(COL_USER_BG));
+                        o.put(&[], &[], &cells_of(l, Sty::new(you)), None, Some(COL_USER_BG));
                     }
                 }
                 if !b.pics.is_empty() {
@@ -3545,6 +3555,19 @@ mod tests {
                 assert_eq!(c.0, c.1, "blank row {t:?} lit");
             }
         }
+    }
+
+    #[test]
+    fn your_messages_take_the_logos_colour() {
+        // Blue in a personal account's tab, orange in a work one's: as the logo in its header.
+        let colours = |work: bool| {
+            let l = &block_lines_on(&block(Kind::User, "hello"), 40, false, work)[0];
+            let fgs = |t: &str| l.spans.iter().filter(|s| s.text.contains(t)).map(|s| s.fg).collect::<Vec<_>>();
+            (fgs(">"), fgs("hello"))
+        };
+        assert_eq!(colours(false), (vec![COL_BRAND], vec![COL_USER]));
+        assert_eq!(colours(true), (vec![COL_WORK], vec![COL_USER_WORK]));
+        assert_eq!(block_lines(&block(Kind::User, "hello"), 40, false), block_lines_on(&block(Kind::User, "hello"), 40, false, false));
     }
 
     #[test]

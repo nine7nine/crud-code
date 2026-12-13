@@ -433,6 +433,10 @@ pub struct Pane {
     pub redraw_until: Option<Instant>,
     /// A slow job's progress ("reading sessions…"), shown on the spinner row.
     status_line: Option<String>,
+    /// The working line, while it shows.
+    working: Option<Working>,
+    /// The working line moved in the last frame drawn (the window draws more often for it).
+    pub shimmering: bool,
     /// The account's own status line (settings.json `statusLine`), under the input box.
     sl: crate::statusline::StatusLine,
     /// `--name`: the session's name, given once it has an id.
@@ -510,10 +514,60 @@ pub(crate) fn ucol(pct: f64) -> u32 {
     }
 }
 
-fn spin_word(n: usize) -> &'static str {
+/// The working line's word for turn `n`: ours, with the account's own added or instead of them
+/// (Claude Code's `spinnerVerbs` setting: {"mode": "append" or "replace", "verbs": [...]}).
+fn spin_word(n: usize, own: Option<&Value>) -> &str {
     const W: [&str; 14] =
         ["Baking", "Churning", "Cooking", "Brewing", "Crafting", "Conjuring", "Pondering", "Noodling", "Whirring", "Computing", "Tinkering", "Simmering", "Percolating", "Marinating"];
-    W[n % W.len()]
+    let mine: Vec<&str> = own.and_then(|v| v.get("verbs")).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::trim).filter(|w| !w.is_empty()).collect()).unwrap_or_default();
+    if own.and_then(|v| v.get("mode")).and_then(Value::as_str) == Some("replace") && !mine.is_empty() {
+        return mine[n % mine.len()];
+    }
+    let i = n % (W.len() + mine.len());
+    if i < W.len() { W[i] } else { mine[i - W.len()] }
+}
+
+/// The working line's glyph, growing and shrinking (a step every `SPIN_STEP` ms).
+const SPIN: [char; 10] = ['·', '✢', '✳', '✶', '✻', '✽', '✻', '✶', '✳', '✢'];
+const SPIN_STEP: f64 = 0.12;
+const SPIN_PINK: u32 = 0xe08aa6;
+/// Where the working line drifts when Claude has been quiet a while.
+const STALL_RED: u32 = 0xe0574f;
+
+/// The working line from one frame to the next.
+struct Working {
+    /// Its animations' clock: when the turn started (else when the line appeared).
+    since: Instant,
+    /// The turn it's for (another one starts the count again).
+    turn: Option<Instant>,
+    /// What the turn had when it last moved on, and when: quiet too long, the line reddens.
+    progress: (usize, usize, u64),
+    moved: Instant,
+    /// The token count as shown, running up to the real one rather than jumping; and when.
+    toks: f64,
+    drawn: Instant,
+}
+
+/// The light through the working line's words: half its width, in columns.
+const SWEEP_HALF: f32 = 3.5;
+
+/// Where the light's middle is in words `n` columns wide, `t` seconds into the turn (columns from
+/// the first): it sweeps left to right from off one end to off the other, rests, goes again.
+fn sweep(n: usize, t: f64) -> f32 {
+    const SPEED: f64 = 15.0; // columns a second
+    const REST: f64 = 0.9; // seconds between passes
+    let half = SWEEP_HALF as f64;
+    let pass = (n as f64 + 2.0 * half) / SPEED;
+    ((t % (pass + REST)) * SPEED - half) as f32
+}
+
+/// The working line's colours: dim (its words outside the light), the pink (the glyph, the
+/// light's edges), near white (the light's middle); drifting to red with `stall` (0 to 1) in a few
+/// steps, so only a few colours are ever made (the theme remembers each one it maps).
+fn ramp(stall: f32) -> [u32; 3] {
+    let stall = (stall.clamp(0.0, 1.0) * 6.0).round() / 6.0;
+    let hue = crate::desk::mix(SPIN_PINK, STALL_RED, stall);
+    [crate::desk::mix(hue, COL_HINT, 0.55), hue, crate::desk::mix(hue, 0xffffff, 0.55)]
 }
 
 /// Palette word-wrap (C pal_wrap): the bytes of `s` that fit in `width` columns, breaking at the
@@ -747,6 +801,8 @@ impl Pane {
             toast: None,
             redraw_until: None,
             status_line: None,
+            working: None,
+            shimmering: false,
             sl: Default::default(),
             sl_size: None,
             select_tail: None,
@@ -1155,7 +1211,7 @@ impl Pane {
     fn ensure(&mut self, i: usize, w: i32) -> usize {
         let (key, ex) = self.block_key(i, w);
         if self.cache[i].as_ref().is_none_or(|c| c.key != key) {
-            self.cache[i] = Some(Cached { key, lines: markup::block_lines(&self.s.blocks[i], w, ex) });
+            self.cache[i] = Some(Cached { key, lines: markup::block_lines_on(&self.s.blocks[i], w, ex, self.s.account.is_work()) });
         }
         self.cache[i].as_ref().map_or(0, |c| c.lines.len())
     }
@@ -1853,29 +1909,71 @@ impl Pane {
         }
 
         // ---- working spinner ----
+        self.shimmering = false;
+        if !(self.s.busy || !self.bash_jobs.is_empty() || self.status_line.is_some()) {
+            self.working = None;
+        } else if spin == 0
+            && let Some(wk) = &mut self.working
+        {
+            // Hidden by a question: the wait for the answer isn't Claude being quiet.
+            wk.moved = now;
+        }
         if spin == 1 {
-            const FR: [char; 6] = ['✻', '✶', '✷', '✸', '✹', '✺'];
-            let started = self.s.turn_started.unwrap_or(now);
-            let el = now.saturating_duration_since(started);
-            let f = FR[(el.as_millis() / 280) as usize % FR.len()];
+            // Claude Code's own setting for less movement (any of its settings files).
+            let calm = self.s.settings_detail.as_ref().and_then(|d| d.pointer("/effective/prefersReducedMotion")).and_then(Value::as_bool) == Some(true);
+            let (turn, progress) = (self.s.turn_started, (self.s.turn_bytes, self.s.blocks.len(), self.s.think_est.to_bits()));
+            let wk = self.working.get_or_insert(Working { since: turn.unwrap_or(now), turn, progress, moved: now, toks: 0.0, drawn: now });
+            if wk.turn != turn {
+                *wk = Working { since: turn.unwrap_or(wk.since), turn, progress, moved: now, toks: 0.0, drawn: now };
+            }
+            // Waiting on a tool (or not on Claude at all) isn't quiet either.
+            if wk.progress != progress || !self.s.busy || self.s.tool_running() {
+                (wk.progress, wk.moved) = (progress, now);
+            }
+            let el = now.saturating_duration_since(turn.unwrap_or(wk.since));
+            let t = now.saturating_duration_since(wk.since).as_secs_f64();
             let secs = el.as_secs();
             let tm = if secs >= 60 { format!("{}m {:02}s", secs / 60, secs % 60) } else { format!("{secs}s") };
+            // Nothing for 3 s: drifting to red over the next 5.
+            let stall = ((now.saturating_duration_since(wk.moved).as_secs_f32() - 3.0) / 5.0).clamp(0.0, 1.0);
             let toks = (self.s.turn_bytes as f64 / 3.6).max(self.s.think_est);
+            let dt = now.saturating_duration_since(std::mem::replace(&mut wk.drawn, now)).as_secs_f64();
+            wk.toks = if calm || toks < wk.toks { toks } else { toks - (toks - wk.toks) * (-dt / 0.3).exp() };
+            if toks - wk.toks < 0.5 {
+                wk.toks = toks;
+            }
+            let shown = wk.toks;
+            let own = self.s.settings_detail.as_ref().and_then(|d| d.pointer("/effective/spinnerVerbs"));
             let word = if self.s.busy {
-                spin_word(self.turn_number())
+                spin_word(self.turn_number(), own)
             } else if let Some(sl) = &self.status_line {
                 sl.as_str()
             } else {
                 "Running"
             };
-            let head = format!("{f} {word}…  ");
+            let ramp = ramp(stall);
             g.set_bg_default();
-            g.set_fg(0xe08aa6);
-            g.put_str_yx(spin_top, 0, &head);
+            g.set_styles(0);
+            g.set_fg(ramp[1]);
+            g.put_char_yx(spin_top, 0, if calm { '✻' } else { SPIN[(t / SPIN_STEP) as usize % SPIN.len()] });
+            let words = format!("{word}…");
+            g.put_cols_yx(spin_top, 1, 1, " ");
+            g.set_fg(if calm { ramp[1] } else { ramp[0] });
+            let n = g.put_cols_yx(spin_top, -1, w - 2, &words);
+            let mut left = w - 2 - n;
+            if !calm {
+                g.sheen(crate::grid::Sheen { y: spin_top, x0: 2, x1: 2 + n, at: 2.0 + sweep(n as usize, t), half: SWEEP_HALF, ramp });
+                self.shimmering = true;
+            }
             let edit = if self.s.waiting.is_empty() { "" } else { " · ↑ to edit what you sent" };
-            let tail = if toks > 0.0 { format!("({tm} · ↓ {} tokens · esc to interrupt{edit})", fmt_k(toks)) } else { format!("({tm} · esc to interrupt{edit})") };
-            g.set_fg(0x9a9aa2);
-            g.put_cols_yx(spin_top, str_width(&head), w - str_width(&head), &tail);
+            let toks = if shown > 0.0 { format!(" · ↓ {} tokens", fmt_k(shown)) } else { String::new() };
+            let (front, back) = (format!("  ({tm}{toks} · "), format!(" to interrupt{edit})"));
+            for (s, bold) in [(front.as_str(), false), ("esc", true), (back.as_str(), false)] {
+                g.set_styles(if bold { BOLD } else { 0 });
+                g.set_fg(if bold { 0xc4c4cc } else { 0x9a9aa2 });
+                left -= g.put_cols_yx(spin_top, -1, left, s);
+            }
+            g.set_styles(0);
         }
 
         // ---- status line ----
@@ -4601,6 +4699,57 @@ fn release_notes_for(text: &str, running: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_light_sweeps_left_to_right_then_rests() {
+        let n = 12;
+        // It starts off the left end, so nothing is lit.
+        assert!(sweep(n, 0.0) <= -SWEEP_HALF);
+        // It moves right as time goes on, over every column.
+        let (a, b, c) = (sweep(n, 0.3), sweep(n, 0.6), sweep(n, 0.9));
+        assert!(a < b && b < c && (0.0..n as f32).contains(&b), "{a} {b} {c}");
+        // Past the right end: the rest, then the next pass from the left.
+        let pass = (n as f64 + 2.0 * SWEEP_HALF as f64) / 15.0;
+        assert!(sweep(n, pass + 0.5) >= n as f32 + SWEEP_HALF);
+        assert!((sweep(n, 0.6) - sweep(n, pass + 0.9 + 0.6)).abs() < 1e-3);
+        // A soft band: brightest in the middle, nothing past its edges.
+        let s = crate::grid::Sheen { y: 0, x0: 0, x1: n as i32, at: 5.0, half: SWEEP_HALF, ramp: ramp(0.0) };
+        assert_eq!(s.lit(5.0), 1.0);
+        assert!(s.lit(6.0) < 1.0 && s.lit(6.0) > s.lit(7.0) && s.lit(7.0) > 0.0);
+        assert_eq!(s.lit(5.0 + SWEEP_HALF), 0.0);
+        assert_eq!(s.lit(4.0), s.lit(6.0));
+    }
+
+    #[test]
+    fn the_working_line_makes_few_colours() {
+        // The theme remembers every colour it maps: the line mustn't make new ones each frame.
+        let seen: std::collections::HashSet<u32> = (0..=1000).flat_map(|i| ramp(i as f32 / 1000.0)).collect();
+        assert!(seen.len() <= 3 * 7, "{}", seen.len());
+        assert_eq!(ramp(0.0)[1], SPIN_PINK, "the glyph and the light's edges: the pink");
+        assert_eq!(ramp(1.0)[1], STALL_RED);
+        let [lo, mid, hi] = ramp(0.0);
+        assert!(lo != mid && mid != hi);
+    }
+
+    #[test]
+    fn the_working_word_can_be_the_accounts_own() {
+        // Claude Code's spinnerVerbs: added to ours, or instead of them.
+        assert_eq!(spin_word(1, None), "Churning");
+        let add = json!({"mode": "append", "verbs": ["Herding cats", "  "]});
+        assert_eq!(spin_word(14, Some(&add)), "Herding cats");
+        assert_eq!(spin_word(15, Some(&add)), "Baking", "blank ones left out");
+        let only = json!({"mode": "replace", "verbs": ["Deploying", "Shipping"]});
+        assert_eq!((spin_word(0, Some(&only)), spin_word(3, Some(&only))), ("Deploying", "Shipping"));
+        // Replacing with nothing keeps ours.
+        assert_eq!(spin_word(1, Some(&json!({"mode": "replace", "verbs": []}))), "Churning");
+    }
+
+    #[test]
+    fn the_working_glyph_keeps_its_width() {
+        // Each step one column, so the words after it never shift.
+        assert!(SPIN.iter().all(|&c| char_width(c) == 1), "{:?}", SPIN.map(char_width));
+        assert!(SPIN[1..].iter().eq(SPIN[1..].iter().rev()), "back and forth");
+    }
+
     /// Every command Crud-Code runs itself is in the / menu (or is another name for one).
     #[test]
     fn every_command_handled_here_is_in_the_menu() {
@@ -4901,6 +5050,36 @@ mod tests {
         p.menu_update();
         let items: Vec<&str> = p.menu.as_ref().map(|m| m.items.iter().map(|(n, _)| n.as_str()).collect()).unwrap_or_default();
         assert_eq!(items, vec!["@personal"]);
+    }
+
+    #[test]
+    fn the_working_line_reddens_when_claude_is_quiet() {
+        let account = crate::config::Account { name: "personal".into(), config_dir: Some("/nonexistent".into()), work: false };
+        let mut s = Session::new(account, "/tmp".into(), "true".into(), std::sync::Arc::new(|| {}));
+        let t0 = Instant::now();
+        s.blocks.push(Block::new(Kind::User, "go"));
+        (s.busy, s.turn_started) = (true, Some(t0));
+        let mut p = Pane::bare(s, std::sync::Arc::new(|| {}));
+        let mut g = Grid::new(30, 100);
+        // The glyph's colour, and the light's, at `secs` into the turn.
+        let mut at = |p: &mut Pane, secs: f64| {
+            p.draw(&mut g, t0 + Duration::from_secs_f64(secs));
+            let row = (0..30).find(|&y| (0..100).map(|x| g.cell(y, x).ch).collect::<String>().contains("esc to interrupt")).expect("the working line");
+            let sheen = g.sheens().iter().find(|s| s.y == row).expect("its light");
+            assert_eq!(Some(sheen.ramp[1]), g.cell(row, 0).fg);
+            sheen.ramp[1]
+        };
+        assert_eq!(at(&mut p, 0.0), SPIN_PINK);
+        assert_eq!(at(&mut p, 2.5), SPIN_PINK, "not yet");
+        assert_eq!(at(&mut p, 9.0), STALL_RED, "nothing for 9 s");
+        // Words come: back at once.
+        p.s.turn_bytes += 40;
+        assert_eq!(at(&mut p, 9.1), SPIN_PINK);
+        // Waiting on a tool isn't quiet, however long it runs.
+        p.s.blocks.push(Block { tool_use_id: Some("t1".into()), ..Block::new(Kind::Tool, "Bash") });
+        assert_eq!(at(&mut p, 10.0), SPIN_PINK);
+        assert_eq!(at(&mut p, 60.0), SPIN_PINK);
+        assert!(p.shimmering, "the window draws often for it");
     }
 
     #[test]

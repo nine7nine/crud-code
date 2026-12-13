@@ -6,6 +6,8 @@ picks a scene by its first word:
   ask    two questions (a single choice with a preview, and a multi-select)
   ask1   one question
   tasks  a background shell task that keeps running, then a hook's output
+  slow   a command that runs FAKE_SLOW seconds (2 by default)
+  quiet  a few words, then nothing for FAKE_SLOW seconds with no tool running (a stalled model)
   edit   an edit to a file (so /rewind has code to put back)
   code   a reply with a long one-line command and a PowerShell script in code blocks
   show P Claude showing folder P with Crud-Code's show_files (to browse)
@@ -106,6 +108,29 @@ def slow_turn():
         said = " ".join(m["message"]["content"] for m in read if isinstance(m["message"]["content"], str))
         assistant([{"type": "text", "text": "All 12 tests pass." + (f" (You said: {said})" if said else "")}])
         SLOW["on"] = False
+        result("done")
+
+    threading.Thread(target=finish, daemon=True).start()
+
+
+def quiet_turn():
+    """The "quiet" turn: a few words, then nothing for FAKE_SLOW seconds with no tool running (as
+    when the model stalls), then the turn ends."""
+    SLOW.update(on=True, stop=False)
+    out({"type": "stream_event", "session_id": SESSION, "event": {"type": "message_start", "message": {}}, "parent_tool_use_id": None})
+    said = "Let me think about that."
+    for w in said.split(" "):
+        out({"type": "stream_event", "session_id": SESSION, "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": w + " "}}, "parent_tool_use_id": None})
+
+    def finish():
+        end = time.time() + float(os.environ.get("FAKE_SLOW", "2"))
+        while time.time() < end and not SLOW["stop"]:
+            time.sleep(0.05)
+        SLOW["on"] = False
+        if SLOW["stop"]:
+            out({"type": "result", "subtype": "error_during_execution", "is_error": True, "session_id": SESSION})
+            return
+        assistant([{"type": "text", "text": said}])
         result("done")
 
     threading.Thread(target=finish, daemon=True).start()
@@ -395,6 +420,8 @@ def main():
                      "duration_ms": 300, "total_cost_usd": 0, "usage": {}})
             elif word == "slow":
                 slow_turn()
+            elif word == "quiet":
+                quiet_turn()
             elif word == "show":
                 # Claude showing a folder (the rest of the message) with Crud-Code's show_files.
                 tid = "toolu_show" + str(len(prompts))

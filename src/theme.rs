@@ -312,7 +312,8 @@ const CLAUDE_CODE: &[(u32, u32)] = &[
     (0xf38ba8, 0xff6b80), // error
     (0x6a6a72, 0x707070), // hints
     (0x2a2f3a, 0x373737), // your messages' background
-    (0x9db4d6, 0xdddddd), // your messages
+    (0x7d9cff, 0xdddddd), // your messages (markup::COL_USER)
+    (0xe0a35b, 0xdddddd), // yours in a work account's tab (COL_USER_WORK)
     (0x6b7a99, 0x888888), // queued
     (0x0f3314, 0x225c2b), // diff: added
     (0x3d1418, 0x7a2936), // diff: removed
@@ -586,6 +587,14 @@ mod tests {
                 let (a, b) = ((c >> sh) & 0xff, (back >> sh) & 0xff);
                 assert!((a as i32 - b as i32).abs() <= 1, "{c:06x} -> {back:06x}");
             }
+        }
+    }
+
+    #[test]
+    fn your_messages_are_plain_text_in_claude_codes_colours() {
+        // (The table spells the values out; these are the ones the conversation uses.)
+        for c in [crate::markup::COL_USER, crate::markup::COL_USER_WORK] {
+            assert_eq!(claude_code(c), 0xdddddd, "{c:06x}");
         }
     }
 

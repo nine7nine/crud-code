@@ -220,13 +220,20 @@ impl Renderer {
 
     #[allow(clippy::too_many_arguments)] // the GPU's vertex, spelled out; a struct would only wrap it
     fn quad(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, uv: [f32; 4], c: [f32; 4], shape: Option<f32>) {
-        let p = [c[0] * c[3], c[1] * c[3], c[2] * c[3], c[3]];
+        self.quad_lr(x0, y0, x1, y1, uv, [c, c], shape);
+    }
+
+    /// A quad shaded from its left edge's colour to its right's (the GPU blends between them).
+    #[allow(clippy::too_many_arguments)]
+    fn quad_lr(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, uv: [f32; 4], [l, r]: [[f32; 4]; 2], shape: Option<f32>) {
+        let pre = |c: [f32; 4]| [c[0] * c[3], c[1] * c[3], c[2] * c[3], c[3]];
+        let (l, r) = (pre(l), pre(r));
         let (hw, hh) = ((x1 - x0) / 2.0, (y1 - y0) / 2.0);
         let (radius, kind) = match shape {
             Some(r) => (r.min(hw).min(hh).max(0.0), 1.0),
             None => (0.0, 0.0),
         };
-        for (x, y, u, v) in [(x0, y0, uv[0], uv[1]), (x1, y0, uv[2], uv[1]), (x1, y1, uv[2], uv[3]), (x0, y1, uv[0], uv[3])] {
+        for (x, y, u, v, p) in [(x0, y0, uv[0], uv[1], l), (x1, y0, uv[2], uv[1], r), (x1, y1, uv[2], uv[3], r), (x0, y1, uv[0], uv[3], l)] {
             let local = [x - (x0 + hw), y - (y0 + hh)];
             self.v.extend_from_slice(&[x, y, u, v, p[0], p[1], p[2], p[3], local[0], local[1], hw, hh, radius, kind]);
         }
@@ -278,10 +285,15 @@ impl Renderer {
 
     /// A glyph whose cell (or pen position, for UI text) is at (x, y).
     pub fn glyph(&mut self, x: f32, y: f32, g: &Glyph, c: [f32; 4]) {
+        self.glyph_shaded(x, y, g, |_| c);
+    }
+
+    /// A glyph coloured by `c` at each pixel column (x), blended across it.
+    fn glyph_shaded(&mut self, x: f32, y: f32, g: &Glyph, c: impl Fn(f32) -> [f32; 4]) {
         let [tx, ty, tw, th] = g.tex.map(|v| v as f32);
         let a = ATLAS as f32;
         let (gx, gy) = (x + g.off[0], y + g.off[1]);
-        self.quad(gx, gy, gx + tw, gy + th, [tx / a, ty / a, (tx + tw) / a, (ty + th) / a], c, None);
+        self.quad_lr(gx, gy, gx + tw, gy + th, [tx / a, ty / a, (tx + tw) / a, (ty + th) / a], [c(gx), c(gx + tw)], None);
     }
 
     /// The grid at (x0, y0): backgrounds, then characters.
@@ -337,7 +349,18 @@ impl Renderer {
                 let cells = if cell.wide == 2 { 2 } else { 1 };
                 let fg = rgba(theme.map.fg(cell.fg.unwrap_or(theme.fg)), 1.0);
                 if let Some(g) = fonts.glyph(cell.ch, cell.styles & (crate::grid::BOLD | crate::grid::ITALIC), cells) {
-                    self.glyph(x0 + c as f32 * cw, y, &g, fg);
+                    match grid.sheens().iter().find(|s| s.y == r && (s.x0..s.x1).contains(&c)) {
+                        // Its colours mapped once each, blended after (the theme sees three).
+                        Some(s) => {
+                            let [lo, mid, hi] = s.ramp.map(|c| rgba(theme.map.fg(c), 1.0));
+                            let mix = |a: [f32; 4], b: [f32; 4], t: f32| std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t);
+                            self.glyph_shaded(x0 + c as f32 * cw, y, &g, |px| {
+                                let t = s.lit((px - x0) / cw);
+                                if t < 0.5 { mix(lo, mid, t * 2.0) } else { mix(mid, hi, t * 2.0 - 1.0) }
+                            });
+                        }
+                        None => self.glyph(x0 + c as f32 * cw, y, &g, fg),
+                    }
                 }
                 if cell.styles & crate::grid::UNDERLINE != 0 {
                     let (x, t) = (x0 + c as f32 * cw, (ch * 0.06).max(1.0).round());
