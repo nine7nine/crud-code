@@ -99,8 +99,44 @@ struct Picture {
 /// whole frame) and the picture's key.
 type Run = (usize, usize, Option<[i32; 4]>, Option<u64>);
 
-/// A quad's words (see [`QW`]): floats by their bits, the uv rectangle as 16-bit fractions two to
-/// a word, colours as 8-bit RGBA, in memory's order (what the backends read them as).
+/// Pixels between a spinner and the words after it.
+const SPIN_GAP: f32 = 2.5;
+
+/// How far a spinner's shape goes from its middle across, as a share of its size: its solid part
+/// (a pulse's rings grow on past its dot, fading). What lines it up with the bullets.
+fn reach(kind: crate::grid::Spin) -> f32 {
+    use crate::grid::Spin;
+    match kind {
+        Spin::Pulse => 0.5,
+        Spin::Infinity | Spin::Petals => 1.0,
+        Spin::Atom => 1.02,
+        Spin::Orbit => 0.7,
+        Spin::Morph => 0.79,
+        Spin::Prism => 0.75,
+    }
+}
+
+/// The distance from (x, y) to the segment a–b, and how far along it (0‥1) the nearest point is.
+fn to_segment(a: (f32, f32), b: (f32, f32), x: f32, y: f32) -> (f32, f32) {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let along = (((x - a.0) * dx + (y - a.1) * dy) / (dx * dx + dy * dy).max(1e-6)).clamp(0.0, 1.0);
+    ((x - a.0 - dx * along).hypot(y - a.1 - dy * along), along)
+}
+
+/// The distance from (x, y) to a line through `points`, `half` wide each side at the first of
+/// them and thinning to nothing at the last (`taper`), or the same width all along.
+fn to_line(points: &[(f32, f32)], x: f32, y: f32, half: f32, taper: bool) -> f32 {
+    let n = points.len().saturating_sub(1).max(1) as f32;
+    points
+        .windows(2)
+        .enumerate()
+        .map(|(i, s)| {
+            let (d, along) = to_segment(s[0], s[1], x, y);
+            d - if taper { half * (1.0 - (i as f32 + along) / n) } else { half }
+        })
+        .fold(f32::MAX, f32::min)
+}
+
 /// The signed distance from (x, y) to an equilateral triangle centred on (0, 0), pointing up when
 /// `turn` is 0 (radians, clockwise), `reach` from its middle to its corners, its corners rounded
 /// `round` of the way to a circle (0‥1).
@@ -123,6 +159,8 @@ fn rounded_triangle(x: f32, y: f32, turn: f32, reach: f32, round: f32) -> f32 {
     -(px * px + py * py).sqrt() * py.signum() - rho
 }
 
+/// A quad's words (see [`QW`]): floats by their bits, the uv rectangle as 16-bit fractions two to
+/// a word, colours as 8-bit RGBA, in memory's order (what the backends read them as).
 #[allow(clippy::too_many_arguments)]
 fn quad_words(mid: [f32; 2], reach: [f32; 2], half: [f32; 2], radius: f32, kind: f32, angle: f32, uv: [f32; 4], [l, r]: [[f32; 4]; 2]) -> [u32; QW] {
     // Rounded by adding a half and cutting (`as` also clamps to the type's range, and takes NaN to
@@ -381,18 +419,30 @@ impl Renderer {
         self.push([cx, cy], [hw + 1.0, hh + 1.0], [hw, hh], radius, kind, angle, [w[0], w[1], w[0], w[1]], [p, p]);
     }
 
-    /// A drawn spinner around (cx, cy), `r` pixels from its middle to its edge, in `rgb`. A new
-    /// word's morphs out of the last one's: that one shrinking and fading as this one grows in.
-    fn spinner(&mut self, s: &crate::grid::Spinner, cx: f32, cy: f32, r: f32, rgb: [f32; 4]) {
+    /// A drawn spinner in the bullets' place: the cell at `left` (`cw` wide), its middle at `cy`,
+    /// up to `r` pixels from its middle to its edge, in `rgb`. A new word's morphs out of the last
+    /// one's: that one shrinking and fading as this one grows in.
+    fn spinner(&mut self, s: &crate::grid::Spinner, left: f32, cy: f32, r: f32, cw: f32, rgb: [f32; 4]) {
         match s.prev {
             Some(prev) if s.mix < 1.0 => {
                 let e = 1.0 - (1.0 - s.mix.max(0.0)).powi(3);
                 let with = |a: f32| [rgb[0], rgb[1], rgb[2], rgb[3] * a];
-                self.spin(prev, s.t, cx, cy, r * (1.0 - 0.65 * e), with(1.0 - e));
-                self.spin(s.kind, s.t, cx, cy, r * (0.35 + 0.65 * e), with(e));
+                self.spin_placed(prev, s.t, left, cy, r, cw, 1.0 - 0.65 * e, with(1.0 - e));
+                self.spin_placed(s.kind, s.t, left, cy, r, cw, 0.35 + 0.65 * e, with(e));
             }
-            _ => self.spin(s.kind, s.t, cx, cy, r, rgb),
+            _ => self.spin_placed(s.kind, s.t, left, cy, r, cw, 1.0, rgb),
         }
+    }
+
+    /// One spinner, `scale` of its size, lined up with the bullets above it: no wider than the
+    /// bullet's cell and the space after it (short of the words two cells along); where its shape
+    /// is no wider than a bullet, centred on it, else its left edge on the bullets' (never out past
+    /// them, however big it is).
+    #[allow(clippy::too_many_arguments)]
+    fn spin_placed(&mut self, kind: crate::grid::Spin, t: f32, left: f32, cy: f32, r: f32, cw: f32, scale: f32, rgb: [f32; 4]) {
+        let e = reach(kind);
+        let r = r.min((cw - SPIN_GAP / 2.0) / e).min(1.5 * cw - SPIN_GAP) * scale;
+        self.spin(kind, t, left + (0.5 * cw).max(e * r), cy, r, rgb);
     }
 
     /// A shape given by its signed distance from (cx, cy) (pixels; less than 0 inside), drawn a pixel
@@ -431,6 +481,26 @@ impl Renderer {
         let c = |a: f32| [rgb[0], rgb[1], rgb[2], (a * rgb[3]).clamp(0.0, 1.0)];
         let ease = |x: f32| 0.5 - 0.5 * (x * PI).cos();
         match kind {
+            Spin::Infinity => {
+                // Two comets round an ∞ (a loop every 2.2 s), mirrored: they cross in its middle
+                // together. The ∞ faint under them; their tails, thinning behind, trace it.
+                let a = r * 0.86;
+                let at = |u: f32| {
+                    let (s, co) = u.sin_cos();
+                    let k = 1.0 + s * s;
+                    (a * co / k, 1.5 * a * s * co / k)
+                };
+                let track: Vec<(f32, f32)> = (0..=48).map(|i| at(i as f32 * TAU / 48.0)).collect();
+                self.shape(cx, cy, r, c(0.3), |x, y| to_line(&track, x, y, (r * 0.05).max(0.5), false));
+                let u = t * TAU / 2.2;
+                let head = (r * 0.14).max(1.1);
+                let tails = [u, u + PI].map(|h| (0..=18).map(|i| at(h - i as f32 * 0.13)).collect::<Vec<_>>());
+                self.shape(cx, cy, r, c(0.9), |x, y| tails.iter().map(|p| to_line(p, x, y, head * 0.85, true)).fold(f32::MAX, f32::min));
+                for h in [u, u + PI] {
+                    let (hx, hy) = at(h);
+                    self.circle(cx + hx, cy + hy, head, c(1.0));
+                }
+            }
             Spin::Pulse => {
                 // Every 1.6 s the dot swells and settles; rings leave it, growing and fading.
                 let p = (t / 1.6).fract();
@@ -625,11 +695,10 @@ impl Renderer {
         if self.rows.len() > rows as usize * 3 + 64 {
             self.rows.retain(|_, row| row.used + 1 >= frame);
         }
-        // Spinners drawn as shapes: centred where a character in their cell would be (lined up with
-        // the bullets above), short of the words two cells along.
+        // Spinners drawn as shapes: where the bullets above are, short of the words two cells along.
         for s in grid.spinners() {
-            let (cx, cy) = (x0 + (s.x as f32 + 0.5) * cw, y0 + s.y as f32 * ch + ch / 2.0 + (grid.nudged(s.y) * ch).round());
-            self.spinner(s, cx, cy, (s.size * ch).min(1.5 * cw - 2.5), rgba(theme.map.fg(s.colour), 1.0));
+            let (left, cy) = (x0 + s.x as f32 * cw, y0 + s.y as f32 * ch + ch / 2.0 + (grid.nudged(s.y) * ch).round());
+            self.spinner(s, left, cy, s.size * ch, cw, rgba(theme.map.fg(s.colour), 1.0));
         }
     }
 
@@ -859,12 +928,12 @@ mod tests {
     fn every_spinner_keeps_to_its_place_and_morphs_into_the_next() {
         use crate::grid::{Spin, Spinner};
         use crate::render::{Back, Renderer};
-        let kinds = [Spin::Pulse, Spin::Petals, Spin::Orbit, Spin::Morph, Spin::Atom, Spin::Prism];
+        let kinds = [Spin::Infinity, Spin::Pulse, Spin::Petals, Spin::Orbit, Spin::Morph, Spin::Atom, Spin::Prism];
         let (cx, cy, r) = (40.0, 30.0, 9.0);
         let drawn = |s: Spinner| {
             let mut re = Renderer::with(Back::Quads, String::new());
             re.begin(100, 60);
-            re.spinner(&s, cx, cy, r, [0.5, 0.6, 0.9, 1.0]);
+            re.spinner(&s, cx - 15.0, cy, r, 30.0, [0.5, 0.6, 0.9, 1.0]);
             // Each quad's middle and its reach: (x, y, w, h, alpha).
             re.v.as_chunks::<{ super::QW }>()
                 .0
@@ -892,6 +961,55 @@ mod tests {
         let old = drawn(Spinner { y: 0, x: 0, kind: Spin::Atom, t: 0.5, colour: 0, size: 0.4, prev: None, mix: 1.0 });
         assert!(half.len() > new.len() && half.iter().all(|q| q.4 < 255), "{} {}", half.len(), new.len());
         assert!(old.iter().any(|q| q.4 == 255) && new.iter().any(|q| q.4 > 200));
+    }
+
+    #[test]
+    fn a_spinner_lines_up_with_the_bullets_above_it() {
+        use crate::grid::{Spin, Spinner};
+        use crate::render::{Back, Renderer};
+        let kinds = [Spin::Infinity, Spin::Pulse, Spin::Petals, Spin::Orbit, Spin::Morph, Spin::Atom, Spin::Prism];
+        // The solid part's left and right (a pulse's fading rings left out), over a few seconds.
+        let across = |s: Spinner, left: f32, cw: f32, ch: f32| {
+            let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+            for i in 0..80 {
+                let mut re = Renderer::with(Back::Quads, String::new());
+                re.begin(200, 100);
+                re.spinner(&Spinner { t: i as f32 * 0.071, ..s }, left, 50.0, s.size * ch, cw, [1.0; 4]);
+                for q in re.v.as_chunks::<{ super::QW }>().0 {
+                    let f = |i: usize| f32::from_bits(q[i]);
+                    if q[11].to_ne_bytes()[3] < 128 {
+                        continue;
+                    }
+                    // (Its own shape's reach, turned: not the quad's antialiasing margin.)
+                    let (hw, hh, rad, turn) = (f(4), f(5), f(6), f(8));
+                    let reach = (hw - rad).max(0.0) * turn.cos().abs() + (hh - rad).max(0.0) * turn.sin().abs() + rad;
+                    (lo, hi) = (lo.min(f(0) - reach), hi.max(f(0) + reach));
+                }
+            }
+            (lo, hi)
+        };
+        // Cells as the default font's, a bigger one's, a narrow one's; the band of one row, of two.
+        for (cw, ch) in [(10.0, 19.0), (12.5, 24.0), (8.0, 19.0)] {
+            let left = 20.0;
+            for size in [0.44, 0.62] {
+                for kind in kinds {
+                    for prev in [None, Some(Spin::Atom), Some(Spin::Pulse)] {
+                        let s = Spinner { y: 0, x: 0, kind, t: 0.0, colour: 0, size, prev: prev.filter(|&p| p != kind), mix: 0.5 };
+                        let (lo, hi) = across(s, left, cw, ch);
+                        let at = format!("{kind:?} (from {prev:?}) at {size} of {ch}, {cw} wide");
+                        assert!(lo >= left - 0.75, "{at}: out {} past the bullets", left - lo);
+                        assert!(hi <= left + 2.0 * cw - super::SPIN_GAP + 0.75, "{at}: {} into the words", hi - (left + 2.0 * cw - super::SPIN_GAP));
+                    }
+                    let (lo, hi) = across(Spinner { y: 0, x: 0, kind, t: 0.0, colour: 0, size, prev: None, mix: 1.0 }, left, cw, ch);
+                    let at = format!("{kind:?} at {size} of {ch}, {cw} wide");
+                    if hi - lo <= cw + 0.5 {
+                        assert!(((lo + hi) / 2.0 - (left + cw / 2.0)).abs() <= 1.0, "{at}: no bigger than a bullet, on it ({lo}‥{hi})");
+                    } else {
+                        assert!(lo <= left + 1.5, "{at}: bigger than a bullet, from where the bullets start ({lo}‥{hi})");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -569,9 +569,6 @@ fn spin_word(n: usize, own: Option<&Value>) -> &str {
     if i < W.len() { W[i] } else { mine[i - W.len()] }
 }
 
-/// The working line's glyph, growing and shrinking (a step every `SPIN_STEP` ms).
-const SPIN: [char; 10] = ['·', '✢', '✳', '✶', '✻', '✽', '✻', '✶', '✳', '✢'];
-const SPIN_STEP: f64 = 0.12;
 /// The working line's colours, two for each word in turn: the words', and the light's passing
 /// through them (and along the line above). Pinks, purples, blues, greens, a sand; no red: that's
 /// for quiet. Nine: sharing no factor with the turns' step (11), each turn starts somewhere new.
@@ -660,13 +657,6 @@ fn sweep_at(n: f32, half: f32, speed: f64, rest: f64, t: f64) -> f32 {
     ((t % (pass + rest)) * speed - half as f64) as f32
 }
 
-/// The working line's spinner: the star glyph, or one drawn as shapes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum SpinLook {
-    Star,
-    Drawn(crate::grid::Spin),
-}
-
 /// The light on the working line's words.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Letters {
@@ -680,9 +670,10 @@ enum Letters {
     Breathe,
 }
 
-const SPIN_LOOKS: [SpinLook; 7] = {
+/// The working line's spinners, drawn as shapes (with less movement asked for, a still ✻).
+const SPIN_LOOKS: [crate::grid::Spin; 7] = {
     use crate::grid::Spin::*;
-    [SpinLook::Star, SpinLook::Drawn(Pulse), SpinLook::Drawn(Petals), SpinLook::Drawn(Orbit), SpinLook::Drawn(Morph), SpinLook::Drawn(Atom), SpinLook::Drawn(Prism)]
+    [Infinity, Pulse, Petals, Orbit, Morph, Atom, Prism]
 };
 const LETTERS: [Letters; 4] = [Letters::Sweep, Letters::Lift, Letters::Waves, Letters::Breathe];
 
@@ -710,8 +701,9 @@ const LINE_LIGHTS: [LineLight; 7] = [LineLight::Beam, LineLight::Back, LineLight
 /// The working line's look for word `n`, changing with its word: the spinners in turn, the
 /// letters' light and the line's on counts of their own (seven, four and seven; the line's a step
 /// further on each time round the spinners, so every combination comes).
-fn look(n: usize) -> (SpinLook, Letters, LineLight) {
-    (SPIN_LOOKS[n % SPIN_LOOKS.len()], LETTERS[n % LETTERS.len()], LINE_LIGHTS[(n + n / SPIN_LOOKS.len()) % LINE_LIGHTS.len()])
+fn look(n: usize) -> (crate::grid::Spin, Letters, LineLight) {
+    let lines = LINE_LIGHTS.len();
+    (SPIN_LOOKS[n % SPIN_LOOKS.len()], LETTERS[n % LETTERS.len()], LINE_LIGHTS[(n % lines + n / SPIN_LOOKS.len() % lines) % lines])
 }
 
 /// The light on a line `w` columns long, `t` seconds in.
@@ -2438,23 +2430,18 @@ impl Pane {
             g.set_bg_default();
             g.set_styles(0);
             g.set_fg(ramp[1]);
-            match spinner {
-                _ if calm => _ = g.put_char_yx(spin_top, 0, '✻'),
-                SpinLook::Star => _ = g.put_char_yx(spin_top, 0, SPIN[(t / SPIN_STEP) as usize % SPIN.len()]),
-                SpinLook::Drawn(kind) => {
-                    g.put_char_yx(spin_top, 0, ' ');
-                    // A new word's spinner morphs out of the last one's; the turn's first (or one
-                    // after the star) grows in.
-                    let prev = match look(seed.wrapping_sub(1)).0 {
-                        SpinLook::Drawn(p) if busy && !first && p != kind => Some(p),
-                        _ => None,
-                    };
-                    let mix = (since_word / 0.45).min(1.0) as f32;
-                    let grow = (since_word / 0.35).min(1.0) as f32;
-                    let full = if spin == 2 { 0.62 } else { 0.44 };
-                    let size = if prev.is_some() { full } else { full * (1.0 - (1.0 - grow).powi(3)) };
-                    g.spinner(crate::grid::Spinner { y: spin_top, x: 0, kind, t: t as f32, colour: ramp[1], size, prev, mix });
-                }
+            if calm {
+                g.put_char_yx(spin_top, 0, '✻');
+            } else {
+                g.put_char_yx(spin_top, 0, ' ');
+                // A new word's spinner morphs out of the last one's; the turn's first grows in.
+                let kind = spinner;
+                let prev = (busy && !first).then(|| look(seed.saturating_sub(1)).0).filter(|&p| p != kind);
+                let mix = (since_word / 0.45).min(1.0) as f32;
+                let grow = (since_word / 0.35).min(1.0) as f32;
+                let full = if spin == 2 { 0.62 } else { 0.44 };
+                let size = if prev.is_some() { full } else { full * (1.0 - (1.0 - grow).powi(3)) };
+                g.spinner(crate::grid::Spinner { y: spin_top, x: 0, kind, t: t as f32, colour: ramp[1], size, prev, mix });
             }
             // The word, how long and how much: one phrase, lit together; the keys after, aside.
             let words = format!("{word}…");
@@ -5712,13 +5699,6 @@ mod tests {
         assert_eq!((spin_word(0, Some(&only)), spin_word(3, Some(&only))), ("Deploying", "Shipping"));
         // Replacing with nothing keeps ours.
         assert_eq!(spin_word(1, Some(&json!({"mode": "replace", "verbs": []}))), "Churning");
-    }
-
-    #[test]
-    fn the_working_glyph_keeps_its_width() {
-        // Each step one column, so the words after it never shift.
-        assert!(SPIN.iter().all(|&c| char_width(c) == 1), "{:?}", SPIN.map(char_width));
-        assert!(SPIN[1..].iter().eq(SPIN[1..].iter().rev()), "back and forth");
     }
 
     /// Every command Crud-Code runs itself is in the / menu (or is another name for one).

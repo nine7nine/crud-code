@@ -167,6 +167,8 @@ pub struct Spinner {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Spin {
+    /// Two comets round an ∞, mirrored, swapping loops through its middle together.
+    Infinity,
     /// A dot that swells and settles, a ring rippling out from it and fading.
     Pulse,
     /// Petals around a middle, blooming one after another as the flower turns.
