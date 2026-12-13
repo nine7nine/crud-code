@@ -631,6 +631,11 @@ impl Terminals {
     }
 
     /// What's in the strip at (x, y).
+    /// Terminal `i`'s pill in the strip, as last drawn.
+    pub fn strip_tab(&self, i: usize) -> Option<Rect> {
+        self.strip.iter().find(|h| h.1 == StripHit::Tab(i)).map(|h| h.0)
+    }
+
     pub fn strip_at(&self, x: f32, y: f32) -> Option<StripHit> {
         self.strip.iter().find(|(r, _)| r.contains(x, y)).map(|h| h.1)
     }

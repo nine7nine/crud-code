@@ -16,6 +16,7 @@ mod ask;
 mod browse;
 mod browser;
 mod chrome;
+mod closing;
 mod config;
 mod copy;
 mod desk;
@@ -509,6 +510,7 @@ fn main() {
         reopen: reopen_state.clone(),
         terms: terminal::Terminals::new(waker.clone()),
         closing: None,
+        close_ask: None,
         handoffs: handoff::Handoffs::new(),
         wheel_acc: 0.0,
         theme: a.theme.clone(),
@@ -615,7 +617,9 @@ fn main() {
     // (the working line mid-turn).
     let snap_after = std::env::var("CRUD_SNAP_AFTER").ok().and_then(|v| v.parse().ok()).map(Duration::from_millis);
     let mut typed_at: Option<Instant> = None;
-    let mut clicked = false;
+    // (CRUD_CLICK's steps, one a frame.)
+    let mut clicks: Vec<String> =
+        if a.snapshot.is_some() { std::env::var("CRUD_CLICK").unwrap_or_default().split(';').filter(|c| !c.trim().is_empty()).map(str::to_string).rev().collect() } else { Vec::new() };
     // CRUD_TERMINAL=1: the terminals shown once it's ready (before --type, which goes to them), as
     // the title bar's button does; CRUD_TERMINAL=tab: the tab's own, as its terminal button does;
     // CRUD_TERMINAL=home: one in your home folder started, the tab left in front.
@@ -1029,6 +1033,16 @@ fn main() {
                 let ops = d.ops;
                 desk::play(&ops, &mut r, &mut app.fonts);
             }
+            // Closing something, asked: the card under it, over everything.
+            if app.close_ask.is_some() {
+                let anchor = app.close_anchor();
+                let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), app.scale);
+                if let Some(a) = app.close_ask.as_mut() {
+                    a.draw(&mut d, anchor, desk::Rect::new(0.0, bar_h, pw as f32, ph as f32 - bar_h));
+                }
+                let ops = d.ops;
+                desk::play(&ops, &mut r, &mut app.fonts);
+            }
             if !app.fonts.overflowed {
                 break;
             }
@@ -1048,12 +1062,9 @@ fn main() {
             continue;
         }
         // CRUD_CLICK=<x,y>: a click there once it's drawn (what's to click is known then), then
-        // drawn again. <x,y>x2,y2>: pressed there and dragged to x2,y2, still held.
-        if a.snapshot.is_some()
-            && !clicked
-            && let Ok(v) = std::env::var("CRUD_CLICK")
-        {
-            clicked = true;
+        // drawn again. <x,y>x2,y2>: pressed there and dragged to x2,y2, still held. Steps
+        // separated by ; are taken a frame apart.
+        if let Some(v) = clicks.pop() {
             let point = |p: &str| p.split_once(',').and_then(|(x, y)| Some((x.trim().parse::<f32>().ok()?, y.trim().parse::<f32>().ok()?)));
             let (from, to) = match v.split_once('>') {
                 Some((a, b)) => (point(a), point(b)),
@@ -1142,6 +1153,8 @@ struct App {
     /// A close that was asked about (a program running in a terminal), and when: the same close
     /// again soon goes ahead.
     closing: Option<(Armed, Instant)>,
+    /// Closing a tab or a terminal, asked first: the card under it.
+    close_ask: Option<closing::Ask>,
     /// Notifications clicked (on their threads): the tab, and the token to come forward with.
     clicked: Clicked,
     /// The sleep lock, held while a tab is working.
@@ -1304,6 +1317,26 @@ impl App {
             Input::Press { .. } | Input::Release { .. } if self.pointer_unsure => return,
             _ => {}
         }
+        // Closing something, asked: it has the keyboard and the pointer until it's answered.
+        if let Some(ask) = self.close_ask.as_mut() {
+            let out = match &inp {
+                Input::Key(k, m) => ask.key(*k, *m),
+                Input::Text(t) => ask.text(t),
+                Input::Press { x, y, .. } => ask.press(*x, *y),
+                Input::Motion { x, y, .. } => {
+                    let over = ask.motion(*x, *y);
+                    self.set_pointer(if over { ui::Pointer::Hand } else { ui::Pointer::Arrow });
+                    closing::Out::Stay
+                }
+                Input::Release { .. } | Input::Wheel { .. } => closing::Out::Stay,
+            };
+            match out {
+                closing::Out::Close => self.close_asked(),
+                closing::Out::Cancel => self.close_ask = None,
+                closing::Out::Stay => {}
+            }
+            return;
+        }
         // F1 or Ctrl+/: the sheet of every key, from anywhere.
         let terminal = matches!(self.page, Some(Page::Terminal));
         if let Input::Key(k, m) = &inp
@@ -1425,7 +1458,7 @@ impl App {
                     return;
                 }
                 Some(Hit::CloseTab(i)) => {
-                    self.close_tab(i);
+                    self.ask_close_tab(i, closing::From::Bar);
                     return;
                 }
                 Some(Hit::TabTerminal(i)) => {
@@ -1460,7 +1493,7 @@ impl App {
             },
             Input::Press { x, y, button: 2, .. } => {
                 if let Some(Hit::Tab(i) | Hit::CloseTab(i) | Hit::TabTerminal(i)) = self.chrome.hit(*x, *y) {
-                    self.close_tab(i);
+                    self.ask_close_tab(i, closing::From::Bar);
                     return;
                 }
             }
@@ -1527,7 +1560,7 @@ impl App {
                 return;
             }
             Input::Key(Key::Char('w'), m) if m.ctrl && m.shift => {
-                self.close_tab(cur);
+                self.ask_close_tab(cur, closing::From::Keys);
                 return;
             }
             // Ctrl+Shift+N: a scratch chat, on this tab's account.
@@ -2053,7 +2086,7 @@ impl App {
         match inp {
             Input::Key(Key::Char(c), m) if m.ctrl && m.shift && !m.alt => match c {
                 't' => self.new_terminal(),
-                'w' => self.close_terminal(self.terms.current),
+                'w' => self.ask_close_terminal(self.terms.current, closing::From::Keys),
                 'c' => {
                     if let Some(t) = self.terms.selected() {
                         let _ = self.clipboard.set_clipboard_text(&t);
@@ -2072,8 +2105,8 @@ impl App {
             Input::Key(k, m) => self.terms.key(k, m),
             Input::Text(t) => self.terms.text(&t),
             Input::Press { x, y, button, clicks, mods } => match self.terms.strip_at(x, y) {
-                Some(StripHit::Close(i)) => self.close_terminal(i),
-                Some(StripHit::Tab(i)) if button == 2 => self.close_terminal(i),
+                Some(StripHit::Close(i)) => self.ask_close_terminal(i, closing::From::Strip),
+                Some(StripHit::Tab(i)) if button == 2 => self.ask_close_terminal(i, closing::From::Strip),
                 Some(StripHit::Tab(i)) => self.terms.current = i,
                 Some(StripHit::New) => self.new_terminal(),
                 // The middle button pastes what's selected anywhere (unless the program takes it).
@@ -2194,16 +2227,18 @@ impl App {
         }
     }
 
-    /// Close terminal `i` (running a program: once asked again); with none of its tab's left,
-    /// back to the conversation.
+    /// Closing terminal `i`, asked first (a card under its pill says what's running in it).
+    fn ask_close_terminal(&mut self, i: usize, from: closing::From) {
+        self.dirty = true;
+        let Some(t) = self.terms.tabs.get(i) else { return };
+        let notes = t.running().map(|prog| (format!("{prog} is running in it: closing stops it."), true)).into_iter().collect();
+        self.close_ask = Some(closing::Ask::new(closing::What::Shell(t.id), from, &t.label(), notes));
+    }
+
+    /// Close terminal `i` (asked already); with none of its tab's left, back to the conversation.
     fn close_terminal(&mut self, i: usize) {
         self.dirty = true;
-        let Some((id, prog)) = self.terms.tabs.get(i).map(|t| (t.id, t.running())) else { return };
-        if let Some(prog) = prog
-            && !self.armed(Armed::Shell(id))
-        {
-            self.closing = Some((Armed::Shell(id), Instant::now()));
-            self.terms.warn(format!("{prog} is running in it: close it again to stop it"));
+        if i >= self.terms.tabs.len() {
             return;
         }
         self.terms.close(i);
@@ -2853,7 +2888,7 @@ impl App {
             self.sidebar.focused = false;
         }
         match act {
-            sidebar::Act::Close(i) => self.close_tab(i),
+            sidebar::Act::Close(i) => self.ask_close_tab(i, closing::From::Sidebar),
             sidebar::Act::Terminal(i) => self.tab_terminal(i),
             sidebar::Act::Tab(i) => {
                 if self.page_kept() {
@@ -3326,6 +3361,76 @@ impl App {
             self.dirty = true;
             return;
         }
+        self.close_tab_now(i);
+    }
+
+    /// Closing tab `i`, asked first: a card under it (in the bar or the sidebar) says what else
+    /// that ends.
+    fn ask_close_tab(&mut self, i: usize, from: closing::From) {
+        self.dirty = true;
+        let Some(p) = self.panes.get(i) else { return };
+        let mut notes = Vec::new();
+        if p.s.busy {
+            notes.push(("Claude is working in it: closing stops it.".to_string(), true));
+        }
+        if let Some(prog) = self.terms.running_in(Some(p.id)) {
+            notes.push((format!("{prog} is running in its terminal: closing stops it."), true));
+        }
+        if p.s.scratch && !p.s.kept {
+            notes.push(("A scratch chat: closing deletes it (/keep saves it).".to_string(), true));
+        } else if notes.is_empty() && p.s.blocks.iter().any(|b| b.kind == session::Kind::User) {
+            notes.push(("Its conversation is kept: Sessions (Ctrl+T) opens it again.".to_string(), false));
+        }
+        self.close_ask = Some(closing::Ask::new(closing::What::Tab(p.id), from, &p.s.title(), notes));
+    }
+
+    /// What was asked about, closed (if it's still there).
+    fn close_asked(&mut self) {
+        let Some(ask) = self.close_ask.take() else { return };
+        self.dirty = true;
+        match ask.what {
+            closing::What::Tab(id) => {
+                if let Some(i) = self.panes.iter().position(|p| p.id == id) {
+                    self.close_tab_now(i);
+                }
+            }
+            closing::What::Shell(id) => {
+                if let Some(i) = self.terms.tabs.iter().position(|t| t.id == id) {
+                    self.close_terminal(i);
+                }
+            }
+        }
+    }
+
+    /// Where the card asking about a close goes under: the tab in the bar or its row in the
+    /// sidebar (where it was asked from first), or the terminal's pill. None: it's gone (and so
+    /// is the question), or it doesn't show.
+    fn close_anchor(&mut self) -> Option<desk::Rect> {
+        let ask = self.close_ask.as_ref()?;
+        let (what, from) = (ask.what, ask.from);
+        match what {
+            closing::What::Tab(id) => {
+                let Some(i) = self.panes.iter().position(|p| p.id == id) else {
+                    self.close_ask = None;
+                    return None;
+                };
+                let bar = self.chrome.tab_rect(i).map(|r| desk::Rect::new(r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0));
+                let side = if self.side_w > 0.0 { self.sidebar.tab_row(i) } else { None };
+                if from == closing::From::Sidebar { side.or(bar) } else { bar.or(side) }
+            }
+            closing::What::Shell(id) => {
+                let Some(i) = self.terms.tabs.iter().position(|t| t.id == id) else {
+                    self.close_ask = None;
+                    return None;
+                };
+                if matches!(self.page, Some(Page::Terminal)) { self.terms.strip_tab(i) } else { None }
+            }
+        }
+    }
+
+    /// Close tab `i` now (asked already), with its engine and terminals.
+    fn close_tab_now(&mut self, i: usize) {
+        let Some(id) = self.panes.get(i).map(|p| p.id) else { return };
         self.terms.close_owned(Some(id));
         if matches!(self.page, Some(Page::Terminal)) && self.terms.shown().is_none() {
             self.page = None;
@@ -3381,8 +3486,6 @@ impl App {
 enum Armed {
     /// A tab (its pane's id), with its terminals.
     Tab(u64),
-    /// A terminal (its id).
-    Shell(u64),
 }
 
 const SCRATCH_NOTE: &str = "✎ A scratch chat: it isn't kept. Closing the tab deletes it, unless you /keep it (/keep <name> names it too).";

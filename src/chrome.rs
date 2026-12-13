@@ -377,6 +377,11 @@ impl Chrome {
         self.slots.clone()
     }
 
+    /// Tab `i` as it shows in the bar (what of it shows), if it does.
+    pub fn tab_rect(&self, i: usize) -> Option<Rect> {
+        self.hits.iter().find(|h| h.1 == Hit::Tab(i)).map(|h| h.0)
+    }
+
     /// Draw the glass and the title bar for a `w`×`h` window; record what's clickable.
     #[allow(clippy::too_many_arguments)]
     pub fn draw(&mut self, r: &mut Renderer, fonts: &mut Fonts, p: &Palette, w: f32, h: f32, scale: f32, maximized: bool, tabs: &[Tab], current: usize, side_w: f32) {

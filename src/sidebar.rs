@@ -171,6 +171,11 @@ impl Sidebar {
         }
     }
 
+    /// Tab `i`'s row as last drawn, if it shows.
+    pub fn tab_row(&self, i: usize) -> Option<Rect> {
+        self.hits.iter().find(|h| h.1 == Act::Tab(i) && h.0.h > 0.0).map(|h| h.0)
+    }
+
     /// The tabs' rows as last drawn, in order: their top and bottom in the window.
     pub fn tab_slots(&self) -> Vec<(f32, f32)> {
         self.rows.iter().filter(|r| matches!(r.0, Act::Tab(_))).map(|r| (self.origin + r.1, self.origin + r.1 + r.2)).collect()
