@@ -243,6 +243,9 @@ pub struct Launcher {
     live_seen: bool,
     /// The running sessions the filter keeps (indexes into the list), and the lit one.
     live_rows: Vec<usize>,
+    /// Those rows' sessions, as they were then: the list is replaced when it's read again (a
+    /// session gone, one started), and the lit row is found again by its session, not its place.
+    live_ids: Vec<String>,
     live_sel: usize,
     /// The lit search result.
     found_sel: usize,
@@ -312,6 +315,7 @@ impl Launcher {
             live_seen,
             run,
             live_rows: Vec::new(),
+            live_ids: Vec::new(),
             live_sel: 0,
             found_sel: 0,
             host: crate::platform::hostname(),
@@ -386,9 +390,9 @@ impl Launcher {
         self.run.borrow_mut().load_live(&self.bin, &self.cfg.accounts, self.wake.clone());
     }
 
-    /// A running session, by index.
-    fn live(&self, i: usize) -> Live {
-        self.run.borrow().live[i].clone()
+    /// A running session, by index (None: the list changed since; it's filtered again next).
+    fn live(&self, i: usize) -> Option<Live> {
+        self.run.borrow().live.get(i).cloned()
     }
 
     /// Show the folders or the running sessions (the filter starts empty on each).
@@ -465,7 +469,7 @@ impl Launcher {
         let run = self.run.clone();
         let run = run.borrow();
         let q = self.query.trim().to_lowercase();
-        let keep = self.live_rows.get(self.live_sel).map(|&i| self.live(i).session);
+        let keep = self.live_ids.get(self.live_sel).cloned();
         let mut scored: Vec<(i64, usize)> = run
             .live
             .iter()
@@ -481,15 +485,16 @@ impl Launcher {
             scored.sort_by_key(|&(s, i)| (std::cmp::Reverse(s), std::cmp::Reverse(run.live[i].started)));
         }
         self.live_rows = scored.into_iter().map(|(_, i)| i).collect();
-        self.live_sel = keep.and_then(|k| self.live_rows.iter().position(|&i| run.live[i].session == k)).unwrap_or(0);
+        self.live_ids = self.live_rows.iter().map(|&i| run.live[i].session.clone()).collect();
+        self.live_sel = keep.and_then(|k| self.live_ids.iter().position(|s| *s == k)).unwrap_or(0);
         self.scroll = 0.0;
         self.follow = true;
     }
 
     /// Enter on a row: the session's tab, or a copy of it here.
     fn open_live(&mut self) -> LaunchFx {
-        let Some(&i) = self.live_rows.get(self.live_sel) else { return LaunchFx::default() };
-        let l = &self.live(i);
+        let Some(l) = self.live_rows.get(self.live_sel).and_then(|&i| self.live(i)) else { return LaunchFx::default() };
+        let l = &l;
         if let Some(t) = self.tab_of(l) {
             return LaunchFx { switch_to: Some(t), ..LaunchFx::default() };
         }
@@ -956,7 +961,7 @@ impl Launcher {
 
         let hy = area.b() - hint_h / 2.0 - d.u(4.0);
         let enter = match self.live_rows.get(self.live_sel) {
-            Some(&i) if self.tab_of(&self.live(i)).is_some() => "go to its tab",
+            Some(&i) if self.live(i).is_some_and(|l| self.tab_of(&l).is_some()) => "go to its tab",
             _ => "open a copy here",
         };
         let mut hints = vec![("Enter", enter), ("↑ ↓", "move"), ("Ctrl+R", "refresh"), ("Ctrl+Tab", self.view.next().label())];
@@ -1246,6 +1251,7 @@ impl Launcher {
 
     /// One row of the Running tab, in `rr`.
     fn draw_item(&mut self, d: &mut Desk, rr: Rect, view: Rect, k: usize, first: bool, last: bool) {
+        let Some(lv) = self.live_rows.get(k).and_then(|&i| self.live(i)) else { return };
         let l = d.look;
         let sel = k == self.live_sel;
         let rad = d.u(11.0);
@@ -1274,7 +1280,6 @@ impl Launcher {
             }
         };
         let status = |s: &str| if s == "busy" { "working".to_string() } else { s.to_string() };
-        let lv = self.live(self.live_rows[k]);
         let c = self.colour(lv.account, d);
         let tab = self.tab_of(&lv);
         dot(d, c, tab.is_none());
@@ -1624,6 +1629,24 @@ mod tests {
         // Typing filters by name or folder; Ctrl+Tab goes on to search, then plan usage (where
         // typing does nothing), then back to the folders, with the filter empty.
         l.text("site");
+        assert_eq!(l.live_rows, vec![1]);
+        // The list read again without the lit one (its tab closed, its engine gone): no row
+        // looked up where there's none now, and the lit one found by its session, not its place.
+        run.borrow_mut().live.remove(0);
+        run.borrow_mut().version += 1;
+        l.pump();
+        assert_eq!((l.live_rows.clone(), l.live_sel), (vec![0], 0));
+        run.borrow_mut().live.clear();
+        run.borrow_mut().version += 1;
+        l.pump();
+        assert!(l.live_rows.is_empty());
+        assert_eq!(l.key(Key::Enter, Mods::default()).copy, None);
+        run.borrow_mut().live = vec![
+            Live { account: 1, pid: 0, session: "s1".into(), name: "hunt".into(), cwd: "/w/app".into(), kind: String::new(), status: "idle".into(), started: 9 },
+            Live { account: 0, pid: 0, session: "s2".into(), name: String::new(), cwd: "/p/site".into(), kind: String::new(), status: "idle".into(), started: 1 },
+        ];
+        run.borrow_mut().version += 1;
+        l.pump();
         assert_eq!(l.live_rows, vec![1]);
         l.key(Key::Tab, Mods { ctrl: true, ..Mods::default() });
         assert_eq!((l.view, l.query.as_str()), (View::Search, ""));
