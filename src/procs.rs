@@ -1429,7 +1429,8 @@ mod tests {
         assert!(v.mem > 0 && v.history.len() == 1 && v.mem_kind == Mem::Pss && !v.show_user);
         assert!(v.title.starts_with("Process "));
         // Its threads: ranked, picked on the second sample, each in this process.
-        let spec = Spec::from(&serde_json::json!({"pids": [me], "threads": true, "sort": "name", "limit": 100}), None);
+        // (Not its children's: other tests run programs from it meanwhile.)
+        let spec = Spec::from(&serde_json::json!({"pids": [me], "children": false, "threads": true, "sort": "name", "limit": 100}), None);
         let (mut b, mut v) = (Before::default(), View::default());
         sample(&spec, &mut b, &mut v, uid);
         assert!(v.rows.is_empty(), "picked once CPU can be measured");
