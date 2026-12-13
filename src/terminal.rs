@@ -1,10 +1,10 @@
 //! Terminals: shells in tabs of their own, shown in the window's content area in place of the
 //! conversation (the title bar's terminal button, or Ctrl+`).
 //!
-//! Each belongs to a tab (its account, its folder, its sandbox), and the page shows that tab's
-//! own: the title bar's button opens the tab's, starting one if it has none. With no tab open it
-//! starts one of yours in your home folder (the sidebar lists those once tabs are open). Closing
-//! a tab closes its shells, asking first if one is running a program. Its shell starts in that
+//! The title bar's button opens your own, in your home folder. The rest each belong to a tab
+//! (its account, its folder, its sandbox), opened by the tab's own button, and the page shows
+//! one tab's at a time. Closing a tab closes its shells, asking first if one is running a
+//! program. Its shell starts in that
 //! folder with that account's config directory, so `claude` typed there is that account (signed in with the
 //! plan: the API key variables are left out, as for engines). An account whose engines are
 //! sandboxed gets its shell in the same sandbox: a work terminal sees what a work engine sees.

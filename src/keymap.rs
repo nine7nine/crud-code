@@ -134,9 +134,8 @@ static TERMINALS: Section = Section {
     hue: hue::TEAL,
     title: "Terminals",
     rows: &[
-        (&["Ctrl+`", ">_"], "this tab's terminals (none: one starts in its folder, as its account, sandboxed as its engine is); again: back"),
-        (&["A tab's >_"], "that tab's terminals; lit while one is open"),
-        (&["Ctrl+`", ">_"], "with no tab open: yours in your home folder (once tabs are open, the sidebar lists them)"),
+        (&["Ctrl+`", "The title bar's >_"], "your own terminals, in your home folder (none: one starts); again: back"),
+        (&["Ctrl+Shift+`", "A tab's >_"], "the tab's terminals (none: one starts in its folder, as its account, sandboxed as its engine is); lit while one is open; again: back"),
         (&["Ctrl+Shift+T", "+"], "another terminal for the tab"),
         (&["Ctrl+Shift+W"], "close it (its shell ending does too; running a program, it asks first)"),
         (&["Ctrl+Tab", "Ctrl+Shift+Tab"], "the tab's next terminal, the one before"),

@@ -22,7 +22,8 @@ desktop app. Written in Rust on SDL3, with Vulkan (OpenGL as a fallback), on Way
   - each account's plan usage.
 - **Scratch chats:** each runs in a throwaway folder that's deleted on close, unless you `/keep`
   it.
-- **Terminals:** each tab has its own shells, in its folder and its account's sandbox.
+- **Terminals:** the title bar's >_ is yours, in your home folder; each tab's >_ is its own, in
+  its folder and its account's sandbox.
 - **Files:**
   - text files open to read, and to quote into a message;
   - a small editor with find and replace;

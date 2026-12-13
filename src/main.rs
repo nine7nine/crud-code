@@ -905,7 +905,8 @@ fn main() {
             (Some(t), _) if app.page.is_none() => format!("{} · {} — Crud-Code", t.account, t.title),
             _ => "Crud-Code".to_string(),
         };
-        app.chrome.terminal = matches!(app.page, Some(Page::Terminal));
+        // (Lit for yours; a tab's light their tab's own button.)
+        app.chrome.terminal = matches!(app.page, Some(Page::Terminal)) && app.terms.group.is_none();
         app.terms.standard = app.cfg.terminal_colours.as_deref() == Some("standard");
         if want != window.title() {
             let _ = window.set_title(&want);
@@ -1309,6 +1310,15 @@ impl App {
             // (In a terminal Ctrl+Q is the shell's; Ctrl+Shift+Q quits there.)
             Input::Key(Key::Char('q'), m) if m.ctrl && !terminal => {
                 self.quit = true;
+                return;
+            }
+            // Ctrl+Shift+`: the tab's own terminals (Shift makes it ~ on most keyboards).
+            Input::Key(Key::Char('`' | '~'), m) if m.ctrl && m.shift => {
+                if self.panes.is_empty() {
+                    self.toggle_terminal();
+                } else {
+                    self.tab_terminal(self.current);
+                }
                 return;
             }
             Input::Key(Key::Char('`'), m) if m.ctrl => {
@@ -2067,16 +2077,13 @@ impl App {
         self.dirty = true;
     }
 
-    /// The title bar's terminal button (Ctrl+`): the tab's terminals, or back from them. With no
-    /// tab open, yours in your home folder (one starts, as a terminal of its own would).
+    /// The title bar's terminal button (Ctrl+`): your own terminals in your home folder (one
+    /// starts if there are none, as a terminal of its own would), or back from them. A tab's are
+    /// its own button's.
     fn toggle_terminal(&mut self) {
         self.dirty = true;
-        if matches!(self.page, Some(Page::Terminal)) {
+        if matches!(self.page, Some(Page::Terminal)) && self.terms.group.is_none() {
             self.page = None;
-            return;
-        }
-        if !self.panes.is_empty() {
-            self.tab_terminal(self.current);
             return;
         }
         self.home_terminal();
@@ -2097,15 +2104,19 @@ impl App {
         self.show_terminals();
     }
 
-    /// A tab's terminals (its terminal button): the one used last, else a new one in its folder,
-    /// its account's and in its sandbox; the tab becomes the current one (the terminals go back
-    /// to it).
+    /// A tab's terminals (its terminal button, Ctrl+Shift+`): the one used last, else a new one in
+    /// its folder, its account's and in its sandbox; the tab becomes the current one (the
+    /// terminals go back to it). Shown already: back to its conversation.
     fn tab_terminal(&mut self, i: usize) {
         self.dirty = true;
         if self.page_kept() {
             return;
         }
         let Some((id, a, cwd)) = self.panes.get(i).map(|p| (p.id, p.s.account.clone(), p.s.cwd.clone())) else { return };
+        if matches!(self.page, Some(Page::Terminal)) && self.terms.group == Some(id) {
+            self.page = None;
+            return;
+        }
         if i != self.current {
             self.switch(i);
         }
