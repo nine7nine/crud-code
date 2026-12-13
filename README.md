@@ -34,7 +34,7 @@ desktop app. Written in Rust on SDL3, with Vulkan (OpenGL as a fallback), on Way
   - live processes
   - perf profiles
   - sanitizer logs
-  - build, lint and test problems, from any compiler's or test runner's log
+  - build, lint and test problems, from any compiler's or test runner's log; PowerShell scripts checked without running them (PSScriptAnalyzer, commands and parameters, Graph scopes)
   - git history, GitHub stats and files
 - **Nothing of Claude's on your commits:** Co-Authored-By lines and session links stay off unless
   an account turns them on.

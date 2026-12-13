@@ -1,7 +1,8 @@
 //! show_problems: what a build, a check or a test run said was wrong, read from its log.
 //! Compilers' errors and warnings (gcc, clang, rustc and clippy, Go, TypeScript, .NET, mypy),
-//! linkers' (ld, gold, lld, mold), make's, ninja's, Meson's, CMake's and Autotools' failures, and
-//! failed tests (cargo test, go test, pytest) and Python's tracebacks. The same problem said again
+//! linkers' (ld, gold, lld, mold), make's, ninja's, Meson's, CMake's and Autotools' failures,
+//! failed tests (cargo test, go test, pytest, Pester), Python's tracebacks and PowerShell's errors.
+//! A PowerShell script given instead of a log is checked (pwsh.rs). The same problem said again
 //! (a header's warning in each file that includes it) is one, with a count; each keeps the code
 //! and notes the tool printed with it, and its place, to open.
 
@@ -13,6 +14,8 @@ use serde_json::Value;
 
 use crate::copy::{self, Clip};
 use crate::panel::Act;
+
+mod pwsh;
 
 pub const TOOL: &str = "mcp__crud__show_problems";
 /// A log's bytes read at most.
@@ -67,6 +70,12 @@ pub enum Tool {
     GoTests,
     TypeScript,
     Dotnet,
+    /// PowerShell's own errors (its parser's; a run's), and commands and parameters not found.
+    PowerShell,
+    ScriptAnalyzer,
+    Pester,
+    /// What Microsoft Graph's commands need (Find-MgGraphCommand's).
+    Graph,
     Other,
 }
 
@@ -93,6 +102,10 @@ impl Tool {
             Tool::GoTests => "go test",
             Tool::TypeScript => "TypeScript",
             Tool::Dotnet => ".NET",
+            Tool::PowerShell => "PowerShell",
+            Tool::ScriptAnalyzer => "PSScriptAnalyzer",
+            Tool::Pester => "Pester",
+            Tool::Graph => "Microsoft Graph",
             Tool::Other => "",
         }
     }
@@ -105,7 +118,10 @@ impl Tool {
             Tool::Meson => "Meson",
             Tool::Cmake => "CMake",
             Tool::Autotools => "configure",
-            Tool::RustTests | Tool::GoTests | Tool::Pytest => "Tests",
+            Tool::RustTests | Tool::GoTests | Tool::Pytest | Tool::Pester => "Tests",
+            Tool::PowerShell => "PowerShell",
+            Tool::ScriptAnalyzer => "PSScriptAnalyzer",
+            Tool::Graph => "Microsoft Graph",
             Tool::Rust | Tool::Clippy => "cargo",
             Tool::Gcc | Tool::Clang | Tool::Cc => "Compiler",
             Tool::Dotnet => ".NET",
@@ -116,7 +132,7 @@ impl Tool {
         matches!(self, Tool::Ld | Tool::Lld | Tool::Mold)
     }
     fn tests(self) -> bool {
-        matches!(self, Tool::Pytest | Tool::RustTests | Tool::GoTests | Tool::Python)
+        matches!(self, Tool::Pytest | Tool::RustTests | Tool::GoTests | Tool::Python | Tool::Pester)
     }
 }
 
@@ -679,6 +695,12 @@ enum Mode {
     GoTest,
     /// Unindented lines to the blank one (Meson's code and caret).
     Lines,
+    /// pwsh 7's error view: "Line |", the line, its marks, the message.
+    Pwsh,
+    /// PowerShell's older one: "+ the line", "+ ~~~", "+ FullyQualifiedErrorId : …".
+    PwshNormal,
+    /// A failed Pester test's message and places (indented under its "[-]").
+    Pester,
 }
 
 struct Parser {
@@ -718,6 +740,8 @@ struct Parser {
     func: Option<(String, Line)>,
     /// bfd's "in function `main'": for the references after it.
     ld_func: Option<String>,
+    /// A failed Pester test's "[-]": how far in it is (what's under it is further in).
+    pester_in: usize,
 }
 
 impl Parser {
@@ -751,6 +775,7 @@ impl Parser {
             test: String::new(),
             func: None,
             ld_func: None,
+            pester_in: 0,
         }
     }
 
@@ -819,6 +844,9 @@ impl Parser {
             Mode::Pytest => self.pytest_more(l),
             Mode::RustTest => self.rust_test_more(l),
             Mode::GoTest => self.go_test_more(l),
+            Mode::Pwsh => self.pwsh_more(l),
+            Mode::PwshNormal => self.pwsh_normal_more(l),
+            Mode::Pester => self.pester_more(l),
             Mode::Lines => {
                 if !l.trim().is_empty() {
                     self.add(l, None, true);
@@ -843,6 +871,9 @@ impl Parser {
             return;
         }
         if l.starts_with("{\"reason\":") && self.cargo_json(l) {
+            return;
+        }
+        if self.pwsh_line(all, i) {
             return;
         }
         if self.linker_line(l) || self.build_line(l) || self.test_line(l) {
@@ -1445,6 +1476,182 @@ impl Parser {
     }
 
     /// Tests' lines: Rust's, Go's, pytest's; Python's tracebacks.
+    /// PowerShell's errors, in either of its views, and Pester's failed tests and its count.
+    fn pwsh_line(&mut self, all: &[String], i: usize) -> bool {
+        let l = all[i].as_str();
+        let next = all.get(i + 1).map(|s| s.trim()).unwrap_or("");
+        // pwsh 7's: "Get-Thing: /path/x.ps1:12" (or nothing after it, typed), then "Line |".
+        if next == "Line |"
+            && let Some((name, rest)) = l.split_once(':')
+            && !name.is_empty()
+            && !name.contains(char::is_whitespace)
+        {
+            let at = rest.trim().rsplit_once(':').and_then(|(f, n)| Some((f, n.parse::<u32>().ok()?))).map(|(f, n)| self.place(f, Some(n), None));
+            self.push(Sev::Error, Tool::PowerShell, "", Some(name.to_string()), at);
+            self.mode = Mode::Pwsh;
+            return true;
+        }
+        // The older view's "At /path/x.ps1:3 char:1": its message is the lines before it.
+        if let Some(r) = l.strip_prefix("At ")
+            && let Some((fl, c)) = r.rsplit_once(" char:")
+            && let Ok(col) = c.trim().parse::<u32>()
+            && let Some((f, n)) = fl.rsplit_once(':')
+            && let Ok(n) = n.parse::<u32>()
+        {
+            let mut said: Vec<&str> = Vec::new();
+            for j in (i.saturating_sub(8)..i).rev() {
+                let t = all[j].trim();
+                if t.is_empty() || t.starts_with('+') || t.starts_with("At ") {
+                    break;
+                }
+                said.push(t);
+            }
+            said.reverse();
+            // It starts where "Name : message" does (what's before is the program's own output).
+            let head = said.iter().rposition(|t| t.split_once(" : ").is_some_and(|(n, _)| !n.is_empty() && !n.contains(' ')));
+            let said = match head {
+                Some(k) => &said[k..],
+                None => &said[said.len().saturating_sub(2)..],
+            };
+            let mut msg = said.join(" ");
+            let mut code = None;
+            if let Some((name, m)) = msg.split_once(" : ").filter(|(n, _)| !n.contains(' ')) {
+                code = Some(name.to_string());
+                msg = m.to_string();
+            }
+            let at = self.place(f, Some(n), Some(col));
+            self.push(Sev::Error, Tool::PowerShell, &msg, code, Some(at));
+            self.mode = Mode::PwshNormal;
+            return true;
+        }
+        let t = l.trim_start();
+        // Pester's: "[-] Describe.It 44ms (40ms|4ms)", then what it said, indented.
+        if let Some(r) = t.strip_prefix("[-] ") {
+            let mut words: Vec<&str> = r.split_whitespace().collect();
+            while let Some(w) = words.last() {
+                let time = w.trim_end_matches("ms").trim_end_matches('s');
+                if words.len() > 1 && ((w.ends_with('s') && !time.is_empty() && time.bytes().all(|b| b.is_ascii_digit() || b == b'.')) || (w.starts_with('(') && w.ends_with(')') && w.contains("ms")))
+                {
+                    words.pop();
+                } else {
+                    break;
+                }
+            }
+            let name = words.join(" ");
+            self.saw(Tool::Pester);
+            self.failed.push(name.clone());
+            self.ctx.clear();
+            self.ctx.push(Line { text: format!("test {name}"), place: None, code: false });
+            self.push(Sev::Error, Tool::Pester, "", None, None);
+            self.pester_in = l.len() - t.len();
+            self.mode = Mode::Pester;
+            return true;
+        }
+        if let Some(r) = t.strip_prefix("Tests Passed: ") {
+            let count = |s: Option<&str>| s.and_then(|x| x.split(',').next()).and_then(|x| x.trim().parse::<usize>().ok()).unwrap_or(0);
+            self.saw(Tool::Pester);
+            self.tests = Some((count(Some(r)), count(r.split("Failed: ").nth(1))));
+            return true;
+        }
+        false
+    }
+
+    fn pwsh_more(&mut self, l: &str) -> bool {
+        if l.trim() == "Line |" {
+            return true;
+        }
+        let Some((g, rest)) = l.split_once('|') else { return false };
+        let g = g.trim();
+        if !g.bytes().all(|b| b.is_ascii_digit()) || !l.starts_with(' ') {
+            return false;
+        }
+        let r = rest.trim();
+        if !g.is_empty() {
+            self.add(l, None, true);
+        } else if !r.is_empty() && r.bytes().all(|b| b == b'~') {
+            // Its marks: where in the line (the line's shown a space further in).
+            if let Some(p) = self.cur.and_then(|k| self.out.get_mut(k))
+                && let Some(a) = p.at.as_mut()
+                && a.col.is_none()
+            {
+                a.col = rest.find('~').map(|k| k.max(1) as u32 - 1).filter(|c| *c > 0);
+            }
+            self.add(l, None, true);
+        } else if let Some(p) = self.cur.and_then(|k| self.out.get_mut(k)) {
+            // The message, wrapped to the terminal.
+            if !p.msg.is_empty() {
+                p.msg.push(' ');
+            }
+            p.msg.push_str(r);
+        }
+        true
+    }
+
+    fn pwsh_normal_more(&mut self, l: &str) -> bool {
+        let Some(r) = l.trim_start().strip_prefix('+') else { return false };
+        let r = r.trim_start();
+        if let Some(id) = r.strip_prefix("FullyQualifiedErrorId") {
+            let id = id.trim_start().trim_start_matches(':').trim().split(',').next().unwrap_or("").to_string();
+            if let Some(p) = self.cur.and_then(|k| self.out.get_mut(k))
+                && p.code.is_none()
+                && !id.is_empty()
+            {
+                p.code = Some(id);
+            }
+        } else if !r.starts_with("CategoryInfo") {
+            self.add(l.trim_start(), None, true);
+        }
+        true
+    }
+
+    fn pester_more(&mut self, l: &str) -> bool {
+        let t = l.trim();
+        if t.is_empty() || l.len() - l.trim_start().len() <= self.pester_in {
+            return false;
+        }
+        // Where: "at <the line>, /path/x.Tests.ps1:9" (Pester 5), "at <ScriptBlock>, /path: line 9",
+        // or "at line: 9 in /path" (Pester 4); the test file's first, not Pester's own.
+        if let Some(r) = t.strip_prefix("at ") {
+            let found = if let Some((n, f)) = r.strip_prefix("line: ").and_then(|x| x.split_once(" in ")) {
+                n.trim().parse::<u32>().ok().map(|n| (None, f.trim(), n))
+            } else {
+                r.rsplit_once(", ").and_then(|(code, loc)| {
+                    let (f, n) = loc.rsplit_once(": line ").or_else(|| loc.rsplit_once(':'))?;
+                    Some((Some(code), f, n.trim().parse::<u32>().ok()?))
+                })
+            };
+            if let Some((code, f, n)) = found
+                && f.ends_with(".ps1")
+                && !f.contains("/Pester/")
+                && !f.contains("\\Pester\\")
+            {
+                let at = self.place(f, Some(n), None);
+                if let Some(p) = self.cur.and_then(|k| self.out.get_mut(k))
+                    && p.at.is_none()
+                {
+                    p.at = Some(at);
+                    if let Some(c) = code.filter(|c| !c.starts_with('<')) {
+                        self.add(&format!("{n} | {c}"), None, true);
+                    }
+                }
+            }
+            return true;
+        }
+        // Pester 4's line: "9: Get-Thing 10 | Should -Be 12".
+        if let Some((n, code)) = t.split_once(": ")
+            && !n.is_empty()
+            && n.bytes().all(|b| b.is_ascii_digit())
+        {
+            self.add(&format!("{n} | {code}"), None, true);
+            return true;
+        }
+        match self.cur.and_then(|k| self.out.get_mut(k)) {
+            Some(p) if p.msg.is_empty() => p.msg = t.to_string(),
+            _ => self.add(t, None, false),
+        }
+        true
+    }
+
     fn test_line(&mut self, l: &str) -> bool {
         // Rust's test runner.
         if let Some(name) = l.strip_prefix("test ").and_then(|r| r.strip_suffix(" ... FAILED")) {
@@ -1779,6 +1986,9 @@ impl Parser {
             if p.tool.tests() && p.msg.is_empty() {
                 p.msg = "failed".into();
             }
+            if p.tool == Tool::PowerShell && p.msg.is_empty() {
+                p.msg = p.code.clone().unwrap_or_else(|| "error".into());
+            }
         }
         // A link that failed for what wasn't said in a way known here.
         if let Some(t) = self.linker_failed
@@ -1989,11 +2199,11 @@ pub fn parse(text: &str, base: &Path) -> Found {
 pub fn definition() -> Value {
     serde_json::json!({
         "name": "show_problems",
-        "description": "Show the user what a build, a check or a test run reported as wrong, in Crud-Code, the app this conversation runs in: compiler errors and warnings (gcc, clang, rustc and clippy, Go, TypeScript, .NET, mypy), linker errors (ld, gold, lld, mold), make, ninja, Meson, CMake and Autotools failures, and failed tests (cargo test, go test, pytest) and Python tracebacks. The same problem said many times (a header's warning in every file) is shown once with a count; each with the code and notes the tool printed, grouped by file, with file:line links the user can click to open the file there. Use it whenever you build, compile, check, lint or test something whose output could be long: send the output to a file (`make -j16 > /tmp/build.log 2>&1; echo $?`, `cargo build 2> /tmp/build.log`, `cargo clippy --message-format=json > /tmp/clippy.json`, `pytest > /tmp/test.log 2>&1`) and give its path, instead of reading the output yourself. You get back every error with its notes, the warnings in short, and what failed, not the log; if nothing in it is recognised, its last lines. The user sees the rest, so don't repeat the list.",
+        "description": "Show the user what a build, a check or a test run reported as wrong, in Crud-Code, the app this conversation runs in: compiler errors and warnings (gcc, clang, rustc and clippy, Go, TypeScript, .NET, mypy), linker errors (ld, gold, lld, mold), make, ninja, Meson, CMake and Autotools failures, failed tests (cargo test, go test, pytest, Pester), Python tracebacks and PowerShell errors. Give a PowerShell script, module or manifest (.ps1, .psm1, .psd1) instead of a log to have it checked without running it: PowerShell's parser, PSScriptAnalyzer, commands and parameters the modules installed here don't have, and for Microsoft Graph commands the least-privileged permissions they need (Find-MgGraphCommand's) against what Connect-MgGraph asks for; one call instead of running those yourself. The same problem said many times (a header's warning in every file) is shown once with a count; each with the code and notes the tool printed, grouped by file, with file:line links the user can click to open the file there. Use it whenever you build, compile, check, lint or test something whose output could be long: send the output to a file (`make -j16 > /tmp/build.log 2>&1; echo $?`, `cargo build 2> /tmp/build.log`, `cargo clippy --message-format=json > /tmp/clippy.json`, `pytest > /tmp/test.log 2>&1`) and give its path, instead of reading the output yourself. You get back every error with its notes, the warnings in short, and what failed, not the log; if nothing in it is recognised, its last lines. The user sees the rest, so don't repeat the list.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "The log: absolute or ~/…."},
+                "path": {"type": "string", "description": "The log, or a PowerShell script to check: absolute or ~/…."},
                 "title": {"type": "string", "description": "What was run, shown as its title: \"make -j16\", \"cargo test\"."},
                 "dir": {"type": "string", "description": "The folder it ran in, if not this conversation's (where relative paths in the log start)."},
                 "exit_code": {"type": "integer", "description": "The command's exit status, if known."}
@@ -2017,6 +2227,18 @@ pub fn run(input: &Value, cwd: &Path, sandbox: Option<&[String]>) -> (String, bo
         },
         None => cwd.to_path_buf(),
     };
+    // A PowerShell script, module or manifest: checked (not run).
+    if pwsh::is_script(&path) {
+        return match pwsh::check(&path, sandbox) {
+            Err(e) => (e, true, None),
+            Ok(mut found) => {
+                found.title = input.get("title").and_then(Value::as_str).unwrap_or("").trim().to_string();
+                found.shorten(cwd);
+                let said = found.reply();
+                (said, false, Some(found))
+            }
+        };
+    }
     match crate::sanitizer::read(&path, sandbox, false) {
         Err(e) => (e, true, None),
         Ok((text, cut)) => {
@@ -2597,6 +2819,8 @@ fn lay(d: &mut crate::desk::Desk, s: &Shown, x: f32, top: f32, w: f32, mouse: Op
             // Where it came from, then its code and notes; the code as far left as it goes.
             let lx = msg_x;
             let dedent = p.lines.iter().chain(&p.context).filter(|l| l.code && !l.text.trim().is_empty()).map(|l| l.text.len() - l.text.trim_start_matches(' ').len()).min().unwrap_or(0);
+            // (A place in its own file: where in it, as its row says.)
+            let label = |pl: &Place| if pl.line.is_some() && p.file() == Some(pl.file.as_str()) { pl.short() } else { pl.show() };
             for (j, cl) in p.context.iter().enumerate() {
                 let cy = y + sp / 2.0;
                 if cl.code {
@@ -2605,7 +2829,7 @@ fn lay(d: &mut crate::desk::Desk, s: &Shown, x: f32, top: f32, w: f32, mouse: Op
                     let t = d.fit(&cl.text, desk::SMALL, false, (ix + iw - lx) * 0.6);
                     let tw = d.text(lx, cy, &t, desk::SMALL, false, l.faint);
                     if let Some(pl) = &cl.place {
-                        link(d, hit, &pl.show(), lx + tw + d.u(8.0), ix + iw, cy, desk::SMALL, false, l.dim, Act::Place(k as u32, 2, j as u16), mouse);
+                        link(d, hit, &label(pl), lx + tw + d.u(8.0), ix + iw, cy, desk::SMALL, false, l.dim, Act::Place(k as u32, 2, j as u16), mouse);
                     }
                 }
                 y += sp;
@@ -2636,7 +2860,7 @@ fn lay(d: &mut crate::desk::Desk, s: &Shown, x: f32, top: f32, w: f32, mouse: Op
                         && !ln.text.contains(&pl.show())
                         && p.at.as_ref() != Some(pl)
                     {
-                        link(d, hit, &pl.show(), lx + tw + d.u(10.0), ix + iw, cy + (lines.len().clamp(1, 4) - 1) as f32 * sp, desk::SMALL, false, l.faint, Act::Place(k as u32, 1, j as u16), mouse);
+                        link(d, hit, &label(pl), lx + tw + d.u(10.0), ix + iw, cy + (lines.len().clamp(1, 4) - 1) as f32 * sp, desk::SMALL, false, l.faint, Act::Place(k as u32, 1, j as u16), mouse);
                     } else if ln.place.is_some() {
                         hit(Rect::new(lx, y, tw, sp), Act::Place(k as u32, 1, j as u16));
                     }
@@ -3201,6 +3425,130 @@ NameError: name 'undefined_name' is not defined
         let dn = "/p/App/Program.cs(10,13): error CS0103: The name 'x' does not exist in the current context [/p/App/App.csproj]\n/p/App/Program.cs(4,8): warning CS0168: The variable 'e' is declared but never used [/p/App/App.csproj]\n\nBuild FAILED.\n\n/p/App/Program.cs(4,8): warning CS0168: The variable 'e' is declared but never used [/p/App/App.csproj]\n/p/App/Program.cs(10,13): error CS0103: The name 'x' does not exist in the current context [/p/App/App.csproj]\n    1 Warning(s)\n    1 Error(s)\n";
         let d = parsed(dn, "/p");
         assert_eq!((d.errors(), d.warnings(), d.problems[0].count, d.tools.clone()), (1, 1, 1, vec![".NET".to_string()]));
+    }
+
+    // pwsh 7.7's errors as it prints them (its own view, then the older one) and Pester 6.2's
+    // failed tests, colours and all; folders made /p.
+    const PWSH_LOG: &str = "start
+\x1b[31;1mGet-FooBarThing: \x1b[0m/p/runtime.ps1:2
+\x1b[36;1mLine |\x1b[0m
+\x1b[36;1m\x1b[36;1m   2 | \x1b[0m \x1b[36;1mGet-FooBarThing\x1b[0m -Name x
+\x1b[36;1m     | \x1b[31;1m ~~~~~~~~~~~~~~~\x1b[0m
+\x1b[36;1m\x1b[31;1m\x1b[31;1m\x1b[36;1m     | \x1b[31;1mThe term 'Get-FooBarThing' is not recognized as a name of a cmdlet,\x1b[0m
+\x1b[36;1m\x1b[31;1m\x1b[31;1m\x1b[36;1m\x1b[31;1m\x1b[36;1m     | \x1b[31;1mfunction, script file, or executable program. Check the spelling of the\x1b[0m
+\x1b[36;1m\x1b[31;1m\x1b[31;1m\x1b[36;1m\x1b[31;1m\x1b[36;1m\x1b[31;1m\x1b[36;1m     | \x1b[31;1mname, or if a path was included, verify that the path is correct and try\x1b[0m
+\x1b[36;1m\x1b[31;1m\x1b[31;1m\x1b[36;1m\x1b[31;1m\x1b[36;1m\x1b[31;1m\x1b[36;1m\x1b[31;1m\x1b[36;1m     | \x1b[31;1magain.\x1b[0m
+\x1b[36;1m\x1b[31;1m\x1b[31;1m\x1b[36;1m\x1b[31;1m\x1b[36;1m\x1b[31;1m\x1b[36;1m\x1b[31;1m\x1b[36;1m\x1b[31;1m\x1b[0m
+\x1b[31;1mRuntimeException: \x1b[0m/p/runtime.ps1:3
+\x1b[36;1mLine |\x1b[0m
+\x1b[36;1m\x1b[36;1m   3 | \x1b[0m \x1b[36;1m$x = 1 / 0\x1b[0m
+\x1b[36;1m     | \x1b[31;1m ~~~~~~~~~~\x1b[0m
+\x1b[36;1m\x1b[31;1m\x1b[31;1m\x1b[36;1m     | \x1b[31;1mAttempted to divide by zero.\x1b[0m
+\x1b[36;1m\x1b[31;1m\x1b[31;1m\x1b[36;1m\x1b[31;1m\x1b[0m
+\x1b[31;1mGet-ChildItem: \x1b[0m/p/runtime.ps1:4
+\x1b[36;1mLine |\x1b[0m
+\x1b[36;1m\x1b[36;1m   4 | \x1b[0m \x1b[36;1mGet-ChildItem -Path /nonexistent/thing -ErrorAction Continue\x1b[0m
+\x1b[36;1m     | \x1b[31;1m ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\x1b[0m
+\x1b[36;1m\x1b[31;1m\x1b[31;1m\x1b[36;1m     | \x1b[31;1mCannot find path '/nonexistent/thing' because it does not exist.\x1b[0m
+\x1b[36;1m\x1b[31;1m\x1b[31;1m\x1b[36;1m\x1b[31;1m\x1b[0m
+\x1b[31;1mException: \x1b[0m/p/runtime.ps1:5
+\x1b[36;1mLine |\x1b[0m
+\x1b[36;1m\x1b[36;1m   5 | \x1b[0m \x1b[36;1mthrow \"custom failure here\"\x1b[0m
+\x1b[36;1m     | \x1b[31;1m ~~~~~~~~~~~~~~~~~~~~~~~~~~~\x1b[0m
+\x1b[36;1m\x1b[31;1m\x1b[31;1m\x1b[36;1m     | \x1b[31;1mcustom failure here\x1b[0m
+\x1b[36;1m\x1b[31;1m\x1b[31;1m\x1b[36;1m\x1b[31;1m\x1b[0m
+";
+    const PWSH_PARSE_LOG: &str = "\x1b[31;1mParserError: \x1b[0m/p/broken.ps1:2
+\x1b[36;1mLine |\x1b[0m
+\x1b[36;1m\x1b[36;1m   2 | \x1b[0m     param([string]$Name\x1b[36;1m\x1b[0m
+\x1b[36;1m\x1b[0m\x1b[36;1m     | \x1b[31;1m                        ~\x1b[0m
+\x1b[36;1m\x1b[31;1m\x1b[31;1m\x1b[36;1m     | \x1b[31;1mMissing ')' in function parameter list.\x1b[0m
+\x1b[36;1m\x1b[31;1m\x1b[31;1m\x1b[36;1m\x1b[31;1m\x1b[0m
+";
+    const PWSH_NORMAL_LOG: &str = "start
+\x1b[31;1mGet-FooBarThing : \x1b[31;1mThe term 'Get-FooBarThing' is not recognized as a name of a cmdlet, function, script file, or executable program.\x1b[0m
+\x1b[31;1m\x1b[31;1mCheck the spelling of the name, or if a path was included, verify that the path is correct and try again.\x1b[0m
+\x1b[31;1m\x1b[31;1mAt /p/runtime.ps1:2 char:1\x1b[0m
+\x1b[31;1m\x1b[31;1m+ Get-FooBarThing -Name x\x1b[0m
+\x1b[31;1m\x1b[31;1m+ ~~~~~~~~~~~~~~~\x1b[0m
+\x1b[31;1m\x1b[31;1m+ CategoryInfo          : ObjectNotFound: (Get-FooBarThing:String) [], CommandNotFoundException\x1b[0m
+\x1b[31;1m\x1b[31;1m+ FullyQualifiedErrorId : CommandNotFoundException\x1b[0m
+\x1b[31;1m\x1b[31;1mAttempted to divide by zero.\x1b[0m
+\x1b[31;1m\x1b[31;1mAt /p/runtime.ps1:3 char:1\x1b[0m
+\x1b[31;1m\x1b[31;1m+ $x = 1 / 0\x1b[0m
+\x1b[31;1m\x1b[31;1m+ ~~~~~~~~~~\x1b[0m
+\x1b[31;1m\x1b[31;1m+ CategoryInfo          : NotSpecified: (:) [], RuntimeException\x1b[0m
+\x1b[31;1m\x1b[31;1m+ FullyQualifiedErrorId : RuntimeException\x1b[0m
+\x1b[31;1mGet-ChildItem : \x1b[31;1mCannot find path '/nonexistent/thing' because it does not exist.\x1b[0m
+\x1b[31;1m\x1b[31;1mAt /p/runtime.ps1:4 char:1\x1b[0m
+\x1b[31;1m\x1b[31;1m+ Get-ChildItem -Path /nonexistent/thing -ErrorAction Continue\x1b[0m
+\x1b[31;1m\x1b[31;1m+ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\x1b[0m
+\x1b[31;1m\x1b[31;1m+ CategoryInfo          : ObjectNotFound: (/nonexistent/thing:String) [Get-ChildItem], ItemNotFoundException\x1b[0m
+\x1b[31;1m\x1b[31;1m+ FullyQualifiedErrorId : PathNotFound,Microsoft.PowerShell.Commands.GetChildItemCommand\x1b[0m
+\x1b[31;1m\x1b[31;1mcustom failure here\x1b[0m
+\x1b[31;1m\x1b[31;1mAt /p/runtime.ps1:5 char:1\x1b[0m
+\x1b[31;1m\x1b[31;1m+ throw \"custom failure here\"\x1b[0m
+\x1b[31;1m\x1b[31;1m+ ~~~~~~~~~~~~~~~~~~~~~~~~~~~\x1b[0m
+\x1b[31;1m\x1b[31;1m+ CategoryInfo          : OperationStopped: (custom failure here:String) [], RuntimeException\x1b[0m
+\x1b[31;1m\x1b[31;1m+ FullyQualifiedErrorId : custom failure here\x1b[0m
+";
+    const PESTER_LOG: &str = "\x1b[95m
+\x1b[95mRunning tests from 1 files.\x1b[0m
+\x1b[91m[-] Get-Thing.adds one to ten\x1b[0m\x1b[90m 44ms\x1b[0m
+\x1b[91m Expected 12, but got 11.
+\x1b[91m at Get-Thing 10 | Should -Be 12, /p/thing.Tests.ps1:9\x1b[0m
+\x1b[91m[-] Get-Thing.with strings.throws on null\x1b[0m\x1b[90m 25ms\x1b[0m
+\x1b[91m Expected an exception to be thrown, but no exception was thrown.
+\x1b[91m at { Get-Thing $null } | Should -Throw, /p/thing.Tests.ps1:13\x1b[0m
+\x1b[97mTests completed in 599ms\x1b[0m
+\x1b[97mTests Passed: 1, \x1b[0m\x1b[91mFailed: 2, \x1b[0m\x1b[90mSkipped: 0, \x1b[0m\x1b[90mInconclusive: 0, \x1b[0m\x1b[90mNotRun: 0\x1b[0m
+";
+
+    #[test]
+    fn powershell_and_pester_as_they_print() {
+        let r = parsed(PWSH_LOG, "/p");
+        assert_eq!(
+            r.problems.iter().map(|p| (p.at.as_ref().unwrap().show(), p.code.clone().unwrap(), p.msg.as_str())).collect::<Vec<_>>(),
+            [
+                (
+                    "/p/runtime.ps1:2:1".to_string(),
+                    "Get-FooBarThing".to_string(),
+                    "The term 'Get-FooBarThing' is not recognized as a name of a cmdlet, function, script file, or executable program. Check the spelling of the name, or if a path was included, verify that the path is correct and try again."
+                ),
+                ("/p/runtime.ps1:3:1".into(), "RuntimeException".into(), "Attempted to divide by zero."),
+                ("/p/runtime.ps1:4:1".into(), "Get-ChildItem".into(), "Cannot find path '/nonexistent/thing' because it does not exist."),
+                ("/p/runtime.ps1:5:1".into(), "Exception".into(), "custom failure here"),
+            ]
+        );
+        assert_eq!(r.tools, ["PowerShell"]);
+        assert!(r.problems[0].lines.iter().all(|l| l.code) && r.problems[0].lines.len() == 2, "its line and its marks");
+        // A parse error: where in the line, from its mark.
+        let pe = parsed(PWSH_PARSE_LOG, "/p");
+        assert_eq!((pe.problems[0].at.as_ref().unwrap().show(), pe.problems[0].code.as_deref()), ("/p/broken.ps1:2:24".to_string(), Some("ParserError")));
+        // The older view: the message before "At", the program's own output not in it.
+        let n = parsed(PWSH_NORMAL_LOG, "/p");
+        assert_eq!(n.errors(), 4);
+        let first = &n.problems[0];
+        assert_eq!((first.at.as_ref().unwrap().show().as_str(), first.code.as_deref()), ("/p/runtime.ps1:2:1", Some("Get-FooBarThing")));
+        assert!(first.msg.starts_with("The term 'Get-FooBarThing'") && first.msg.ends_with("try again."), "{}", first.msg);
+        assert_eq!(n.problems[3].code.as_deref(), Some("custom failure here"));
+        assert!(n.problems.iter().all(|p| !p.lines.iter().any(|l| l.text.contains("CategoryInfo"))));
+        // Windows PowerShell's, indented, on a Windows path.
+        let w = parsed(
+            "Get-FooBarThing : The term 'Get-FooBarThing' is not recognized as the name of a cmdlet.\nAt C:\\scripts\\run.ps1:2 char:5\n+     Get-FooBarThing -Name x\n+     ~~~~~~~~~~~~~~~\n    + CategoryInfo          : ObjectNotFound: (Get-FooBarThing:String) [], CommandNotFoundException\n    + FullyQualifiedErrorId : CommandNotFoundException\n",
+            "/p",
+        );
+        let e = &w.problems[0];
+        assert_eq!((e.at.as_ref().unwrap().line, e.at.as_ref().unwrap().col, e.code.as_deref()), (Some(2), Some(5), Some("Get-FooBarThing")));
+        assert!(e.at.as_ref().unwrap().file.ends_with("run.ps1") && e.lines.len() == 2);
+        // Pester: each failed test, where in the test file, and the count.
+        let t = parsed(PESTER_LOG, "/p");
+        assert_eq!((t.tests, t.failed.clone()), (Some((1, 2)), vec!["Get-Thing.adds one to ten".to_string(), "Get-Thing.with strings.throws on null".to_string()]));
+        let a = &t.problems[0];
+        assert_eq!((a.tool, a.msg.as_str(), a.at.as_ref().unwrap().show().as_str()), (Tool::Pester, "Expected 12, but got 11.", "/p/thing.Tests.ps1:9"));
+        assert_eq!(a.context[0].text, "test Get-Thing.adds one to ten");
+        assert!(a.lines.iter().any(|l| l.code && l.text.contains("Should -Be 12")));
+        assert!(t.reply().contains("Tests: 1 passed, 2 failed."));
     }
 
     #[test]
