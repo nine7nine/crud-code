@@ -918,6 +918,9 @@ fn perm_what(name: &str, input: &Value) -> String {
     }
 }
 
+/// A toast's words.
+const TOAST: u32 = 0xaebdf5;
+
 pub(crate) fn hline(g: &mut Grid, row: i32, fg: u32) {
     let w = g.dim().1;
     g.set_bg_default();
@@ -2368,6 +2371,8 @@ impl Pane {
             // Hidden by a question: the wait for the answer isn't Claude being quiet.
             wk.moved = now;
         }
+        // The columns free at the working line's end (for a toast).
+        let mut working_room = 0;
         if spin > 0 {
             // In two rows: drawn in the middle of them, between the line above and the input box.
             // In one: a little lower than its row, into the spare half row over the input box,
@@ -2463,6 +2468,34 @@ impl Pane {
                 left -= g.put_cols_yx(spin_top, -1, left, s);
             }
             g.set_styles(0);
+            working_room = left;
+        }
+
+        // ---- a toast: at the working line's end when it fits there, else at the end of the line
+        // above the input, set into it; plain words, going in their last moments ----
+        if let Some((t, until)) = &self.toast
+            && now < *until
+        {
+            let tw = str_width(t);
+            let beside = spin > 0 && tw + 3 <= working_room;
+            let (y, tw) = if beside { (spin_top, tw) } else { (r_status, tw.min(w - 8)) };
+            if y > hdr || (beside && y >= 0) {
+                // Flush right beside the working line; in the line, with a little of it after.
+                let x = if beside { w - tw } else { w - tw - 3 };
+                g.set_bg_default();
+                g.set_styles(0);
+                if !beside {
+                    clear(g, y, x - 1, x + tw + 1);
+                }
+                g.set_fg(TOAST);
+                g.put_cols_yx(y, x, tw, t);
+                let left = until.saturating_duration_since(now).as_secs_f32();
+                if left < 0.3 {
+                    for i in 0..tw {
+                        g.fade(y, x + i, ((1.0 - left / 0.3) * 255.0).round() as u8);
+                    }
+                }
+            }
         }
 
         // ---- status line ----
@@ -2496,7 +2529,7 @@ impl Pane {
         // show through a toast, the / menu or a note.)
         let under = g.panels().len();
         if r_footer >= 0 {
-            self.draw_footer(g, r_footer, w, modecol, now);
+            self.draw_footer(g, r_footer, w, modecol);
         }
 
         // ---- overlays ----
@@ -2858,7 +2891,7 @@ impl Pane {
         }
     }
 
-    fn draw_footer(&self, g: &mut Grid, row: i32, w: i32, modecol: u32, now: Instant) {
+    fn draw_footer(&self, g: &mut Grid, row: i32, w: i32, modecol: u32) {
         let s = &self.s;
         g.set_bg_default();
         let norm: [(&str, u32); 15] = [
@@ -2986,19 +3019,6 @@ impl Pane {
                     g.put_str_yx(row, stx - 2, "·");
                     room_x = room_x.min(x - 2);
                 }
-            }
-        }
-        if let Some((t, until)) = &self.toast
-            && now < *until
-        {
-            // A floating pill above the input, centred.
-            let tw = str_width(t).min(w - 6);
-            let (y, x) = (self.geo.in_top - 3, (w - tw) / 2);
-            if y > self.geo.hdr {
-                clear(g, y, x - 2, x + tw + 2);
-                g.panel(Panel { shadow: true, radius: 0.5, ..pill(y, x - 2, y + 1, x + tw + 2, 0x24402c) });
-                g.set_fg(0xbfe8c4);
-                g.put_cols_yx(y, x, tw, t);
             }
         }
         if let Some(m @ ("VISUAL" | "VISUAL LINE")) = self.ed.vim_mode() {
@@ -6175,6 +6195,37 @@ mod tests {
         let col = |pat: &str| line[..line.find(pat).unwrap()].chars().count() as i32;
         assert_eq!(sheen.x0, 2, "from the word");
         assert_eq!(sheen.x1, col("  ("), "to the end of the tokens");
+    }
+
+    #[test]
+    fn a_toast_sits_at_the_working_lines_end_or_in_the_line_above_the_input() {
+        let account = crate::config::Account { name: "personal".into(), config_dir: Some("/nonexistent".into()), work: false };
+        let mut s = Session::new(account, "/tmp".into(), "true".into(), std::sync::Arc::new(|| {}));
+        let t0 = Instant::now();
+        s.blocks.push(Block::new(Kind::User, "go"));
+        (s.busy, s.turn_started) = (true, Some(t0));
+        let mut p = Pane::bare(s, std::sync::Arc::new(|| {}));
+        let mut g = Grid::new(30, 100);
+        let text = |g: &Grid, y: i32| (0..100).map(|x| g.cell(y, x).ch).collect::<String>();
+        // Working: flush right on the working line, after its words.
+        p.toast_for("✓ copied", Duration::from_secs(60));
+        p.draw(&mut g, t0 + Duration::from_secs(1));
+        let row = (0..30).find(|&y| text(&g, y).contains("esc to interrupt")).expect("the working line");
+        let line = text(&g, row);
+        assert!(line.trim_end().ends_with("✓ copied"), "{line}");
+        assert_eq!(g.cell(row, 99).ch, 'd', "flush right");
+        assert_eq!((0..30).filter(|&y| text(&g, y).contains("✓ copied")).count(), 1, "once");
+        // Too long to fit beside it: in the line above instead, the line going on either side.
+        p.toast_for("w".repeat(80), Duration::from_secs(60));
+        p.draw(&mut g, t0 + Duration::from_secs(2));
+        let y = (0..30).find(|&y| text(&g, y).contains(&"w".repeat(80))).expect("the toast");
+        assert!(y < row && text(&g, y).starts_with('─') && text(&g, y).trim_end().ends_with("w ──"), "{}", text(&g, y));
+        // Not working: in the line above the input.
+        p.s.busy = false;
+        p.toast_for("Stashed", Duration::from_secs(60));
+        p.draw(&mut g, t0 + Duration::from_secs(3));
+        let y = (0..30).find(|&y| text(&g, y).contains("Stashed")).expect("the toast");
+        assert!(text(&g, y).trim_end().ends_with("─ Stashed ──"), "{}", text(&g, y));
     }
 
     #[test]

@@ -558,6 +558,12 @@ fn main() {
         let k = std::env::var("CRUD_TAB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(1);
         app.switch(k.clamp(1, app.panes.len()) - 1);
     }
+    // CRUD_TOAST=<words>: a toast in the tab, as copying or stashing would say.
+    if !app.record
+        && let (Ok(t), Some(p)) = (std::env::var("CRUD_TOAST"), app.panes.get_mut(app.current))
+    {
+        p.toast_for(t, Duration::from_secs(120));
+    }
     if a.sidebar {
         // Shown from the start: the tabs are already away.
         app.toggle_sidebar(&mut window);
