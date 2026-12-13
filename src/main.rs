@@ -275,7 +275,7 @@ fn themed(name: &str, opacity: Option<u8>, cfg: &Config) -> (theme::Palette, The
     let chosen = if light { cfg.text_colours_light.as_deref() } else { cfg.text_colours_dark.as_deref() };
     let text = chosen.and_then(|n| theme::TextColours::named(n, light));
     let map = theme::ColourMap::new(content).with_text(text, theme::Contrast::named(cfg.contrast.as_deref()), appearance.background);
-    (theme::palette(&appearance), Theme { fg: map.plain(fg), map })
+    (theme::palette(&appearance), Theme { fg: map.plain(fg), map, generation: render::generation() })
 }
 
 fn main() {

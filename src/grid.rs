@@ -15,13 +15,48 @@ pub const ITALIC: u8 = 2;
 /// A line under the text (a link under the mouse).
 pub const UNDERLINE: u8 = 4;
 
+/// A cell's colour: 24-bit RGB, or none (the theme's default, notcurses' "default" channel). Four
+/// bytes where an `Option<u32>` takes eight: a cell is 16 bytes, not 24, and the grid that much
+/// quicker to blank, compare and copy every frame.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Ink(u32);
+
+impl Ink {
+    pub const NONE: Ink = Ink(u32::MAX);
+    pub const fn rgb(c: u32) -> Ink {
+        Ink(c & 0xff_ffff)
+    }
+    pub fn get(self) -> Option<u32> {
+        (self != Ink::NONE).then_some(self.0)
+    }
+    /// Its bits (for hashing).
+    pub fn bits(self) -> u32 {
+        self.0
+    }
+}
+
+impl Default for Ink {
+    fn default() -> Ink {
+        Ink::NONE
+    }
+}
+
+impl std::fmt::Debug for Ink {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self.get() {
+            Some(c) => write!(f, "#{c:06x}"),
+            None => f.write_str("default"),
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Cell {
     pub ch: char,
-    /// Foreground, or None for the theme's default (notcurses' "default" channel).
-    pub fg: Option<u32>,
-    /// Background, or None for the theme's default.
-    pub bg: Option<u32>,
+    /// Foreground, or none for the theme's default.
+    pub fg: Ink,
+    /// Background, or none for the theme's default.
+    pub bg: Ink,
     pub styles: u8,
     /// 0: a one-cell character. 2: the first cell of a two-cell character. 1: its continuation.
     pub wide: u8,
@@ -30,7 +65,7 @@ pub struct Cell {
 }
 
 impl Cell {
-    pub const BLANK: Cell = Cell { ch: ' ', fg: None, bg: None, styles: 0, wide: 0, fade: 0 };
+    pub const BLANK: Cell = Cell { ch: ' ', fg: Ink::NONE, bg: Ink::NONE, styles: 0, wide: 0, fade: 0 };
 }
 
 /// A rounded panel drawn under the cells (what a terminal can't: overlays, prompts and
@@ -141,8 +176,8 @@ pub enum Spin {
 
 #[derive(Clone, Copy, Default)]
 struct Pen {
-    fg: Option<u32>,
-    bg: Option<u32>,
+    fg: Ink,
+    bg: Ink,
     styles: u8,
 }
 
@@ -181,6 +216,12 @@ impl Grid {
 
     pub fn cell(&self, y: i32, x: i32) -> &Cell {
         &self.cells[(y * self.cols + x) as usize]
+    }
+
+    /// Row `y`'s cells.
+    pub fn row(&self, y: i32) -> &[Cell] {
+        let at = (y * self.cols) as usize;
+        &self.cells[at..at + self.cols as usize]
     }
 
     pub fn panel(&mut self, p: Panel) {
@@ -230,7 +271,7 @@ impl Grid {
             return;
         }
         for x in x0.max(0)..x1.min(self.cols) {
-            self.cells[(y * self.cols + x) as usize].bg = Some(bg);
+            self.cells[(y * self.cols + x) as usize].bg = Ink::rgb(bg);
         }
     }
 
@@ -250,7 +291,7 @@ impl Grid {
             return;
         }
         for x in x0.max(0)..x1.min(self.cols) {
-            self.cells[(y * self.cols + x) as usize].fg = Some(fg);
+            self.cells[(y * self.cols + x) as usize].fg = Ink::rgb(fg);
         }
     }
 
@@ -267,13 +308,13 @@ impl Grid {
     }
 
     pub fn set_fg(&mut self, rgb: u32) {
-        self.pen.fg = Some(rgb & 0xff_ffff);
+        self.pen.fg = Ink::rgb(rgb);
     }
     pub fn set_bg(&mut self, rgb: u32) {
-        self.pen.bg = Some(rgb & 0xff_ffff);
+        self.pen.bg = Ink::rgb(rgb);
     }
     pub fn set_bg_default(&mut self) {
-        self.pen.bg = None;
+        self.pen.bg = Ink::NONE;
     }
     pub fn set_styles(&mut self, styles: u8) {
         self.pen.styles = styles;
@@ -296,6 +337,20 @@ impl Grid {
             self.cx = x;
         }
         let start = self.cx;
+        // Plain ASCII over plain cells (most of what's written): straight into the row.
+        if self.cy >= 0 && self.cy < self.rows && self.cx >= 0 {
+            let n = (max.min(self.cols - self.cx).max(0) as usize).min(s.len());
+            let run = &s.as_bytes()[..n];
+            let at = (self.cy * self.cols + self.cx) as usize;
+            if run.iter().all(|b| b.wrapping_sub(b' ') < 0x5f) && self.cells[at..at + n].iter().all(|c| c.wide == 0) {
+                let p = self.pen;
+                for (cell, &b) in self.cells[at..at + n].iter_mut().zip(run) {
+                    *cell = Cell { ch: b as char, fg: p.fg, bg: p.bg, styles: p.styles, wide: 0, fade: 0 };
+                }
+                self.cx += n as i32;
+                return n as i32;
+            }
+        }
         for ch in s.chars() {
             let w = char_width(ch);
             if w == 0 {
@@ -344,9 +399,11 @@ impl Grid {
 }
 
 /// Display width in cells: 0 for controls and combining marks, 2 for wide characters, else 1.
+#[inline]
 pub fn char_width(ch: char) -> i32 {
-    if ch == '\t' {
-        return 1;
+    // Most text is ASCII: what prints takes a cell, a tab counts one, the rest none.
+    if (ch as u32) < 0x7f {
+        return i32::from(ch >= ' ' || ch == '\t');
     }
     ch.width().map_or(0, |w| w as i32)
 }
@@ -383,7 +440,61 @@ mod tests {
         assert_eq!(g.cell(0, 3).wide, 1);
         assert_eq!(g.cell(0, 4).ch, 'c');
         assert_eq!(g.put_str_yx(1, 4, "xyz"), 2);
-        assert_eq!(g.cell(1, 5).fg, Some(0x112233));
+        assert_eq!(g.cell(1, 5).fg.get(), Some(0x112233));
+    }
+
+    #[test]
+    fn a_cell_is_sixteen_bytes() {
+        assert_eq!(std::mem::size_of::<Cell>(), 16);
+        assert_eq!(Ink::rgb(0x12345678).get(), Some(0x345678));
+        assert_eq!(Ink::NONE.get(), None);
+    }
+
+    #[test]
+    fn plain_text_written_quickly_lands_as_one_character_at_a_time_would() {
+        // The way every character went before: one at a time.
+        fn slowly(g: &mut Grid, y: i32, x: i32, max: i32, s: &str) -> i32 {
+            if y >= 0 {
+                g.cy = y;
+            }
+            if x >= 0 {
+                g.cx = x;
+            }
+            let start = g.cx;
+            for ch in s.chars() {
+                let w = char_width(ch);
+                if w == 0 {
+                    continue;
+                }
+                if g.cx - start + w > max || !g.put_at(g.cy, g.cx, ch, w) {
+                    break;
+                }
+                g.cx += w;
+            }
+            g.cx - start
+        }
+        let fresh = || {
+            let mut g = Grid::new(3, 12);
+            g.put_str_yx(0, 0, "ab日本cd語e");
+            g.set_fg(0x445566);
+            g.put_str_yx(1, 3, "plain words");
+            g
+        };
+        for (y, x, max) in
+            [(0, 0, 99), (0, 1, 99), (0, 2, 3), (0, 3, 99), (0, 9, 2), (1, 0, 99), (1, 5, 4), (2, 11, 99), (2, 12, 99), (3, 0, 99), (-1, 0, 99), (-1, -1, 99), (1, -1, 5), (1, 2, 0), (1, 2, -3)]
+        {
+            for s in ["", "x", "hello there", "tab\there", "ctl\u{7}x", "wide 日 too", "\u{7f}"] {
+                let (mut quick, mut slow) = (fresh(), fresh());
+                quick.set_fg(0x778899);
+                slow.set_fg(0x778899);
+                let (a, b) = (quick.put_cols_yx(y, x, max, s), slowly(&mut slow, y, x, max, s));
+                assert_eq!((a, quick.cx), (b, slow.cx), "{s:?} at ({y}, {x}) in {max}");
+                assert_eq!(quick.cells, slow.cells, "{s:?} at ({y}, {x}) in {max}");
+            }
+        }
+        for ch in (0..0x80u8).map(char::from).chain(['é', '日', '\u{301}']) {
+            assert_eq!(char_width(ch), if ch == '\t' { 1 } else { ch.width().map_or(0, |w| w as i32) }, "{ch:?}");
+        }
     }
 
     #[test]

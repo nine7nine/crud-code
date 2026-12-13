@@ -4,21 +4,35 @@ use std::collections::HashMap;
 
 use glow::HasContext;
 
-use super::{Frame, VF};
+use super::{Frame, QW};
 use crate::fonts::ATLAS;
 
 const VS: &str = r#"#version 330 core
-layout(location = 0) in vec2 pos;
-layout(location = 1) in vec2 uv;
-layout(location = 2) in vec4 col;
-layout(location = 3) in vec2 local;
-layout(location = 4) in vec2 half_size;
-layout(location = 5) in float radius;
-layout(location = 6) in float kind;
+#define CORNER gl_VertexID
+layout(location = 0) in vec2 mid;
+layout(location = 1) in vec2 reach;
+layout(location = 2) in vec2 half_size;
+layout(location = 3) in float radius;
+layout(location = 4) in float kind;
+layout(location = 5) in float angle;
+layout(location = 6) in vec4 uv;
+layout(location = 7) in vec4 col_l;
+layout(location = 8) in vec4 col_r;
 uniform vec2 screen;
 out vec2 v_uv; out vec4 v_col; out vec2 v_local; flat out vec2 v_half; flat out float v_radius; flat out float v_kind;
 void main() {
-    v_uv = uv; v_col = col; v_local = local; v_half = half_size; v_radius = radius; v_kind = kind;
+    // Two triangles a quad: its corners 0 1 2, then 0 2 3 (0 top left, then clockwise); which
+    // this is, -1 or 1 each way from the middle.
+    const int corners[6] = int[6](0, 1, 2, 0, 2, 3);
+    int c = corners[CORNER % 6];
+    vec2 s = vec2((c == 1 || c == 2) ? 1.0 : -1.0, c >= 2 ? 1.0 : -1.0);
+    vec2 l = s * reach;
+    float cs = cos(angle);
+    float sn = sin(angle);
+    vec2 pos = mid + vec2(l.x * cs - l.y * sn, l.x * sn + l.y * cs);
+    v_uv = vec2(s.x < 0.0 ? uv.x : uv.z, s.y < 0.0 ? uv.y : uv.w);
+    v_col = s.x < 0.0 ? col_l : col_r;
+    v_local = l; v_half = half_size; v_radius = radius; v_kind = kind;
     gl_Position = vec4(pos.x / screen.x * 2.0 - 1.0, 1.0 - pos.y / screen.y * 2.0, 0.0, 1.0);
 }
 "#;
@@ -57,10 +71,8 @@ pub(super) struct Gl {
     prog: glow::Program,
     vao: glow::VertexArray,
     vbo: glow::Buffer,
-    ebo: glow::Buffer,
     tex: glow::Texture,
     u_screen: Option<glow::UniformLocation>,
-    idx_quads: usize,
     pics: HashMap<u64, glow::Texture>,
     /// Drawing offscreen (snapshots): its size.
     offscreen: Option<(u32, u32)>,
@@ -73,17 +85,14 @@ impl Gl {
             let prog = link(&gl, VS, FS);
             let vao = gl.create_vertex_array().expect("vao");
             let vbo = gl.create_buffer().expect("vbo");
-            let ebo = gl.create_buffer().expect("ebo");
             gl.bind_vertex_array(Some(vao));
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
-            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ebo));
-            let stride = (VF * 4) as i32;
-            let mut off = 0;
-            for (loc, n) in [(0u32, 2i32), (1, 2), (2, 4), (3, 2), (4, 2), (5, 1), (6, 1)] {
+            for (loc, _, _, _, _) in ATTRS {
                 gl.enable_vertex_attrib_array(loc);
-                gl.vertex_attrib_pointer_f32(loc, n, glow::FLOAT, false, stride, off);
-                off += n * 4;
+                // A quad's words go to all six of its vertices.
+                gl.vertex_attrib_divisor(loc, 1);
             }
+            point(&gl, 0);
             let tex = gl.create_texture().expect("texture");
             gl.bind_texture(glow::TEXTURE_2D, Some(tex));
             gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::R8 as i32, ATLAS as i32, ATLAS as i32, 0, glow::RED, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
@@ -96,7 +105,7 @@ impl Gl {
             gl.use_program(Some(prog));
             gl.uniform_1_i32(gl.get_uniform_location(prog, "atlas").as_ref(), 0);
             gl.uniform_1_i32(gl.get_uniform_location(prog, "pics").as_ref(), 1);
-            Gl { gl, prog, vao, vbo, ebo, tex, u_screen, idx_quads: 0, pics: HashMap::new(), offscreen: None }
+            Gl { gl, prog, vao, vbo, tex, u_screen, pics: HashMap::new(), offscreen: None }
         }
     }
 
@@ -151,12 +160,6 @@ impl Gl {
             gl.bind_vertex_array(Some(self.vao));
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
             gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytemuck::cast_slice(f.v), glow::STREAM_DRAW);
-            if f.quads > self.idx_quads {
-                let idx = super::indices(f.quads);
-                gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.ebo));
-                gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, bytemuck::cast_slice(&idx), glow::STATIC_DRAW);
-                self.idx_quads = idx.len() / 6;
-            }
             // In runs, each with its clip (a scissor box; GL's y runs up) and picture.
             for &(from, to, clip, pic) in &f.runs {
                 match clip {
@@ -171,7 +174,9 @@ impl Gl {
                     gl.bind_texture(glow::TEXTURE_2D, Some(*tex));
                     gl.active_texture(glow::TEXTURE0);
                 }
-                gl.draw_elements(glow::TRIANGLES, ((to - from) * 6) as i32, glow::UNSIGNED_INT, (from * 6 * 4) as i32);
+                // (OpenGL 3.3 has no first instance to start at: the quads are pointed at from there.)
+                point(gl, (from * QW * 4) as i32);
+                gl.draw_arrays_instanced(glow::TRIANGLES, 0, 6, (to - from) as i32);
             }
             gl.disable(glow::SCISSOR_TEST);
         }
@@ -208,6 +213,30 @@ impl Gl {
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
             gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::RENDERBUFFER, Some(rb));
         }
+    }
+}
+
+/// A quad's words as the shader takes them: (location, values, type, scaled to 0..1, byte offset).
+const ATTRS: [(u32, i32, u32, bool, i32); 9] = [
+    (0, 2, glow::FLOAT, false, 0),
+    (1, 2, glow::FLOAT, false, 8),
+    (2, 2, glow::FLOAT, false, 16),
+    (3, 1, glow::FLOAT, false, 24),
+    (4, 1, glow::FLOAT, false, 28),
+    (5, 1, glow::FLOAT, false, 32),
+    (6, 4, glow::UNSIGNED_SHORT, true, 36),
+    (7, 4, glow::UNSIGNED_BYTE, true, 44),
+    (8, 4, glow::UNSIGNED_BYTE, true, 48),
+];
+
+/// Point the shader's inputs at the quads from byte `base` of the bound buffer on.
+///
+/// # Safety
+/// GL is current on this thread, with the renderer's vertex array and buffer bound.
+unsafe fn point(gl: &glow::Context, base: i32) {
+    for (loc, n, ty, norm, off) in ATTRS {
+        // SAFETY: the caller's: GL is current here, our vertex array and buffer bound.
+        unsafe { gl.vertex_attrib_pointer_f32(loc, n, ty, norm, (QW * 4) as i32, base + off) };
     }
 }
 

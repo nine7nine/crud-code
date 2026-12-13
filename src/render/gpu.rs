@@ -1,8 +1,8 @@
 //! The backend on SDL's GPU API: Vulkan (the shaders are SPIR-V, which only Vulkan takes).
 //!
 //! The same quads as OpenGL's, in one command buffer a frame: a copy pass uploads what changed
-//! (the vertices, the atlas' new rows, more indices when there are more quads), then one render
-//! pass draws them in runs, each with its clip and picture. SDL keeps the GPU's copies apart
+//! (the quads, the atlas' new rows), then one render pass draws them in runs, each with its clip
+//! and picture, a quad an instance of six vertices the shader makes. SDL keeps the GPU's copies apart
 //! from what it's still drawing ("cycling"), so a frame never waits for the last to finish.
 //!
 //! The `sdl3` crate's safe wrappers do most of it. Three things go to SDL directly: mapping a
@@ -14,12 +14,12 @@ use std::collections::HashMap;
 use sdl3::gpu::{BlendFactor, BlendOp};
 use sdl3::gpu::{
     Buffer, BufferBinding, BufferRegion, BufferUsageFlags, ColorTargetBlendState, ColorTargetDescription, ColorTargetInfo, CullMode, Device, FillMode, Filter, GraphicsPipeline,
-    GraphicsPipelineTargetInfo, IndexElementSize, LoadOp, PrimitiveType, RasterizerState, Sampler, SamplerAddressMode, SamplerCreateInfo, SamplerMipmapMode, Shader, ShaderFormat, ShaderStage,
-    StoreOp, Texture, TextureCreateInfo, TextureFormat, TextureRegion, TextureSamplerBinding, TextureTransferInfo, TextureType, TextureUsage, TransferBuffer, TransferBufferLocation,
-    TransferBufferUsage, VertexAttribute, VertexBufferDescription, VertexElementFormat, VertexInputRate, VertexInputState,
+    GraphicsPipelineTargetInfo, LoadOp, PrimitiveType, RasterizerState, Sampler, SamplerAddressMode, SamplerCreateInfo, SamplerMipmapMode, Shader, ShaderFormat, ShaderStage, StoreOp, Texture,
+    TextureCreateInfo, TextureFormat, TextureRegion, TextureSamplerBinding, TextureTransferInfo, TextureType, TextureUsage, TransferBuffer, TransferBufferLocation, TransferBufferUsage,
+    VertexAttribute, VertexBufferDescription, VertexElementFormat, VertexInputRate, VertexInputState,
 };
 
-use super::{Frame, VF};
+use super::{Frame, QW};
 use crate::fonts::ATLAS;
 
 const VERT: &[u8] = include_bytes!("quad.vert.spv");
@@ -43,10 +43,8 @@ pub(super) struct Gpu {
     linear: Sampler,
     /// Bound for pictures in runs without one (the shader samples it only for pictures).
     blank: Texture<'static>,
-    /// The vertices, and the transfer buffer they go up through (the same size).
+    /// The quads, and the transfer buffer they go up through (the same size).
     verts: Option<(Buffer, TransferBuffer)>,
-    idx: Option<Buffer>,
-    idx_quads: usize,
     pics: HashMap<u64, Texture<'static>>,
     offscreen: Option<Texture<'static>>,
 }
@@ -90,23 +88,7 @@ impl Gpu {
             .map_err(err)
         };
         let (nearest, linear) = (sampler(Filter::Nearest)?, sampler(Filter::Linear)?);
-        let mut g = Gpu {
-            window: window.cloned(),
-            vert,
-            frag,
-            pipes: Vec::new(),
-            atlas,
-            atlas_whole: false,
-            nearest,
-            linear,
-            blank,
-            verts: None,
-            idx: None,
-            idx_quads: 0,
-            pics: HashMap::new(),
-            offscreen: None,
-            dev,
-        };
+        let mut g = Gpu { window: window.cloned(), vert, frag, pipes: Vec::new(), atlas, atlas_whole: false, nearest, linear, blank, verts: None, pics: HashMap::new(), offscreen: None, dev };
         // The window's pipeline now, so a device that can't make one is found out at the start.
         let format = match &g.window {
             Some(w) => g.dev.get_swapchain_texture_format(w),
@@ -121,17 +103,10 @@ impl Gpu {
         if let Some(i) = self.pipes.iter().position(|p| p.0 == format) {
             return Ok(i);
         }
-        let mut attrs = Vec::new();
-        let mut off = 0;
-        for (loc, n) in [(0u32, 2u32), (1, 2), (2, 4), (3, 2), (4, 2), (5, 1), (6, 1)] {
-            let f = match n {
-                1 => VertexElementFormat::Float,
-                2 => VertexElementFormat::Float2,
-                _ => VertexElementFormat::Float4,
-            };
-            attrs.push(VertexAttribute::new().with_format(f).with_location(loc).with_buffer_slot(0).with_offset(off));
-            off += n * 4;
-        }
+        // A quad's words (render.rs' QW), as gl.rs' ATTRS has them.
+        use VertexElementFormat as F;
+        let words = [(F::Float2, 0), (F::Float2, 8), (F::Float2, 16), (F::Float, 24), (F::Float, 28), (F::Float, 32), (F::Ushort4Norm, 36), (F::Ubyte4Norm, 44), (F::Ubyte4Norm, 48)];
+        let attrs: Vec<VertexAttribute> = words.iter().zip(0u32..).map(|(&(f, off), loc)| VertexAttribute::new().with_format(f).with_location(loc).with_buffer_slot(0).with_offset(off)).collect();
         // Premultiplied: what OpenGL's blend_func(ONE, ONE_MINUS_SRC_ALPHA) does, alpha too.
         let blend = ColorTargetBlendState::new()
             .with_enable_blend(true)
@@ -150,7 +125,7 @@ impl Gpu {
             .with_fragment_shader(&self.frag)
             .with_vertex_input_state(
                 VertexInputState::new()
-                    .with_vertex_buffer_descriptions(&[VertexBufferDescription::new().with_slot(0).with_pitch((VF * 4) as u32).with_input_rate(VertexInputRate::Vertex).with_instance_step_rate(0)])
+                    .with_vertex_buffer_descriptions(&[VertexBufferDescription::new().with_slot(0).with_pitch((QW * 4) as u32).with_input_rate(VertexInputRate::Instance).with_instance_step_rate(0)])
                     .with_vertex_attributes(&attrs),
             )
             .with_rasterizer_state(RasterizerState::new().with_fill_mode(FillMode::Fill).with_cull_mode(CullMode::None))
@@ -216,7 +191,7 @@ impl Gpu {
             (None, Some(w)) => self.dev.get_swapchain_texture_format(w),
         };
         let pipe = self.pipe(format)?;
-        // The vertices, through a transfer buffer as big as the buffer (both grown in powers of two).
+        // The quads, through a transfer buffer as big as the buffer (both grown in powers of two).
         let bytes: &[u8] = bytemuck::cast_slice(f.v);
         if self.verts.as_ref().is_none_or(|(b, _)| (b.len() as usize) < bytes.len()) {
             let size = u32::try_from(bytes.len().next_power_of_two().max(64 << 10)).map_err(|_| "too many vertices")?;
@@ -224,19 +199,10 @@ impl Gpu {
             let tb = self.dev.create_transfer_buffer().with_size(size).with_usage(TransferBufferUsage::UPLOAD).build().map_err(err)?;
             self.verts = Some((buf, tb));
         }
-        let idx = (f.quads > self.idx_quads).then(|| super::indices(f.quads));
         let rows = if self.atlas_whole { f.dirty } else { Some((0, ATLAS)) };
         let rows = match rows {
             Some((y0, y1)) if y1 > y0 => Some((y0, y1, self.staged(&f.atlas[y0 * ATLAS..y1 * ATLAS]).ok_or("couldn't stage the atlas")?)),
             _ => None,
-        };
-        let idx = match idx {
-            Some(idx) => {
-                let b: &[u8] = bytemuck::cast_slice(&idx);
-                let buf = self.dev.create_buffer().with_size(b.len() as u32).with_usage(BufferUsageFlags::INDEX).build().map_err(err)?;
-                Some((idx.len() / 6, buf, self.staged(b).ok_or("couldn't stage the indices")?))
-            }
-            None => None,
         };
         let Some((vbuf, vtb)) = &self.verts else { return Ok(()) };
         if !bytes.is_empty() && !write(&self.dev, vtb, bytes, true) {
@@ -247,9 +213,6 @@ impl Gpu {
         let copy = self.dev.begin_copy_pass(&cmd).map_err(err)?;
         if !bytes.is_empty() {
             copy.upload_to_gpu_buffer(TransferBufferLocation::new().with_transfer_buffer(vtb).with_offset(0), BufferRegion::new().with_buffer(vbuf).with_offset(0).with_size(bytes.len() as u32), true);
-        }
-        if let Some((_, buf, tb)) = &idx {
-            copy.upload_to_gpu_buffer(TransferBufferLocation::new().with_transfer_buffer(tb).with_offset(0), BufferRegion::new().with_buffer(buf).with_offset(0).with_size(buf.len()), false);
         }
         if let Some((y0, y1, tb)) = &rows {
             let (y0, n) = (*y0 as u32, (*y1 - *y0) as u32);
@@ -262,9 +225,6 @@ impl Gpu {
         self.dev.end_copy_pass(copy);
         if rows.is_some() {
             self.atlas_whole = true;
-        }
-        if let Some((quads, buf, _)) = idx {
-            (self.idx, self.idx_quads) = (Some(buf), quads);
         }
 
         // Where to: the window's next image (none while it can't show: minimized), or offscreen.
@@ -282,10 +242,8 @@ impl Gpu {
         };
         let targets = [ColorTargetInfo::default().with_texture(target).with_load_op(LoadOp::CLEAR).with_store_op(StoreOp::STORE).with_clear_color(sdl3::pixels::Color::RGBA(0, 0, 0, 0))];
         let pass = self.dev.begin_render_pass(&cmd, &targets, None).map_err(err)?;
-        if let (Some(ibuf), false) = (&self.idx, f.runs.is_empty()) {
+        if !f.runs.is_empty() {
             pass.bind_graphics_pipeline(&self.pipes[pipe].1);
-            pass.bind_vertex_buffers(0, &[BufferBinding::new().with_buffer(vbuf).with_offset(0)]);
-            pass.bind_index_buffer(&BufferBinding::new().with_buffer(ibuf).with_offset(0), IndexElementSize::_32BIT);
             cmd.push_vertex_uniform_data(0, &[f.size.0 as f32, f.size.1 as f32, 0.0, 0.0]);
             for &(from, to, clip, pic) in &f.runs {
                 // The clip within the image (Vulkan takes no box outside it); none: all of it.
@@ -300,7 +258,10 @@ impl Gpu {
                     0,
                     &[TextureSamplerBinding::new().with_texture(&self.atlas).with_sampler(&self.nearest), TextureSamplerBinding::new().with_texture(pic).with_sampler(&self.linear)],
                 );
-                pass.draw_indexed_primitives(((to - from) * 6) as u32, 1, (from * 6) as u32, 0, 0);
+                // The run's quads, bound from its first (no first instance: SDL doesn't promise
+                // every backend starts instance-rate inputs there).
+                pass.bind_vertex_buffers(0, &[BufferBinding::new().with_buffer(vbuf).with_offset((from * QW * 4) as u32)]);
+                pass.draw_primitives(6, to - from, 0, 0);
             }
         }
         self.dev.end_render_pass(pass);

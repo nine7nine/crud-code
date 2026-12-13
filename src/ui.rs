@@ -5590,7 +5590,7 @@ mod tests {
             p.draw(&mut g, t0 + Duration::from_secs_f64(secs));
             let row = (0..30).find(|&y| (0..100).map(|x| g.cell(y, x).ch).collect::<String>().contains("esc to interrupt")).expect("the working line");
             let sheen = g.sheens().iter().find(|s| s.y == row).expect("its light");
-            assert_eq!(Some(sheen.ramp[1]), g.cell(row, 0).fg);
+            assert_eq!(Some(sheen.ramp[1]), g.cell(row, 0).fg.get());
             sheen.ramp[1]
         };
         // The word's colour (the turn's first word's, then the fourth's, after 54 s).

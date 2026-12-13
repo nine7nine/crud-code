@@ -66,7 +66,7 @@ const ASCII_SLOTS: usize = 128 * 8;
 /// A quick hash for small keys we make ourselves (no one can choose them to collide): a multiply,
 /// turned so the bits the table picks buckets by depend on all of the key's.
 #[derive(Default)]
-struct Quick(u64);
+pub(crate) struct Quick(u64);
 
 impl std::hash::Hasher for Quick {
     fn finish(&self) -> u64 {
@@ -128,6 +128,9 @@ pub struct Fonts {
     shelf_h: usize,
     /// The atlas filled up and was cleared mid-frame: the caller draws the frame again.
     pub overflowed: bool,
+    /// What the atlas holds (a new number each time it's cleared, unique to these fonts): quads
+    /// kept from frames before point into it only while it's the same.
+    pub generation: u64,
 }
 
 /// fontconfig's pick for a pattern: (file, index) candidates, best first.
@@ -176,6 +179,7 @@ impl Fonts {
             shelf_y: 0,
             shelf_h: 0,
             overflowed: false,
+            generation: crate::render::generation(),
         };
         let mut slots = [None; 4];
         for (n, style) in ["Regular", "Bold", "Italic", "Bold Italic"].iter().enumerate() {
@@ -350,6 +354,7 @@ impl Fonts {
             }
         }
         self.glyphs.clear();
+        self.generation = crate::render::generation();
         self.ascii.fill(None);
         self.quick.clear();
         self.shelf_x = 4 + PAD;

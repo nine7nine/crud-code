@@ -1,0 +1,5 @@
+# Built for x86-64-v3 (AVX2, FMA, BMI2, SSE4.1's rounding): CPUs since 2013, Intel's from Haswell
+# and AMD's from Zen. Float rounding and the like are instructions, not calls into the runtime, and
+# loops can use 256-bit SIMD. (RUSTFLAGS in the environment replaces this, as for the sanitizers.)
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "target-cpu=x86-64-v3"]

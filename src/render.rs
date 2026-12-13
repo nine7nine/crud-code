@@ -9,6 +9,10 @@
 //!
 //! Two backends draw the same quads with the same shader: SDL's GPU API on Vulkan (gpu.rs), and
 //! OpenGL 3.3 (gl.rs) where Vulkan can't start or the settings ask for it (`graphics`).
+//!
+//! Each quad goes to the GPU once, as an instance (52 bytes: where, what shape, its colours), not
+//! as four vertices: the vertex shader makes its corners. What's built, copied and uploaded each
+//! frame is a quarter of what it was.
 
 mod gl;
 mod gpu;
@@ -18,10 +22,13 @@ use std::sync::OnceLock;
 use crate::fonts::{ATLAS, Fonts, Glyph, WHITE_UV};
 use crate::grid::Grid;
 
-/// Floats per vertex: position (2), atlas uv (2), premultiplied colour (4), the box's local
-/// position (2), half size (2), corner radius (1), kind (1: 0 atlas alpha, 1 rounded box, 2 its top
-/// corners only rounded, 3 its bottom ones only, 4 + w an outline w wide, -1 a picture).
-const VF: usize = 14;
+/// Words per quad (an instance), in this order: its middle (2 floats), how far its corners are
+/// from it (2), the shape's half size (2: the corners may be a pixel further, for an antialiased
+/// edge), corner radius, kind (0 atlas alpha, 1 rounded box, 2 its top corners only rounded, 3 its
+/// bottom ones only, 4 + w an outline w wide, -1 a picture), its turn (radians), its atlas or
+/// picture uv rectangle (four 16-bit fractions in two words), and its left and right edges'
+/// premultiplied colours (8-bit RGBA, a word each).
+const QW: usize = 13;
 
 /// Straight-alpha RGBA (0..1) from 0xRRGGBB and an alpha.
 pub fn rgba(rgb: u32, a: f32) -> [f32; 4] {
@@ -33,11 +40,31 @@ pub struct Theme {
     pub fg: u32,
     /// The conversation's colours for the window's theme.
     pub map: crate::theme::ColourMap,
+    /// Which theme this is (see [`generation`]): rows drawn in another aren't reused.
+    pub generation: u64,
+}
+
+/// A number never handed out before (for what a cached quad depends on: the atlas, the theme).
+pub fn generation() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A grid row drawn before: its cells, and its quads (backgrounds, then characters) as if the row
+/// were at (0, 0), so it's copied into place rather than drawn again where it's the same (most of
+/// the screen, frame after frame, scrolled or not).
+struct Row {
+    cells: Vec<crate::grid::Cell>,
+    bg: Vec<u32>,
+    fg: Vec<u32>,
+    /// The frame it was last drawn in.
+    used: u64,
 }
 
 pub struct Renderer {
     back: Back,
-    v: Vec<f32>,
+    /// The frame's quads, QW words each.
+    v: Vec<u32>,
     size: (u32, u32),
     /// Where clipping or the picture bound changes: (first quad drawn with it, the clip rect
     /// x0,y0,x1,y1 or none, the picture's key).
@@ -46,11 +73,18 @@ pub struct Renderer {
     /// Pictures uploaded, by pics::tex_key.
     pics: std::collections::HashMap<u64, Picture>,
     frame: u64,
+    /// Grid rows drawn before, by a hash of their cells; and what they were drawn for (the
+    /// atlas's and the theme's generations, the cell's size).
+    rows: std::collections::HashMap<u64, Row, std::hash::BuildHasherDefault<crate::fonts::Quick>>,
+    rows_for: (u64, u64, u32, u32),
 }
 
 enum Back {
     Gl(Box<gl::Gl>),
     Gpu(Box<gpu::Gpu>),
+    /// None: tests looking at the quads a frame makes.
+    #[cfg(test)]
+    Quads,
 }
 
 struct Picture {
@@ -65,26 +99,66 @@ struct Picture {
 /// whole frame) and the picture's key.
 type Run = (usize, usize, Option<[i32; 4]>, Option<u64>);
 
+/// A quad's words (see [`QW`]): floats by their bits, the uv rectangle as 16-bit fractions two to
+/// a word, colours as 8-bit RGBA, in memory's order (what the backends read them as).
+#[allow(clippy::too_many_arguments)]
+fn quad_words(mid: [f32; 2], reach: [f32; 2], half: [f32; 2], radius: f32, kind: f32, angle: f32, uv: [f32; 4], [l, r]: [[f32; 4]; 2]) -> [u32; QW] {
+    // Rounded by adding a half and cutting (`as` also clamps to the type's range, and takes NaN to
+    // 0): f32::round is a call into the runtime on the base x86-64, and this is done for thousands
+    // of quads a frame.
+    let frac = |v: f32| (v * 65535.0 + 0.5) as u16;
+    let pair = |a: f32, b: f32| {
+        let ([a0, a1], [b0, b1]) = (frac(a).to_ne_bytes(), frac(b).to_ne_bytes());
+        u32::from_ne_bytes([a0, a1, b0, b1])
+    };
+    let byte = |v: f32| (v * 255.0 + 0.5) as u8;
+    let colour = |c: [f32; 4]| u32::from_ne_bytes([byte(c[0]), byte(c[1]), byte(c[2]), byte(c[3])]);
+    let f = f32::to_bits;
+    [f(mid[0]), f(mid[1]), f(reach[0]), f(reach[1]), f(half[0]), f(half[1]), f(radius), f(kind), f(angle), pair(uv[0], uv[1]), pair(uv[2], uv[3]), colour(l), colour(r)]
+}
+
+/// Quads made as if at (0, 0), moved to (dx, dy), added to `v`.
+fn place(v: &mut Vec<u32>, quads: &[u32], dx: f32, dy: f32) {
+    v.reserve(quads.len());
+    for q in quads.as_chunks::<QW>().0 {
+        let mut q = *q;
+        q[0] = (f32::from_bits(q[0]) + dx).to_bits();
+        q[1] = (f32::from_bits(q[1]) + dy).to_bits();
+        v.extend_from_slice(&q);
+    }
+}
+
+/// A key for a row of cells (the cache's; rows are compared whole before one is reused): each
+/// cell folded into a word, mixed into one of four lanes (four running at once, not one after
+/// another), the lanes mixed at the end.
+fn row_key(cells: &[crate::grid::Cell]) -> u64 {
+    const K: u64 = 0xf135_7aea_2e62_a9c5;
+    let word = |c: &crate::grid::Cell| {
+        let a = c.ch as u64 | u64::from(c.styles) << 21 | u64::from(c.wide) << 29 | u64::from(c.fade) << 31;
+        a ^ (u64::from(c.fg.bits()) << 32 | u64::from(c.bg.bits())).rotate_left(23)
+    };
+    let mix = |h: u64, w: u64| (h ^ w).wrapping_mul(K).rotate_left(29);
+    let (quads, rest) = cells.as_chunks::<4>();
+    let mut h = [cells.len() as u64, 1, 2, 3];
+    for q in quads {
+        for i in 0..4 {
+            h[i] = mix(h[i], word(&q[i]));
+        }
+    }
+    for (i, c) in rest.iter().enumerate() {
+        h[i] = mix(h[i], word(c));
+    }
+    h.into_iter().fold(0, mix)
+}
+
 /// A frame for a backend to draw: the quads' vertices, in runs, and the atlas with the rows that
 /// changed.
 struct Frame<'a> {
-    v: &'a [f32],
-    quads: usize,
+    v: &'a [u32],
     size: (u32, u32),
     runs: Vec<Run>,
     atlas: &'a [u8],
     dirty: Option<(usize, usize)>,
-}
-
-/// The index buffer for `quads` quads or more (two triangles each), in powers of two.
-fn indices(quads: usize) -> Vec<u32> {
-    let n = quads.next_power_of_two().max(1024);
-    let mut idx: Vec<u32> = Vec::with_capacity(n * 6);
-    for q in 0..n as u32 {
-        let b = q * 4;
-        idx.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
-    }
-    idx
 }
 
 /// What draws this window, as Settings says it ("Vulkan", or "OpenGL" and why), once known.
@@ -107,7 +181,7 @@ const PICS_KEEP: std::time::Duration = std::time::Duration::from_secs(60);
 impl Renderer {
     fn with(back: Back, now: String) -> Renderer {
         let _ = NOW.set(now);
-        Renderer { back, v: Vec::new(), size: (1, 1), cuts: Vec::new(), clip_now: None, pics: std::collections::HashMap::new(), frame: 0 }
+        Renderer { back, v: Vec::new(), size: (1, 1), cuts: Vec::new(), clip_now: None, pics: std::collections::HashMap::new(), frame: 0, rows: Default::default(), rows_for: (0, 0, 0, 0) }
     }
 
     /// Drawing with OpenGL (its context current on this thread); `why`: why not Vulkan.
@@ -148,7 +222,7 @@ impl Renderer {
 
     /// From the next quad on: the clip as it is now, and `pic` bound.
     fn cut(&mut self, pic: Option<u64>) {
-        let at = self.v.len() / (VF * 4);
+        let at = self.v.len() / QW;
         if let Some(last) = self.cuts.last_mut()
             && last.0 == at
         {
@@ -173,6 +247,8 @@ impl Renderer {
         let made = match &mut self.back {
             Back::Gl(g) => g.add_pic(key, w, h, px),
             Back::Gpu(g) => g.add_pic(key, w, h, px),
+            #[cfg(test)]
+            Back::Quads => false,
         };
         if made {
             self.pics.insert(key, Picture { w, h, used: self.frame, seen: std::time::Instant::now() });
@@ -186,10 +262,7 @@ impl Renderer {
         self.cut(Some(key));
         let (hw, hh) = ((x1 - x0) / 2.0, (y1 - y0) / 2.0);
         let radius = radius.min(hw).min(hh).max(0.0);
-        let (cx, cy) = (x0 + hw, y0 + hh);
-        for (x, y, u, v) in [(x0, y0, 0.0, 0.0), (x1, y0, 1.0, 0.0), (x1, y1, 1.0, 1.0), (x0, y1, 0.0, 1.0)] {
-            self.v.extend_from_slice(&[x, y, u, v, 1.0, 1.0, 1.0, 1.0, x - cx, y - cy, hw, hh, radius, -1.0]);
-        }
+        self.push([x0 + hw, y0 + hh], [hw, hh], [hw, hh], radius, -1.0, 0.0, [0.0, 0.0, 1.0, 1.0], [[1.0; 4]; 2]);
         self.cut(None);
     }
 
@@ -213,6 +286,8 @@ impl Renderer {
                 match &mut self.back {
                     Back::Gl(g) => g.drop_pic(k),
                     Back::Gpu(g) => g.drop_pic(k),
+                    #[cfg(test)]
+                    Back::Quads => {}
                 }
             }
         }
@@ -223,20 +298,22 @@ impl Renderer {
         self.quad_lr(x0, y0, x1, y1, uv, [c, c], shape);
     }
 
+    /// One quad, as the GPU takes it (see [`QW`]); colours premultiplied.
+    #[allow(clippy::too_many_arguments)]
+    fn push(&mut self, mid: [f32; 2], reach: [f32; 2], half: [f32; 2], radius: f32, kind: f32, angle: f32, uv: [f32; 4], lr: [[f32; 4]; 2]) {
+        self.v.extend_from_slice(&quad_words(mid, reach, half, radius, kind, angle, uv, lr));
+    }
+
     /// A quad shaded from its left edge's colour to its right's (the GPU blends between them).
     #[allow(clippy::too_many_arguments)]
     fn quad_lr(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, uv: [f32; 4], [l, r]: [[f32; 4]; 2], shape: Option<f32>) {
         let pre = |c: [f32; 4]| [c[0] * c[3], c[1] * c[3], c[2] * c[3], c[3]];
-        let (l, r) = (pre(l), pre(r));
         let (hw, hh) = ((x1 - x0) / 2.0, (y1 - y0) / 2.0);
         let (radius, kind) = match shape {
             Some(r) => (r.min(hw).min(hh).max(0.0), 1.0),
             None => (0.0, 0.0),
         };
-        for (x, y, u, v, p) in [(x0, y0, uv[0], uv[1], l), (x1, y0, uv[2], uv[1], r), (x1, y1, uv[2], uv[3], r), (x0, y1, uv[0], uv[3], l)] {
-            let local = [x - (x0 + hw), y - (y0 + hh)];
-            self.v.extend_from_slice(&[x, y, u, v, p[0], p[1], p[2], p[3], local[0], local[1], hw, hh, radius, kind]);
-        }
+        self.push([x0 + hw, y0 + hh], [hw, hh], [hw, hh], radius, kind, 0.0, uv, [pre(l), pre(r)]);
     }
 
     /// A solid rectangle.
@@ -267,11 +344,7 @@ impl Renderer {
         let (hw, hh) = ((x1 - x0) / 2.0, (y1 - y0) / 2.0);
         let radius = radius.min(hw).min(hh).max(0.0);
         let p = [c[0] * c[3], c[1] * c[3], c[2] * c[3], c[3]];
-        let (cx, cy) = (x0 + hw, y0 + hh);
-        let (ex0, ey0, ex1, ey1) = (x0 - 1.0, y0 - 1.0, x1 + 1.0, y1 + 1.0);
-        for (x, y) in [(ex0, ey0), (ex1, ey0), (ex1, ey1), (ex0, ey1)] {
-            self.v.extend_from_slice(&[x, y, w[0], w[1], p[0], p[1], p[2], p[3], x - cx, y - cy, hw, hh, radius, kind]);
-        }
+        self.push([x0 + hw, y0 + hh], [hw + 1.0, hh + 1.0], [hw, hh], radius, kind, 0.0, [w[0], w[1], w[0], w[1]], [p, p]);
     }
 
     /// A rounded box turned `angle` radians about its middle (cx, cy), `hw` by `hh` from it;
@@ -281,13 +354,9 @@ impl Renderer {
         let w = WHITE_UV;
         let radius = radius.min(hw).min(hh).max(0.0);
         let p = [c[0] * c[3], c[1] * c[3], c[2] * c[3], c[3]];
-        let (sin, cos) = angle.sin_cos();
-        // The corners turn; the shape's own coordinates (what the shader measures) don't. A pixel
-        // of margin for the antialiased edge, as rounded_kind.
-        for (lx, ly) in [(-hw - 1.0, -hh - 1.0), (hw + 1.0, -hh - 1.0), (hw + 1.0, hh + 1.0), (-hw - 1.0, hh + 1.0)] {
-            let (x, y) = (cx + lx * cos - ly * sin, cy + lx * sin + ly * cos);
-            self.v.extend_from_slice(&[x, y, w[0], w[1], p[0], p[1], p[2], p[3], lx, ly, hw, hh, radius, kind]);
-        }
+        // The corners turn (the vertex shader turns them); the shape's own coordinates, what the
+        // fragment shader measures, don't. A pixel of margin for the antialiased edge.
+        self.push([cx, cy], [hw + 1.0, hh + 1.0], [hw, hh], radius, kind, angle, [w[0], w[1], w[0], w[1]], [p, p]);
     }
 
     /// A drawn spinner around (cx, cy), `r` pixels from its middle to its edge, in `rgb`.
@@ -369,7 +438,7 @@ impl Renderer {
 
     /// The grid at (x0, y0): backgrounds, then characters.
     pub fn grid(&mut self, grid: &Grid, fonts: &mut Fonts, x0: f32, y0: f32, theme: &Theme) {
-        let (rows, cols) = grid.dim();
+        let rows = grid.dim().0;
         let (cw, ch) = (fonts.m.cw as f32, fonts.m.ch as f32);
         // Panels first, under everything: a soft shadow, the border, the fill.
         let px = (ch / 19.0).max(1.0);
@@ -395,52 +464,56 @@ impl Renderer {
                 None => self.rounded(ax, ay, bx, by, rad, rgba(fill, 1.0)),
             }
         }
+        // The rows: all their backgrounds, then their characters (a row's descenders go over the
+        // next one's background). A row drawn before, the same, is copied into place: only those
+        // that changed, or have a light on them, are drawn again.
+        let ctx = (fonts.generation, theme.generation, cw.to_bits(), ch.to_bits());
+        if self.rows_for != ctx {
+            self.rows.clear();
+            self.rows_for = ctx;
+        }
+        let frame = self.frame;
+        // Each row's characters: kept (by key), or drawn just now.
+        let mut chars: Vec<Result<u64, Vec<u32>>> = Vec::with_capacity(rows as usize);
         for r in 0..rows {
             let y = y0 + r as f32 * ch;
-            let mut c = 0;
-            while c < cols {
-                let Some(bg) = grid.cell(r, c).bg else {
-                    c += 1;
-                    continue;
+            let cells = grid.row(r);
+            let key = row_key(cells);
+            let lit = grid.sheens().iter().any(|s| s.y == r);
+            let hit = !lit
+                && match self.rows.get_mut(&key) {
+                    Some(row) if row.cells == cells => {
+                        row.used = frame;
+                        true
+                    }
+                    _ => false,
                 };
-                let start = c;
-                while c < cols && grid.cell(r, c).bg == Some(bg) {
-                    c += 1;
-                }
-                self.rect(x0 + start as f32 * cw, y, x0 + c as f32 * cw, y + ch, rgba(theme.map.bg(bg), 1.0));
+            if hit {
+                place(&mut self.v, &self.rows[&key].bg, x0, y);
+                chars.push(Ok(key));
+                continue;
+            }
+            // (Not kept if it's lit, or another row has its key.)
+            let keep = !lit && !self.rows.contains_key(&key);
+            let (bg, fg) = self.draw_row(grid, r, fonts, theme, cw, ch);
+            place(&mut self.v, &bg, x0, y);
+            if keep {
+                self.rows.insert(key, Row { cells: cells.to_vec(), bg, fg, used: frame });
+                chars.push(Ok(key));
+            } else {
+                chars.push(Err(fg));
             }
         }
-        for r in 0..rows {
+        for (r, kept) in (0..rows).zip(chars) {
             let y = y0 + r as f32 * ch + (grid.nudged(r) * ch).round();
-            for c in 0..cols {
-                let cell = grid.cell(r, c);
-                if cell.wide == 1 || cell.ch == ' ' {
-                    continue;
-                }
-                let cells = if cell.wide == 2 { 2 } else { 1 };
-                let fg = rgba(theme.map.fg(cell.fg.unwrap_or(theme.fg)), 1.0 - cell.fade as f32 / 255.0);
-                if let Some(g) = fonts.glyph(cell.ch, cell.styles & (crate::grid::BOLD | crate::grid::ITALIC), cells) {
-                    match grid.sheens().iter().find(|s| s.y == r && (s.x0..s.x1).contains(&c)) {
-                        // Its colours mapped once each, blended after (the theme sees three). A lit
-                        // letter rises (by whole pixels: it stays sharp).
-                        Some(s) => {
-                            let [lo, mid, hi] = s.ramp.map(|c| rgba(theme.map.fg(c), fg[3]));
-                            let mix = |a: [f32; 4], b: [f32; 4], t: f32| std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t);
-                            let lift = (s.lift * ch * s.lit(c as f32 + cells as f32 / 2.0)).round();
-                            self.glyph_shaded(x0 + c as f32 * cw, y - lift, &g, |px| {
-                                let t = s.lit((px - x0) / cw);
-                                if t < 0.5 { mix(lo, mid, t * 2.0) } else { mix(mid, hi, t * 2.0 - 1.0) }
-                            });
-                        }
-                        None => self.glyph(x0 + c as f32 * cw, y, &g, fg),
-                    }
-                }
-                if cell.styles & crate::grid::UNDERLINE != 0 {
-                    let (x, t) = (x0 + c as f32 * cw, (ch * 0.06).max(1.0).round());
-                    let uy = (y + ch * 0.86).round();
-                    self.rect(x, uy, x + cw * cells as f32, uy + t, fg);
-                }
+            match kept {
+                Ok(key) => place(&mut self.v, &self.rows[&key].fg, x0, y),
+                Err(fg) => place(&mut self.v, &fg, x0, y),
             }
+        }
+        // Rows not seen this frame or the last go, once there are more than a few screenfuls.
+        if self.rows.len() > rows as usize * 3 + 64 {
+            self.rows.retain(|_, row| row.used + 1 >= frame);
         }
         // Spinners drawn as shapes: centred where a character in their cell would be (lined up with
         // the bullets above), short of the words two cells along.
@@ -448,6 +521,57 @@ impl Renderer {
             let (cx, cy) = (x0 + (s.x as f32 + 0.5) * cw, y0 + s.y as f32 * ch + ch / 2.0 + (grid.nudged(s.y) * ch).round());
             self.spinner(s, cx, cy, (s.size * ch).min(1.5 * cw - 2.5), rgba(theme.map.fg(s.colour), 1.0));
         }
+    }
+
+    /// Row `r`'s quads as if it were at (0, 0): its backgrounds, and its characters.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_row(&mut self, grid: &Grid, r: i32, fonts: &mut Fonts, theme: &Theme, cw: f32, ch: f32) -> (Vec<u32>, Vec<u32>) {
+        let cells = grid.row(r);
+        let cols = cells.len();
+        let start = self.v.len();
+        let mut c = 0;
+        while c < cols {
+            let Some(bg) = cells[c].bg.get() else {
+                c += 1;
+                continue;
+            };
+            let from = c;
+            while c < cols && cells[c].bg == cells[from].bg {
+                c += 1;
+            }
+            self.rect(from as f32 * cw, 0.0, c as f32 * cw, ch, rgba(theme.map.bg(bg), 1.0));
+        }
+        let bg = self.v.split_off(start);
+        for (c, cell) in cells.iter().enumerate() {
+            if cell.wide == 1 || cell.ch == ' ' {
+                continue;
+            }
+            let x = c as f32 * cw;
+            let cells = if cell.wide == 2 { 2 } else { 1 };
+            let fg = rgba(theme.map.fg(cell.fg.get().unwrap_or(theme.fg)), 1.0 - cell.fade as f32 / 255.0);
+            if let Some(g) = fonts.glyph(cell.ch, cell.styles & (crate::grid::BOLD | crate::grid::ITALIC), cells) {
+                match grid.sheens().iter().find(|s| s.y == r && (s.x0..s.x1).contains(&(c as i32))) {
+                    // Its colours mapped once each, blended after (the theme sees three). A lit
+                    // letter rises (by whole pixels: it stays sharp).
+                    Some(s) => {
+                        let [lo, mid, hi] = s.ramp.map(|c| rgba(theme.map.fg(c), fg[3]));
+                        let mix = |a: [f32; 4], b: [f32; 4], t: f32| std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t);
+                        let lift = (s.lift * ch * s.lit(c as f32 + cells as f32 / 2.0)).round();
+                        self.glyph_shaded(x, -lift, &g, |px| {
+                            let t = s.lit(px / cw);
+                            if t < 0.5 { mix(lo, mid, t * 2.0) } else { mix(mid, hi, t * 2.0 - 1.0) }
+                        });
+                    }
+                    None => self.glyph(x, 0.0, &g, fg),
+                }
+            }
+            if cell.styles & crate::grid::UNDERLINE != 0 {
+                let (t, uy) = ((ch * 0.06).max(1.0).round(), (ch * 0.86).round());
+                self.rect(x, uy, x + cw * cells as f32, uy + t, fg);
+            }
+        }
+        let fg = self.v.split_off(start);
+        (bg, fg)
     }
 
     /// UI text at `points` with its baseline at `y`; returns its width.
@@ -479,7 +603,7 @@ impl Renderer {
 
     /// Upload what changed in the atlas and draw the frame, cleared to transparent.
     pub fn end(&mut self, fonts: &mut Fonts) {
-        let quads = self.v.len() / (VF * 4);
+        let quads = self.v.len() / QW;
         let (w, h) = self.size;
         let mut cuts: Vec<(usize, Option<[f32; 4]>, Option<u64>)> = vec![(0, None, None)];
         cuts.extend(self.cuts.iter().copied());
@@ -496,10 +620,12 @@ impl Renderer {
             });
             runs.push((from, to, clip, pic));
         }
-        let f = Frame { v: &self.v, quads, size: (w, h), runs, atlas: &fonts.pixels, dirty: fonts.dirty.take() };
+        let f = Frame { v: &self.v, size: (w, h), runs, atlas: &fonts.pixels, dirty: fonts.dirty.take() };
         match &mut self.back {
             Back::Gl(g) => g.draw(&f),
             Back::Gpu(g) => g.draw(&f),
+            #[cfg(test)]
+            Back::Quads => {}
         }
     }
 
@@ -509,6 +635,8 @@ impl Renderer {
         let px = match &self.back {
             Back::Gl(g) => g.read_pixels((w, h)),
             Back::Gpu(g) => g.read_pixels().unwrap_or_else(|| vec![0; (w * h * 4) as usize]),
+            #[cfg(test)]
+            Back::Quads => vec![0; (w * h * 4) as usize],
         };
         (w, h, px)
     }
@@ -518,6 +646,8 @@ impl Renderer {
         match &mut self.back {
             Back::Gl(g) => g.offscreen(w, h),
             Back::Gpu(g) => g.offscreen(w, h),
+            #[cfg(test)]
+            Back::Quads => {}
         }
     }
 }
@@ -528,6 +658,97 @@ mod tests {
     fn body(src: &str) -> String {
         let at = src.find("void main()").expect("a main");
         src[at..].lines().map(|l| l.split("//").next().unwrap_or("")).collect::<Vec<_>>().join(" ").split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn rows_drawn_from_before_are_what_drawing_them_afresh_makes() {
+        use crate::grid::{Grid, Light, Sheen};
+        use crate::render::{Back, Renderer, Theme};
+        use crate::theme::{ColourMap, Content};
+        let mut fonts = crate::desk::test_fonts();
+        let theme = |content| Theme { fg: 0xd0d0d0, map: ColourMap::new(content), generation: crate::render::generation() };
+        let (dark, light) = (theme(Content::Own), theme(Content::Light));
+        let lines = ["first line", "  second, indented", "", "fourth with more words", "fifth", "sixth line", "seventh", "eighth"];
+        let draw = |g: &mut Grid, from: usize| {
+            g.erase();
+            for (y, (i, l)) in lines.iter().enumerate().cycle().skip(from).take(6).enumerate() {
+                g.set_fg(0x80a0c0 + i as u32);
+                g.put_str_yx(y as i32, 1, l);
+            }
+            g.set_bg(0x202830);
+            g.put_str_yx(5, 0, " a bar with a background ");
+        };
+        let mut kept = Renderer::with(Back::Quads, String::new());
+        let mut frame = |g: &Grid, theme: &Theme, fonts: &mut crate::fonts::Fonts, what: &str| {
+            let mut fresh = Renderer::with(Back::Quads, String::new());
+            for r in [&mut kept, &mut fresh] {
+                r.begin(400, 200);
+                r.grid(g, fonts, 3.0, 5.5, theme);
+            }
+            assert_eq!(kept.v, fresh.v, "{what}: the rows kept aren't the rows drawn afresh");
+            kept.rows.len()
+        };
+        let mut g = Grid::new(6, 30);
+        draw(&mut g, 0);
+        let first = frame(&g, &dark, &mut fonts, "the first frame");
+        assert_eq!(frame(&g, &dark, &mut fonts, "the same again"), first, "nothing new kept for the same rows");
+        draw(&mut g, 1);
+        assert!(frame(&g, &dark, &mut fonts, "scrolled a line") <= first + 2, "scrolled rows are reused");
+        g.paint_fg(1, 2, 5, 0xff0000);
+        frame(&g, &dark, &mut fonts, "a word recoloured");
+        g.fade(2, 3, 128);
+        frame(&g, &dark, &mut fonts, "a letter fading in");
+        g.nudge(3, 0.25);
+        frame(&g, &dark, &mut fonts, "a row nudged");
+        g.sheen(Sheen { y: 0, x0: 1, x1: 8, light: Light::Band { at: 3.0, half: 2.0 }, was: None, lift: 0.1, ramp: [0x404040, 0x808080, 0xffffff] });
+        frame(&g, &dark, &mut fonts, "a row lit");
+        frame(&g, &light, &mut fonts, "another theme");
+    }
+
+    #[test]
+    fn rows_differing_in_any_cell_or_way_get_their_own_keys() {
+        use crate::grid::{Cell, Ink};
+        use crate::render::row_key;
+        let row: Vec<Cell> = "the quick brown fox jumps".chars().map(|ch| Cell { ch, ..Cell::BLANK }).collect();
+        let key = row_key(&row);
+        let mut seen = std::collections::HashSet::from([key]);
+        for i in 0..row.len() {
+            for change in [
+                |c: &mut Cell| c.ch = 'Q',
+                |c: &mut Cell| c.fg = Ink::rgb(0x112233),
+                |c: &mut Cell| c.bg = Ink::rgb(0),
+                |c: &mut Cell| c.styles = 1,
+                |c: &mut Cell| c.wide = 2,
+                |c: &mut Cell| c.fade = 9,
+            ] {
+                let mut r = row.clone();
+                change(&mut r[i]);
+                assert!(seen.insert(row_key(&r)), "cell {i}: a changed row has another's key");
+            }
+        }
+        assert_eq!(row_key(&row), key, "the same row, the same key");
+        assert_ne!(row_key(&row[..row.len() - 1]), key, "a shorter row, another key");
+    }
+
+    #[test]
+    fn a_quad_is_thirteen_words_the_backends_read_back() {
+        let w = super::quad_words([10.5, 20.0], [5.0, 6.0], [4.0, 5.0], 3.0, 1.0, 0.5, [0.25, 0.5, 0.75, 1.0], [[1.0, 0.5, 0.0, 1.0], [0.2, 0.4, 0.6, 0.8]]);
+        assert_eq!(w.len(), super::QW);
+        let bytes: &[u8] = bytemuck::cast_slice(&w);
+        assert_eq!(bytes.len(), 52, "the stride both backends give");
+        let float = |at: usize| f32::from_ne_bytes(bytes[at..at + 4].try_into().unwrap());
+        // The offsets gl.rs' ATTRS and gpu.rs' attributes read them at.
+        assert_eq!([float(0), float(4), float(8), float(12), float(16), float(20), float(24), float(28), float(32)], [10.5, 20.0, 5.0, 6.0, 4.0, 5.0, 3.0, 1.0, 0.5]);
+        let short = |at: usize| u16::from_ne_bytes(bytes[at..at + 2].try_into().unwrap()) as f32 / 65535.0;
+        for (k, want) in [0.25, 0.5, 0.75, 1.0].into_iter().enumerate() {
+            assert!((short(36 + 2 * k) - want).abs() < 1.0 / 65535.0, "uv {k}");
+        }
+        assert_eq!(&bytes[44..48], &[255, 128, 0, 255], "left colour, RGBA");
+        assert_eq!(&bytes[48..52], &[51, 102, 153, 204], "right colour");
+        // An atlas texel's edge comes back within a sixtieth of a texel: nearest sampling picks it.
+        let t = 1234.0 / crate::fonts::ATLAS as f32;
+        let back = (t * 65535.0).round() / 65535.0;
+        assert!(((back - t) * crate::fonts::ATLAS as f32).abs() < 1.0 / 60.0);
     }
 
     #[test]
@@ -543,13 +764,5 @@ mod tests {
             assert!(spv.len() > 20 && spv.len() % 4 == 0);
             assert_eq!(u32::from_le_bytes(spv[..4].try_into().unwrap()), 0x0723_0203, "SPIR-V's magic number");
         }
-    }
-
-    #[test]
-    fn indices_make_two_triangles_a_quad() {
-        let idx = super::indices(3);
-        assert_eq!(idx.len(), 1024 * 6);
-        assert_eq!(&idx[6..12], &[4, 5, 6, 4, 6, 7]);
-        assert_eq!(super::indices(1500).len(), 2048 * 6);
     }
 }
