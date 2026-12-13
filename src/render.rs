@@ -411,7 +411,7 @@ impl Renderer {
             }
         }
         for r in 0..rows {
-            let y = y0 + r as f32 * ch;
+            let y = y0 + r as f32 * ch + (grid.nudged(r) * ch).round();
             for c in 0..cols {
                 let cell = grid.cell(r, c);
                 if cell.wide == 1 || cell.ch == ' ' {
@@ -445,7 +445,7 @@ impl Renderer {
         // Spinners drawn as shapes: in their two cells, a little left of the middle (clear of the
         // words after them).
         for s in grid.spinners() {
-            let (cx, cy) = (x0 + s.x as f32 * cw + cw * 0.9, y0 + s.y as f32 * ch + ch / 2.0);
+            let (cx, cy) = (x0 + s.x as f32 * cw + cw * 0.9, y0 + s.y as f32 * ch + ch / 2.0 + (grid.nudged(s.y) * ch).round());
             self.spinner(s, cx, cy, (cw * 0.85).min(ch * 0.44), rgba(theme.map.fg(s.colour), 1.0));
         }
     }

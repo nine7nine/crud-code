@@ -127,6 +127,9 @@ pub struct Grid {
     panels: Vec<Panel>,
     sheens: Vec<Sheen>,
     spinners: Vec<Spinner>,
+    /// Rows drawn lower than their place by a fraction of a row (the working line, a little
+    /// further from the text above it).
+    nudges: Vec<(i32, f32)>,
     pen: Pen,
     cy: i32,
     cx: i32,
@@ -135,7 +138,7 @@ pub struct Grid {
 impl Grid {
     pub fn new(rows: i32, cols: i32) -> Grid {
         let (rows, cols) = (rows.max(1), cols.max(1));
-        Grid { rows, cols, cells: vec![Cell::BLANK; (rows * cols) as usize], panels: Vec::new(), sheens: Vec::new(), spinners: Vec::new(), pen: Pen::default(), cy: 0, cx: 0 }
+        Grid { rows, cols, cells: vec![Cell::BLANK; (rows * cols) as usize], panels: Vec::new(), sheens: Vec::new(), spinners: Vec::new(), nudges: Vec::new(), pen: Pen::default(), cy: 0, cx: 0 }
     }
 
     /// (rows, cols), as notcurses_term_dim_yx.
@@ -176,6 +179,16 @@ impl Grid {
 
     pub fn spinners(&self) -> &[Spinner] {
         &self.spinners
+    }
+
+    /// Draw row `y` lower by `rows` of a row (what's drawn there, not where it's counted).
+    pub fn nudge(&mut self, y: i32, rows: f32) {
+        self.nudges.push((y, rows));
+    }
+
+    /// How much lower row `y` is drawn, in rows.
+    pub fn nudged(&self, y: i32) -> f32 {
+        self.nudges.iter().find(|n| n.0 == y).map_or(0.0, |n| n.1)
     }
 
     /// Fade the character at (y, x) (0 solid … 255 gone); off-grid is ignored.
@@ -221,6 +234,7 @@ impl Grid {
         self.panels.clear();
         self.sheens.clear();
         self.spinners.clear();
+        self.nudges.clear();
         self.pen = Pen::default();
         self.cy = 0;
         self.cx = 0;

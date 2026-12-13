@@ -2075,6 +2075,9 @@ impl Pane {
             wk.moved = now;
         }
         if spin == 1 {
+            // A little lower than its row, into the spare half row over the input box: further
+            // from the text above it (its spinner and lifted letters reach higher than a glyph).
+            g.nudge(spin_top, 0.22);
             let calm = self.calm();
             let (turn, progress) = (self.s.turn_started, (self.s.turn_bytes, self.s.blocks.len(), self.s.think_est.to_bits()));
             let wk = self.working.get_or_insert(Working { since: turn.unwrap_or(now), turn, progress, moved: now, toks: 0.0, drawn: now });
