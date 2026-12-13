@@ -442,11 +442,11 @@ impl Renderer {
                 }
             }
         }
-        // Spinners drawn as shapes: in their two cells, a little left of the middle (clear of the
-        // words after them).
+        // Spinners drawn as shapes: centred where a character in their cell would be (lined up with
+        // the bullets above), short of the words two cells along.
         for s in grid.spinners() {
-            let (cx, cy) = (x0 + s.x as f32 * cw + cw * 0.9, y0 + s.y as f32 * ch + ch / 2.0 + (grid.nudged(s.y) * ch).round());
-            self.spinner(s, cx, cy, (cw * 0.85).min(ch * 0.44), rgba(theme.map.fg(s.colour), 1.0));
+            let (cx, cy) = (x0 + (s.x as f32 + 0.5) * cw, y0 + s.y as f32 * ch + ch / 2.0 + (grid.nudged(s.y) * ch).round());
+            self.spinner(s, cx, cy, (s.size * ch).min(1.5 * cw - 2.5), rgba(theme.map.fg(s.colour), 1.0));
         }
     }
 

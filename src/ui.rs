@@ -1624,7 +1624,14 @@ impl Pane {
         let prompt = self.prompt_view();
         let perm_opts: Vec<String> = prompt.as_ref().map(|p| p.options.clone()).unwrap_or_default();
         let perm = prompt.is_some();
-        let spin = if (self.s.busy || !self.bash_jobs.is_empty() || self.status_line.is_some()) && !perm && box_top > top_rsv { 1 } else { 0 };
+        // The working line: in a band of two rows when there's room (its spinner drawn bigger, clear
+        // of the text above and the input box), else one.
+        let working = (self.s.busy || !self.bash_jobs.is_empty() || self.status_line.is_some()) && !perm;
+        let spin = match () {
+            _ if !working || box_top <= top_rsv => 0,
+            _ if h >= 24 && box_top - 2 > top_rsv + 4 => 2,
+            _ => 1,
+        };
         let spin_top = box_top - spin;
         let perm_bot = spin_top - 1;
         let (mut perm_rows, mut perm_top) = (0, 0);
@@ -2074,10 +2081,11 @@ impl Pane {
             // Hidden by a question: the wait for the answer isn't Claude being quiet.
             wk.moved = now;
         }
-        if spin == 1 {
-            // A little lower than its row, into the spare half row over the input box: further
-            // from the text above it (its spinner and lifted letters reach higher than a glyph).
-            g.nudge(spin_top, 0.22);
+        if spin > 0 {
+            // In two rows: drawn in the middle of them, between the line above and the input box.
+            // In one: a little lower than its row, into the spare half row over the input box,
+            // further from the text above it (its spinner and lifted letters reach higher).
+            g.nudge(spin_top, if spin == 2 { 0.5 } else { 0.22 });
             let calm = self.calm();
             let (turn, progress) = (self.s.turn_started, (self.s.turn_bytes, self.s.blocks.len(), self.s.think_est.to_bits()));
             let wk = self.working.get_or_insert(Working { since: turn.unwrap_or(now), turn, progress, moved: now, toks: 0.0, drawn: now });
@@ -2119,7 +2127,8 @@ impl Pane {
                 SpinLook::Star => _ = g.put_char_yx(spin_top, 0, SPIN[(t / SPIN_STEP) as usize % SPIN.len()]),
                 SpinLook::Drawn(kind) => {
                     g.put_char_yx(spin_top, 0, ' ');
-                    g.spinner(crate::grid::Spinner { y: spin_top, x: 0, kind, t: t as f32, colour: ramp[1] });
+                    let size = if spin == 2 { 0.62 } else { 0.44 };
+                    g.spinner(crate::grid::Spinner { y: spin_top, x: 0, kind, t: t as f32, colour: ramp[1], size });
                 }
             }
             let words = format!("{word}…");

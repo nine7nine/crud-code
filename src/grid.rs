@@ -90,7 +90,8 @@ impl Sheen {
     }
 }
 
-/// A spinner drawn as shapes, not a character: two cells wide, at (y, x).
+/// A spinner drawn as shapes, not a character: centred on cell (y, x) (as a character there
+/// would be), reaching into the cell after it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Spinner {
     pub y: i32,
@@ -99,6 +100,8 @@ pub struct Spinner {
     /// Seconds into its animation.
     pub t: f32,
     pub colour: u32,
+    /// Its radius, in rows (held clear of the cell two along).
+    pub size: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
