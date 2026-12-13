@@ -3,9 +3,14 @@
 //! figures as tiles, each section a titled card. It's drawn from the call's input, so a resumed
 //! conversation shows it again.
 
+use std::sync::Mutex;
+use std::time::Instant;
+
 use serde_json::Value;
 
+use crate::copy::{self, Clip};
 use crate::desk::{self, Desk, Look, Rect};
+use crate::panel::{Act, Hit};
 use crate::pics::Band;
 
 pub const TOOL: &str = "mcp__crud__show_report";
@@ -236,6 +241,8 @@ pub struct Report {
     stats: Vec<Stat>,
     sections: Vec<Section>,
     pub fit: crate::panel::Fit,
+    /// Copied (formatted: 0, Markdown: 1), when: its button says so a moment.
+    copied: Mutex<Option<(Instant, u8)>>,
 }
 
 /// True if the column (after its header) is numbers, figures with units, or empty: set right.
@@ -322,14 +329,15 @@ impl Report {
             }
             sections.push(sec);
         }
-        Report { title: s(input.get("title")), status: Status::of(input.get("status")), summary: s(input.get("summary")), stats, sections, fit: crate::panel::Fit::default() }
+        Report { title: s(input.get("title")), status: Status::of(input.get("status")), summary: s(input.get("summary")), stats, sections, fit: crate::panel::Fit::default(), copied: Mutex::new(None) }
     }
 
     /// Rows it might take `cols` cells wide, before it's drawn and known.
     pub fn guess(&self, cols: i32) -> usize {
         let cols = cols.max(20) as f32;
         let lines = |s: &str, share: f32| (s.chars().count() as f32 * 0.68 / (cols * share)).ceil().max(1.0);
-        let mut r = 0.4;
+        // (With its copy buttons under it.)
+        let mut r = 2.4;
         if !self.title.is_empty() || !self.summary.is_empty() {
             r += 2.3 + if self.summary.is_empty() { 0.0 } else { lines(&self.summary, 0.85) * 0.95 };
         }
@@ -608,10 +616,212 @@ pub(crate) fn under_card(d: &mut Desk, mark: usize, r: Rect) {
     d.ops.extend(over);
 }
 
+// -------------------------------------------------------------------------------- copying ---
+
+/// Its ** and ` marks as HTML: bold, and code in a monospaced font on a grey ground.
+fn marks_html(s: &str) -> String {
+    runs(s)
+        .into_iter()
+        .map(|(t, ink)| match ink {
+            Ink::Plain => copy::escape(&t),
+            Ink::Bold => format!("<b>{}</b>", copy::escape(&t)),
+            Ink::Code => format!("<code style=\"font-family:Consolas,'Courier New',monospace;font-size:13px;background:#eff1f3;padding:1px 4px;border-radius:4px\">{}</code>", copy::escape(&t)),
+        })
+        .collect()
+}
+
+/// A cell as copied: its text (a bar's percentage if it has none), its status.
+fn copy_cell(v: &Val) -> (String, Option<Status>) {
+    let mut t = plain(&v.text);
+    if t.is_empty()
+        && let Some(b) = v.bar
+    {
+        t = format!("{}%", number((b * 100.0).round()));
+    }
+    (t, v.status)
+}
+
+/// A section's table as copied: its columns (name, set right?), whether they're named, its rows.
+fn copy_table(s: &Section) -> (Vec<(String, bool)>, bool, Vec<copy::Row>) {
+    let cols = s.right.iter().enumerate().map(|(c, r)| (s.columns.get(c).map(|n| plain(n)).unwrap_or_default(), *r)).collect();
+    (cols, !s.columns.is_empty(), s.rows.iter().map(|r| (false, r.iter().map(copy_cell).collect())).collect())
+}
+
+/// Its progress bars as rows: what, and how far (with its status).
+fn copy_progress(s: &Section) -> Vec<copy::Row> {
+    s.progress.iter().map(|p| (false, vec![(plain(&p.label), None), (p.said.clone(), p.status)])).collect()
+}
+
+/// A stat's value as words: its mark (✓ ✗ !) and text.
+fn stat_words(st: &Stat) -> String {
+    let (t, status) = copy_cell(&st.value);
+    match status.filter(|s| *s != Status::Info) {
+        Some(s) if t.is_empty() => s.word().to_string(),
+        Some(s) => format!("{} {t}", s.mark()),
+        None => t,
+    }
+}
+
+/// As HTML with its styles inline, for mail, Teams, ITGlue and documents.
+pub fn html(r: &Report) -> String {
+    let font = copy::FONT;
+    let mut h = String::from("<meta charset=\"utf-8\">");
+    if !r.title.is_empty() || r.status.is_some() {
+        let pill = r.status.map_or(String::new(), |s| format!(" {}", copy::pill(s.word(), s)));
+        h.push_str(&format!("<p style=\"{font};font-size:18px;font-weight:600;margin:0 0 6px 0\">{}{pill}</p>", marks_html(&r.title)));
+    }
+    if !r.summary.is_empty() {
+        h.push_str(&format!("<p style=\"{font};margin:0 0 12px 0\">{}</p>", marks_html(&r.summary)));
+    }
+    // Its figures as boxes, four to a row.
+    if !r.stats.is_empty() {
+        h.push_str(&format!("<table style=\"border-collapse:collapse;{font};margin:0 0 12px 0\">"));
+        for row in r.stats.chunks(4) {
+            h.push_str("<tr>");
+            for st in row {
+                let colour = st.value.status.map_or("#1f2328", |s| copy::colours(s).0);
+                h.push_str(&format!(
+                    "<td style=\"padding:8px 18px 8px 12px;border:1px solid #d0d7de;vertical-align:top\"><div style=\"font-size:20px;font-weight:600;color:{colour}\">{}</div><div style=\"font-size:12px;color:{}\">{}</div></td>",
+                    copy::escape(&stat_words(st)),
+                    copy::DIM,
+                    marks_html(&st.label)
+                ));
+            }
+            h.push_str("</tr>");
+        }
+        h.push_str("</table>");
+    }
+    for s in &r.sections {
+        if !s.title.is_empty() {
+            h.push_str(&format!("<p style=\"{font};font-size:15px;font-weight:600;margin:14px 0 6px 0\">{}</p>", marks_html(&s.title)));
+        }
+        for para in s.text.split('\n').filter(|p| !p.trim().is_empty()) {
+            h.push_str(&format!("<p style=\"{font};margin:0 0 8px 0\">{}</p>", marks_html(para)));
+        }
+        if !s.bullets.is_empty() {
+            h.push_str(&format!("<ul style=\"{font};margin:0 0 8px 0;padding-left:22px\">"));
+            for b in &s.bullets {
+                let mark = b.status.filter(|s| *s != Status::Info).map_or(String::new(), |st| format!("<span style=\"color:{};font-weight:600\">{}</span> ", copy::colours(st).0, st.mark()));
+                h.push_str(&format!("<li style=\"margin:2px 0\">{mark}{}</li>", marks_html(&b.text)));
+            }
+            h.push_str("</ul>");
+        }
+        if !s.rows.is_empty() || !s.columns.is_empty() {
+            let (cols, head, rows) = copy_table(s);
+            h.push_str(&copy::html_table(&cols, head, &rows));
+            if s.more > 0 {
+                h.push_str(&format!("<p style=\"{font};color:{};margin:0 0 8px 0\">{} more rows not shown</p>", copy::DIM, s.more));
+            }
+        }
+        if !s.progress.is_empty() {
+            h.push_str(&copy::html_table(&[(String::new(), false), (String::new(), true)], false, &copy_progress(s)));
+        }
+    }
+    h
+}
+
+/// As plain text (for what can't take HTML).
+pub fn text(r: &Report) -> String {
+    let mut out: Vec<String> = Vec::new();
+    if !r.title.is_empty() || r.status.is_some() {
+        out.push(match r.status {
+            Some(s) if !r.title.is_empty() => format!("{} ({})", plain(&r.title), s.word()),
+            Some(s) => s.word().to_string(),
+            None => plain(&r.title),
+        });
+    }
+    if !r.summary.is_empty() {
+        out.push(plain(&r.summary));
+    }
+    if !r.stats.is_empty() {
+        out.push(String::new());
+        out.extend(r.stats.iter().map(|st| format!("{}: {}", plain(&st.label), stat_words(st))));
+    }
+    for s in &r.sections {
+        out.push(String::new());
+        if !s.title.is_empty() {
+            let t = plain(&s.title);
+            out.push(t.clone());
+            out.push("-".repeat(t.chars().count()));
+        }
+        out.extend(s.text.split('\n').filter(|p| !p.trim().is_empty()).map(plain));
+        out.extend(s.bullets.iter().map(|b| format!("{} {}", b.status.filter(|s| *s != Status::Info).map_or("•", |st| st.mark()), plain(&b.text))));
+        if !s.rows.is_empty() || !s.columns.is_empty() {
+            let (cols, head, rows) = copy_table(s);
+            out.extend(copy::text_table(&cols, head, &rows));
+            if s.more > 0 {
+                out.push(format!("({} more rows not shown)", s.more));
+            }
+        }
+        out.extend(copy::text_table(&[(String::new(), false), (String::new(), true)], false, &copy_progress(s)));
+    }
+    out.join("\n").trim().to_string() + "\n"
+}
+
+/// As Markdown (its own ** and ` marks kept).
+pub fn markdown(r: &Report) -> String {
+    let md = |s: &str| clean(s);
+    let mut out: Vec<String> = Vec::new();
+    if !r.title.is_empty() || r.status.is_some() {
+        let status = r.status.map_or(String::new(), |s| format!(" · {} {}", s.mark(), s.word()));
+        out.push(format!("## {}{status}", md(&r.title)).replace("##  · ", "## "));
+    }
+    if !r.summary.is_empty() {
+        out.push(String::new());
+        out.push(md(&r.summary));
+    }
+    if !r.stats.is_empty() {
+        out.push(String::new());
+        let cols: Vec<(String, bool)> = r.stats.iter().map(|st| (plain(&st.label), false)).collect();
+        out.extend(copy::md_table(&cols, &[(true, r.stats.iter().map(|st| (stat_words(st), None)).collect())]));
+    }
+    for s in &r.sections {
+        out.push(String::new());
+        if !s.title.is_empty() {
+            out.push(format!("### {}", md(&s.title)));
+            out.push(String::new());
+        }
+        for para in s.text.split('\n').filter(|p| !p.trim().is_empty()) {
+            out.push(md(para));
+            out.push(String::new());
+        }
+        out.extend(s.bullets.iter().map(|b| format!("- {}{}", b.status.filter(|s| *s != Status::Info).map_or(String::new(), |st| format!("{} ", st.mark())), md(&b.text))));
+        if !s.rows.is_empty() || !s.columns.is_empty() {
+            if !s.bullets.is_empty() {
+                out.push(String::new());
+            }
+            let (cols, _, rows) = copy_table(s);
+            out.extend(copy::md_table(&cols, &rows));
+            if s.more > 0 {
+                out.push(String::new());
+                out.push(format!("*{} more rows not shown*", s.more));
+            }
+        }
+        out.extend(s.progress.iter().map(|p| format!("- {}: {}{}", md(&p.label), p.said, if p.status == Some(Status::Ok) { " ✓" } else { "" })));
+    }
+    let mut text = out.join("\n");
+    while text.contains("\n\n\n") {
+        text = text.replace("\n\n\n", "\n\n");
+    }
+    text.trim().to_string() + "\n"
+}
+
+/// A click on its copy buttons: the button says so a moment.
+pub fn act(r: &Report, a: Act) {
+    if let (Act::Copy(k), Ok(mut c)) = (a, r.copied.lock()) {
+        *c = Some((Instant::now(), k));
+    }
+}
+
+/// What a copy button puts on the clipboard: formatted (0), or Markdown (1).
+pub fn clip(r: &Report, k: u8) -> Clip {
+    if k == 1 { Clip::Text(markdown(r)) } else { Clip::Rich { html: html(r), plain: text(r) } }
+}
+
 // -------------------------------------------------------------------------------- drawing ---
 
 /// The report over its band: the rows it needs (none if none of it is on screen).
-pub fn draw(d: &mut Desk, band: &Band, rep: &Report, at: (f32, f32), cell: (f32, f32), mouse: (f32, f32)) -> Option<usize> {
+pub fn draw(d: &mut Desk, band: &Band, rep: &Report, at: (f32, f32), cell: (f32, f32), mouse: (f32, f32), hits: &mut Vec<Hit>) -> Option<usize> {
     let (cw, ch) = cell;
     let x = at.0 + band.col as f32 * cw;
     let top = at.1 + band.row as f32 * ch;
@@ -623,14 +833,20 @@ pub fn draw(d: &mut Desk, band: &Band, rep: &Report, at: (f32, f32), cell: (f32,
         let clip = Rect::new(x - 2.0, at.1 + y0 as f32 * ch, full + 4.0, (y1 - y0) as f32 * ch);
         d.clip(Some(clip));
         let m = clip.contains(mouse.0, mouse.1).then_some(mouse);
-        h = Some(lay(d, rep, x, top, w, m));
+        let mut hit = |r: Rect, act: Act| {
+            let r = r.and(&clip);
+            if r.w > 0.0 && r.h > 0.0 {
+                hits.push(Hit { r, block: band.block, act });
+            }
+        };
+        h = Some(lay(d, rep, x, top, w, m, &mut hit));
         d.clip(None);
     }
     h.map(|h| (h / ch).ceil() as usize)
 }
 
 /// The report drawn from (x, top), `w` wide (`mouse`: the pointer, if over it): its height.
-fn lay(d: &mut Desk, rep: &Report, x: f32, top: f32, w: f32, mouse: Option<(f32, f32)>) -> f32 {
+fn lay(d: &mut Desk, rep: &Report, x: f32, top: f32, w: f32, mouse: Option<(f32, f32)>, hit: &mut dyn FnMut(Rect, Act)) -> f32 {
     let l = d.look;
     let pad = d.u(16.0);
     let gap = d.u(10.0);
@@ -783,7 +999,10 @@ fn lay(d: &mut Desk, rep: &Report, x: f32, top: f32, w: f32, mouse: Option<(f32,
         under_card(d, mark, Rect::new(x, card_top, w, y - card_top));
         y += gap;
     }
-    y - top
+    // Under it all: copy it, formatted for mail, Teams and documents, or as Markdown.
+    let copied = rep.copied.lock().ok().and_then(|c| *c);
+    copy::buttons(d, x + w, y, copied, mouse, hit);
+    y + d.u(34.0) - top
 }
 
 /// A section's table, from `y` in its card: the y after it.
@@ -899,6 +1118,40 @@ mod tests {
         assert_eq!(number(1.0 / 3.0), "0.33");
     }
 
+    #[test]
+    fn a_report_copies_formatted_as_text_and_as_markdown() {
+        let r = Report::new(&sample());
+        let h = html(&r);
+        assert!(h.starts_with("<meta charset=\"utf-8\"><p style="), "{h}");
+        assert!(h.contains(">Overnight <span style=\"color:#1a7f37;background:#dafbe1"), "the status as a pill: {h}");
+        assert!(h.contains("Three runs; <b>one</b> crash found and fixed in <code style="), "marks kept: {h}");
+        assert!(h.contains("color:#1a7f37\">✓ 254</div>") && h.contains(">Run time</div>"), "figures as boxes: {h}");
+        assert!(h.contains("<li style=\"margin:2px 0\"><span style=\"color:#1a7f37;font-weight:600\">✓</span> Crash in lexer.rs</li>"), "{h}");
+        assert!(h.contains(">1 crash</span></td>") && h.contains(">8 / 10</td>"), "{h}");
+        let t = text(&r);
+        assert!(
+            t.starts_with(
+                "Overnight (Done)\nThree runs; one crash found and fixed in lexer.rs.\n\nTests: ✓ 254\nRun time: 3 h 12 m\n\nWhat changed\n------------\n• Parser handles {}\n✓ Crash in lexer.rs\n"
+            ),
+            "{t}"
+        );
+        assert!(t.contains("Run       Time  Result\n------  ------  ---------\nfuzz-1  2h 10m  0 crashes\nfuzz-2     182  1 crash\n"), "{t}");
+        assert!(t.ends_with("Progress\n--------\nParser  8 / 10\nDocs      100%\n"), "{t}");
+        let m = markdown(&r);
+        assert!(m.starts_with("## Overnight · ✓ Done\n\nThree runs; **one** crash found and fixed in `lexer.rs`.\n\n| Tests | Run time |\n| --- | --- |\n| **✓ 254** | **3 h 12 m** |\n\n### What changed\n\n- Parser handles `{}`\n- ✓ Crash in lexer.rs\n"), "{m}");
+        assert!(m.contains("| Run | Time | Result |\n| --- | ---: | --- |\n| fuzz-1 | 2h 10m | 0 crashes |") && m.ends_with("- Parser: 8 / 10\n- Docs: 100% ✓\n"), "{m}");
+        // Its buttons, under it all.
+        let mut f = desk::test_fonts();
+        let look = Look::new(&crate::theme::palette(&crate::theme::Appearance::default()));
+        let mut d = Desk::new(&mut f, look, 1.0);
+        let mut acts = Vec::new();
+        let h = lay(&mut d, &r, 0.0, 0.0, 900.0, None, &mut |q, a| acts.push((q, a)));
+        assert_eq!(acts.iter().map(|a| a.1).collect::<Vec<_>>(), [Act::Copy(1), Act::Copy(0)]);
+        assert!(acts.iter().all(|a| a.0.r() <= 900.5 && a.0.y + a.0.h <= h), "{acts:?} in {h}");
+        act(&r, Act::Copy(0));
+        assert!(r.copied.lock().unwrap().is_some_and(|c| c.1 == 0));
+    }
+
     fn assert_runs(s: &str, want: &[(&str, Ink)]) {
         let got = runs(s);
         let same = got.len() == want.len() && got.iter().zip(want).all(|((t, i), (wt, wi))| t == wt && i == wi);
@@ -911,14 +1164,14 @@ mod tests {
         let look = Look::new(&crate::theme::palette(&crate::theme::Appearance::default()));
         let r = Report::new(&sample());
         let mut d = Desk::new(&mut f, look, 1.0);
-        let wide = lay(&mut d, &r, 0.0, 0.0, 900.0, None);
+        let wide = lay(&mut d, &r, 0.0, 0.0, 900.0, None, &mut |_, _| {});
         let t = texts(&d);
         for want in ["Overnight", "Done", "254", "Tests", "What changed", "lexer.rs", "Parser handles", "Run", "fuzz-2", "1 crash", "8 / 10", "100%"] {
             assert!(t.iter().any(|s| s.contains(want)), "{want} in {t:?}");
         }
         assert!(!t.iter().any(|s| s.contains("**") || s.contains('`')), "marks aren't shown: {t:?}");
         let mut d = Desk::new(&mut f, look, 1.0);
-        let narrow = lay(&mut d, &r, 0.0, 0.0, 260.0, None);
+        let narrow = lay(&mut d, &r, 0.0, 0.0, 260.0, None, &mut |_, _| {});
         assert!(narrow > wide, "narrower, taller: {narrow} vs {wide}");
         // Every bit of text stays inside the panel.
         for o in &d.ops {

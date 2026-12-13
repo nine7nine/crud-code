@@ -204,7 +204,9 @@ it too.
   section as a titled card of bullets (each with a ✓, ✗ or ! if it has one), tables (figures set
   right; cells with a status, a bar or a sparkline) and progress bars. It's drawn from what Claude
   sent, so a resumed conversation shows it again, and it costs about what the same thing in
-  Markdown would.
+  Markdown would. **Copy** under it puts it on the clipboard formatted for mail, Teams, ITGlue or
+  a document (its figures as boxes, statuses as coloured pills, tables lined up), and
+  **Markdown** copies it as Markdown.
 - **Tables:** for a table (hosts, users, licences, versions, results, a comparison, or a CSV or
   TSV file) Claude uses Crud-Code's `show_table` tool rather than a Markdown table. It's drawn as
   a panel: figures set right, statuses (passed, failed, enabled, expired…) as coloured pills,

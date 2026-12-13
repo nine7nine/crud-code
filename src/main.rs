@@ -17,6 +17,7 @@ mod browse;
 mod browser;
 mod chrome;
 mod config;
+mod copy;
 mod desk;
 mod editor;
 mod engine;
@@ -1382,22 +1383,22 @@ impl App {
             Input::Press { x, y, button: 1, .. } if self.panel_hits.iter().any(|h| h.r.contains(x, y)) => {
                 if let Some(h) = self.panel_hits.iter().find(|h| h.r.contains(x, y)).copied() {
                     // What was clicked stays under the pointer while the panel grows or shrinks.
-                    // A copy button: the table on the clipboard, formatted (HTML, and plain text
-                    // for what can't take it) or as Markdown; the button says so a moment.
+                    // A copy button: the table or report on the clipboard, formatted (HTML, and
+                    // plain text for what can't take it) or as Markdown; the button says so a moment.
                     if let panel::Act::Copy(_) = h.act {
                         match panel::copy(&self.panes[cur].s.blocks, &h) {
-                            Some(table::Clip::Rich { html, plain }) => {
+                            Some(copy::Clip::Rich { html, plain }) => {
                                 if !clipboard_rich(html, plain.clone()) {
                                     let _ = self.clipboard.set_clipboard_text(&plain);
                                 }
                             }
-                            Some(table::Clip::Text(t)) => {
+                            Some(copy::Clip::Text(t)) => {
                                 let _ = self.clipboard.set_clipboard_text(&t);
                             }
                             None => {}
                         }
                         panel::act(&self.panes[cur].s.blocks, &h);
-                        self.panes[cur].redraw_until = Some(Instant::now() + table::COPIED_FOR);
+                        self.panes[cur].redraw_until = Some(Instant::now() + copy::COPIED_FOR);
                         self.dirty = true;
                         return;
                     }

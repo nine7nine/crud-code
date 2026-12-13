@@ -125,7 +125,7 @@ pub fn draw(
             Some(Panel::Processes(live)) => crate::procs::draw(r, d, band, live, at, cell, mouse, &mut hits),
             Some(Panel::Profile(p)) => crate::profile::draw(r, d, band, p, at, cell, mouse, &mut hits),
             Some(Panel::Report(rep)) => {
-                if let Some(rows) = crate::report::draw(d, band, rep, at, cell, mouse) {
+                if let Some(rows) = crate::report::draw(d, band, rep, at, cell, mouse, &mut hits) {
                     refit |= rep.fit.found(rows);
                 }
             }
@@ -158,14 +158,19 @@ pub fn act(blocks: &[crate::session::Block], h: &Hit) {
         Some(Panel::Sanitizer(s)) => crate::sanitizer::act(s, h.act),
         Some(Panel::Github(g)) => crate::github::act(g, h.act),
         Some(Panel::Table(t)) => crate::table::act(t, h.act),
+        Some(Panel::Report(r)) => crate::report::act(r, h.act),
         _ => {}
     }
 }
 
 /// What a copy button on a panel puts on the clipboard.
-pub fn copy(blocks: &[crate::session::Block], h: &Hit) -> Option<crate::table::Clip> {
-    let (Some(Panel::Table(t)), Act::Copy(k)) = (blocks.get(h.block).and_then(|b| b.panel.as_deref()), h.act) else { return None };
-    Some(crate::table::clip(t, k))
+pub fn copy(blocks: &[crate::session::Block], h: &Hit) -> Option<crate::copy::Clip> {
+    let Act::Copy(k) = h.act else { return None };
+    match blocks.get(h.block).and_then(|b| b.panel.as_deref()) {
+        Some(Panel::Table(t)) => Some(crate::table::clip(t, k)),
+        Some(Panel::Report(r)) => Some(crate::report::clip(r, k)),
+        _ => None,
+    }
 }
 
 /// The page a click on a link in a panel opens (GitHub's only).

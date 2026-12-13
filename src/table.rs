@@ -7,10 +7,11 @@
 use std::io::Read;
 use std::path::Path;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use serde_json::Value;
 
+use crate::copy::{self, Clip};
 use crate::desk::{self, Desk, Rect};
 use crate::panel::{Act, Fit, Hit};
 use crate::pics::Band;
@@ -26,8 +27,6 @@ const SHOWN: usize = 25;
 const MORE: usize = 100;
 /// A file's bytes read at most.
 const MOST_BYTES: u64 = 16 << 20;
-/// "Copied" stays on its button this long.
-pub const COPIED_FOR: Duration = Duration::from_secs(2);
 
 /// What a column holds, which says how it's drawn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -538,115 +537,51 @@ pub fn run(input: &Value, cwd: &Path, sandbox: Option<&[String]>) -> (String, bo
 
 // ------------------------------------------------------------------------------- copying ---
 
-fn escape(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
-}
-
-/// Its rows as copied: the order shown, then totals (each row's cells' text).
-fn copied_rows(t: &Table) -> Vec<(bool, Vec<&Cell>)> {
-    let mut out: Vec<(bool, Vec<&Cell>)> = t.order().into_iter().map(|i| (false, t.rows[i].iter().collect())).collect();
+/// Its columns and rows as copied: the order shown, then its totals.
+fn copied(t: &Table) -> (Vec<(String, bool)>, Vec<copy::Row>) {
+    let cols = t.columns.iter().map(|c| (c.name.clone(), c.right)).collect();
+    let row = |r: &[Cell]| r.iter().map(|x| (x.text.clone(), x.status)).collect();
+    let mut rows: Vec<copy::Row> = t.order().into_iter().map(|i| (false, row(&t.rows[i]))).collect();
     if let Some(tot) = &t.totals {
-        out.push((true, tot.iter().collect()));
+        rows.push((true, row(tot)));
     }
-    out
+    (cols, rows)
 }
 
-/// A status's colours for mail (its text, its pill), light whatever the theme.
-fn mail_colours(s: Status) -> (&'static str, &'static str) {
-    match s {
-        Status::Ok => ("#1a7f37", "#dafbe1"),
-        Status::Warn => ("#9a6700", "#fff8c5"),
-        Status::Fail => ("#cf222e", "#ffebe9"),
-        Status::Running => ("#0969da", "#ddf4ff"),
-        Status::Skipped | Status::Info => ("#57606a", "#eaeef2"),
-    }
-}
-
-/// As HTML with its styles inline (mail and chat drop style sheets): what Outlook, Teams,
-/// ITGlue, documents and spreadsheets keep the look of.
+/// As HTML with its styles inline, for mail, Teams, ITGlue and documents.
 pub fn html(t: &Table) -> String {
-    let font = "font-family:'Segoe UI',-apple-system,Helvetica,Arial,sans-serif;font-size:14px;color:#1f2328";
     let mut h = String::from("<meta charset=\"utf-8\">");
     if !t.title.is_empty() {
-        h.push_str(&format!("<p style=\"{font};font-size:16px;font-weight:600;margin:0 0 4px 0\">{}</p>", escape(&t.title)));
+        h.push_str(&format!("<p style=\"{};font-size:16px;font-weight:600;margin:0 0 4px 0\">{}</p>", copy::FONT, copy::escape(&t.title)));
     }
     if !t.note.is_empty() {
-        h.push_str(&format!("<p style=\"{font};color:#57606a;margin:0 0 8px 0\">{}</p>", escape(&t.note)));
+        h.push_str(&format!("<p style=\"{};color:{};margin:0 0 8px 0\">{}</p>", copy::FONT, copy::DIM, copy::escape(&t.note)));
     }
-    let cell_css = |right: bool| format!("padding:6px 12px;border:1px solid #d0d7de;text-align:{};vertical-align:top", if right { "right" } else { "left" });
-    h.push_str(&format!("<table style=\"border-collapse:collapse;{font}\"><thead><tr>"));
-    for c in &t.columns {
-        h.push_str(&format!("<th style=\"{};background:#f6f8fa;font-weight:600\">{}</th>", cell_css(c.right), escape(&c.name)));
-    }
-    h.push_str("</tr></thead><tbody>");
-    for (total, row) in copied_rows(t) {
-        h.push_str(if total { "<tr style=\"font-weight:600;background:#f6f8fa\">" } else { "<tr>" });
-        for (c, x) in row.iter().enumerate() {
-            let body = match x.status {
-                Some(s) => {
-                    let (fg, bg) = mail_colours(s);
-                    let text = if x.text.is_empty() { s.word().to_string() } else { x.text.clone() };
-                    format!("<span style=\"color:{fg};background:{bg};padding:1px 8px;border-radius:10px;font-weight:600\">{}</span>", escape(&text))
-                }
-                None => escape(&x.text),
-            };
-            h.push_str(&format!("<td style=\"{}\">{body}</td>", cell_css(t.columns[c].right)));
-        }
-        h.push_str("</tr>");
-    }
-    h.push_str("</tbody></table>");
+    let (cols, rows) = copied(t);
+    h.push_str(&copy::html_table(&cols, true, &rows));
     h
 }
 
 /// As plain text, its columns lined up (for what can't take HTML).
 pub fn text(t: &Table) -> String {
-    let rows = copied_rows(t);
-    let widths: Vec<usize> = (0..t.columns.len()).map(|c| rows.iter().map(|r| r.1[c].text.chars().count()).chain([t.columns[c].name.chars().count()]).max().unwrap_or(0)).collect();
-    let fmt = |cells: Vec<&str>| -> String {
-        cells
-            .iter()
-            .enumerate()
-            .map(|(c, s)| {
-                let pad = widths[c].saturating_sub(s.chars().count());
-                if t.columns[c].right { format!("{}{s}", " ".repeat(pad)) } else { format!("{s}{}", " ".repeat(pad)) }
-            })
-            .collect::<Vec<_>>()
-            .join("  ")
-            .trim_end()
-            .to_string()
-    };
-    let mut out = Vec::new();
-    if !t.title.is_empty() {
-        out.push(t.title.clone());
-    }
-    if !t.note.is_empty() {
-        out.push(t.note.clone());
-    }
+    let mut out: Vec<String> = [&t.title, &t.note].into_iter().filter(|s| !s.is_empty()).cloned().collect();
     if !out.is_empty() {
         out.push(String::new());
     }
-    out.push(fmt(t.columns.iter().map(|c| c.name.as_str()).collect()));
-    out.push(widths.iter().map(|w| "-".repeat(*w)).collect::<Vec<_>>().join("  "));
-    for (_, r) in &rows {
-        out.push(fmt(r.iter().map(|x| x.text.as_str()).collect()));
-    }
+    let (cols, rows) = copied(t);
+    out.extend(copy::text_table(&cols, true, &rows));
     out.join("\n") + "\n"
 }
 
 /// As a Markdown table.
 pub fn markdown(t: &Table) -> String {
-    let esc = |s: &str| s.replace('|', "\\|");
     let mut out = Vec::new();
     if !t.title.is_empty() {
-        out.push(format!("**{}**", esc(&t.title)));
+        out.push(format!("**{}**", t.title.replace('|', "\\|")));
         out.push(String::new());
     }
-    out.push(format!("| {} |", t.columns.iter().map(|c| esc(&c.name)).collect::<Vec<_>>().join(" | ")));
-    out.push(format!("|{}|", t.columns.iter().map(|c| if c.right { " ---: " } else { " --- " }).collect::<Vec<_>>().join("|")));
-    for (total, r) in copied_rows(t) {
-        let cells: Vec<String> = r.iter().map(|x| if total && !x.text.is_empty() { format!("**{}**", esc(&x.text)) } else { esc(&x.text) }).collect();
-        out.push(format!("| {} |", cells.join(" | ")));
-    }
+    let (cols, rows) = copied(t);
+    out.extend(copy::md_table(&cols, &rows));
     out.join("\n") + "\n"
 }
 
@@ -670,12 +605,7 @@ pub fn act(t: &Table, a: Act) {
     }
 }
 
-/// What a copy button puts on the clipboard: HTML and plain text, or Markdown.
-pub enum Clip {
-    Rich { html: String, plain: String },
-    Text(String),
-}
-
+/// What a copy button puts on the clipboard: formatted (0), or Markdown (1).
 pub fn clip(t: &Table, k: u8) -> Clip {
     if k == 1 { Clip::Text(markdown(t)) } else { Clip::Rich { html: html(t), plain: text(t) } }
 }
@@ -791,18 +721,9 @@ fn lay(d: &mut Desk, t: &Table, x: f32, top: f32, w: f32, most_h: f32, mouse: Op
     let mark = d.ops.len();
     let mut y = y0 + pad;
     // The title, its note, and the copy buttons.
-    let mut bx = x + w - pad;
     let by = y + d.u(1.0);
-    for (k, label) in [(1u8, "Markdown"), (0u8, "Copy")] {
-        let done = copied.is_some_and(|(at, which)| which == k && at.elapsed() < COPIED_FOR);
-        let label = if done { "Copied ✓" } else { label };
-        let bw = d.width(label, desk::BODY, true) + d.u(26.0);
-        let q = Rect::new(bx - bw, by, bw, d.u(30.0));
-        d.button(q, label, if k == 0 { desk::Btn::Suggested } else { desk::Btn::Normal }, under(&q));
-        hit(q, Act::Copy(k));
-        bx = q.x - d.u(8.0);
-    }
-    let room = bx - d.u(12.0) - (x + pad);
+    let bx = copy::buttons(d, x + w - pad, by, copied, mouse, hit);
+    let room = bx - d.u(20.0) - (x + pad);
     let n = t.rows.len() + t.cut;
     let count = format!("{n} row{} · {} column{}", if n == 1 { "" } else { "s" }, t.columns.len(), if t.columns.len() == 1 { "" } else { "s" });
     if t.title.is_empty() {
