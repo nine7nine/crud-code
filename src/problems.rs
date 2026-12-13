@@ -372,9 +372,16 @@ impl Found {
         }
         let rest: Vec<&Problem> = self.problems.iter().filter(|p| p.sev != Sev::Error).collect();
         if !rest.is_empty() {
-            s.push_str(if errors.is_empty() { "\nWarnings:" } else { "\nWarnings, in short:" });
+            let notes = rest.iter().filter(|p| p.sev == Sev::Note).count();
+            let what = match notes {
+                0 => "Warnings",
+                n if n == rest.len() => "Notes",
+                _ => "Warnings and notes",
+            };
+            s.push_str(&format!("\n{what}{}:", if errors.is_empty() { "" } else { ", in short" }));
+            let mixed = notes > 0 && notes < rest.len();
             for p in rest.iter().take(MOST_WARNINGS_TOLD) {
-                s.push_str(&format!("\n- {}", said(p)));
+                s.push_str(&format!("\n- {}{}", if mixed && p.sev == Sev::Note { "note: " } else { "" }, said(p)));
             }
             if rest.len() > MOST_WARNINGS_TOLD {
                 // The rest by flag: what to turn off or fix in bulk.
@@ -3591,6 +3598,13 @@ NameError: name 'undefined_name' is not defined
         let many: String = (1..=30).map(|k| format!("a.c:{k}:1: warning: thing {k} [-W{}]\n", if k % 3 == 0 { "three" } else { "other" })).collect();
         let said = parsed(&many, "/p").reply();
         assert!(said.contains("… and 18 more (-Wother ×12, -Wthree ×6)."), "{said}");
+        // Notes among the warnings are said to be notes.
+        let mut f = parsed("a.c:1:1: warning: thing [-Wother]\n", "/p");
+        f.problems.push(Problem::new(Sev::Note, Tool::Graph, "Its Graph commands need User.Read"));
+        let said = f.reply();
+        assert!(said.contains("\nWarnings and notes:\n- /p/a.c:1:1: thing [-Wother]\n- note: Its Graph commands need User.Read"), "{said}");
+        f.problems.remove(0);
+        assert!(f.reply().contains("\nNotes:\n- Its Graph"), "{}", f.reply());
     }
 
     #[test]
