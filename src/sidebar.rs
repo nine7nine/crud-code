@@ -325,21 +325,18 @@ impl Sidebar {
                                 let c = Rect::new(right - tw - d.u(10.0), cy - d.u(12.0), tw + d.u(10.0), d.u(24.0));
                                 let hot_t = self.hover == Some(Act::Terminal(*i));
                                 if *live || over || *current {
-                                    if hot_t {
-                                        d.fill_a(c, d.u(6.0), l.fg, 0.12);
-                                    }
                                     let tint = match mark {
                                         Mark::Dot(c) | Mark::Ring(c) => *c,
                                         Mark::Plus => l.accent,
                                     };
-                                    let colour = if *live {
-                                        tint
-                                    } else if hot_t {
-                                        l.fg
+                                    if *live {
+                                        lit_glyph(d, c, tint, hot_t);
                                     } else {
-                                        l.dim
-                                    };
-                                    d.text(c.x + d.u(5.0), cy, crate::chrome::TERM_GLYPH, BODY, false, colour);
+                                        if hot_t {
+                                            d.fill_a(c, d.u(6.0), l.fg, 0.12);
+                                        }
+                                        d.text(c.x + d.u(5.0), cy, crate::chrome::TERM_GLYPH, BODY, false, if hot_t { l.fg } else { mix(l.dim, l.fg, 0.5) });
+                                    }
                                     self.hits.push((c.and(&view), Act::Terminal(*i)));
                                 }
                                 c.x - d.u(4.0)
@@ -347,8 +344,9 @@ impl Sidebar {
                             // Its terminals are the row's: the button just shows them lit.
                             (Act::Home, Some(_)) => {
                                 let tw = d.width(crate::chrome::TERM_GLYPH, BODY, false);
-                                d.text(right - tw - d.u(5.0), cy, crate::chrome::TERM_GLYPH, BODY, false, l.accent);
-                                right - tw - d.u(14.0)
+                                let c = Rect::new(right - tw - d.u(10.0), cy - d.u(12.0), tw + d.u(10.0), d.u(24.0));
+                                lit_glyph(d, c, l.accent, over);
+                                c.x - d.u(4.0)
                             }
                             _ if badge.is_empty() => right,
                             _ => d.text_right(right, cy - d.u(8.0), badge, SMALL, false, if *current { l.fg } else { l.dim }),
@@ -450,6 +448,14 @@ impl Sidebar {
         }
         v
     }
+}
+
+/// A terminal button that's lit (one is open) in `c`: on a fill of `tint`, in a lighter shade of
+/// it, bold (centred where the plain one sits).
+fn lit_glyph(d: &mut Desk, c: Rect, tint: u32, hot: bool) {
+    d.fill_a(c, d.u(6.0), tint, if hot { 0.42 } else { 0.28 });
+    let bw = d.width(crate::chrome::TERM_GLYPH, BODY, true);
+    d.text((c.x + (c.w - bw) / 2.0).round(), c.cy(), crate::chrome::TERM_GLYPH, BODY, true, mix(tint, 0xffffff, 0.55));
 }
 
 /// The sidebar's tint: the window's background a little toward its cards.

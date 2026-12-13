@@ -713,11 +713,18 @@ impl Chrome {
         r.text(fonts, text_x, baseline, &label, i == current, rgba(fg, fg_a * fade));
         let over_t = self.hover == Some(Hit::TabTerminal(i)) && self.drag.is_none();
         if t.terminal || i == current || hovered {
-            if over_t {
-                r.rounded(tr.x0, tr.y0, tr.x1, tr.y1, 5.0 * scale, rgba(p.bars_fg, 0.14 * fade));
+            if t.terminal {
+                // Lit: on a fill of the account's colour, in a lighter shade of it, bold (centred
+                // where the plain one sits, so nothing moves).
+                r.rounded(tr.x0, tr.y0, tr.x1, tr.y1, 5.0 * scale, rgba(tint, if over_t { 0.42 } else { 0.28 } * fade));
+                let bw = fonts.ui_width(TERM_GLYPH, true);
+                r.text(fonts, (gx + (gw - bw) / 2.0).round(), baseline, TERM_GLYPH, true, rgba(crate::desk::mix(tint, 0xffffff, 0.55), fade));
+            } else {
+                if over_t {
+                    r.rounded(tr.x0, tr.y0, tr.x1, tr.y1, 5.0 * scale, rgba(p.bars_fg, 0.14 * fade));
+                }
+                r.text(fonts, gx, baseline, TERM_GLYPH, false, rgba(p.bars_fg, if over_t { 1.0 } else { 0.82 } * fade));
             }
-            let c = if t.terminal { rgba(tint, fade) } else { rgba(p.bars_fg, if over_t { 0.95 } else { 0.5 } * fade) };
-            r.text(fonts, gx, baseline, TERM_GLYPH, false, c);
         }
         if shows(&tr) {
             self.hits.insert(at, (tr, Hit::TabTerminal(i)));

@@ -56,13 +56,14 @@ const ANSI: [u32; 16] = [
     0x6a6a72, 0xff9db4, 0xa8e6a0, 0xf5d97a, 0x9ab8ff, 0xdcb0ff, 0x8ae8e8, 0xf0f2f8,
 ];
 
-/// The sixteen colours as most terminals have them (Tango, GNOME Terminal's and VTE's).
+/// The sixteen colours as the desktop's terminal has them: GNOME Console's (libadwaita's),
+/// which VTE terminals built on it share.
 const STANDARD: [u32; 16] = [
-    0x2e3436, 0xcc0000, 0x4e9a06, 0xc4a000, 0x3465a4, 0x75507b, 0x06989a, 0xd3d7cf, //
-    0x555753, 0xef2929, 0x8ae234, 0xfce94f, 0x729fcf, 0xad7fa8, 0x34e2e2, 0xeeeeec,
+    0x241f31, 0xc01c28, 0x2ec27e, 0xf5c211, 0x1e78e4, 0x9841bb, 0x0ab9dc, 0xc0bfbc, //
+    0x5e5c64, 0xed333b, 0x57e389, 0xf8e45c, 0x51a1ff, 0xc061cb, 0x4fd2fd, 0xf6f5f4,
 ];
 
-/// The sixteen colours: the usual ones (`standard`) or Crud-Code's.
+/// The sixteen colours: the desktop terminal's (`standard`, the default) or Crud-Code's.
 pub fn palette(standard: bool) -> &'static [u32; 16] {
     if standard { &STANDARD } else { &ANSI }
 }
@@ -979,8 +980,8 @@ mod tests {
     fn colours_come_from_the_palette_the_cube_and_the_greys() {
         let c = Colors::default();
         assert_eq!(colour_at(1, &c, &ANSI), Some(ANSI[1]));
-        assert_eq!(colour_at(1, &c, palette(true)), Some(0xcc0000), "the usual red");
-        assert_eq!(colour_at(9, &c, palette(true)), Some(0xef2929));
+        assert_eq!(colour_at(1, &c, palette(true)), Some(0xc01c28), "the desktop terminal's red");
+        assert_eq!(colour_at(9, &c, palette(true)), Some(0xed333b));
         assert_eq!(colour_at(16, &c, &ANSI), Some(0x000000));
         assert_eq!(colour_at(196, &c, &ANSI), Some(0xff0000));
         assert_eq!(colour_at(232, &c, &ANSI), Some(0x080808));

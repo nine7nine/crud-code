@@ -1769,14 +1769,14 @@ impl Settings {
             .note(if contrast == crate::theme::Contrast::Normal { "The colours as they are" } else { "" }, COL_HINT),
         );
         v.push(Row::hint(format!("These are for {kind} themes like this one; {} themes keep their own choice.", if light { "dark" } else { "light" })));
-        let standard = self.cfg.terminal_colours.as_deref() == Some("standard");
+        let standard = self.cfg.terminal_standard();
         v.push(
             Row::control(
                 "Terminal colours",
-                "terminal_colours: the terminals' colours. Crud-Code's: its own sixteen, through the theme, the text colours and the contrast, as the conversation is. Standard: the usual sixteen (Tango, as GNOME Terminal has them), as programs ask for them, left alone.",
-                vec![Widget::Pills { opts: vec!["Crud-Code's".into(), "Standard".into()], sel: Some(usize::from(standard)), act: Act::TerminalColours }],
+                "terminal_colours: the terminals' colours. Standard: the desktop terminal's sixteen (GNOME Console's), as programs ask for them, left alone. Crud-Code's: its own sixteen, through the theme, the text colours and the contrast, as the conversation is.",
+                vec![Widget::Pills { opts: vec!["Standard".into(), "Crud-Code's".into()], sel: Some(usize::from(!standard)), act: Act::TerminalColours }],
             )
-            .note(if standard { "As programs ask for them" } else { "" }, COL_HINT),
+            .note(if standard { "As your terminal has them" } else { "" }, COL_HINT),
         );
         v.push(Row::gap());
         v.push(Row::heading("Window"));
@@ -2616,15 +2616,15 @@ impl Settings {
             }
             Act::TerminalColours => {
                 let standard = match how {
-                    How::Pick(i) => i == 1,
-                    How::Reset => false,
+                    How::Pick(i) => i == 0,
+                    How::Reset => true,
                     _ => return SetFx::default(),
                 };
                 self.edit_config(if standard { "terminal colours: standard" } else { "terminal colours: Crud-Code's" }, |m, _| {
                     if standard {
-                        m.insert("terminal_colours".into(), json!("standard"));
-                    } else {
                         m.shift_remove("terminal_colours");
+                    } else {
+                        m.insert("terminal_colours".into(), json!("crud-code"));
                     }
                     Ok(())
                 })
@@ -4567,12 +4567,17 @@ mod tests {
         assert_eq!(v["contrast"], json!("highest"));
         s.run(Act::Contrast, How::Pick(0));
         assert!(read(&s).get("contrast").is_none());
-        // The terminals' colours: standard is written, Crud-Code's takes the key away.
+        // The terminals' colours: standard unless Crud-Code's is chosen (written); standard takes
+        // the key away. A config that says "standard" (as one could) is standard too.
+        assert!(s.cfg.terminal_standard());
         s.run(Act::TerminalColours, How::Pick(1));
-        assert_eq!(read(&s)["terminal_colours"], json!("standard"));
-        assert_eq!(s.cfg.terminal_colours.as_deref(), Some("standard"));
+        assert_eq!(read(&s)["terminal_colours"], json!("crud-code"));
+        assert!(!s.cfg.terminal_standard());
         s.run(Act::TerminalColours, How::Pick(0));
         assert!(read(&s).get("terminal_colours").is_none());
+        assert!(s.cfg.terminal_standard());
+        s.cfg.terminal_colours = Some("standard".into());
+        assert!(s.cfg.terminal_standard());
         assert_eq!(s.cfg.text_colours_dark.as_deref(), Some(dark[0].name));
     }
 

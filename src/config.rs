@@ -97,8 +97,9 @@ pub struct Config {
     pub text_colours_dark: Option<String>,
     pub text_colours_light: Option<String>,
     pub contrast: Option<String>,
-    /// The terminals' colours: "standard" (the usual palette, as programs ask, left alone by the
-    /// theme, text colours and contrast); unset: Crud-Code's, through the theme like the rest.
+    /// The terminals' colours: unset (or "standard"), the desktop terminal's palette, as programs
+    /// ask, left alone by the theme, text colours and contrast; "crud-code": Crud-Code's, through
+    /// the theme like the rest.
     pub terminal_colours: Option<String>,
     /// Scroll the other way from the system's setting.
     pub reverse_scroll: bool,
@@ -435,6 +436,11 @@ pub fn migrate() {
 }
 
 impl Config {
+    /// The terminals' colours are the desktop terminal's (not Crud-Code's).
+    pub fn terminal_standard(&self) -> bool {
+        self.terminal_colours.as_deref() != Some("crud-code")
+    }
+
     /// Does `account`'s colour (work's, or the accent) fail to say which account it is?
     pub fn colour_shared(&self, account: &Account) -> bool {
         self.accounts.iter().filter(|a| a.is_work() == account.is_work()).count() > 1

@@ -278,7 +278,8 @@ fn themed(name: &str, opacity: Option<u8>, cfg: &Config) -> (theme::Palette, The
     let chosen = if light { cfg.text_colours_light.as_deref() } else { cfg.text_colours_dark.as_deref() };
     let text = chosen.and_then(|n| theme::TextColours::named(n, light));
     let map = theme::ColourMap::new(content).with_text(text, theme::Contrast::named(cfg.contrast.as_deref()), appearance.background);
-    let raw = Theme { fg, map: theme::ColourMap::new(theme::Content::Own), generation: render::generation() };
+    // The terminals in the desktop terminal's colours: its own text, white (black on light).
+    let raw = Theme { fg: if light { 0x000000 } else { 0xffffff }, map: theme::ColourMap::new(theme::Content::Own), generation: render::generation() };
     (theme::palette(&appearance), Theme { fg: map.plain(fg), map, generation: render::generation() }, raw)
 }
 
@@ -907,7 +908,7 @@ fn main() {
         };
         // (Lit for yours; a tab's light their tab's own button.)
         app.chrome.terminal = matches!(app.page, Some(Page::Terminal)) && app.terms.group.is_none();
-        app.terms.standard = app.cfg.terminal_colours.as_deref() == Some("standard");
+        app.terms.standard = app.cfg.terminal_standard();
         if want != window.title() {
             let _ = window.set_title(&want);
         }
