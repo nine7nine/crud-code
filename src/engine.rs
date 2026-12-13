@@ -48,6 +48,9 @@ pub struct SpawnOpts {
     pub extra_args: Vec<String>,
     /// `--settings` JSON laid over the account's (attribution_off).
     pub settings: Option<String>,
+    /// `--prompt-suggestions`: after each turn, a guess at the next prompt (a prompt_suggestion
+    /// message).
+    pub suggestions: bool,
     /// `--worktree <name>`: Claude Code makes a git worktree of the folder's repository and works
     /// there (only for the engine that makes it: later ones start in the worktree's folder).
     pub worktree: Option<String>,
@@ -93,6 +96,10 @@ impl SpawnOpts {
         }
         a.push("--permission-prompt-tool".into());
         a.push("stdio".into());
+        if self.suggestions {
+            a.push("--prompt-suggestions".into());
+            a.push("true".into());
+        }
         if let Some(id) = self.resume.as_deref().filter(|s| !s.is_empty()) {
             a.push("--resume".into());
             a.push(id.into());
@@ -324,6 +331,8 @@ mod tests {
         assert!(a.contains("--model opus --effort high --autocompact 150000"));
         assert!(!a.contains("--worktree"));
         assert!(SpawnOpts { worktree: Some("feat".into()), ..o.clone() }.args().join(" ").contains("--worktree feat"));
+        assert!(!o.args().iter().any(|a| a == "--prompt-suggestions"), "no guesses at the next prompt unless asked");
+        assert!(SpawnOpts { suggestions: true, ..o.clone() }.args().join(" ").contains("--prompt-suggestions true"));
         let at = SpawnOpts { resume_at: Some("m7".into()), ..o.clone() }.args().join(" ");
         assert!(at.contains("--resume abc --fork-session --resume-session-at m7"));
         assert!(a.ends_with("--add-dir /a --add-dir /b"));

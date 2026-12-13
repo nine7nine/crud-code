@@ -173,6 +173,7 @@ mod tests {
             notifications: true,
             keep_awake: true,
             auto_continue: false,
+            prompt_suggestions: false,
             window_size: None,
             graphics: crate::config::Graphics::Auto,
             text_colours_dark: None,

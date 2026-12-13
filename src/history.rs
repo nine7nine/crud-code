@@ -550,7 +550,7 @@ impl At {
         match self {
             At::Top => match k {
                 "message" => Some(At::Message),
-                "type" | "uuid" | "subtype" | "content" | "isSidechain" | "isMeta" | "isCompactSummary" | "isApiErrorMessage" | "attachment" | "origin" => Some(At::All),
+                "type" | "uuid" | "subtype" | "content" | "isSidechain" | "isMeta" | "isCompactSummary" | "isApiErrorMessage" | "attachment" | "origin" | "timestamp" => Some(At::All),
                 _ => None,
             },
             At::Message => (k == "content").then_some(At::Parts),
@@ -709,10 +709,13 @@ struct Loader {
     /// there when they're shown).
     path: Option<Arc<Path>>,
     at: u64,
+    /// When the entry being read was written (its blocks' time).
+    when: Option<i64>,
 }
 
 impl Loader {
-    fn push(&mut self, b: Block) {
+    fn push(&mut self, mut b: Block) {
+        b.at = b.at.or(self.when);
         self.blocks.push(b);
     }
 
@@ -731,6 +734,7 @@ impl Loader {
 
     fn entry(&mut self, v: &Value) {
         self.uuid = None;
+        self.when = v.get("timestamp").and_then(Value::as_str).and_then(crate::protocol::parse_iso);
         if flag(v, "isSidechain") {
             return;
         }
@@ -1234,6 +1238,21 @@ mod tests {
         assert_eq!(message_before(&path, "u2"), Some(Some("a1".into())), "past the attachment and the system line");
         assert_eq!(message_before(&path, "u1"), Some(None), "the first prompt: a fresh start");
         assert_eq!(message_before(&path, "nope"), None);
+    }
+
+    #[test]
+    fn messages_keep_the_time_they_were_written() {
+        let dir = std::env::temp_dir().join(format!("crud-stamps-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.jsonl");
+        let lines = [
+            r#"{"type":"user","uuid":"u1","timestamp":"2026-12-13T01:23:45.678Z","message":{"role":"user","content":"hello"}}"#,
+            r#"{"type":"assistant","uuid":"a1","parentUuid":"u1","timestamp":"2026-12-13T01:24:10.000Z","message":{"role":"assistant","content":[{"type":"text","text":"hi"}]}}"#,
+        ];
+        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+        let at: Vec<Option<i64>> = load(&path).iter().map(|b| b.at).collect();
+        assert_eq!(at, [crate::protocol::parse_iso("2026-12-13T01:23:45Z"), crate::protocol::parse_iso("2026-12-13T01:24:10Z")]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

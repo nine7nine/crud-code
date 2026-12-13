@@ -287,6 +287,13 @@ const CC_KEYS: &[CcKey] = &[
     CcKey { group: "Behaviour", label: "Spinner tips", path: &["spinnerTipsEnabled"], kind: Ck::Bool { default: true, invert: false }, help: "spinnerTipsEnabled: tips under the working spinner." },
     CcKey {
         group: "Behaviour",
+        label: "Message times",
+        path: &["showMessageTimestamps"],
+        kind: Ck::Bool { default: false, invert: false },
+        help: "showMessageTimestamps: each of your messages and Claude's replies stamped at the right with the time it arrived (in timeFormat: 12-hour, 24-hour, 24-hour-utc or a strftime pattern).",
+    },
+    CcKey {
+        group: "Behaviour",
         label: "Reduce motion",
         path: &["prefersReducedMotion"],
         kind: Ck::Bool { default: false, invert: false },
@@ -388,6 +395,7 @@ enum Act {
     Notifications,
     KeepAwake,
     AutoContinue,
+    PromptSuggestions,
     /// The window's size when it opens: typed (or Del for the default).
     WindowSize,
     /// … or this window's.
@@ -1834,6 +1842,14 @@ impl Settings {
             "auto_continue: when a turn stops at the plan's limit, the tab sends “continue” a minute after the limit resets. That uses plan usage, as any message does. Esc in the tab, or sending something yourself, calls it off.",
             vec![Widget::Toggle { on, act: Act::AutoContinue }],
         ));
+        v.push(Row::gap());
+        v.push(Row::heading("Suggestions"));
+        let on = self.raw_get(&["prompt_suggestions"]).and_then(Value::as_bool).unwrap_or(false);
+        v.push(Row::control(
+            "Suggest what to send next",
+            "prompt_suggestions: after each reply, Claude guesses what you might send next. It shows faintly in the empty input box, and Tab takes it. Each guess uses a little plan usage. Tabs started from now on.",
+            vec![Widget::Toggle { on, act: Act::PromptSuggestions }],
+        ));
         v
     }
 
@@ -2658,6 +2674,13 @@ impl Settings {
             Act::KeepAwake => match toggle(&how) {
                 Some(on) => self.edit_config(&format!("keep awake {}", if on { "on" } else { "off" }), |m, _| {
                     m.insert("keep_awake".into(), json!(on));
+                    Ok(())
+                }),
+                None => SetFx::default(),
+            },
+            Act::PromptSuggestions => match toggle(&how) {
+                Some(on) => self.edit_config(&format!("suggestions {}", if on { "on" } else { "off" }), |m, _| {
+                    m.insert("prompt_suggestions".into(), json!(on));
                     Ok(())
                 }),
                 None => SetFx::default(),
@@ -4431,6 +4454,7 @@ mod tests {
             notifications: true,
             keep_awake: true,
             auto_continue: false,
+            prompt_suggestions: false,
             window_size: None,
             graphics: crate::config::Graphics::Auto,
             text_colours_dark: None,
@@ -4948,6 +4972,7 @@ mod tests {
             notifications: true,
             keep_awake: true,
             auto_continue: false,
+            prompt_suggestions: false,
             window_size: None,
             graphics: crate::config::Graphics::Auto,
             text_colours_dark: None,

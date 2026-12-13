@@ -893,6 +893,14 @@ pub(crate) fn fill(g: &mut Grid, row: i32, x0: i32, x1: i32, bg: u32) {
     }
 }
 
+/// `at` (unix seconds) as a message time: in `fmt` (strftime), in `tz`; on one line, short. Empty
+/// when the format can't be used.
+fn stamp(at: i64, fmt: &str, tz: &jiff::tz::TimeZone) -> String {
+    let Ok(ts) = jiff::Timestamp::from_second(at) else { return String::new() };
+    let t = jiff::fmt::strtime::format(fmt, &ts.to_zoned(tz.clone())).unwrap_or_default();
+    t.lines().next().unwrap_or("").chars().take(24).collect()
+}
+
 /// Blank cells with no background of their own (a panel shows through).
 pub(crate) fn clear(g: &mut Grid, row: i32, x0: i32, x1: i32) {
     g.set_bg_default();
@@ -1587,6 +1595,21 @@ impl Pane {
         }
     }
 
+    /// Claude Code's showMessageTimestamps, when on: the times' format (from timeFormat) and
+    /// whether they're in UTC.
+    fn stamp_format(&self) -> Option<(String, bool)> {
+        let eff = self.s.settings_detail.as_ref()?.get("effective")?;
+        if eff.get("showMessageTimestamps").and_then(Value::as_bool) != Some(true) {
+            return None;
+        }
+        Some(match eff.get("timeFormat").and_then(Value::as_str).unwrap_or("auto") {
+            "12-hour" => ("%I:%M %p".into(), false),
+            "24-hour-utc" => ("%H:%M".into(), true),
+            f if f.contains('%') => (f.into(), false),
+            _ => ("%H:%M".into(), false),
+        })
+    }
+
     /// What view line `at` shows, to find it again once the view is rebuilt: the first line from
     /// it that isn't a gap between blocks, and how far before that it is.
     fn view_place(&self, at: usize) -> Option<(ViewRef, usize)> {
@@ -1820,7 +1843,10 @@ impl Pane {
             self.anchor = self.anchor_at_view(first, 0);
         }
         let finding = self.find.as_ref().is_some_and(|f| !f.query.is_empty());
-        self.layout_blocks(w, body as usize, finding);
+        // Message times (showMessageTimestamps): in a margin of their own at the right.
+        let stamps = self.stamp_format().filter(|_| w >= 50).map(|(f, utc)| (f, if utc { jiff::tz::TimeZone::UTC } else { jiff::tz::TimeZone::system() }));
+        let stamp_w = stamps.as_ref().map_or(0, |(f, tz)| str_width(&stamp(jiff::Timestamp::now().as_second(), f, tz)) + 2);
+        self.layout_blocks(w - stamp_w, body as usize, finding);
         let total = self.view.len();
         let max_scroll = total.saturating_sub(body as usize);
         let held = if self.hold > 0 {
@@ -1907,6 +1933,22 @@ impl Pane {
                     None => g.set_bg_default(),
                 }
                 x += g.put_cols_yx(y, x, w - x, &sp.text);
+            }
+            if let (Some((f, tz)), ViewRef::Line(bi, 0)) = (&stamps, self.view[li])
+                && line.code.is_none()
+                && let Some(b) = self.s.blocks.get(bi)
+                && matches!(b.kind, Kind::User | Kind::Assistant)
+                && let Some(at) = b.at
+            {
+                let t = stamp(at, f, tz);
+                g.set_fg(COL_HINT);
+                g.set_styles(0);
+                match line.row_bg {
+                    Some(bg) => g.set_bg(bg),
+                    None => g.set_bg_default(),
+                }
+                let tw = str_width(&t).min(stamp_w - 1);
+                g.put_cols_yx(y, w - 1 - tw, tw, &t);
             }
             if let ViewRef::Line(bi, ln) = self.view[li]
                 && Some(bi) == streaming
@@ -2208,8 +2250,22 @@ impl Pane {
             g.set_bg_default();
             if text.is_empty() && self.images.is_empty() {
                 g.set_fg(COL_HINT);
-                let hint = if self.s.busy && !perm { "type to tell Claude now: it reads it at its next step" } else { "" };
-                g.put_cols_yx(i_top, lm + 3, content_w - lm - 3, hint);
+                let room = content_w - lm - 3;
+                match self.s.suggestion.as_deref().filter(|_| !self.s.busy && !perm) {
+                    // Claude's guess at what's next: Tab takes it.
+                    Some(guess) => {
+                        const TAKE: &str = "  tab";
+                        let guess = guess.lines().next().unwrap_or("");
+                        let x = lm + 3 + g.put_cols_yx(i_top, lm + 3, room - str_width(TAKE), guess);
+                        g.set_styles(crate::grid::BOLD);
+                        g.put_cols_yx(i_top, x, room - (x - lm - 3), TAKE);
+                        g.set_styles(0);
+                    }
+                    None => {
+                        let hint = if self.s.busy && !perm { "type to tell Claude now: it reads it at its next step" } else { "" };
+                        g.put_cols_yx(i_top, lm + 3, room, hint);
+                    }
+                }
             }
             if perm {
                 cursor = None;
@@ -3591,6 +3647,17 @@ impl Pane {
                 return fx;
             }
             Key::Tab => {
+                // Nothing to complete in an empty box: Claude's guess at what's next, if any.
+                if self.menu.is_none()
+                    && self.ed.is_empty()
+                    && self.images.is_empty()
+                    && !self.s.busy
+                    && let Some(guess) = self.s.suggestion.take()
+                {
+                    self.ed.paste(&guess);
+                    self.menu_update();
+                    return fx;
+                }
                 self.menu_accept();
                 return fx;
             }
@@ -5681,6 +5748,61 @@ mod tests {
         let c = p.cache[1].as_ref().expect("laid out");
         assert!(c.grown.is_none());
         assert_eq!(c.lines, whole(&p));
+    }
+
+    #[test]
+    fn messages_are_stamped_with_their_time_when_claude_code_says_so() {
+        let account = crate::config::Account { name: "personal".into(), config_dir: Some("/nonexistent".into()), work: false };
+        let mut s = Session::new(account, "/tmp".into(), "true".into(), std::sync::Arc::new(|| {}));
+        let at = crate::protocol::parse_iso("2026-12-13T01:23:00Z").unwrap();
+        for (kind, text) in [(Kind::User, "hello"), (Kind::Assistant, "Hi there."), (Kind::Sys, "a note")] {
+            s.blocks.push(Block { at: Some(at), ..Block::new(kind, text) });
+        }
+        let mut p = Pane::bare(s, std::sync::Arc::new(|| {}));
+        let mut g = Grid::new(24, 80);
+        let now = Instant::now();
+        let text = |g: &Grid, y: i32| (0..80).map(|x| g.cell(y, x).ch).collect::<String>();
+        let stamped = |g: &Grid| (0..24).map(|y| text(g, y)).filter(|l| l.trim_end().ends_with("01:23")).collect::<Vec<_>>();
+        p.draw(&mut g, now);
+        assert!(stamped(&g).is_empty(), "off unless Claude Code's setting is on");
+        p.s.settings_detail = Some(json!({"effective": {"showMessageTimestamps": true, "timeFormat": "24-hour-utc"}}));
+        p.draw(&mut g, now);
+        let rows = stamped(&g);
+        assert_eq!(rows.len(), 2, "your message and Claude's, not notes: {rows:?}");
+        assert!(rows[0].contains("hello") && rows[1].contains("Hi there."), "{rows:?}");
+        assert!(rows.iter().all(|l| l.chars().nth(78) == Some('3')), "at the right, short of the edge: {rows:?}");
+        // A format jiff can't use: no time rather than a crash.
+        assert_eq!(stamp(at, "%H:%M %", &jiff::tz::TimeZone::UTC), "");
+        assert_eq!(stamp(at, "%I:%M %p", &jiff::tz::TimeZone::UTC), "01:23 AM");
+    }
+
+    #[test]
+    fn claudes_guess_at_whats_next_shows_in_the_empty_box_and_tab_takes_it() {
+        let account = crate::config::Account { name: "personal".into(), config_dir: Some("/nonexistent".into()), work: false };
+        let mut s = Session::new(account, "/tmp".into(), "true".into(), std::sync::Arc::new(|| {}));
+        s.blocks.push(Block::new(Kind::Assistant, "Done: the tests pass."));
+        s.suggestion = Some("commit it".into());
+        let mut p = Pane::bare(s, std::sync::Arc::new(|| {}));
+        let mut g = Grid::new(24, 80);
+        let now = Instant::now();
+        p.draw(&mut g, now);
+        let text = |g: &Grid, y: i32| (0..80).map(|x| g.cell(y, x).ch).collect::<String>();
+        assert!((0..24).any(|y| text(&g, y).contains("commit it  tab")), "shown, with its key");
+        // Typed over, it's gone; emptied again, back.
+        p.text("x");
+        p.draw(&mut g, now);
+        assert!(!(0..24).any(|y| text(&g, y).contains("commit it")), "not over what's typed");
+        p.key(Key::Backspace, Mods::default());
+        p.key(Key::Tab, Mods::default());
+        assert_eq!(p.ed.text(), "commit it", "Tab takes it");
+        assert_eq!(p.s.suggestion, None);
+        // While Claude works, none.
+        p.ed.clear();
+        (p.s.suggestion, p.s.busy) = (Some("commit it".into()), true);
+        p.draw(&mut g, now);
+        assert!(!(0..24).any(|y| text(&g, y).contains("commit it")), "not while Claude works");
+        p.key(Key::Tab, Mods::default());
+        assert!(p.ed.is_empty());
     }
 
     #[test]

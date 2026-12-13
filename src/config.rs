@@ -14,6 +14,7 @@
 //!   "notifications": true,
 //!   "keep_awake": true,
 //!   "auto_continue": false,
+//!   "prompt_suggestions": false,
 //!   "window_size": [1180, 820],
 //!   "graphics": "auto",
 //!   "sandbox": {
@@ -104,6 +105,9 @@ pub struct Config {
     pub keep_awake: bool,
     /// When a turn stops at the plan's limit, continue once it resets (uses plan usage).
     pub auto_continue: bool,
+    /// After each reply, Claude's guess at what you'll send next, in the empty input box (Tab
+    /// takes it). Off unless turned on: each guess uses plan usage.
+    pub prompt_suggestions: bool,
     /// The window's size when it opens (--size wins), width × height.
     pub window_size: Option<(u32, u32)>,
     /// What draws the window (from the next start).
@@ -306,6 +310,7 @@ struct Raw {
     notifications: Option<bool>,
     keep_awake: Option<bool>,
     auto_continue: Option<bool>,
+    prompt_suggestions: Option<bool>,
     window_size: Option<Vec<u32>>,
     graphics: Option<String>,
 }
@@ -331,6 +336,7 @@ pub fn known_keys(path: &[&str]) -> Option<&'static [&'static str]> {
             "notifications",
             "keep_awake",
             "auto_continue",
+            "prompt_suggestions",
             "window_size",
             "graphics",
         ],
@@ -512,6 +518,7 @@ impl Config {
             notifications: raw.notifications.unwrap_or(true),
             keep_awake: raw.keep_awake.unwrap_or(true),
             auto_continue: raw.auto_continue.unwrap_or(false),
+            prompt_suggestions: raw.prompt_suggestions.unwrap_or(false),
             window_size: raw.window_size.filter(|v| v.len() == 2 && window_size_ok(v[0], v[1])).map(|v| (v[0], v[1])),
             graphics: raw.graphics.as_deref().and_then(Graphics::parse).unwrap_or_default(),
         }
@@ -583,6 +590,7 @@ mod tests {
             notifications: true,
             keep_awake: true,
             auto_continue: false,
+            prompt_suggestions: false,
             window_size: None,
             graphics: crate::config::Graphics::Auto,
             text_colours_dark: None,

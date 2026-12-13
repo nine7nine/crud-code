@@ -53,11 +53,29 @@ pub struct Block {
     pub browse: Option<Box<crate::browse::Browse>>,
     /// What a display tool's result shows besides text (a log's problems, …).
     pub panel: Option<std::sync::Arc<crate::panel::Panel>>,
+    /// When it arrived (unix seconds; the transcript's time when resumed), for
+    /// showMessageTimestamps.
+    pub at: Option<i64>,
 }
 
 impl Block {
     pub fn new(kind: Kind, text: impl Into<String>) -> Block {
-        Block { kind, text: text.into(), tool_use_id: None, tool: None, input: None, parent: None, is_error: false, queued: false, line: None, uuid: None, pics: Vec::new(), browse: None, panel: None }
+        Block {
+            kind,
+            text: text.into(),
+            tool_use_id: None,
+            tool: None,
+            input: None,
+            parent: None,
+            is_error: false,
+            queued: false,
+            line: None,
+            uuid: None,
+            pics: Vec::new(),
+            browse: None,
+            panel: None,
+            at: None,
+        }
     }
 }
 
@@ -388,6 +406,11 @@ pub struct Session {
     pub mcp_ready: bool,
     /// Continue by itself when the plan's limit resets (the auto_continue setting).
     pub auto_continue: bool,
+    /// Ask the engine for a guess at the next prompt after each turn (the prompt_suggestions
+    /// setting; from the next engine started).
+    pub suggestions: bool,
+    /// The engine's latest guess at what the user sends next (shown in the empty input box).
+    pub suggestion: Option<String>,
     /// The engine said the plan's limit is reached: when it resets (epoch seconds; 0: not said).
     limited: Option<i64>,
     /// When this tab sends "continue" (epoch seconds), the limit having reset.
@@ -510,6 +533,8 @@ impl Session {
             memory_ready: false,
             mcp_ready: false,
             auto_continue: false,
+            suggestions: false,
+            suggestion: None,
             limited: None,
             continue_at: None,
             worktree: None,
@@ -902,7 +927,8 @@ impl Session {
         }
     }
 
-    pub fn push(&mut self, b: Block) -> usize {
+    pub fn push(&mut self, mut b: Block) -> usize {
+        b.at = b.at.or_else(|| Some(jiff::Timestamp::now().as_second()));
         self.blocks.push(b);
         self.version += 1;
         self.blocks.len() - 1
@@ -945,6 +971,7 @@ impl Session {
             let d = crate::sandbox::describe(p);
             self.note(Kind::Sys, format!("⛉ {d}"));
         }
+        self.opts.suggestions = self.suggestions;
         self.opts.resume = resume;
         self.opts.fork = fork;
         self.opts.resume_at = self.resume_at.take().filter(|_| self.opts.resume.is_some());
@@ -1443,6 +1470,13 @@ impl Session {
                 self.attention = true;
                 self.notice = Some((title, text.lines().next().unwrap_or("").chars().take(140).collect()));
             }
+            Msg::Suggestion(t) => {
+                let t = t.trim();
+                if self.suggestions && !self.busy && !t.is_empty() {
+                    self.suggestion = Some(t.to_string());
+                    self.version += 1;
+                }
+            }
             Msg::Bridge(state) => {
                 // (After it's turned off, a late "disconnected" doesn't bring the header back.)
                 if self.remote.on {
@@ -1783,6 +1817,7 @@ impl Session {
     /// `submit`, marking the turn so its end shows up in `tagged_done` (a handoff's task).
     pub fn submit_tagged(&mut self, text: &str, images: Vec<Image>, tag: u64) {
         self.cancel_continue();
+        self.suggestion = None;
         let mut b = Block::new(Kind::User, text);
         b.uuid = Some(protocol::new_uuid());
         if !images.is_empty() {
@@ -2307,6 +2342,16 @@ mod tests {
         s.blocks.push(call);
         s.tool_names.insert("toolu_9".into(), crate::sanitizer::TOOL.into());
         s.apply(Msg::ToolResults { results: vec![protocol::ToolResult { tool_use_id: "toolu_9".into(), text: "Shown to the user".into(), is_error: false, pics: Vec::new() }], parent: None });
+        // (A guess at the next prompt is kept only when asked for, and not mid-turn.)
+        s.apply(Msg::Suggestion("run it again".into()));
+        assert_eq!(s.suggestion, None, "not asked for");
+        (s.suggestions, s.busy) = (true, true);
+        s.apply(Msg::Suggestion("run it again".into()));
+        assert_eq!(s.suggestion, None, "not mid-turn");
+        s.busy = false;
+        s.apply(Msg::Suggestion("  run it again \n".into()));
+        assert_eq!(s.suggestion.as_deref(), Some("run it again"));
+        s.suggestion = None;
         let shown = s.blocks.last().unwrap();
         assert!(matches!(shown.panel.as_deref(), Some(crate::panel::Panel::Sanitizer(s)) if s.log.issues.len() == 1 && s.log.issues[0].kind == "heap-use-after-free"), "{:?}", shown.panel);
         assert!(s.panels.is_empty(), "taken by its result");

@@ -185,6 +185,9 @@ def assistant(content):
 def result(text):
     out({"type": "result", "subtype": "success", "is_error": False, "result": text, "session_id": SESSION,
          "total_cost_usd": 0.001, "duration_ms": 900, "usage": {}})
+    # Started with --prompt-suggestions: a guess at the next prompt, as the real one sends.
+    if "--prompt-suggestions" in sys.argv:
+        out({"type": "prompt_suggestion", "suggestion": "commit these changes", "uuid": str(uuid.uuid4()), "session_id": SESSION})
 
 
 def system(subtype, **kw):

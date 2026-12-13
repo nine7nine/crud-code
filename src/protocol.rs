@@ -248,6 +248,8 @@ pub enum Msg {
     },
     /// Remote Control's connection: "ready", "connected", "reconnecting", "failed", …
     Bridge(String),
+    /// After a turn (with --prompt-suggestions): a guess at what the user sends next.
+    Suggestion(String),
     /// The engine withdrew one of its requests (a permission or question answered elsewhere).
     Cancelled(String),
     /// JSON-RPC for an MCP server Crud-Code serves in-process.
@@ -540,6 +542,7 @@ pub fn parse(v: Value) -> Msg {
             }
         }
         "control_cancel_request" => Msg::Cancelled(s(&v, "request_id").unwrap_or_default()),
+        "prompt_suggestion" => Msg::Suggestion(["suggestion", "prompt", "text"].iter().find_map(|k| s(&v, k)).unwrap_or_default()),
         "rate_limit_event" => {
             let info = &v["rate_limit_info"];
             let w = &info["unifiedWindows"];
@@ -609,6 +612,8 @@ mod tests {
 
     #[test]
     fn results_report_the_context_window() {
+        let v: Value = serde_json::from_str(r#"{"type":"prompt_suggestion","suggestion":"commit it","uuid":"u1","session_id":"s1"}"#).unwrap();
+        assert!(matches!(parse(v), Msg::Suggestion(t) if t == "commit it"));
         let v: Value = serde_json::from_str(r#"{"type":"result","subtype":"success","is_error":false,"duration_ms":1825,"result":"done","session_id":"s1","total_cost_usd":0.0047,"modelUsage":{"claude-haiku-5-5":{"contextWindow":1000000}}}"#).unwrap();
         let Msg::Result { context_window, cost, text, .. } = parse(v) else { panic!() };
         assert_eq!(context_window, Some(1_000_000));
