@@ -50,6 +50,29 @@ const TOOLCHAINS: &[&str] = &[
     ".ssh/known_hosts",
 ];
 
+/// The shell's start-up files that [`sourced`] looks through.
+const SHELL_RC: &[&str] = &[".bashrc", ".bash_profile", ".profile"];
+
+/// The `~/.bash…` files the shell's start-up files name (`source ~/.bash_aliases`, completions…),
+/// so a sandboxed shell finds what its own `.bashrc` pulls in. Its history never.
+fn sourced(home: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for rc in SHELL_RC {
+        let Ok(text) = std::fs::read_to_string(home.join(rc)) else { continue };
+        for line in text.lines().map(str::trim).filter(|l| !l.starts_with('#')) {
+            for word in line.split(|c: char| c.is_whitespace() || ";&|()[]=\"'`".contains(c)) {
+                let rest = ["~/", "$HOME/", "${HOME}/"].iter().find_map(|p| word.strip_prefix(p));
+                let Some(name) = rest.map(|r| r.trim_end_matches(['"', '\'', ';'])) else { continue };
+                let first = name.split('/').next().unwrap_or("");
+                if first.starts_with(".bash") && !first.starts_with(".bash_history") && !name.contains("..") && !out.contains(&home.join(name)) {
+                    out.push(home.join(name));
+                }
+            }
+        }
+    }
+    out
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Kind {
     /// Allowlist: nothing of home but what's bound.
@@ -209,6 +232,7 @@ fn policy_in(cfg: &Config, account: &Account, cwd: &Path, add_dirs: &[String], h
             rw.extend(folders(true));
             rw.extend(sb.allow);
             let mut ro: Vec<PathBuf> = TOOLCHAINS.iter().map(|t| home.join(t)).collect();
+            ro.extend(sourced(home));
             ro.extend(sb.allow_ro);
             // The engine binary, wherever it lives.
             if let Some(b) = cfg.claude_bin.as_deref().map(PathBuf::from).filter(|b| b.is_absolute()).or_else(|| which(cfg.claude_bin.as_deref().unwrap_or("claude"))) {
@@ -379,6 +403,21 @@ mod tests {
         args.extend(["/bin/sh".into(), "-c".into(), script.into()]);
         let o = Command::new("bwrap").args(&args).env("HOME", home).output().unwrap();
         (o.status.success(), String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr))
+    }
+
+    #[test]
+    fn what_the_shells_start_up_files_source_comes_too_but_never_its_history() {
+        let home = std::env::temp_dir().join(format!("crud-rc-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            home.join(".bashrc"),
+            "# source ~/.bash_old\nsource ~/.bash_predict_completions\n[ -f \"$HOME/.bash_aliases\" ] && . \"$HOME/.bash_aliases\"\n. ${HOME}/.bash.d/git.sh; cat ~/.bash_history\nsource ~/.secrets\nsource ~/.bash_x/../.ssh/id\n",
+        )
+        .unwrap();
+        std::fs::write(home.join(".profile"), "if [ -f ~/.bash_functions ]; then . ~/.bash_functions; fi\n").unwrap();
+        let names: Vec<String> = sourced(&home).iter().map(|p| p.strip_prefix(&home).unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, [".bash_predict_completions", ".bash_aliases", ".bash.d/git.sh", ".bash_functions"]);
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]
