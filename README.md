@@ -206,13 +206,20 @@ it too.
   sent, so a resumed conversation shows it again, and it costs about what the same thing in
   Markdown would.
 - **Running processes, live:** ask what's running or how much CPU or memory something takes
-  ("how much is crud-code using?") and Claude uses Crud-Code's `show_processes` tool rather than
-  `ps` and `top`: a small panel in the conversation with each process under its parent, its CPU
-  now (a bar of one core), its memory (its share, PSS, so shared memory isn't counted twice),
-  threads and age, the totals, and the last minute of CPU. Crud-Code reads `/proc` itself, every
-  second while the panel is on screen and not at all when it isn't; **Stop** freezes it,
-  **Resume** carries on. The pointer over a process shows its command line. Claude hears the
-  figures once, short. A work tab sees only the processes in its own sandbox.
+  ("how much is crud-code using?", "top 30 processes", "the real-time audio threads", "kernel
+  threads by CPU") and Claude uses Crud-Code's `show_processes` tool rather than `ps` and `top`:
+  a panel in the conversation with each one's CPU now (a bar of one core), memory (its share,
+  PSS, so shared memory isn't counted twice), threads, scheduling (FIFO or RR priority, nice),
+  user and age, the totals, and the last minute of CPU. Named processes come under their
+  parents, with their children; otherwise it's a ranked list, as long as you asked for (up to
+  100), by CPU, memory, threads, priority, newest, oldest or name, picked when shown so the
+  rows stay put. Either can be only kernel threads (or none), only real-time ones, one user's,
+  or those running, blocked or zombies; and it can list threads rather than processes (a real-time
+  audio thread usually lives in an ordinary process). Crud-Code reads `/proc` itself (everyone's
+  processes and the kernel's threads), every second while the panel is on screen and not at all
+  when it isn't; **Stop** freezes it, **Resume** carries on. The pointer over one shows its
+  command line. Claude hears the figures once, short. A work tab sees only the processes in its
+  own sandbox.
 - **Profiles:** after profiling something with `perf`, Claude hands the `perf.data` (or folded
   stacks from another profiler, or `perf script`'s saved output) to Crud-Code's `show_profile`
   tool rather than reading `perf report`. A flame graph in the conversation (each thread, then

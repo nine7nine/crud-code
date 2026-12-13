@@ -1208,9 +1208,12 @@ impl Session {
                 let args = m["params"]["arguments"].clone();
                 let root = if self.sandbox.is_some() { Some(self.engine_pid().unwrap_or(u32::MAX)) } else { None };
                 let (spec, wake) = (crate::procs::Spec::from(&args, root), self.wake.clone());
-                self.start_job(request_id, rpc_id.clone(), "show_processes", &args, move || {
-                    let live = crate::procs::Live::new(spec, wake);
-                    crate::panel::Done { text: live.reply(), is_error: false, panel: Some(crate::panel::Panel::Processes(std::sync::Arc::new(live))) }
+                self.start_job(request_id, rpc_id.clone(), "show_processes", &args, move || match spec.problem.clone() {
+                    Some(why) => crate::panel::Done { text: why, is_error: true, panel: None },
+                    None => {
+                        let live = crate::procs::Live::new(spec, wake);
+                        crate::panel::Done { text: live.reply(), is_error: false, panel: Some(crate::panel::Panel::Processes(std::sync::Arc::new(live))) }
+                    }
                 });
                 return;
             }

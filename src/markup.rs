@@ -835,12 +835,7 @@ fn tool(o: &mut Out, b: &Block, expand: bool) {
             named(&mut head, "GitHub", &sanitize(&what))
         }
         crate::profile::TOOL => named(&mut head, "Profile", &sanitize(&crate::config::tilde(std::path::Path::new(&s("path"))))),
-        crate::procs::TOOL => {
-            let list =
-                |k: &str| input.get(k).and_then(Value::as_array).map(|a| a.iter().map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string)).collect::<Vec<_>>().join(", ")).unwrap_or_default();
-            let what = [list("names"), list("pids")].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", ");
-            named(&mut head, "Processes", &sanitize(if what.is_empty() { "the busiest" } else { &what }))
-        }
+        crate::procs::TOOL => named(&mut head, "Processes", &sanitize(&crate::procs::Spec::from(&input, None).phrase(true))),
         crate::gitview::GIT_TOOL => {
             let what = if input.get("changes").and_then(Value::as_bool) == Some(true) { "Show changes" } else { "Show git history" };
             named(&mut head, what, &sanitize(&crate::config::tilde(std::path::Path::new(&s("path")))))
