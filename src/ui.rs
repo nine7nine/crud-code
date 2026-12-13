@@ -6544,6 +6544,17 @@ mod tests {
         // Rust's block: copy only.
         let rust = lines.iter().position(|l| l.contains("fn main")).unwrap();
         assert!(lines[rust].contains("copy") && !lines[rust].contains(">_"), "{:?}", lines[rust]);
+        // A block given no language: a command's has the button, a program's output hasn't.
+        let account = crate::config::Account { name: "personal".into(), config_dir: Some("/nonexistent".into()), work: false };
+        let mut s = Session::new(account, "/tmp".into(), "true".into(), std::sync::Arc::new(|| {}));
+        s.blocks.push(Block::new(Kind::Assistant, "Install it:\n\n```\nsudo pacman -U crud.pkg.tar.zst\n```\n\nIt said:\n\n```\ntest result: ok. 12 passed\n```".to_string()));
+        let mut p = Pane::bare(s, std::sync::Arc::new(|| {}));
+        let mut g = Grid::new(rows, cols);
+        p.draw(&mut g, Instant::now());
+        let lines = screen(&g, rows, cols);
+        let install = lines.iter().find(|l| l.contains("sudo pacman")).unwrap();
+        let said = lines.iter().find(|l| l.contains("test result")).unwrap();
+        assert!(install.contains(">_") && !said.contains(">_"), "{install:?} {said:?}");
     }
 
     #[test]

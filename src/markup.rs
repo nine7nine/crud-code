@@ -1444,6 +1444,8 @@ struct Fence {
     len: usize,
     indent: usize,
     lang: Lang,
+    /// No language given (```): its first line decides (a command: shell).
+    untagged: bool,
 }
 
 fn fence_open(line: &str) -> Option<Fence> {
@@ -1459,7 +1461,62 @@ fn fence_open(line: &str) -> Option<Fence> {
         return None;
     }
     let tag = info.split(|c: char| c.is_whitespace() || c == '{' || c == ',').next().unwrap_or("");
-    Some(Fence { ch, len, indent, lang: Lang::from_tag(tag) })
+    Some(Fence { ch, len, indent, lang: Lang::from_tag(tag), untagged: tag.is_empty() })
+}
+
+/// Whether a code block given no language is commands to run: its first line (past comments) is
+/// a prompt's (`$ `), or starts with sudo, a shell builtin, a program's path, or a program
+/// installed here. Not a line of output ("test result: ok") or of another language ("import os").
+fn commands(body: &[&str]) -> bool {
+    let Some(first) = body.iter().map(|l| l.trim()).find(|l| !l.is_empty() && !(l.starts_with('#') && !l.starts_with("#!"))) else { return false };
+    if first.starts_with("$ ") || first.starts_with("#!") && first.contains("sh") {
+        return true;
+    }
+    let mut words = first.split_whitespace().skip_while(|w| w.split_once('=').is_some_and(|(k, _)| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')));
+    let Some(cmd) = words.next() else { return false };
+    // "error: …", "test result: ok": what a program said.
+    if cmd.ends_with(':') || words.next().is_some_and(|w| w.ends_with(':')) || first.ends_with(['{', ':', ';']) {
+        return false;
+    }
+    // Shell builtins, and programs every system has.
+    const KNOWN: &[&str] = &[
+        "sudo", "doas", "cd", "export", "source", ".", "echo", "printf", "unset", "alias", "eval", "exec", "ulimit", "umask", "pushd", "popd", "env", "nohup", "time", "chmod", "chown", "mkdir", "rm",
+        "cp", "mv", "ln",
+    ];
+    // Words that start lines of other languages, and are programs too (ImageMagick's import).
+    const NOT: &[&str] = &["import", "from", "use", "package", "return", "select", "with", "def", "class", "let", "const", "var"];
+    if KNOWN.contains(&cmd) {
+        return true;
+    }
+    if NOT.contains(&cmd.to_ascii_lowercase().as_str()) {
+        return false;
+    }
+    if cmd.starts_with("./") || cmd.starts_with("~/") {
+        return true;
+    }
+    if cmd.starts_with('/') {
+        return executable(std::path::Path::new(cmd));
+    }
+    cmd.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+')) && installed(cmd)
+}
+
+fn executable(p: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+/// Whether `cmd` is a program in PATH (asked once each).
+fn installed(cmd: &str) -> bool {
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, bool>>> = std::sync::OnceLock::new();
+    let seen = SEEN.get_or_init(Default::default);
+    if let Some(&b) = seen.lock().ok().as_ref().and_then(|m| m.get(cmd)) {
+        return b;
+    }
+    let found = std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|d| executable(&d.join(cmd))));
+    if let Ok(mut m) = seen.lock() {
+        m.insert(cmd.to_string(), found);
+    }
+    found
 }
 
 fn fence_closes(line: &str, f: &Fence) -> bool {
@@ -1657,6 +1714,13 @@ fn markdown(o: &mut Out, text: &str, base: Sty) {
                 shell_diff(o, &body, true);
                 i = j + 1;
                 continue;
+            }
+            let mut f = f;
+            if f.untagged && f.lang == Lang::Generic {
+                let body: Vec<&str> = lines[i + 1..].iter().take_while(|l| !fence_closes(l, &f)).copied().collect();
+                if commands(&body) {
+                    f.lang = Lang::Shell;
+                }
             }
             fence = Some(f);
             code_at = Some((o.lines.len(), Vec::new()));
@@ -3801,6 +3865,25 @@ mod tests {
         let mut st = HlState::default();
         let l = to_line(&highlight(line, lang, &mut st, Sty::new(CODE_FG)), None);
         l.spans.iter().find(|s| s.text == word).or_else(|| l.spans.iter().find(|s| s.text.contains(word))).unwrap_or_else(|| panic!("{word:?} in {:?}", l.spans)).fg
+    }
+
+    #[test]
+    fn a_block_given_no_language_is_shell_when_its_first_line_is_a_command() {
+        let run = |body: &str| commands(&body.lines().collect::<Vec<_>>());
+        for yes in [
+            "sudo pacman -U /tmp/crud-pkg-0.11.0/crud-code-0.11.0-1-x86_64.pkg.tar.zst",
+            "$ make -j16",
+            "cd /tmp && ls",
+            "  \n# first, the build\n./configure --prefix=/usr",
+            "RUSTFLAGS=-Ctarget-cpu=native ./build.sh",
+            "#!/bin/bash\necho hi",
+            "/bin/sh -c true",
+        ] {
+            assert!(run(yes), "{yes}");
+        }
+        for no in ["test result: ok. 12 passed", "error: linking failed", "import os", "fn main() {", "def f():", "Hello there", "no-such-program-here --flag", "/etc/hostname", ""] {
+            assert!(!run(no), "{no}");
+        }
     }
 
     #[test]
