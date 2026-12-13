@@ -1,12 +1,19 @@
-//! The OpenGL renderer: one shader, one atlas texture, one draw call a frame.
+//! The renderer: one shader, one atlas texture, one draw call a frame (in runs, each with its clip
+//! and picture).
 //!
 //! Everything is a quad: glyphs (alpha from the atlas), solid fills (the atlas' white block) and
 //! rounded boxes (a signed distance in the fragment shader: the window's glass, tab pills, the
 //! traffic lights). Output is premultiplied, so the window is translucent where its glass is and
 //! clear outside its rounded corners. Pictures (pics.rs) are textures of their own: each is drawn
 //! in a run of its own, with its texture bound beside the atlas.
+//!
+//! Two backends draw the same quads with the same shader: SDL's GPU API on Vulkan (gpu.rs), and
+//! OpenGL 3.3 (gl.rs) where Vulkan can't start or the settings ask for it (`graphics`).
 
-use glow::HasContext;
+mod gl;
+mod gpu;
+
+use std::sync::OnceLock;
 
 use crate::fonts::{ATLAS, Fonts, Glyph, WHITE_UV};
 use crate::grid::Grid;
@@ -15,51 +22,6 @@ use crate::grid::Grid;
 /// position (2), half size (2), corner radius (1), kind (1: 0 atlas alpha, 1 rounded box, 2 its top
 /// corners only rounded, 3 its bottom ones only, 4 + w an outline w wide, -1 a picture).
 const VF: usize = 14;
-
-const VS: &str = r#"#version 330 core
-layout(location = 0) in vec2 pos;
-layout(location = 1) in vec2 uv;
-layout(location = 2) in vec4 col;
-layout(location = 3) in vec2 local;
-layout(location = 4) in vec2 half_size;
-layout(location = 5) in float radius;
-layout(location = 6) in float kind;
-uniform vec2 screen;
-out vec2 v_uv; out vec4 v_col; out vec2 v_local; flat out vec2 v_half; flat out float v_radius; flat out float v_kind;
-void main() {
-    v_uv = uv; v_col = col; v_local = local; v_half = half_size; v_radius = radius; v_kind = kind;
-    gl_Position = vec4(pos.x / screen.x * 2.0 - 1.0, 1.0 - pos.y / screen.y * 2.0, 0.0, 1.0);
-}
-"#;
-
-const FS: &str = r#"#version 330 core
-in vec2 v_uv; in vec4 v_col; in vec2 v_local; flat in vec2 v_half; flat in float v_radius; flat in float v_kind;
-uniform sampler2D atlas;
-uniform sampler2D pics;
-out vec4 frag;
-void main() {
-    float a;
-    if (v_kind < -0.5) {
-        // A picture (premultiplied), its corners rounded.
-        vec2 q = abs(v_local) - v_half + vec2(v_radius);
-        float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - v_radius;
-        frag = texture(pics, v_uv) * (v_col.a * clamp(0.5 - d, 0.0, 1.0));
-        return;
-    }
-    if (v_kind < 0.5) {
-        a = texture(atlas, v_uv).r;
-    } else {
-        float r = v_radius;
-        if ((v_kind > 1.5 && v_kind < 2.5 && v_local.y > 0.0) || (v_kind > 2.5 && v_kind < 3.5 && v_local.y < 0.0)) r = 0.0;
-        vec2 q = abs(v_local) - v_half + vec2(r);
-        float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
-        a = clamp(0.5 - d, 0.0, 1.0);
-        // 4 + w: only the outline, w pixels wide.
-        if (v_kind > 3.5) a *= clamp(0.5 + d + (v_kind - 4.0), 0.0, 1.0);
-    }
-    frag = v_col * a;
-}
-"#;
 
 /// Straight-alpha RGBA (0..1) from 0xRRGGBB and an alpha.
 pub fn rgba(rgb: u32, a: f32) -> [f32; 4] {
@@ -74,32 +36,67 @@ pub struct Theme {
 }
 
 pub struct Renderer {
-    gl: glow::Context,
-    prog: glow::Program,
-    vao: glow::VertexArray,
-    vbo: glow::Buffer,
-    ebo: glow::Buffer,
-    tex: glow::Texture,
-    u_screen: Option<glow::UniformLocation>,
+    back: Back,
     v: Vec<f32>,
-    idx_quads: usize,
     size: (u32, u32),
     /// Where clipping or the picture bound changes: (first quad drawn with it, the clip rect
-    /// x0,y0,x1,y1 or none, the picture's texture).
-    cuts: Vec<(usize, Option<[f32; 4]>, Option<glow::Texture>)>,
+    /// x0,y0,x1,y1 or none, the picture's key).
+    cuts: Vec<(usize, Option<[f32; 4]>, Option<u64>)>,
     clip_now: Option<[f32; 4]>,
     /// Pictures uploaded, by pics::tex_key.
     pics: std::collections::HashMap<u64, Picture>,
     frame: u64,
 }
 
+enum Back {
+    Gl(Box<gl::Gl>),
+    Gpu(Box<gpu::Gpu>),
+}
+
 struct Picture {
-    tex: glow::Texture,
     w: u32,
     h: u32,
     /// The frame it was last drawn in, and when.
     used: u64,
     seen: std::time::Instant,
+}
+
+/// A run of quads drawn alike: the first, the end, the clip in whole pixels x0,y0,x1,y1 (none: the
+/// whole frame) and the picture's key.
+type Run = (usize, usize, Option<[i32; 4]>, Option<u64>);
+
+/// A frame for a backend to draw: the quads' vertices, in runs, and the atlas with the rows that
+/// changed.
+struct Frame<'a> {
+    v: &'a [f32],
+    quads: usize,
+    size: (u32, u32),
+    runs: Vec<Run>,
+    atlas: &'a [u8],
+    dirty: Option<(usize, usize)>,
+}
+
+/// The index buffer for `quads` quads or more (two triangles each), in powers of two.
+fn indices(quads: usize) -> Vec<u32> {
+    let n = quads.next_power_of_two().max(1024);
+    let mut idx: Vec<u32> = Vec::with_capacity(n * 6);
+    for q in 0..n as u32 {
+        let b = q * 4;
+        idx.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
+    }
+    idx
+}
+
+/// What draws this window, as Settings says it ("Vulkan", or "OpenGL" and why), once known.
+static NOW: OnceLock<String> = OnceLock::new();
+
+pub fn now() -> Option<&'static str> {
+    NOW.get().map(String::as_str)
+}
+
+/// A GPU device for the Vulkan backend, or why there isn't one.
+pub fn gpu_device() -> Result<sdl3::gpu::Device, String> {
+    gpu::device()
 }
 
 /// Pictures kept on the GPU past this are let go, least recently drawn first (down to 3/4 of it).
@@ -108,36 +105,29 @@ const PICS_BUDGET: u64 = 128 << 20;
 const PICS_KEEP: std::time::Duration = std::time::Duration::from_secs(60);
 
 impl Renderer {
-    pub fn new(gl: glow::Context) -> Renderer {
-        // SAFETY: GL calls on the context that is current on this thread (the main thread); the objects are this renderer's own.
-        unsafe {
-            let prog = link(&gl, VS, FS);
-            let vao = gl.create_vertex_array().expect("vao");
-            let vbo = gl.create_buffer().expect("vbo");
-            let ebo = gl.create_buffer().expect("ebo");
-            gl.bind_vertex_array(Some(vao));
-            gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
-            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ebo));
-            let stride = (VF * 4) as i32;
-            let mut off = 0;
-            for (loc, n) in [(0u32, 2i32), (1, 2), (2, 4), (3, 2), (4, 2), (5, 1), (6, 1)] {
-                gl.enable_vertex_attrib_array(loc);
-                gl.vertex_attrib_pointer_f32(loc, n, glow::FLOAT, false, stride, off);
-                off += n * 4;
-            }
-            let tex = gl.create_texture().expect("texture");
-            gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-            gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::R8 as i32, ATLAS as i32, ATLAS as i32, 0, glow::RED, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
-            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
-            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
-            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
-            let u_screen = gl.get_uniform_location(prog, "screen");
-            gl.use_program(Some(prog));
-            gl.uniform_1_i32(gl.get_uniform_location(prog, "atlas").as_ref(), 0);
-            gl.uniform_1_i32(gl.get_uniform_location(prog, "pics").as_ref(), 1);
-            Renderer { gl, prog, vao, vbo, ebo, tex, u_screen, v: Vec::new(), idx_quads: 0, size: (1, 1), cuts: Vec::new(), clip_now: None, pics: std::collections::HashMap::new(), frame: 0 }
+    fn with(back: Back, now: String) -> Renderer {
+        let _ = NOW.set(now);
+        Renderer { back, v: Vec::new(), size: (1, 1), cuts: Vec::new(), clip_now: None, pics: std::collections::HashMap::new(), frame: 0 }
+    }
+
+    /// Drawing with OpenGL (its context current on this thread); `why`: why not Vulkan.
+    pub fn opengl(gl: glow::Context, why: Option<&str>) -> Renderer {
+        let now = match why {
+            Some(w) => format!("OpenGL ({w})"),
+            None => "OpenGL".to_string(),
+        };
+        Renderer::with(Back::Gl(Box::new(gl::Gl::new(gl))), now)
+    }
+
+    /// Drawing with Vulkan into `window` (None: offscreen, for snapshots).
+    pub fn vulkan(dev: sdl3::gpu::Device, window: Option<&sdl3::video::Window>) -> Result<Renderer, String> {
+        Ok(Renderer::with(Back::Gpu(Box::new(gpu::Gpu::new(dev, window)?)), "Vulkan".to_string()))
+    }
+
+    /// Show the frame drawn (OpenGL swaps; Vulkan's shows by itself once the GPU is done).
+    pub fn present(&self, window: &sdl3::video::Window) {
+        if let Back::Gl(_) = self.back {
+            window.gl_swap_window();
         }
     }
 
@@ -157,7 +147,7 @@ impl Renderer {
     }
 
     /// From the next quad on: the clip as it is now, and `pic` bound.
-    fn cut(&mut self, pic: Option<glow::Texture>) {
+    fn cut(&mut self, pic: Option<u64>) {
         let at = self.v.len() / (VF * 4);
         if let Some(last) = self.cuts.last_mut()
             && last.0 == at
@@ -180,23 +170,12 @@ impl Renderer {
         if px.len() != (w as usize) * (h as usize) * 4 || w == 0 || h == 0 {
             return;
         }
-        let gl = &self.gl;
-        // SAFETY: GL calls on the context that is current on this thread (the main thread); the texture is this renderer's own, and `px` holds w×h RGBA pixels (checked above).
-        let tex = unsafe {
-            let Ok(tex) = gl.create_texture() else { return };
-            gl.active_texture(glow::TEXTURE1);
-            gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-            gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, w as i32, h as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(px)));
-            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
-            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
-            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-            gl.active_texture(glow::TEXTURE0);
-            tex
+        let made = match &mut self.back {
+            Back::Gl(g) => g.add_pic(key, w, h, px),
+            Back::Gpu(g) => g.add_pic(key, w, h, px),
         };
-        if let Some(old) = self.pics.insert(key, Picture { tex, w, h, used: self.frame, seen: std::time::Instant::now() }) {
-            // SAFETY: as above; the texture replaced is this renderer's and no longer drawn.
-            unsafe { self.gl.delete_texture(old.tex) };
+        if made {
+            self.pics.insert(key, Picture { w, h, used: self.frame, seen: std::time::Instant::now() });
         }
     }
 
@@ -204,8 +183,7 @@ impl Renderer {
     pub fn pic(&mut self, key: u64, x0: f32, y0: f32, x1: f32, y1: f32, radius: f32) {
         let Some(p) = self.pics.get_mut(&key) else { return };
         (p.used, p.seen) = (self.frame, std::time::Instant::now());
-        let tex = p.tex;
-        self.cut(Some(tex));
+        self.cut(Some(key));
         let (hw, hh) = ((x1 - x0) / 2.0, (y1 - y0) / 2.0);
         let radius = radius.min(hw).min(hh).max(0.0);
         let (cx, cy) = (x0 + hw, y0 + hh);
@@ -232,8 +210,10 @@ impl Renderer {
             }
             if let Some(p) = self.pics.remove(&k) {
                 total -= size(&p);
-                // SAFETY: GL call on the context current on this thread; the texture is ours and no longer drawn.
-                unsafe { self.gl.delete_texture(p.tex) };
+                match &mut self.back {
+                    Back::Gl(g) => g.drop_pic(k),
+                    Back::Gpu(g) => g.drop_pic(k),
+                }
             }
         }
     }
@@ -397,116 +377,77 @@ impl Renderer {
 
     /// Upload what changed in the atlas and draw the frame, cleared to transparent.
     pub fn end(&mut self, fonts: &mut Fonts) {
-        let gl = &self.gl;
-        // SAFETY: GL calls on the context that is current on this thread (the main thread); the objects are this renderer's own.
-        unsafe {
-            gl.bind_texture(glow::TEXTURE_2D, Some(self.tex));
-            if let Some((y0, y1)) = fonts.dirty.take() {
-                let rows = &fonts.pixels[y0 * ATLAS..y1 * ATLAS];
-                gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, y0 as i32, ATLAS as i32, (y1 - y0) as i32, glow::RED, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(rows)));
+        let quads = self.v.len() / (VF * 4);
+        let (w, h) = self.size;
+        let mut cuts: Vec<(usize, Option<[f32; 4]>, Option<u64>)> = vec![(0, None, None)];
+        cuts.extend(self.cuts.iter().copied());
+        let mut runs = Vec::with_capacity(cuts.len());
+        for (k, &(from, clip, pic)) in cuts.iter().enumerate() {
+            let to = cuts.get(k + 1).map_or(quads, |c| c.0).min(quads);
+            if to <= from {
+                continue;
             }
-            let (w, h) = self.size;
-            gl.viewport(0, 0, w as i32, h as i32);
-            gl.clear_color(0.0, 0.0, 0.0, 0.0);
-            gl.clear(glow::COLOR_BUFFER_BIT);
-            gl.enable(glow::BLEND);
-            gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
-            gl.use_program(Some(self.prog));
-            gl.uniform_2_f32(self.u_screen.as_ref(), w as f32, h as f32);
-            gl.bind_vertex_array(Some(self.vao));
-            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
-            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytemuck::cast_slice(&self.v), glow::STREAM_DRAW);
-            let quads = self.v.len() / (VF * 4);
-            if quads > self.idx_quads {
-                let n = quads.next_power_of_two().max(1024);
-                let mut idx: Vec<u32> = Vec::with_capacity(n * 6);
-                for q in 0..n as u32 {
-                    let b = q * 4;
-                    idx.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
-                }
-                gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.ebo));
-                gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, bytemuck::cast_slice(&idx), glow::STATIC_DRAW);
-                self.idx_quads = n;
-            }
-            // In runs, each with its clip (a scissor box; GL's y runs up) and picture.
-            let mut cuts: Vec<(usize, Option<[f32; 4]>, Option<glow::Texture>)> = vec![(0, None, None)];
-            cuts.extend(self.cuts.iter().copied());
-            for k in 0..cuts.len() {
-                let (from, clip, pic) = cuts[k];
-                let to = cuts.get(k + 1).map_or(quads, |c| c.0).min(quads);
-                if to <= from {
-                    continue;
-                }
-                match clip {
-                    Some([x0, y0, x1, y1]) => {
-                        gl.enable(glow::SCISSOR_TEST);
-                        let (x0, y0) = (x0.floor().max(0.0) as i32, y0.floor().max(0.0) as i32);
-                        let (x1, y1) = (x1.ceil() as i32, y1.ceil() as i32);
-                        gl.scissor(x0, h as i32 - y1, (x1 - x0).max(0), (y1 - y0).max(0));
-                    }
-                    None => gl.disable(glow::SCISSOR_TEST),
-                }
-                if pic.is_some() {
-                    gl.active_texture(glow::TEXTURE1);
-                    gl.bind_texture(glow::TEXTURE_2D, pic);
-                    gl.active_texture(glow::TEXTURE0);
-                }
-                gl.draw_elements(glow::TRIANGLES, ((to - from) * 6) as i32, glow::UNSIGNED_INT, (from * 6 * 4) as i32);
-            }
-            gl.disable(glow::SCISSOR_TEST);
+            // Whole pixels, covering the clip.
+            let clip = clip.map(|[x0, y0, x1, y1]| {
+                let (x0, y0) = (x0.floor().max(0.0) as i32, y0.floor().max(0.0) as i32);
+                [x0, y0, (x1.ceil() as i32).max(x0), (y1.ceil() as i32).max(y0)]
+            });
+            runs.push((from, to, clip, pic));
+        }
+        let f = Frame { v: &self.v, quads, size: (w, h), runs, atlas: &fonts.pixels, dirty: fonts.dirty.take() };
+        match &mut self.back {
+            Back::Gl(g) => g.draw(&f),
+            Back::Gpu(g) => g.draw(&f),
         }
     }
 
     /// The last frame's pixels, RGBA top row first (for --snapshot).
     pub fn read_pixels(&self) -> (u32, u32, Vec<u8>) {
         let (w, h) = self.size;
-        let mut px = vec![0u8; (w * h * 4) as usize];
-        // SAFETY: GL calls on the context that is current on this thread (the main thread); the objects are this renderer's own. px holds w×h×4 bytes, as RGBA bytes need.
-        unsafe {
-            self.gl.read_pixels(0, 0, w as i32, h as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut px)));
-        }
-        let row = (w * 4) as usize;
-        let mut flipped = Vec::with_capacity(px.len());
-        for y in (0..h as usize).rev() {
-            flipped.extend_from_slice(&px[y * row..(y + 1) * row]);
-        }
-        (w, h, flipped)
+        let px = match &self.back {
+            Back::Gl(g) => g.read_pixels((w, h)),
+            Back::Gpu(g) => g.read_pixels().unwrap_or_else(|| vec![0; (w * h * 4) as usize]),
+        };
+        (w, h, px)
     }
 
-    /// Render into an offscreen framebuffer of `w`×`h` from now on (headless snapshots).
+    /// Render offscreen at `w`×`h` from now on (headless snapshots).
     pub fn offscreen(&mut self, w: u32, h: u32) {
-        // SAFETY: GL calls on the context that is current on this thread (the main thread); the objects are this renderer's own.
-        unsafe {
-            let gl = &self.gl;
-            let fbo = gl.create_framebuffer().expect("fbo");
-            let rb = gl.create_renderbuffer().expect("renderbuffer");
-            gl.bind_renderbuffer(glow::RENDERBUFFER, Some(rb));
-            gl.renderbuffer_storage(glow::RENDERBUFFER, glow::RGBA8, w as i32, h as i32);
-            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
-            gl.framebuffer_renderbuffer(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::RENDERBUFFER, Some(rb));
+        match &mut self.back {
+            Back::Gl(g) => g.offscreen(w, h),
+            Back::Gpu(g) => g.offscreen(w, h),
         }
     }
 }
 
-unsafe fn link(gl: &glow::Context, vs: &str, fs: &str) -> glow::Program {
-    // SAFETY: the caller's: GL is current on this thread.
-    unsafe {
-        let prog = gl.create_program().expect("program");
-        let mut shaders = Vec::new();
-        for (kind, src) in [(glow::VERTEX_SHADER, vs), (glow::FRAGMENT_SHADER, fs)] {
-            let s = gl.create_shader(kind).expect("shader");
-            gl.shader_source(s, src);
-            gl.compile_shader(s);
-            assert!(gl.get_shader_compile_status(s), "shader: {}", gl.get_shader_info_log(s));
-            gl.attach_shader(prog, s);
-            shaders.push(s);
+#[cfg(test)]
+mod tests {
+    /// From `void main()` on, without comments, in one line of single spaces.
+    fn body(src: &str) -> String {
+        let at = src.find("void main()").expect("a main");
+        src[at..].lines().map(|l| l.split("//").next().unwrap_or("")).collect::<Vec<_>>().join(" ").split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn both_backends_draw_with_the_same_shader() {
+        let [vs, fs] = super::gl::SHADERS;
+        assert_eq!(body(vs), body(include_str!("render/quad.vert")));
+        assert_eq!(body(fs), body(include_str!("render/quad.frag")));
+    }
+
+    #[test]
+    fn the_vulkan_shaders_are_spir_v() {
+        for spv in [&include_bytes!("render/quad.vert.spv")[..], &include_bytes!("render/quad.frag.spv")[..]] {
+            assert!(spv.len() > 20 && spv.len() % 4 == 0);
+            assert_eq!(u32::from_le_bytes(spv[..4].try_into().unwrap()), 0x0723_0203, "SPIR-V's magic number");
         }
-        gl.link_program(prog);
-        assert!(gl.get_program_link_status(prog), "link: {}", gl.get_program_info_log(prog));
-        for s in shaders {
-            gl.detach_shader(prog, s);
-            gl.delete_shader(s);
-        }
-        prog
+    }
+
+    #[test]
+    fn indices_make_two_triangles_a_quad() {
+        let idx = super::indices(3);
+        assert_eq!(idx.len(), 1024 * 6);
+        assert_eq!(&idx[6..12], &[4, 5, 6, 4, 6, 7]);
+        assert_eq!(super::indices(1500).len(), 2048 * 6);
     }
 }

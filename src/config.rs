@@ -15,6 +15,7 @@
 //!   "keep_awake": true,
 //!   "auto_continue": false,
 //!   "window_size": [1180, 820],
+//!   "graphics": "auto",
 //!   "sandbox": {
 //!     "accounts": {
 //!       "work":     { "mode": "own_folders", "allow": ["~/Work/shared"], "allow_ro": ["~/Work/reference"], "sign_commits": true },
@@ -105,6 +106,48 @@ pub struct Config {
     pub auto_continue: bool,
     /// The window's size when it opens (--size wins), width × height.
     pub window_size: Option<(u32, u32)>,
+    /// What draws the window (from the next start).
+    pub graphics: Graphics,
+}
+
+/// What draws the window (`graphics`): `auto`, Vulkan where it starts, else OpenGL; or either.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Graphics {
+    #[default]
+    Auto,
+    Vulkan,
+    OpenGl,
+}
+
+impl Graphics {
+    pub const ALL: [Graphics; 3] = [Graphics::Auto, Graphics::Vulkan, Graphics::OpenGl];
+
+    pub fn parse(s: &str) -> Option<Graphics> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" | "automatic" => Some(Graphics::Auto),
+            "vulkan" => Some(Graphics::Vulkan),
+            "opengl" | "gl" => Some(Graphics::OpenGl),
+            _ => None,
+        }
+    }
+
+    /// As config.json has it.
+    pub fn key(self) -> &'static str {
+        match self {
+            Graphics::Auto => "auto",
+            Graphics::Vulkan => "vulkan",
+            Graphics::OpenGl => "opengl",
+        }
+    }
+
+    /// As Settings shows it.
+    pub fn label(self) -> &'static str {
+        match self {
+            Graphics::Auto => "Automatic",
+            Graphics::Vulkan => "Vulkan",
+            Graphics::OpenGl => "OpenGL",
+        }
+    }
 }
 
 /// The window's size when nothing says otherwise.
@@ -264,6 +307,7 @@ struct Raw {
     keep_awake: Option<bool>,
     auto_continue: Option<bool>,
     window_size: Option<Vec<u32>>,
+    graphics: Option<String>,
 }
 
 /// The keys an object at `path` in config.json may have (None: any, as in `accounts` and
@@ -288,6 +332,7 @@ pub fn known_keys(path: &[&str]) -> Option<&'static [&'static str]> {
             "keep_awake",
             "auto_continue",
             "window_size",
+            "graphics",
         ],
         ["accounts", _] => &["config_dir", "role"],
         ["handoff"] => &["enabled", "approve_out", "approve_back", "returns"],
@@ -468,6 +513,7 @@ impl Config {
             keep_awake: raw.keep_awake.unwrap_or(true),
             auto_continue: raw.auto_continue.unwrap_or(false),
             window_size: raw.window_size.filter(|v| v.len() == 2 && window_size_ok(v[0], v[1])).map(|v| (v[0], v[1])),
+            graphics: raw.graphics.as_deref().and_then(Graphics::parse).unwrap_or_default(),
         }
     }
 
@@ -538,6 +584,7 @@ mod tests {
             keep_awake: true,
             auto_continue: false,
             window_size: None,
+            graphics: crate::config::Graphics::Auto,
             text_colours_dark: None,
             text_colours_light: None,
             contrast: None,

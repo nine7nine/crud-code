@@ -377,6 +377,7 @@ enum Act {
     FontSize,
     Opacity,
     ReverseScroll,
+    Graphics,
     Notifications,
     KeepAwake,
     AutoContinue,
@@ -1784,7 +1785,16 @@ impl Settings {
             )
             .note(if size.is_empty() { "Default" } else { "" }, COL_HINT),
         );
-        v.push(Row::hint("Changes apply right away (the size, the next time it opens). The --theme, --font-size and --size flags, when given, win over these."));
+        let g = self.raw_get(&["graphics"]).and_then(Value::as_str).and_then(config::Graphics::parse).unwrap_or_default();
+        v.push(
+            Row::control(
+                "Graphics",
+                "graphics: what draws the window. Automatic is Vulkan, or OpenGL where Vulkan can't start. Takes effect the next time Crud-Code opens.",
+                vec![Widget::Pills { opts: config::Graphics::ALL.iter().map(|g| g.label().to_string()).collect(), sel: config::Graphics::ALL.iter().position(|&x| x == g), act: Act::Graphics }],
+            )
+            .note(crate::render::now().map(|n| format!("Now: {n}")).unwrap_or_default(), COL_HINT),
+        );
+        v.push(Row::hint("Changes apply right away (the size and graphics, the next time it opens). The --theme, --font-size and --size flags, when given, win over these."));
         v.push(Row::gap());
         v.push(Row::heading("Mouse"));
         let rev = self.raw_get(&["reverse_scroll"]).and_then(Value::as_bool).unwrap_or(false);
@@ -2655,6 +2665,18 @@ impl Settings {
             Act::Notifications => match toggle(&how) {
                 Some(on) => self.edit_config(&format!("notifications {}", if on { "on" } else { "off" }), |m, _| {
                     m.insert("notifications".into(), json!(on));
+                    Ok(())
+                }),
+                None => SetFx::default(),
+            },
+            Act::Graphics => match pick(&how).and_then(|i| config::Graphics::ALL.get(i).copied()) {
+                Some(g) => self.edit_config(&format!("graphics {}", g.label()), |m, _| {
+                    // Automatic is the default: no key.
+                    if g == config::Graphics::Auto {
+                        m.shift_remove("graphics");
+                    } else {
+                        m.insert("graphics".into(), json!(g.key()));
+                    }
                     Ok(())
                 }),
                 None => SetFx::default(),
@@ -4148,6 +4170,7 @@ pub(crate) fn check_config(v: &Value) -> Result<(), String> {
     is("theme", Value::is_string)?;
     is("font_size", Value::is_number)?;
     is("window_size", |v| v.as_array().is_some_and(|a| a.len() == 2 && a.iter().all(Value::is_u64)))?;
+    is("graphics", |v| v.as_str().is_some_and(|s| config::Graphics::parse(s).is_some()))?;
     is("reverse_scroll", Value::is_boolean)?;
     is("notifications", Value::is_boolean)?;
     is("keep_awake", Value::is_boolean)?;
@@ -4402,6 +4425,7 @@ mod tests {
             keep_awake: true,
             auto_continue: false,
             window_size: None,
+            graphics: crate::config::Graphics::Auto,
             text_colours_dark: None,
             text_colours_light: None,
             contrast: None,
@@ -4611,6 +4635,22 @@ mod tests {
         // Relative paths are refused.
         s.draft.folder = "relative/dir".into();
         assert!(!s.run(Act::AddFolder, How::Press).config_changed);
+    }
+
+    #[test]
+    fn graphics_is_picked_and_automatic_leaves_no_key() {
+        let (_t, mut s) = setup("graphics");
+        let read = |s: &Settings| -> Value { serde_json::from_str(&fs::read_to_string(&s.paths.config).unwrap()).unwrap() };
+        s.run(Act::Graphics, How::Pick(2));
+        assert_eq!(read(&s)["graphics"], json!("opengl"));
+        assert_eq!(s.cfg.graphics, config::Graphics::OpenGl);
+        s.run(Act::Graphics, How::Pick(1));
+        assert_eq!(read(&s)["graphics"], json!("vulkan"));
+        s.run(Act::Graphics, How::Pick(0));
+        assert!(read(&s).get("graphics").is_none());
+        assert_eq!(s.cfg.graphics, config::Graphics::Auto);
+        assert!(check_config(&json!({"graphics": "metal"})).is_err());
+        assert!(check_config(&json!({"graphics": "OpenGL"})).is_ok());
     }
 
     #[test]
@@ -4902,6 +4942,7 @@ mod tests {
             keep_awake: true,
             auto_continue: false,
             window_size: None,
+            graphics: crate::config::Graphics::Auto,
             text_colours_dark: None,
             text_colours_light: None,
             contrast: None,

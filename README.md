@@ -21,9 +21,14 @@ scripts/check.sh          # rustfmt, clippy (warnings fail), the tests, then the
                           # SKIP_ASAN=1, SKIP_TSAN=1 skip them)
 ```
 
-SDL3 comes with the source: `third_party/SDL` is the pinned release with our patch
-(`patches/sdl-codename.patch`), built and linked statically, Wayland only. A build needs CMake
-and a C compiler for it; `scripts/sdl.sh` remakes and checks the tree.
+SDL3 comes with the source: `third_party/SDL` is the pinned release with our patches
+(`patches/sdl-codename.patch`, then `patches/sdl-crud.patch`: Vulkan takes see-through windows),
+built and linked statically, Wayland only. A build needs CMake and a C compiler for it;
+`scripts/sdl.sh` remakes and checks the tree.
+
+It draws with Vulkan (SDL's GPU API), or with OpenGL where Vulkan can't start; Settings →
+Appearance → Graphics picks one, and says which is drawing. The Vulkan shaders are committed
+compiled (`scripts/shaders.sh` remakes them with glslc), so a build needs no shader compiler.
 
 ```sh
 crud-code [dir] [message…] [options]

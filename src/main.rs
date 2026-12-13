@@ -343,32 +343,65 @@ fn main() {
         }
         _ => size,
     };
-    let mut b = video.window("Crud-Code", size.0, size.1);
-    b.opengl().resizable().borderless().high_pixel_density();
-    if a.snapshot.is_some() {
-        b.hidden();
-    }
-    let flags = b.window_flags() | sdl3::sys::video::SDL_WINDOW_TRANSPARENT.0 as u32;
-    b.set_window_flags(flags);
-    let mut window = b.build().expect("window");
-    // The robot, for desktops that take the icon from the window rather than the .desktop file.
-    if let Ok(mut icon) = sdl3::surface::Surface::new(128, 128, sdl3::pixels::PixelFormat::RGBA32) {
-        let px = robot::icon_rgba(128, ui::COL_BRAND);
-        let pitch = icon.pitch() as usize;
-        icon.with_lock_mut(|buf| {
-            for (y, row) in px.as_chunks::<{ 128 * 4 }>().0.iter().enumerate() {
-                buf[y * pitch..][..row.len()].copy_from_slice(row);
+    // What draws: Vulkan unless the settings (or CRUD_GRAPHICS) ask for OpenGL, and OpenGL where
+    // Vulkan can't start (why shows in Settings). A Vulkan window can't take OpenGL, so falling
+    // back makes the window again: it's shown only once something draws it.
+    let graphics = std::env::var("CRUD_GRAPHICS").ok().and_then(|g| config::Graphics::parse(&g)).unwrap_or(cfg.graphics);
+    let no_vulkan = |e: String| if e.trim().is_empty() { "Vulkan couldn't start".to_string() } else { format!("Vulkan couldn't start: {}", e.trim()) };
+    let mut why_not = None;
+    let device = match graphics {
+        config::Graphics::OpenGl => None,
+        _ => render::gpu_device().map_err(|e| why_not = Some(no_vulkan(e))).ok(),
+    };
+    let make_window = |vulkan: bool| {
+        let mut b = video.window("Crud-Code", size.0, size.1);
+        if vulkan {
+            b.vulkan();
+        } else {
+            b.opengl();
+        }
+        b.resizable().borderless().high_pixel_density().hidden();
+        let flags = b.window_flags() | sdl3::sys::video::SDL_WINDOW_TRANSPARENT.0 as u32;
+        b.set_window_flags(flags);
+        let mut window = b.build().expect("window");
+        // The robot, for desktops that take the icon from the window rather than the .desktop file.
+        if let Ok(mut icon) = sdl3::surface::Surface::new(128, 128, sdl3::pixels::PixelFormat::RGBA32) {
+            let px = robot::icon_rgba(128, ui::COL_BRAND);
+            let pitch = icon.pitch() as usize;
+            icon.with_lock_mut(|buf| {
+                for (y, row) in px.as_chunks::<{ 128 * 4 }>().0.iter().enumerate() {
+                    buf[y * pitch..][..row.len()].copy_from_slice(row);
+                }
+            });
+            let _ = window.set_icon(icon);
+        }
+        let _ = window.set_minimum_size(config::MIN_WINDOW.0, config::MIN_WINDOW.1);
+        window
+    };
+    let mut window = make_window(device.is_some());
+    // Snapshots draw offscreen: no swapchain for the hidden window.
+    let vulkan = device.map(|d| Renderer::vulkan(d, a.snapshot.is_none().then_some(&window)));
+    let (mut r, _gl_ctx) = match vulkan {
+        Some(Ok(r)) => (r, None),
+        other => {
+            if let Some(Err(e)) = other {
+                why_not = Some(no_vulkan(e));
+                window = make_window(false);
             }
-        });
-        let _ = window.set_icon(icon);
+            if let Some(w) = &why_not {
+                eprintln!("crud-code: {w}; drawing with OpenGL");
+            }
+            let gl_ctx = window.gl_create_context().expect("GL context");
+            window.gl_make_current(&gl_ctx).expect("GL current");
+            let _ = video.gl_set_swap_interval(sdl3::video::SwapInterval::VSync);
+            // SAFETY: the GL context is current on this thread, and SDL's loader hands out that context's functions.
+            let gl = unsafe { glow::Context::from_loader_function(|s| video.gl_get_proc_address(s).map_or(std::ptr::null(), |f| f as *const std::ffi::c_void)) };
+            (Renderer::opengl(gl, why_not.as_deref()), Some(gl_ctx))
+        }
+    };
+    if a.snapshot.is_none() {
+        window.show();
     }
-    let _ = window.set_minimum_size(config::MIN_WINDOW.0, config::MIN_WINDOW.1);
-    let gl_ctx = window.gl_create_context().expect("GL context");
-    window.gl_make_current(&gl_ctx).expect("GL current");
-    let _ = video.gl_set_swap_interval(sdl3::video::SwapInterval::VSync);
-    // SAFETY: the GL context is current on this thread, and SDL's loader hands out that context's functions.
-    let gl = unsafe { glow::Context::from_loader_function(|s| video.gl_get_proc_address(s).map_or(std::ptr::null(), |f| f as *const std::ffi::c_void)) };
-    let mut r = Renderer::new(gl);
 
     let scale = window.display_scale().max(0.5);
     let fonts = Fonts::new(&a.font, a.font_pt, 10.5, scale);
@@ -924,7 +957,7 @@ fn main() {
             pics::forget_spilled();
             return;
         }
-        window.gl_swap_window();
+        r.present(&window);
     }
     app.quit_scratch();
     pics::forget_spilled();

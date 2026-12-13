@@ -29,13 +29,14 @@ set(SDL_VENDOR_INFO "crud-cli" CACHE STRING "" FORCE)
 # GL library are still loaded by SDL_GL_LoadLibrary, as everywhere.
 crud_sdl(SDL_DEPS_SHARED OFF)
 
-# What the GUI uses: video on Wayland, OpenGL through EGL (the GUI draws everything), events,
-# keyboard/text input, mouse, clipboard, hints. No audio.
+# What the GUI uses: video on Wayland, the GPU API on Vulkan (the GUI draws everything; OpenGL
+# through EGL when Vulkan can't start or the settings ask for it), events, keyboard/text input,
+# mouse, clipboard, hints. No audio, and no 2D renderer (SDL_RENDER).
 crud_sdl(SDL_VIDEO ON)
 crud_sdl(SDL_AUDIO OFF)
 crud_sdl(SDL_CAMERA OFF)
 crud_sdl(SDL_RENDER OFF)
-crud_sdl(SDL_GPU OFF)
+crud_sdl(SDL_GPU ON)
 crud_sdl(SDL_JOYSTICK OFF)
 crud_sdl(SDL_HAPTIC OFF)
 crud_sdl(SDL_HIDAPI OFF)
@@ -46,15 +47,15 @@ crud_sdl(SDL_POWER OFF)
 crud_sdl(SDL_DIALOG ON)
 crud_sdl(SDL_TRAY OFF)
 
-# Wayland only: no X11. No decorations from SDL (the GUI draws its own, as PatchBox), no KMS/DRM,
-# Vulkan or GLES.
+# Wayland only: no X11. No decorations from SDL (the GUI draws its own, as PatchBox), no KMS/DRM
+# or GLES. Vulkan for the GPU API (libvulkan is loaded when a window asks for it, not linked).
 crud_sdl(SDL_WAYLAND ON)
 crud_sdl(SDL_WAYLAND_LIBDECOR OFF)
 crud_sdl(SDL_X11 OFF)
 crud_sdl(SDL_KMSDRM OFF)
 crud_sdl(SDL_OFFSCREEN OFF)
 crud_sdl(SDL_DUMMYVIDEO OFF)
-crud_sdl(SDL_VULKAN OFF)
+crud_sdl(SDL_VULKAN ON)
 crud_sdl(SDL_RENDER_VULKAN OFF)
 crud_sdl(SDL_RENDER_GPU OFF)
 crud_sdl(SDL_OPENGL ON)

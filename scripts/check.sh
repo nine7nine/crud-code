@@ -11,6 +11,12 @@ echo "== rustfmt"
 cargo fmt --check
 echo "== clippy"
 cargo clippy --all-targets -- -D warnings
+echo "== shaders (the committed SPIR-V is what the sources compile to)"
+if command -v glslc >/dev/null && command -v spirv-val >/dev/null; then
+    scripts/shaders.sh check
+else
+    echo "   skipped: no glslc or spirv-val (shaderc, spirv-tools)"
+fi
 echo "== tests"
 cargo test --quiet
 if [ "${SKIP_ASAN:-0}" != 1 ]; then

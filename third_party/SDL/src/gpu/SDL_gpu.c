@@ -3242,7 +3242,9 @@ bool SDL_ClaimWindowForGPUDevice(
         return SDL_InvalidParamError("window");
     }
 
-    if ((window->flags & SDL_WINDOW_TRANSPARENT) != 0) {
+    /* Crud-Code: Vulkan takes transparent windows (its swapchain is premultiplied where the
+     * compositor supports that: SDL_gpu_vulkan.c); the other backends still can't. */
+    if ((window->flags & SDL_WINDOW_TRANSPARENT) != 0 && SDL_strcmp(device->backend, "vulkan") != 0) {
         return SDL_SetError("The GPU API doesn't support transparent windows");
     }
 
