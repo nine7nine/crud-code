@@ -39,15 +39,22 @@ prepare() {
   cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
 }
 
+# Built for x86-64-v3 (.cargo/config.toml), kept when makepkg sets RUSTFLAGS (which replaces it).
+_rustflags() {
+  export RUSTFLAGS="${RUSTFLAGS:-} -C target-cpu=x86-64-v3"
+}
+
 build() {
   cd "$pkgname"
   export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=target
+  _rustflags
   cargo build --frozen --release
 }
 
 check() {
   cd "$pkgname"
   export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=target
+  _rustflags
   cargo test --frozen --release
 }
 
