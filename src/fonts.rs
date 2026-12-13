@@ -60,6 +60,31 @@ impl Face {
     }
 }
 
+/// Slots in the ASCII table: 128 characters × 4 styles × 1 or 2 cells.
+const ASCII_SLOTS: usize = 128 * 8;
+
+/// A quick hash for small keys we make ourselves (no one can choose them to collide): a multiply,
+/// turned so the bits the table picks buckets by depend on all of the key's.
+#[derive(Default)]
+struct Quick(u64);
+
+impl std::hash::Hasher for Quick {
+    fn finish(&self) -> u64 {
+        self.0.rotate_left(26)
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(u64::from(b));
+        }
+    }
+    fn write_u32(&mut self, n: u32) {
+        self.write_u64(u64::from(n));
+    }
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0xf135_7aea_2e62_a9c5);
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Key {
     /// (face index, glyph id, cells, styles that were synthesised)
@@ -90,6 +115,11 @@ pub struct Fonts {
     em_px: f32,
     pub m: Metrics,
     glyphs: HashMap<Key, Option<Glyph>>,
+    /// What a cell's character drew last time, so a frame's cells needn't ask the fonts again (a
+    /// screenful is thousands a frame): ASCII in a table, by (char, style, cells), the rest by a
+    /// quick hash of the same.
+    ascii: Vec<Option<Option<Glyph>>>,
+    quick: HashMap<u32, Option<Glyph>, std::hash::BuildHasherDefault<Quick>>,
     pub pixels: Vec<u8>,
     /// Rows changed since the last upload (y0..y1), if any.
     pub dirty: Option<(usize, usize)>,
@@ -138,6 +168,8 @@ impl Fonts {
             em_px,
             m: Metrics { cw: 8, ch: 16, baseline: 12.0 },
             glyphs: HashMap::new(),
+            ascii: vec![None; ASCII_SLOTS],
+            quick: HashMap::default(),
             pixels: vec![0; ATLAS * ATLAS],
             dirty: None,
             shelf_x: 0,
@@ -318,6 +350,8 @@ impl Fonts {
             }
         }
         self.glyphs.clear();
+        self.ascii.fill(None);
+        self.quick.clear();
         self.shelf_x = 4 + PAD;
         self.shelf_y = 0;
         self.shelf_h = 4;
@@ -355,6 +389,28 @@ impl Fonts {
 
     /// The glyph for a cell's character spanning `cells` cells, rasterised now if needed.
     pub fn glyph(&mut self, ch: char, styles: u8, cells: u8) -> Option<Glyph> {
+        let style = usize::from(styles & BOLD != 0) + 2 * usize::from(styles & ITALIC != 0);
+        if ch.is_ascii() && (1..=2).contains(&cells) {
+            let slot = ch as usize * 8 + style * 2 + usize::from(cells - 1);
+            if let Some(g) = self.ascii[slot] {
+                return g;
+            }
+            let g = self.glyph_of(ch, styles, cells);
+            self.ascii[slot] = Some(g);
+            return g;
+        }
+        let key = (ch as u32) << 8 | (style as u32) << 6 | u32::from(cells.min(63));
+        if let Some(g) = self.quick.get(&key) {
+            return *g;
+        }
+        let g = self.glyph_of(ch, styles, cells);
+        self.quick.insert(key, g);
+        g
+    }
+
+    /// The glyph for a cell's character, from the fonts (the cache of what's been drawn, else
+    /// rasterised now).
+    fn glyph_of(&mut self, ch: char, styles: u8, cells: u8) -> Option<Glyph> {
         if sprites::is_sprite(ch) {
             let key = Key::Sprite(ch, cells);
             if let Some(g) = self.glyphs.get(&key) {
@@ -439,5 +495,33 @@ impl Fonts {
             None => (y0, y0 + h),
         });
         Some(Glyph { tex: [x0 as u16, y0 as u16, w as u16, h as u16], off })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cells_glyph_is_the_same_asked_again_or_after_the_atlas_fills() {
+        let mut f = Fonts::new("monospace", 12.0, 10.5, 1.0);
+        let same = |a: Option<Glyph>, b: Option<Glyph>| a.map(|g| (g.tex, g.off.map(f32::to_bits))) == b.map(|g| (g.tex, g.off.map(f32::to_bits)));
+        let chars = ['a', 'Z', ' ', '~', 'é', '─', '⏺', '中', '✻'];
+        for &ch in &chars {
+            for styles in [0, BOLD, ITALIC, BOLD | ITALIC] {
+                for cells in [1, 2] {
+                    let first = f.glyph(ch, styles, cells);
+                    // From the quick cache now: what the fonts themselves say.
+                    assert!(same(f.glyph(ch, styles, cells), first), "{ch:?} {styles} {cells}");
+                    assert!(same(f.glyph_of(ch, styles, cells), first), "{ch:?} {styles} {cells}");
+                }
+            }
+        }
+        assert!(f.glyph('a', 0, 1).is_some());
+        // The atlas cleared: nothing old is handed out (its place may hold another glyph now).
+        f.reset();
+        assert!(f.ascii.iter().all(Option::is_none) && f.quick.is_empty());
+        let b = f.glyph('b', 0, 1);
+        assert!(same(f.glyph('b', 0, 1), b));
     }
 }

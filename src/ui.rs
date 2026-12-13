@@ -171,6 +171,9 @@ fn fold(c: char) -> char {
 struct Cached {
     key: CacheKey,
     lines: Vec<Line>,
+    /// Claude's words still coming in, laid out a piece at a time: how far that's settled (none:
+    /// laid out whole).
+    grown: Option<markup::Grown>,
 }
 
 /// A transcript line to keep at a body row through the next layout.
@@ -1449,16 +1452,34 @@ impl Pane {
         ((b.text.len(), b.queued, b.is_error, w, ex, b.input.is_some(), shown, fit), ex)
     }
 
+    /// Whether block `i` is Claude's words coming in now (the turn's last block, a reply or its
+    /// thinking): it only grows until the next block starts or the turn ends.
+    fn growing(&self, i: usize) -> bool {
+        self.s.busy && i + 1 == self.s.blocks.len() && matches!(self.s.blocks[i].kind, Kind::Assistant | Kind::Thinking)
+    }
+
     fn fresh(&self, i: usize, w: i32) -> bool {
         let (key, _) = self.block_key(i, w);
-        self.cache[i].as_ref().is_some_and(|c| c.key == key)
+        // (Laid out a piece at a time, as it came: once it's done, laid out whole.)
+        self.cache[i].as_ref().is_some_and(|c| c.key == key && (c.grown.is_some() == self.growing(i)))
     }
 
     /// Lay out block `i` if it isn't for these settings; its line count.
     fn ensure(&mut self, i: usize, w: i32) -> usize {
         let (key, ex) = self.block_key(i, w);
-        if self.cache[i].as_ref().is_none_or(|c| c.key != key) {
-            self.cache[i] = Some(Cached { key, lines: markup::block_lines_on(&self.s.blocks[i], w, ex, self.s.account.is_work()) });
+        if !self.fresh(i, w) {
+            if self.growing(i) {
+                // Coming in: what's settled is kept; only the rest is laid out again. (Another
+                // width, or laid out whole before: from the start.)
+                let same = |c: &Cached| (c.key.1, c.key.2, c.key.3, c.key.4) == (key.1, key.2, key.3, key.4) && c.grown.is_some();
+                let mut c = self.cache[i].take().filter(same).unwrap_or(Cached { key, lines: Vec::new(), grown: None });
+                markup::grow_lines(&self.s.blocks[i], w, &mut c.lines, &mut c.grown);
+                c.key = key;
+                c.grown.get_or_insert_default();
+                self.cache[i] = Some(c);
+            } else {
+                self.cache[i] = Some(Cached { key, lines: markup::block_lines_on(&self.s.blocks[i], w, ex, self.s.account.is_work()), grown: None });
+            }
         }
         self.cache[i].as_ref().map_or(0, |c| c.lines.len())
     }
@@ -5632,6 +5653,34 @@ mod tests {
         // And once it's in, the new word's look is all its own.
         let later = lights(18.0 + CHANGE_SECS);
         assert!(later.iter().all(|s| s.was.is_none_or(|(_, k)| k >= 1.0)));
+    }
+
+    #[test]
+    fn a_reply_coming_in_is_laid_out_a_piece_at_a_time() {
+        let account = crate::config::Account { name: "personal".into(), config_dir: Some("/nonexistent".into()), work: false };
+        let mut s = Session::new(account, "/tmp".into(), "true".into(), std::sync::Arc::new(|| {}));
+        s.blocks.push(Block::new(Kind::User, "go"));
+        s.blocks.push(Block::new(Kind::Assistant, ""));
+        s.busy = true;
+        let mut p = Pane::bare(s, std::sync::Arc::new(|| {}));
+        let mut g = Grid::new(30, 60);
+        let now = Instant::now();
+        let reply = "First, some words.\n\n```sh\nls\n\nls -l\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nThen more words, enough of them to wrap at this width.\n\nDone.";
+        let whole = |p: &Pane| markup::block_lines_on(&p.s.blocks[1], p.laid_w, false, false);
+        for (k, piece) in reply.split_inclusive(' ').enumerate() {
+            p.s.blocks[1].text.push_str(piece);
+            p.draw(&mut g, now + Duration::from_millis(40 * k as u64));
+            let c = p.cache[1].as_ref().expect("laid out");
+            assert!(c.grown.is_some(), "a piece at a time");
+            assert_eq!(c.lines, whole(&p), "after {:?}", p.s.blocks[1].text);
+        }
+        assert!(p.cache[1].as_ref().and_then(|c| c.grown).is_some_and(|g| g.rows > 0), "most of it kept");
+        // The turn over: laid out whole, the same.
+        p.s.busy = false;
+        p.draw(&mut g, now + Duration::from_secs(60));
+        let c = p.cache[1].as_ref().expect("laid out");
+        assert!(c.grown.is_none());
+        assert_eq!(c.lines, whole(&p));
     }
 
     #[test]

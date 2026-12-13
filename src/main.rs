@@ -2528,6 +2528,9 @@ impl App {
     fn content_span(&self, pw: f32) -> (f32, f32, f32) {
         let w = self.sidebar.width(self.scale);
         match self.side {
+            // The window resized by hand: the conversation follows it, pixel for pixel, this frame
+            // (not what was kept, which catches up a step later: what's at its right would jump).
+            Side::Open { content: Some(_), asked } if !self.side_drag && asked.is_none_or(|a| a.elapsed() > RESIZE_WAIT) => (w, (pw - w).max(1.0), w),
             Side::Open { content: Some(c), .. } | Side::Shrinking { content: c, .. } => (w, c, w),
             Side::Open { content: None, .. } => {
                 // Making room, it never takes more than half.

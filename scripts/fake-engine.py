@@ -8,6 +8,8 @@ picks a scene by its first word:
   tasks  a background shell task that keeps running, then a hook's output
   slow   a command that runs FAKE_SLOW seconds (2 by default)
   quiet  a few words, then nothing for FAKE_SLOW seconds with no tool running (a stalled model)
+  stream a long Markdown reply streamed a few words at a time over FAKE_SLOW seconds (as a real
+         one comes: for what drawing a reply as it arrives costs)
   edit   an edit to a file (so /rewind has code to put back)
   code   a reply with a long one-line command and a PowerShell script in code blocks
   show P Claude showing folder P with Crud-Code's show_files (to browse)
@@ -134,6 +136,40 @@ def quiet_turn():
         result("done")
 
     threading.Thread(target=finish, daemon=True).start()
+
+
+def stream_turn():
+    """The "stream" turn: a long reply (headings, lists, code, a table), its words arriving a few
+    at a time, about 40 a second, over FAKE_SLOW seconds; then the turn ends."""
+    SLOW.update(on=True, stop=False)
+    out({"type": "stream_event", "session_id": SESSION, "event": {"type": "message_start", "message": {}}, "parent_tool_use_id": None})
+    para = ("Drawing a reply as it arrives means its newest words are laid out again and again; "
+            "what matters is that the rest of the conversation isn't, and that each frame does "
+            "only what changed. ")
+    parts = []
+    for i in range(60):
+        parts.append(f"## Part {i}\n\n" + para * 3 + "\n\n- a point with `code`\n- another point\n\n"
+                     "```rust\nlet v: Vec<u32> = (0..10).map(|x| x * x).collect();\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n")
+    words = "".join(parts).split(" ")
+
+    def run():
+        said = []
+        end = time.time() + float(os.environ.get("FAKE_SLOW", "2"))
+        for i in range(0, len(words), 3):
+            if SLOW["stop"] or time.time() > end:
+                break
+            chunk = " ".join(words[i:i + 3]) + " "
+            said.append(chunk)
+            out({"type": "stream_event", "session_id": SESSION, "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": chunk}}, "parent_tool_use_id": None})
+            time.sleep(0.075)
+        SLOW["on"] = False
+        if SLOW["stop"]:
+            out({"type": "result", "subtype": "error_during_execution", "is_error": True, "session_id": SESSION})
+            return
+        assistant([{"type": "text", "text": "".join(said)}])
+        result("done")
+
+    threading.Thread(target=run, daemon=True).start()
 
 
 def ok(rid, body=None):
@@ -422,6 +458,8 @@ def main():
                 slow_turn()
             elif word == "quiet":
                 quiet_turn()
+            elif word == "stream":
+                stream_turn()
             elif word == "show":
                 # Claude showing a folder (the rest of the message) with Crud-Code's show_files.
                 tid = "toolu_show" + str(len(prompts))

@@ -555,6 +555,80 @@ pub fn block_lines_on(b: &Block, width: i32, expand: bool, work: bool) -> Vec<Li
     o.lines
 }
 
+/// How far a growing block's layout is settled: the text before byte `cut` (a line's start) is
+/// laid out, for good, as its first `rows` lines.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Grown {
+    cut: usize,
+    pub rows: usize,
+}
+
+/// Lay out Claude's words (a reply or its thinking) as they stream in, without laying out what
+/// came before again each time: `lines` and `grown` are what the last call left, for the same
+/// width. What's before the last paragraph break outside a code block lays out the same whatever
+/// comes after it (the Markdown here goes a line at a time, and only code blocks and tables reach
+/// past a line, never past a blank one outside a code block), so it's kept; only what follows is
+/// laid out again. The same lines as [`block_lines_on`] gives, a piece at a time.
+pub fn grow_lines(b: &Block, width: i32, lines: &mut Vec<Line>, grown: &mut Option<Grown>) {
+    let (lead, lead_sty, base) = match b.kind {
+        Kind::Thinking => ("✻ ", Sty::new(COL_BRAND).bold(), Sty::new(FG_THINKING).ital()),
+        _ => ("⏺ ", if stock() { Sty::new(FG_ASSISTANT) } else { Sty::new(COL_BRAND).bold() }, Sty::new(FG_ASSISTANT)),
+    };
+    let text = b.text.as_str();
+    if text.trim().is_empty() {
+        lines.clear();
+        *grown = None;
+        return;
+    }
+    let from = grown.filter(|g| g.cut <= text.len() && text.is_char_boundary(g.cut) && g.rows <= lines.len()).unwrap_or_default();
+    lines.truncate(from.rows);
+    let cut = settled_to(text, from.cut);
+    let mut o = Out::new(width);
+    o.lead(lead, lead_sty);
+    if from.cut > 0 {
+        // The lead went on the first row, long since: only its indent carries on.
+        o.lead = None;
+    }
+    if cut > from.cut {
+        markdown(&mut o, &text[from.cut..cut - 1], base);
+    }
+    lines.append(&mut o.lines);
+    let rows = lines.len();
+    markdown(&mut o, &text[cut..], base);
+    lines.append(&mut o.lines);
+    *grown = Some(Grown { cut, rows });
+}
+
+/// The last place at or after `from` (a line's start outside any code block) where text can be cut
+/// and what's before it lays out alone as it does in the whole: a line's start just after a blank
+/// line, outside a code block. `from` if there's none.
+fn settled_to(text: &str, from: usize) -> usize {
+    let mut fence: Option<Fence> = None;
+    let mut cut = from;
+    let mut at = from;
+    let mut blank = false;
+    for line in text[from..].split_inclusive('\n') {
+        if line.contains('\x1b') {
+            // (An escape sequence's cleaning can reach past a line's end: none of this.)
+            return cut;
+        }
+        if blank && fence.is_none() && at > from {
+            cut = at;
+        }
+        let l = line.trim_end_matches('\n');
+        let l = &sanitize(l);
+        match &fence {
+            Some(f) if fence_closes(l, f) => fence = None,
+            Some(_) => {}
+            None => fence = fence_open(l),
+        }
+        blank = fence.is_none() && l.trim().is_empty() && line.ends_with('\n');
+        at += line.len();
+    }
+    // (The text's end, after a finished blank line: nothing after it yet to lay out.)
+    cut
+}
+
 /// Results that aren't shown: a subagent's (its own business), TodoWrite's (the checklist says
 /// it), and successful file edits (the diff says it).
 pub fn result_hidden(b: &Block) -> bool {
@@ -3534,6 +3608,44 @@ mod tests {
     fn copy_all(lines: &[Line]) -> String {
         let rows: Vec<Option<&Line>> = lines.iter().map(Some).collect();
         copy_text(&rows, 0, i32::MAX)
+    }
+
+    #[test]
+    fn words_streaming_in_lay_out_as_the_whole_would() {
+        // Everything the Markdown here knows, with blank lines in awkward places: inside code
+        // blocks (open and closed), between table rows, before and after lists, a diff.
+        let samples = [
+            "Plain words.\n\nA second paragraph, long enough to wrap at a narrow width, and then some more words.\n\nThird.",
+            "## A heading\n\n- one\n- two\n\n  - nested\n\n1. first\n2. second\n\n> a quote\n>\n> more\n\n---\n\nAfter the rule.",
+            "Code:\n\n```rust\nfn main() {\n\n    let x = 1;\n\n}\n```\n\nAfter the code.\n\n```\nunclosed\n\nstill code",
+            "| a | b |\n|---|---|\n| 1 | 2 |\n\n| c |\n|---|\n| 3 |\n\nText | with a bar\n\nend",
+            "```diff\n-old\n\n+new\n```\n\nThen words.\n\n~~~\ntilde fence\n\n~~~\n\ndone",
+            "\n\nStarts blank.\n\n\n\nGaps.\n\n\twith a tab\n\n**bold** and `code` and *it*\n\n",
+            "Some words, then \x1b[31mred\x1b[0m ones.\n\nAnd more after.\n\nAnd more.",
+        ];
+        for kind in [Kind::Assistant, Kind::Thinking] {
+            for text in samples {
+                for width in [24, 80] {
+                    let (mut lines, mut grown) = (Vec::new(), None);
+                    let mut b = Block::new(kind, "");
+                    // A few bytes at a time, as deltas come (on char boundaries).
+                    let mut at = 0;
+                    while at < text.len() {
+                        at = (at + 1 + at % 5).min(text.len());
+                        while !text.is_char_boundary(at) {
+                            at += 1;
+                        }
+                        b.text = text[..at].to_string();
+                        grow_lines(&b, width, &mut lines, &mut grown);
+                        assert_eq!(lines, block_lines_on(&b, width, false, false), "{kind:?} at {at} of {text:?}, width {width}");
+                    }
+                    // Most of a long one is kept, not laid out again.
+                    if text.matches("\n\n").count() > 3 {
+                        assert!(grown.is_some_and(|g| g.rows > 0), "{text:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
