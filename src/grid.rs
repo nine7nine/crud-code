@@ -59,6 +59,9 @@ pub struct Sheen {
     pub x0: i32,
     pub x1: i32,
     pub light: Light,
+    /// A light it's taking over from, and how far it has got (0 still that one, 1 all its own):
+    /// one look changing to the next without a cut.
+    pub was: Option<(Light, f32)>,
     /// How far a fully lit letter rises, in cell heights.
     pub lift: f32,
     pub ramp: [u32; 3],
@@ -80,8 +83,19 @@ pub enum Light {
 impl Sheen {
     /// How lit column position `x` is (0 to 1).
     pub fn lit(&self, x: f32) -> f32 {
+        let now = self.light.at(x);
+        match self.was {
+            Some((was, k)) if k < 1.0 => was.at(x) + (now - was.at(x)) * k.max(0.0),
+            _ => now,
+        }
+    }
+}
+
+impl Light {
+    /// How lit column position `x` is (0 to 1).
+    pub fn at(&self, x: f32) -> f32 {
         use std::f32::consts::PI;
-        match self.light {
+        match *self {
             Light::Band { at, half } => {
                 let d = (x - at).abs() / half;
                 if d < 1.0 { 0.5 + 0.5 * (d * PI).cos() } else { 0.0 }

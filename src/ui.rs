@@ -547,6 +547,25 @@ fn spin_word(n: usize, own: Option<&Value>) -> &str {
 const SPIN: [char; 10] = ['·', '✢', '✳', '✶', '✻', '✽', '✻', '✶', '✳', '✢'];
 const SPIN_STEP: f64 = 0.12;
 const SPIN_PINK: u32 = 0xe08aa6;
+/// The working line's colours, two for each word in turn: the words', and the light's passing
+/// through them (and along the line above). Pinks, purples, blues, greens, a sand; no red: that's
+/// for quiet. Nine: sharing no factor with the turns' step (11), each turn starts somewhere new.
+#[rustfmt::skip]
+const TONES: [(u32, u32); 9] = [
+    (SPIN_PINK, 0xb69cee), // pink, violet
+    (0xb69cee, 0x7cc0ec),  // violet, sky
+    (0x86a8f0, 0x78d4b0),  // blue, mint
+    (0x5cc4b8, 0x9ea4f4),  // teal, periwinkle
+    (0x92cc84, 0xdcbc72),  // green, sand
+    (0xd8b46e, 0xe08aa6),  // sand, pink
+    (0x74bce8, 0xcfa4ee),  // sky, lilac
+    (0xcc8ee0, 0x5cc4b8),  // orchid, teal
+    (0x7ad2a8, 0x86a8f0),  // mint, blue
+];
+/// How long a new word's colour and lights take to come in; the colour in steps (the theme
+/// remembers every colour it maps: a blend mustn't make new ones each frame).
+const CHANGE_SECS: f64 = 1.5;
+const HUE_STEPS: f32 = 10.0;
 /// Where the working line drifts when Claude has been quiet a while.
 const STALL_RED: u32 = 0xe0574f;
 
@@ -651,12 +670,16 @@ fn line_light(kind: LineLight, w: f32, t: f64) -> crate::grid::Light {
             band((if d > run { 2.0 * run - d } else { d }) as f32 - half)
         }
         LineLight::Split => {
+            // Coming up in the middle as they part, not there all at once.
             let d = reach();
-            Light::Bands { bands: [(w / 2.0 - d, 1.0), (w / 2.0 + d, 1.0), (0.0, 0.0)], half }
+            let s = (d / half).clamp(0.0, 1.0);
+            Light::Bands { bands: [(w / 2.0 - d, s), (w / 2.0 + d, s), (0.0, 0.0)], half }
         }
         LineLight::Meet => {
+            // Fading into each other as they meet, rather than going on through and vanishing.
             let d = reach();
-            Light::Bands { bands: [(d - half, 1.0), (w + half - d, 1.0), (0.0, 0.0)], half }
+            let s = ((w / 2.0 + half - d) / half).clamp(0.0, 1.0);
+            Light::Bands { bands: [(d - half, s), (w + half - d, s), (0.0, 0.0)], half }
         }
         LineLight::Twinkle => {
             // Three spots, each fading in and out at a place of its own, then somewhere else.
@@ -718,10 +741,26 @@ fn solid(s: &str) -> usize {
 /// The working line's colours: dim (its words outside the light), the pink (the glyph, the
 /// light's edges), near white (the light's middle); drifting to red with `stall` (0 to 1) in a few
 /// steps, so only a few colours are ever made (the theme remembers each one it maps).
-fn ramp(stall: f32) -> [u32; 3] {
+/// Word `n`'s two colours, `since` seconds after it came: easing in from the word before's (but
+/// not at a turn's first word: nothing came before).
+fn word_tones(n: usize, first: bool, since: f64) -> (u32, u32) {
+    let to = TONES[n % TONES.len()];
+    if first {
+        return to;
+    }
+    let from = TONES[(n + TONES.len() - 1) % TONES.len()];
+    let k = (since / CHANGE_SECS).clamp(0.0, 1.0) as f32;
+    let k = k * k * (3.0 - 2.0 * k);
+    let k = (k * HUE_STEPS).round() / HUE_STEPS;
+    (crate::desk::mix(from.0, to.0, k), crate::desk::mix(from.1, to.1, k))
+}
+
+/// The working line's colours: the words unlit, the glyph (and the words half lit), the words in
+/// the light (in its own colour); all drifting to red as Claude is quiet a while.
+fn ramp((hue, light): (u32, u32), stall: f32) -> [u32; 3] {
     let stall = (stall.clamp(0.0, 1.0) * 6.0).round() / 6.0;
-    let hue = crate::desk::mix(SPIN_PINK, STALL_RED, stall);
-    [crate::desk::mix(hue, COL_HINT, 0.55), hue, crate::desk::mix(hue, 0xffffff, 0.55)]
+    let (hue, light) = (crate::desk::mix(hue, STALL_RED, stall), crate::desk::mix(light, STALL_RED, stall));
+    [crate::desk::mix(hue, COL_HINT, 0.55), hue, crate::desk::mix(light, 0xffffff, 0.35)]
 }
 
 /// Palette word-wrap (C pal_wrap): the bytes of `s` that fit in `width` columns, breaking at the
@@ -2197,16 +2236,16 @@ impl Pane {
             // every WORD_SECS. (11 steps: they spread over the list, as no factor of its length.)
             let step = if calm { 0 } else { (t / WORD_SECS) as usize };
             let since_word = t - step as f64 * WORD_SECS;
-            let (word, seed) = if self.s.busy {
+            let (word, seed, first) = if self.s.busy {
                 let n = self.turn_number() * 11 + step;
-                (spin_word(n, own), n)
+                (spin_word(n, own), n, step == 0)
             } else {
                 let w = self.status_line.as_deref().unwrap_or("Running");
-                (w, w.bytes().map(usize::from).sum())
+                (w, w.bytes().map(usize::from).sum(), true)
             };
-            // Each turn its own look, changing with its word.
+            // Each turn its own look, changing with its word, and its colour, fading into the next.
             let (spinner, letters, line) = look(seed);
-            let ramp = ramp(stall);
+            let ramp = ramp(word_tones(seed, first, since_word), stall);
             g.set_bg_default();
             g.set_styles(0);
             g.set_fg(ramp[1]);
@@ -2239,14 +2278,26 @@ impl Pane {
                         g.fade(spin_top, 2 + i, (f * 255.0).round() as u8);
                     }
                 }
+                // A new word's lights take over from the last one's as it comes in, without a cut.
+                let k = if first { 1.0 } else { (since_word / CHANGE_SECS).clamp(0.0, 1.0) as f32 };
+                let k = k * k * (3.0 - 2.0 * k);
+                let before = (k < 1.0).then(|| (look(seed - 1), str_width(spin_word(seed - 1, own)) as usize + 1));
                 // Timed on room for the figures rather than their width, so the light doesn't jump
                 // as they tick over.
                 let (light, lift) = letters_light(letters, 2.0, n as usize + STATS_ROOM, t);
-                g.sheen(crate::grid::Sheen { y: spin_top, x0: 2, x1: 2 + lit, light, lift, ramp });
+                let (was, lift) = match before {
+                    Some(((_, l, _), n)) => {
+                        let (was, from) = letters_light(l, 2.0, n + STATS_ROOM, t);
+                        (Some((was, k)), from + (lift - from) * k)
+                    }
+                    None => (None, lift),
+                };
+                g.sheen(crate::grid::Sheen { y: spin_top, x0: 2, x1: 2 + lit, light, was, lift, ramp });
                 // A faint light along the line above, slower and wider than the words'.
                 if r_status >= 0 {
-                    let glow = [COL_SEP, crate::desk::mix(COL_SEP, ramp[1], 0.4), crate::desk::mix(COL_SEP, ramp[1], 0.75)];
-                    g.sheen(crate::grid::Sheen { y: r_status, x0: 0, x1: w, light: line_light(line, w as f32, t), lift: 0.0, ramp: glow });
+                    let glow = [COL_SEP, crate::desk::mix(COL_SEP, ramp[1], 0.4), crate::desk::mix(COL_SEP, ramp[2], 0.7)];
+                    let was = before.map(|((_, _, l), _)| (line_light(l, w as f32, t), k));
+                    g.sheen(crate::grid::Sheen { y: r_status, x0: 0, x1: w, light: line_light(line, w as f32, t), was, lift: 0.0, ramp: glow });
                 }
                 self.shimmering = true;
             }
@@ -4996,7 +5047,7 @@ mod tests {
         assert!(sweep(n, pass + 0.5) >= n as f32 + SWEEP_HALF);
         assert!((sweep(n, 0.6) - sweep(n, pass + 0.9 + 0.6)).abs() < 1e-3);
         // A soft band: brightest in the middle, nothing past its edges.
-        let s = crate::grid::Sheen { y: 0, x0: 0, x1: n as i32, light: crate::grid::Light::Band { at: 5.0, half: SWEEP_HALF }, lift: 0.0, ramp: ramp(0.0) };
+        let s = crate::grid::Sheen { y: 0, x0: 0, x1: n as i32, light: crate::grid::Light::Band { at: 5.0, half: SWEEP_HALF }, was: None, lift: 0.0, ramp: ramp(TONES[0], 0.0) };
         assert_eq!(s.lit(5.0), 1.0);
         assert!(s.lit(6.0) < 1.0 && s.lit(6.0) > s.lit(7.0) && s.lit(7.0) > 0.0);
         assert_eq!(s.lit(5.0 + SWEEP_HALF), 0.0);
@@ -5006,7 +5057,7 @@ mod tests {
     #[test]
     fn the_lines_light_moves_its_own_way() {
         let w = 100.0;
-        let sheen = |kind, t| crate::grid::Sheen { y: 0, x0: 0, x1: 100, light: line_light(kind, w, t), lift: 0.0, ramp: ramp(0.0) };
+        let sheen = |kind, t| crate::grid::Sheen { y: 0, x0: 0, x1: 100, light: line_light(kind, w, t), was: None, lift: 0.0, ramp: ramp(TONES[0], 0.0) };
         let peak = |kind, t| (0..100).map(|x| (x, sheen(kind, t).lit(x as f32))).max_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
         for kind in LINE_LIGHTS {
             for i in 0..300 {
@@ -5039,7 +5090,7 @@ mod tests {
             for i in 0..200 {
                 let t = i as f64 * 0.037;
                 let (light, lift) = letters_light(l, 2.0, 12, t);
-                let s = crate::grid::Sheen { y: 0, x0: 2, x1: 14, light, lift, ramp: ramp(0.0) };
+                let s = crate::grid::Sheen { y: 0, x0: 2, x1: 14, light, was: None, lift, ramp: ramp(TONES[0], 0.0) };
                 for x in 0..40 {
                     let v = s.lit(x as f32 * 0.5);
                     assert!((0.0..=1.0).contains(&v), "{l:?} at {t}: {v}");
@@ -5049,7 +5100,7 @@ mod tests {
             }
         }
         // Swells repeat along the row; an even light is the same everywhere.
-        let waves = crate::grid::Sheen { y: 0, x0: 0, x1: 30, light: Light::Waves { at: 3.0, every: 8.0 }, lift: 0.0, ramp: ramp(0.0) };
+        let waves = crate::grid::Sheen { y: 0, x0: 0, x1: 30, light: Light::Waves { at: 3.0, every: 8.0 }, was: None, lift: 0.0, ramp: ramp(TONES[0], 0.0) };
         assert!((waves.lit(3.0) - 1.0).abs() < 1e-6 && (waves.lit(11.0) - 1.0).abs() < 1e-4 && waves.lit(7.0) < 1e-4);
         let even = crate::grid::Sheen { light: Light::Even(0.3), ..waves };
         assert_eq!((even.lit(0.0), even.lit(17.5)), (0.3, 0.3));
@@ -5135,12 +5186,35 @@ mod tests {
     #[test]
     fn the_working_line_makes_few_colours() {
         // The theme remembers every colour it maps: the line mustn't make new ones each frame.
-        let seen: std::collections::HashSet<u32> = (0..=1000).flat_map(|i| ramp(i as f32 / 1000.0)).collect();
+        let seen: std::collections::HashSet<u32> = (0..=1000).flat_map(|i| ramp(TONES[0], i as f32 / 1000.0)).collect();
         assert!(seen.len() <= 3 * 7, "{}", seen.len());
-        assert_eq!(ramp(0.0)[1], SPIN_PINK, "the glyph and the light's edges: the pink");
-        assert_eq!(ramp(1.0)[1], STALL_RED);
-        let [lo, mid, hi] = ramp(0.0);
+        assert_eq!(ramp(TONES[0], 0.0)[1], SPIN_PINK, "the glyph and the light's edges: the word's colour");
+        assert_eq!(ramp(TONES[2], 1.0)[1], STALL_RED, "quiet: red, whatever the colour was");
+        let [lo, mid, hi] = ramp(TONES[0], 0.0);
         assert!(lo != mid && mid != hi);
+        // A word's colours coming in: a few steps, not one a frame.
+        let blend: std::collections::HashSet<(u32, u32)> = (0..=1000).map(|i| word_tones(7, false, i as f64 * CHANGE_SECS / 1000.0)).collect();
+        assert!(blend.len() <= HUE_STEPS as usize + 1, "{}", blend.len());
+    }
+
+    #[test]
+    fn each_word_fades_into_a_colour_of_its_own() {
+        for n in 0..20 {
+            // From the word before's colours into its own, then staying.
+            assert_eq!(word_tones(n + 1, false, 0.0), word_tones(n, false, 60.0));
+            assert_eq!(word_tones(n, false, CHANGE_SECS), TONES[n % TONES.len()]);
+            assert_eq!(word_tones(n, false, 60.0), word_tones(n, true, 0.0), "a turn's first word: its own at once");
+            assert_ne!(word_tones(n, false, CHANGE_SECS / 2.0), word_tones(n, false, CHANGE_SECS), "fading, not switching");
+            assert_ne!(TONES[n % TONES.len()].0, TONES[(n + 1) % TONES.len()].0, "the next word looks different");
+        }
+        // Two tones each; turns start on different ones.
+        assert!(TONES.iter().all(|(a, b)| a != b));
+        assert_eq!((0..9).map(|turn| TONES[turn * 11 % TONES.len()]).collect::<std::collections::HashSet<_>>().len(), 9);
+        // None of them the colour of a quiet line.
+        for h in TONES.iter().flat_map(|&(a, b)| [a, b]) {
+            let [r, g, b] = [h >> 16, (h >> 8) & 0xff, h & 0xff];
+            assert!(!(r > g + 0x50 && r > b + 0x50), "{h:06x} reads as red");
+        }
     }
 
     #[test]
@@ -5496,17 +5570,66 @@ mod tests {
             assert_eq!(Some(sheen.ramp[1]), g.cell(row, 0).fg);
             sheen.ramp[1]
         };
-        assert_eq!(at(&mut p, 0.0), SPIN_PINK);
-        assert_eq!(at(&mut p, 2.5), SPIN_PINK, "not yet");
+        // The word's colour (the turn's first word's, then the fourth's, after 54 s).
+        let turn = p.turn_number();
+        let hue = |step: usize| TONES[(turn * 11 + step) % TONES.len()].0;
+        assert_eq!(at(&mut p, 0.0), hue(0));
+        assert_eq!(at(&mut p, 2.5), hue(0), "not yet");
         assert_eq!(at(&mut p, 9.0), STALL_RED, "nothing for 9 s");
         // Words come: back at once.
         p.s.turn_bytes += 40;
-        assert_eq!(at(&mut p, 9.1), SPIN_PINK);
+        assert_eq!(at(&mut p, 9.1), hue(0));
         // Waiting on a tool isn't quiet, however long it runs.
         p.s.blocks.push(Block { tool_use_id: Some("t1".into()), ..Block::new(Kind::Tool, "Bash") });
-        assert_eq!(at(&mut p, 10.0), SPIN_PINK);
-        assert_eq!(at(&mut p, 60.0), SPIN_PINK);
+        assert_eq!(at(&mut p, 10.0), hue(0));
+        assert_eq!(at(&mut p, 60.0), hue(3));
         assert!(p.shimmering, "the window draws often for it");
+    }
+
+    #[test]
+    fn the_lines_light_flows_without_cuts() {
+        // Frame to frame (50 a second), no part of the line jumps: lights come and go by fading
+        // or moving, never popping in or out.
+        let w = 100.0;
+        for kind in LINE_LIGHTS {
+            let at = |t: f64, x: f32| line_light(kind, w, t).at(x);
+            for i in 0..1500 {
+                let t = i as f64 * 0.02;
+                for x in 0..100 {
+                    let d = (at(t + 0.02, x as f32) - at(t, x as f32)).abs();
+                    assert!(d < 0.15, "{kind:?} jumps by {d} at column {x}, {t:.2} s in");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_word_takes_over_without_a_cut() {
+        let account = crate::config::Account { name: "personal".into(), config_dir: Some("/nonexistent".into()), work: false };
+        let mut s = Session::new(account, "/tmp".into(), "true".into(), std::sync::Arc::new(|| {}));
+        let t0 = Instant::now();
+        s.blocks.push(Block::new(Kind::User, "go"));
+        (s.busy, s.turn_started) = (true, Some(t0));
+        let mut p = Pane::bare(s, std::sync::Arc::new(|| {}));
+        let mut g = Grid::new(30, 100);
+        // Each light (the words', the line's), either side of the word changing at 18 s.
+        let mut lights = |secs: f64| {
+            p.s.turn_bytes += 40;
+            p.draw(&mut g, t0 + Duration::from_secs_f64(secs));
+            g.sheens().to_vec()
+        };
+        let (before, after) = (lights(17.98), lights(18.0));
+        assert_eq!(before.len(), 2);
+        for (a, b) in before.iter().zip(&after) {
+            assert_eq!(a.y, b.y);
+            for x in a.x0.max(b.x0)..a.x1.min(b.x1) {
+                let d = (a.lit(x as f32) - b.lit(x as f32)).abs();
+                assert!(d < 0.15, "row {}: a jump of {d} at column {x}", a.y);
+            }
+        }
+        // And once it's in, the new word's look is all its own.
+        let later = lights(18.0 + CHANGE_SECS);
+        assert!(later.iter().all(|s| s.was.is_none_or(|(_, k)| k >= 1.0)));
     }
 
     #[test]
