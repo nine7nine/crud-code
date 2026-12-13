@@ -12,21 +12,15 @@ pkgdesc="Claude Code sessions for your personal and work accounts, in tabs (a de
 arch=('x86_64')
 url="https://github.com/nine7nine/crud-code"
 license=('MIT')
-# SDL is built in, static (Wayland only); these are what it and Crud-Code use from the system
-# (SDL loads libEGL/libGL, libvulkan and libdbus when it runs). The terminals' emulator
-# (alacritty_terminal) and every other crate are Rust, built in.
-depends=('gcc-libs' 'glibc' 'wayland' 'libxkbcommon' 'libglvnd' 'dbus' 'fontconfig' 'ttf-font'
+# SDL is built in, static (Wayland only); these are what it and Crud-Code use from the system.
+depends=('gcc-libs' 'glibc' 'wayland' 'libxkbcommon' 'libglvnd' 'fontconfig' 'ttf-font'
          # work tabs run sandboxed, and won't start without it
          'bubblewrap')
 makedepends=('cargo' 'cmake' 'git' 'pkgconf' 'dbus')
 optdepends=('vulkan-icd-loader: drawing with Vulkan, with a Vulkan driver for the GPU (else OpenGL)'
             'libnotify: a notification when a reply finishes or needs you'
-            'git: the branch in the header, /diff, /worktree, the git history panel'
-            'xdg-utils: opening links and files in their own apps'
-            'github-cli: the GitHub panel, and GitHub logins for work tabs'
-            'perf: CPU profiles as flame graphs'
-            'gnupg: signed commits from inside the work sandbox'
-            'powershell-bin: checking PowerShell scripts without running them (AUR)')
+            'git: the branch in the header, /diff, /worktree'
+            'gnupg: signed commits from inside the work sandbox')
 # makepkg's LTO would leave the static SDL as bytecode the Rust link can't use.
 options=('!lto')
 # SDL comes with the source (third_party/SDL, vendored: the pinned release with our patches).
