@@ -429,6 +429,8 @@ pub struct Pane {
     bash_jobs: Vec<Receiver<BashDone>>,
     jobs: Vec<Receiver<Job>>,
     toast: Option<(String, Instant)>,
+    /// Drawn again each moment until then (a panel's button saying "Copied" a while).
+    pub redraw_until: Option<Instant>,
     /// A slow job's progress ("reading sessions…"), shown on the spinner row.
     status_line: Option<String>,
     /// The account's own status line (settings.json `statusLine`), under the input box.
@@ -743,6 +745,7 @@ impl Pane {
             bash_jobs: Vec::new(),
             jobs: Vec::new(),
             toast: None,
+            redraw_until: None,
             status_line: None,
             sl: Default::default(),
             sl_size: None,
@@ -1127,6 +1130,7 @@ impl Pane {
             || !self.bash_jobs.is_empty()
             || !self.jobs.is_empty()
             || self.toast.as_ref().is_some_and(|(_, t)| Instant::now() < *t)
+            || self.redraw_until.is_some_and(|t| Instant::now() < t + Duration::from_millis(150))
             || (self.sel.drag && self.drag_edge.0 != 0)
     }
 

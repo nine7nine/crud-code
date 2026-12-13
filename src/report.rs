@@ -78,7 +78,7 @@ pub fn title(input: &Value) -> String {
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Status {
+pub(crate) enum Status {
     Ok,
     Warn,
     Fail,
@@ -88,14 +88,20 @@ enum Status {
 }
 
 impl Status {
-    fn of(v: Option<&Value>) -> Option<Status> {
-        let s = v?.as_str()?.trim().to_lowercase();
+    pub(crate) fn of(v: Option<&Value>) -> Option<Status> {
+        Status::parse(v?.as_str()?)
+    }
+    /// A status from its word: "passed", "failed", "warning", "running"….
+    pub(crate) fn parse(s: &str) -> Option<Status> {
+        let s = s.trim().to_lowercase();
         Some(match s.as_str() {
-            "done" | "ok" | "pass" | "passed" | "success" | "succeeded" | "good" | "fixed" | "complete" | "completed" => Status::Ok,
-            "warning" | "warn" | "partial" | "flaky" | "slow" => Status::Warn,
-            "failed" | "fail" | "error" | "bad" | "broken" | "crash" | "crashed" => Status::Fail,
-            "running" | "in progress" | "in_progress" | "pending" | "working" | "started" => Status::Running,
-            "skipped" | "skip" | "cancelled" | "canceled" | "n/a" => Status::Skipped,
+            "done" | "ok" | "pass" | "passed" | "success" | "succeeded" | "good" | "fixed" | "complete" | "completed" | "enabled" | "active" | "healthy" | "online" | "up" | "connected"
+            | "compliant" | "valid" | "available" | "ready" | "approved" | "resolved" | "protected" | "up to date" | "up-to-date" | "current" => Status::Ok,
+            "warning" | "warn" | "partial" | "flaky" | "slow" | "degraded" | "expiring" | "outdated" | "out of date" | "stale" | "at risk" | "needs attention" => Status::Warn,
+            "failed" | "fail" | "error" | "bad" | "broken" | "crash" | "crashed" | "offline" | "down" | "unhealthy" | "expired" | "non-compliant" | "noncompliant" | "unprotected" | "blocked"
+            | "denied" | "rejected" | "critical" | "missing" => Status::Fail,
+            "running" | "in progress" | "in_progress" | "pending" | "working" | "started" | "queued" | "waiting" | "scheduled" | "syncing" | "updating" => Status::Running,
+            "skipped" | "skip" | "cancelled" | "canceled" | "n/a" | "disabled" | "inactive" | "paused" | "not started" | "unknown" => Status::Skipped,
             "info" | "note" => Status::Info,
             _ => return None,
         })
@@ -110,7 +116,7 @@ impl Status {
             Status::Info => "i",
         }
     }
-    fn word(self) -> &'static str {
+    pub(crate) fn word(self) -> &'static str {
         match self {
             Status::Ok => "Done",
             Status::Warn => "Warning",
@@ -120,7 +126,7 @@ impl Status {
             Status::Info => "Note",
         }
     }
-    fn colour(self, l: &Look) -> u32 {
+    pub(crate) fn colour(self, l: &Look) -> u32 {
         match self {
             Status::Ok => l.ok,
             Status::Warn => l.warn,
@@ -132,7 +138,7 @@ impl Status {
 }
 
 /// A number as people write it: whole ones without ".0", others to two places at most.
-fn number(n: f64) -> String {
+pub(crate) fn number(n: f64) -> String {
     if n.fract() == 0.0 && n.abs() < 1e15 {
         format!("{}", n as i64)
     } else {
@@ -142,7 +148,7 @@ fn number(n: f64) -> String {
 }
 
 /// One line of text: no tabs, line breaks or control characters.
-fn clean(s: &str) -> String {
+pub(crate) fn clean(s: &str) -> String {
     s.chars().map(|c| if c.is_whitespace() { ' ' } else { c }).filter(|c| !c.is_control()).collect::<String>().trim().to_string()
 }
 

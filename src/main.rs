@@ -55,6 +55,7 @@ mod shadow;
 mod sidebar;
 mod sprites;
 mod statusline;
+mod table;
 mod textarea;
 mod theme;
 mod thumbs;
@@ -1381,6 +1382,25 @@ impl App {
             Input::Press { x, y, button: 1, .. } if self.panel_hits.iter().any(|h| h.r.contains(x, y)) => {
                 if let Some(h) = self.panel_hits.iter().find(|h| h.r.contains(x, y)).copied() {
                     // What was clicked stays under the pointer while the panel grows or shrinks.
+                    // A copy button: the table on the clipboard, formatted (HTML, and plain text
+                    // for what can't take it) or as Markdown; the button says so a moment.
+                    if let panel::Act::Copy(_) = h.act {
+                        match panel::copy(&self.panes[cur].s.blocks, &h) {
+                            Some(table::Clip::Rich { html, plain }) => {
+                                if !clipboard_rich(html, plain.clone()) {
+                                    let _ = self.clipboard.set_clipboard_text(&plain);
+                                }
+                            }
+                            Some(table::Clip::Text(t)) => {
+                                let _ = self.clipboard.set_clipboard_text(&t);
+                            }
+                            None => {}
+                        }
+                        panel::act(&self.panes[cur].s.blocks, &h);
+                        self.panes[cur].redraw_until = Some(Instant::now() + table::COPIED_FOR);
+                        self.dirty = true;
+                        return;
+                    }
                     // A link in it: the page in the browser.
                     if let panel::Act::Link(_) = h.act {
                         if let Some(url) = panel::link(&self.panes[cur].s.blocks, &h) {
@@ -2843,6 +2863,40 @@ fn forget_scratch(p: Pane) {
     std::thread::spawn(move || scratch::discard(&folder));
 }
 
+/// Rich text on the clipboard: HTML for what can take it (mail, Teams, documents, spreadsheets),
+/// plain text for what can't. Whether SDL took it.
+fn clipboard_rich(html: String, plain: String) -> bool {
+    use sdl3::sys::clipboard::SDL_SetClipboardData;
+    use std::ffi::{CStr, c_char, c_void};
+    struct Offer {
+        html: String,
+        plain: String,
+    }
+    /// What's offered, by type: SDL asks when something pastes it.
+    unsafe extern "C" fn data(user: *mut c_void, mime: *const c_char, size: *mut usize) -> *const c_void {
+        // SAFETY: `user` is the Offer boxed below, which SDL keeps until it calls `cleanup`; `mime`
+        // is one of the types offered (or a C string SDL passes); `size` is SDL's to write.
+        unsafe {
+            let o = &*(user as *const Offer);
+            let html = !mime.is_null() && CStr::from_ptr(mime).to_bytes().starts_with(b"text/html");
+            let b = if html { o.html.as_bytes() } else { o.plain.as_bytes() };
+            *size = b.len();
+            b.as_ptr().cast()
+        }
+    }
+    /// SDL is done with it (something else was copied, or it's quitting).
+    unsafe extern "C" fn cleanup(user: *mut c_void) {
+        // SAFETY: `user` is the Offer boxed below, freed once, here.
+        unsafe { drop(Box::from_raw(user as *mut Offer)) }
+    }
+    let offer = Box::into_raw(Box::new(Offer { html, plain }));
+    let types = [c"text/html".as_ptr(), c"text/plain;charset=utf-8".as_ptr(), c"text/plain".as_ptr(), c"UTF8_STRING".as_ptr(), c"TEXT".as_ptr(), c"STRING".as_ptr()];
+    // SAFETY: SDL copies the types (static C strings anyway) and keeps `offer` until it calls
+    // `cleanup`, which frees it. It only fails before taking it with bad arguments or no video,
+    // neither of which can be here; so it's never freed on this side.
+    unsafe { SDL_SetClipboardData(Some(data), Some(cleanup), offer.cast(), types.as_ptr(), types.len()) }
+}
+
 /// A PNG on the clipboard (Ctrl+V image paste), straight from SDL.
 fn clipboard_png() -> Option<Vec<u8>> {
     use sdl3::sys::clipboard::{SDL_GetClipboardData, SDL_HasClipboardData};
@@ -2870,4 +2924,67 @@ fn write_png(path: &str, w: u32, h: u32, rgba: &[u8]) {
     enc.set_depth(png::BitDepth::Eight);
     let mut wr = enc.write_header().expect("png header");
     wr.write_image_data(rgba).expect("png data");
+}
+
+#[cfg(test)]
+mod tests {
+    /// The formatted copy as other programs see it: in a KWin of its own (on a virtual screen,
+    /// never the desktop's clipboard), SDL offers HTML and plain text over Wayland, each what was
+    /// given. `cargo test -- --ignored copy_offers`, with kwin_wayland and wl-clipboard installed.
+    #[test]
+    #[ignore = "needs kwin_wayland and wl-paste"]
+    fn copy_offers_html_and_plain_text() {
+        let dir = std::env::temp_dir().join(format!("crud-copy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut kwin = std::process::Command::new("kwin_wayland")
+            .args(["--virtual", "--no-lockscreen", "--socket", "copy", "--width", "640", "--height", "480"])
+            .env("XDG_RUNTIME_DIR", &dir)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("kwin_wayland");
+        let socket = dir.join("copy");
+        for _ in 0..100 {
+            if socket.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        // SAFETY: before SDL starts, run alone (ignored); nothing else reads these meanwhile.
+        unsafe { std::env::set_var("WAYLAND_DISPLAY", &socket) };
+        sdl3::hint::set("SDL_VIDEO_DRIVER", "wayland");
+        let sdl = sdl3::init().unwrap();
+        let video = sdl.video().unwrap();
+        let window = video.window("copy", 200, 100).build().unwrap();
+        let mut events = sdl.event_pump().unwrap();
+        for _ in 0..30 {
+            events.pump_events();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let mut ask = |args: &[&str]| {
+            let child = std::process::Command::new("wl-paste").args(["--no-newline"]).args(args).env("WAYLAND_DISPLAY", &socket).stdout(std::process::Stdio::piped()).spawn().expect("wl-paste");
+            let done = std::thread::spawn(move || child.wait_with_output().unwrap());
+            // SDL writes what's asked for as its events are pumped.
+            while !done.is_finished() {
+                events.pump_events();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            String::from_utf8(done.join().unwrap().stdout).unwrap()
+        };
+        let took = super::clipboard_rich("<b>Hosts</b> &amp; more".into(), "Hosts & more".into());
+        let types = ask(&["--list-types"]);
+        let html = ask(&["-t", "text/html"]);
+        let plain = ask(&["-t", "text/plain;charset=utf-8"]);
+        // Copying again: SDL frees the first offer (its cleanup), then the second as it quits.
+        let again = super::clipboard_rich("<i>2</i>".into(), "2".into());
+        let html2 = ask(&["-t", "text/html"]);
+        drop(window);
+        drop(sdl);
+        let _ = kwin.kill();
+        let _ = kwin.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(took && again);
+        assert!(types.contains("text/html") && types.contains("text/plain;charset=utf-8"), "{types}");
+        assert_eq!((html.as_str(), plain.as_str(), html2.as_str()), ("<b>Hosts</b> &amp; more", "Hosts & more", "<i>2</i>"));
+    }
 }

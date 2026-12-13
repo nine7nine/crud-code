@@ -17,6 +17,8 @@ pub enum Panel {
     Sanitizer(crate::sanitizer::Shown),
     /// show_github: repositories, or one.
     Github(crate::github::Shown),
+    /// show_table: a table, sortable, to copy.
+    Table(crate::table::Table),
     /// show_processes: processes, live.
     Processes(std::sync::Arc<crate::procs::Live>),
     /// show_profile: a flame graph and the hottest functions.
@@ -44,6 +46,10 @@ pub enum Act {
     Place(u32, u16, u16),
     /// A page on GitHub to open in the browser (a GitHub panel's link).
     Link(u32),
+    /// A table sorted by this column (again: the other way, then not).
+    Sort(u16),
+    /// Copied: formatted (0), or as Markdown (1).
+    Copy(u8),
 }
 
 /// A panel as tall as what it shows. Its text is measured when it's drawn, so the rows it needs
@@ -86,6 +92,7 @@ impl Panel {
             Panel::Report(r) => r.fit.changes(),
             Panel::Sanitizer(s) => s.fit.changes(),
             Panel::Github(g) => g.fit.changes(),
+            Panel::Table(t) => t.fit.changes(),
             Panel::Processes(_) | Panel::Profile(_) => 0,
         }
     }
@@ -132,6 +139,11 @@ pub fn draw(
                     refit |= g.fit.found(rows);
                 }
             }
+            Some(Panel::Table(t)) => {
+                if let Some(rows) = crate::table::draw(d, band, t, at, cell, mouse, &mut hits) {
+                    refit |= t.fit.found(rows);
+                }
+            }
             None => {}
         }
     }
@@ -145,8 +157,15 @@ pub fn act(blocks: &[crate::session::Block], h: &Hit) {
         Some(Panel::Profile(p)) => crate::profile::act(p, h.act),
         Some(Panel::Sanitizer(s)) => crate::sanitizer::act(s, h.act),
         Some(Panel::Github(g)) => crate::github::act(g, h.act),
+        Some(Panel::Table(t)) => crate::table::act(t, h.act),
         _ => {}
     }
+}
+
+/// What a copy button on a panel puts on the clipboard.
+pub fn copy(blocks: &[crate::session::Block], h: &Hit) -> Option<crate::table::Clip> {
+    let (Some(Panel::Table(t)), Act::Copy(k)) = (blocks.get(h.block).and_then(|b| b.panel.as_deref()), h.act) else { return None };
+    Some(crate::table::clip(t, k))
 }
 
 /// The page a click on a link in a panel opens (GitHub's only).

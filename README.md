@@ -205,6 +205,15 @@ it too.
   right; cells with a status, a bar or a sparkline) and progress bars. It's drawn from what Claude
   sent, so a resumed conversation shows it again, and it costs about what the same thing in
   Markdown would.
+- **Tables:** for a table (hosts, users, licences, versions, results, a comparison, or a CSV or
+  TSV file) Claude uses Crud-Code's `show_table` tool rather than a Markdown table. It's drawn as
+  a panel: figures set right, statuses (passed, failed, enabled, expired…) as coloured pills,
+  percentages as bars, a totals row that adds sizes and durations in their own units, and any
+  column sorted by a click on its name. **Copy** puts it on the clipboard formatted, as HTML with
+  its styles inline, which keeps its look pasted into Outlook, Teams, ITGlue, a document or a
+  spreadsheet (with lined-up plain text for what can't take that). **Markdown** copies it as a
+  Markdown table. Both copy every row, in the order shown. A work tab reads its file inside its
+  sandbox.
 - **Running processes, live:** ask what's running or how much CPU or memory something takes
   ("how much is crud-code using?", "top 30 processes", "the real-time audio threads", "kernel
   threads by CPU") and Claude uses Crud-Code's `show_processes` tool rather than `ps` and `top`:
