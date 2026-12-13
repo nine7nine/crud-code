@@ -47,6 +47,17 @@ const ANSI: [u32; 16] = [
     0x6a6a72, 0xff9db4, 0xa8e6a0, 0xf5d97a, 0x9ab8ff, 0xdcb0ff, 0x8ae8e8, 0xf0f2f8,
 ];
 
+/// The sixteen colours as most terminals have them (Tango, GNOME Terminal's and VTE's).
+const STANDARD: [u32; 16] = [
+    0x2e3436, 0xcc0000, 0x4e9a06, 0xc4a000, 0x3465a4, 0x75507b, 0x06989a, 0xd3d7cf, //
+    0x555753, 0xef2929, 0x8ae234, 0xfce94f, 0x729fcf, 0xad7fa8, 0x34e2e2, 0xeeeeec,
+];
+
+/// The sixteen colours: the usual ones (`standard`) or Crud-Code's.
+pub fn palette(standard: bool) -> &'static [u32; 16] {
+    if standard { &STANDARD } else { &ANSI }
+}
+
 /// The cursor, and the character under a block of it.
 const CURSOR: u32 = 0xc7d0e0;
 const UNDER_CURSOR: u32 = 0x10131a;
@@ -209,7 +220,7 @@ impl Shell {
 
     /// Take in what the shell's thread said: whether the screen changed, and text it put on the
     /// clipboard (OSC 52).
-    fn pump(&mut self) -> (bool, Option<String>) {
+    fn pump(&mut self, pal: &[u32; 16]) -> (bool, Option<String>) {
         let (mut changed, mut copy) = (false, None);
         while let Ok(e) = self.rx.try_recv() {
             changed = true;
@@ -219,7 +230,7 @@ impl Shell {
                 Event::PtyWrite(s) => self.send(s.into_bytes()),
                 Event::ClipboardStore(_, s) => copy = Some(s),
                 Event::ColorRequest(i, reply) => {
-                    let c = colour_at(i, self.term.lock().colors()).unwrap_or(if i == NamedColor::Background as usize { 0x101218 } else { 0xd0d0d0 });
+                    let c = colour_at(i, self.term.lock().colors(), pal).unwrap_or(if i == NamedColor::Background as usize { 0x101218 } else { 0xd0d0d0 });
                     self.send(reply(Rgb { r: (c >> 16) as u8, g: (c >> 8) as u8, b: c as u8 }).into_bytes());
                 }
                 Event::TextAreaSizeRequest(reply) => self.send(reply(window_size(self.size, self.cell)).into_bytes()),
@@ -280,6 +291,8 @@ pub struct Terminals {
     last_cell: Option<(usize, usize)>,
     /// Where the pointer last was (window pixels): what the strip lights under it.
     pointer: (f32, f32),
+    /// The usual sixteen colours rather than Crud-Code's (config: terminal_colours).
+    pub standard: bool,
 }
 
 /// What the terminals' pump found.
@@ -294,7 +307,20 @@ pub struct Pumped {
 
 impl Terminals {
     pub fn new(wake: Waker) -> Terminals {
-        Terminals { tabs: Vec::new(), current: 0, wake, at: (0.0, 0.0), cell: (1.0, 1.0), size: (80, 24), strip: Vec::new(), held: None, selecting: false, last_cell: None, pointer: (-1.0, -1.0) }
+        Terminals {
+            tabs: Vec::new(),
+            current: 0,
+            wake,
+            at: (0.0, 0.0),
+            cell: (1.0, 1.0),
+            size: (80, 24),
+            strip: Vec::new(),
+            held: None,
+            selecting: false,
+            last_cell: None,
+            pointer: (-1.0, -1.0),
+            standard: false,
+        }
     }
 
     /// The grid's size now (columns, rows, a cell's pixels): what the next terminal starts at.
@@ -356,8 +382,9 @@ impl Terminals {
     /// Take in what every shell said; close those that ended.
     pub fn pump(&mut self) -> Pumped {
         let mut out = Pumped::default();
+        let pal = palette(self.standard);
         for (i, t) in self.tabs.iter_mut().enumerate() {
-            let (changed, copy) = t.pump();
+            let (changed, copy) = t.pump(pal);
             out.changed |= changed && i == self.current;
             out.copy = copy.or(out.copy);
         }
@@ -384,6 +411,7 @@ impl Terminals {
         let term = sh.term.lock();
         let c = term.renderable_content();
         let colors = c.colors;
+        let pal = palette(self.standard);
         let off = c.display_offset as i32;
         let sel = c.selection;
         for cell in c.display_iter {
@@ -393,8 +421,8 @@ impl Terminals {
             }
             let y = cell.point.line.0 + off + STRIP;
             let x = cell.point.column.0 as i32;
-            let mut fg = resolve(cell.fg, colors);
-            let mut bg = resolve(cell.bg, colors);
+            let mut fg = resolve(cell.fg, colors, pal);
+            let mut bg = resolve(cell.bg, colors, pal);
             if f.contains(Flags::INVERSE) {
                 (fg, bg) = (Some(bg.unwrap_or(ink.1)), Some(fg.unwrap_or(ink.0)));
             }
@@ -671,23 +699,23 @@ impl Terminals {
 }
 
 /// A cell's colour as drawn, or None for the theme's own (the default text or background).
-fn resolve(c: Color, colors: &Colors) -> Option<u32> {
+fn resolve(c: Color, colors: &Colors, pal: &[u32; 16]) -> Option<u32> {
     match c {
         Color::Spec(r) => Some(rgb(r)),
-        Color::Indexed(i) => colour_at(i as usize, colors),
-        Color::Named(n) => colour_at(n as usize, colors),
+        Color::Indexed(i) => colour_at(i as usize, colors, pal),
+        Color::Named(n) => colour_at(n as usize, colors, pal),
     }
 }
 
 /// Colour `i` of the emulator's table (0–255 the palette; then the default text, background,
 /// cursor, the dim eight, and the bright and dim text), as a program set it or as ours.
-fn colour_at(i: usize, colors: &Colors) -> Option<u32> {
+fn colour_at(i: usize, colors: &Colors, pal: &[u32; 16]) -> Option<u32> {
     if let Some(r) = colors[i] {
         return Some(rgb(r));
     }
     const DIM0: usize = NamedColor::DimBlack as usize;
     Some(match i {
-        0..=15 => ANSI[i],
+        0..=15 => pal[i],
         16..=231 => {
             let n = i - 16;
             let level = |v: usize| if v == 0 { 0 } else { 55 + 40 * v as u32 };
@@ -697,7 +725,7 @@ fn colour_at(i: usize, colors: &Colors) -> Option<u32> {
             let v = 8 + 10 * (i - 232) as u32;
             v << 16 | v << 8 | v
         }
-        _ if (DIM0..DIM0 + 8).contains(&i) => desk::mix(ANSI[i - DIM0], 0x101218, 0.35),
+        _ if (DIM0..DIM0 + 8).contains(&i) => desk::mix(pal[i - DIM0], 0x101218, 0.35),
         _ if i == NamedColor::Cursor as usize => CURSOR,
         // The default text and background (and their bright and dim kinds): the theme's.
         _ => return None,
@@ -830,13 +858,15 @@ mod tests {
     #[test]
     fn colours_come_from_the_palette_the_cube_and_the_greys() {
         let c = Colors::default();
-        assert_eq!(colour_at(1, &c), Some(ANSI[1]));
-        assert_eq!(colour_at(16, &c), Some(0x000000));
-        assert_eq!(colour_at(196, &c), Some(0xff0000));
-        assert_eq!(colour_at(232, &c), Some(0x080808));
-        assert_eq!(colour_at(255, &c), Some(0xeeeeee));
-        assert_eq!(colour_at(NamedColor::Foreground as usize, &c), None, "the theme's own");
-        assert_eq!(resolve(Color::Spec(Rgb { r: 1, g: 2, b: 3 }), &c), Some(0x010203));
+        assert_eq!(colour_at(1, &c, &ANSI), Some(ANSI[1]));
+        assert_eq!(colour_at(1, &c, palette(true)), Some(0xcc0000), "the usual red");
+        assert_eq!(colour_at(9, &c, palette(true)), Some(0xef2929));
+        assert_eq!(colour_at(16, &c, &ANSI), Some(0x000000));
+        assert_eq!(colour_at(196, &c, &ANSI), Some(0xff0000));
+        assert_eq!(colour_at(232, &c, &ANSI), Some(0x080808));
+        assert_eq!(colour_at(255, &c, &ANSI), Some(0xeeeeee));
+        assert_eq!(colour_at(NamedColor::Foreground as usize, &c, &ANSI), None, "the theme's own");
+        assert_eq!(resolve(Color::Spec(Rgb { r: 1, g: 2, b: 3 }), &c, &ANSI), Some(0x010203));
     }
 
     #[test]

@@ -374,6 +374,7 @@ mod tests {
             text_colours_dark: None,
             text_colours_light: None,
             contrast: None,
+            terminal_colours: None,
         }
     }
 

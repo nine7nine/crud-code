@@ -97,6 +97,9 @@ pub struct Config {
     pub text_colours_dark: Option<String>,
     pub text_colours_light: Option<String>,
     pub contrast: Option<String>,
+    /// The terminals' colours: "standard" (the usual palette, as programs ask, left alone by the
+    /// theme, text colours and contrast); unset: Crud-Code's, through the theme like the rest.
+    pub terminal_colours: Option<String>,
     /// Scroll the other way from the system's setting.
     pub reverse_scroll: bool,
     /// Desktop notifications when a tab needs you (or finishes) while you're elsewhere.
@@ -306,6 +309,7 @@ struct Raw {
     text_colours_dark: Option<String>,
     text_colours_light: Option<String>,
     contrast: Option<String>,
+    terminal_colours: Option<String>,
     reverse_scroll: Option<bool>,
     notifications: Option<bool>,
     keep_awake: Option<bool>,
@@ -332,6 +336,7 @@ pub fn known_keys(path: &[&str]) -> Option<&'static [&'static str]> {
             "text_colours_dark",
             "text_colours_light",
             "contrast",
+            "terminal_colours",
             "reverse_scroll",
             "notifications",
             "keep_awake",
@@ -514,6 +519,7 @@ impl Config {
             text_colours_dark: raw.text_colours_dark,
             text_colours_light: raw.text_colours_light,
             contrast: raw.contrast,
+            terminal_colours: raw.terminal_colours,
             reverse_scroll: raw.reverse_scroll.unwrap_or(false),
             notifications: raw.notifications.unwrap_or(true),
             keep_awake: raw.keep_awake.unwrap_or(true),
@@ -596,6 +602,7 @@ mod tests {
             text_colours_dark: None,
             text_colours_light: None,
             contrast: None,
+            terminal_colours: None,
         }
     }
 

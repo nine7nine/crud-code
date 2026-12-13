@@ -261,8 +261,9 @@ fn layout(x: f32, w: f32, h: f32, scale: f32, m: &fonts::Metrics) -> (f32, f32, 
 }
 
 /// The palette and grid colours for theme `name`, `opacity` (percent) overriding its own, with
-/// the text colours and contrast chosen in `cfg`.
-fn themed(name: &str, opacity: Option<u8>, cfg: &Config) -> (theme::Palette, Theme) {
+/// the text colours and contrast chosen in `cfg`; and the terminals' colours left as they are
+/// (for terminal_colours "standard").
+fn themed(name: &str, opacity: Option<u8>, cfg: &Config) -> (theme::Palette, Theme, Theme) {
     let mut appearance = Appearance::named(name).unwrap_or_else(|| {
         eprintln!("crud-code: no theme \"{name}\"; using Crud-Code");
         Appearance::default()
@@ -277,7 +278,8 @@ fn themed(name: &str, opacity: Option<u8>, cfg: &Config) -> (theme::Palette, The
     let chosen = if light { cfg.text_colours_light.as_deref() } else { cfg.text_colours_dark.as_deref() };
     let text = chosen.and_then(|n| theme::TextColours::named(n, light));
     let map = theme::ColourMap::new(content).with_text(text, theme::Contrast::named(cfg.contrast.as_deref()), appearance.background);
-    (theme::palette(&appearance), Theme { fg: map.plain(fg), map, generation: render::generation() })
+    let raw = Theme { fg, map: theme::ColourMap::new(theme::Content::Own), generation: render::generation() };
+    (theme::palette(&appearance), Theme { fg: map.plain(fg), map, generation: render::generation() }, raw)
 }
 
 fn main() {
@@ -293,7 +295,7 @@ fn main() {
     if a.font_pt <= 0.0 {
         a.font_pt = cfg.font_size.filter(|s| (6.0..=48.0).contains(s)).unwrap_or(12.0);
     }
-    let (mut palette, mut grid_theme) = themed(&a.theme, cfg.opacity, &cfg);
+    let (mut palette, mut grid_theme, mut raw_theme) = themed(&a.theme, cfg.opacity, &cfg);
 
     // From the desktop (no folder, started in $HOME; or from the binary's own folder, as a file
     // manager does): the first window opens on a scratch chat on the default account, a window
@@ -830,7 +832,7 @@ fn main() {
         }
         app.dirty = false;
         if std::mem::take(&mut app.retheme) {
-            (palette, grid_theme) = themed(&app.theme, app.opacity_preview.or(app.cfg.opacity), &app.cfg);
+            (palette, grid_theme, raw_theme) = themed(&app.theme, app.opacity_preview.or(app.cfg.opacity), &app.cfg);
             // Tool headers change shape with the stock look: lay everything out again.
             for p in &mut app.panes {
                 p.relayout();
@@ -862,6 +864,7 @@ fn main() {
             _ => "Crud-Code".to_string(),
         };
         app.chrome.terminal = matches!(app.page, Some(Page::Terminal));
+        app.terms.standard = app.cfg.terminal_colours.as_deref() == Some("standard");
         if want != window.title() {
             let _ = window.set_title(&want);
         }
@@ -920,7 +923,8 @@ fn main() {
                 Some(Page::Terminal) => {
                     grid.erase();
                     let cell = (app.fonts.m.cw as f32, app.fonts.m.ch as f32);
-                    app.terms.draw(&mut grid, (gx, gy), cell, (grid_theme.fg, palette.background), app.focused);
+                    let t = if app.terms.standard { &raw_theme } else { &grid_theme };
+                    app.terms.draw(&mut grid, (gx, gy), cell, (t.fg, palette.background), app.focused);
                     let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), app.scale);
                     app.terms.draw_strip(&mut d, desk::Rect::new(gx, gy, cols as f32 * cell.0, terminal::STRIP as f32 * cell.1));
                     ops = d.ops;
@@ -948,7 +952,9 @@ fn main() {
                 app.sidebar.draw(&mut d, desk::Rect::new(0.0, bar_h, side_w, ph as f32 - bar_h), &app.cfg, &app.running.borrow(), &side_tabs, current);
                 ops.extend(d.ops);
             }
-            r.grid(&grid, &mut app.fonts, gx, gy, &grid_theme);
+            // The terminals' standard colours are drawn as they are.
+            let shown = if matches!(app.page, Some(Page::Terminal)) && app.terms.standard { &raw_theme } else { &grid_theme };
+            r.grid(&grid, &mut app.fonts, gx, gy, shown);
             desk::play(&ops, &mut r, &mut app.fonts);
             // Pictures: the one shown whole, or the tab's over the rows kept for them.
             app.pic_hits.clear();

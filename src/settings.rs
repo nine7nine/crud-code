@@ -388,6 +388,7 @@ enum Act {
     /// theme::TEXT_COLOURS' n-th of that kind.
     TextColours(usize),
     Contrast,
+    TerminalColours,
     FontSize,
     Opacity,
     ReverseScroll,
@@ -1768,6 +1769,15 @@ impl Settings {
             .note(if contrast == crate::theme::Contrast::Normal { "The colours as they are" } else { "" }, COL_HINT),
         );
         v.push(Row::hint(format!("These are for {kind} themes like this one; {} themes keep their own choice.", if light { "dark" } else { "light" })));
+        let standard = self.cfg.terminal_colours.as_deref() == Some("standard");
+        v.push(
+            Row::control(
+                "Terminal colours",
+                "terminal_colours: the terminals' colours. Crud-Code's: its own sixteen, through the theme, the text colours and the contrast, as the conversation is. Standard: the usual sixteen (Tango, as GNOME Terminal has them), as programs ask for them, left alone.",
+                vec![Widget::Pills { opts: vec!["Crud-Code's".into(), "Standard".into()], sel: Some(usize::from(standard)), act: Act::TerminalColours }],
+            )
+            .note(if standard { "As programs ask for them" } else { "" }, COL_HINT),
+        );
         v.push(Row::gap());
         v.push(Row::heading("Window"));
         let own = self.theme_opacity();
@@ -2600,6 +2610,21 @@ impl Settings {
                         m.shift_remove("contrast");
                     } else {
                         m.insert("contrast".into(), json!(name));
+                    }
+                    Ok(())
+                })
+            }
+            Act::TerminalColours => {
+                let standard = match how {
+                    How::Pick(i) => i == 1,
+                    How::Reset => false,
+                    _ => return SetFx::default(),
+                };
+                self.edit_config(if standard { "terminal colours: standard" } else { "terminal colours: Crud-Code's" }, |m, _| {
+                    if standard {
+                        m.insert("terminal_colours".into(), json!("standard"));
+                    } else {
+                        m.shift_remove("terminal_colours");
                     }
                     Ok(())
                 })
@@ -4460,6 +4485,7 @@ mod tests {
             text_colours_dark: None,
             text_colours_light: None,
             contrast: None,
+            terminal_colours: None,
         };
         let paths = Paths { config: t.0.join("xdg/crud-code/config.json"), home: t.0.join("home"), audit: t.0.join("state/handoffs.jsonl"), bin: "/nonexistent/claude".into(), checks: false };
         let s = Settings::with_paths(&cfg, Vec::new(), Arc::new(|| {}), paths);
@@ -4541,6 +4567,12 @@ mod tests {
         assert_eq!(v["contrast"], json!("highest"));
         s.run(Act::Contrast, How::Pick(0));
         assert!(read(&s).get("contrast").is_none());
+        // The terminals' colours: standard is written, Crud-Code's takes the key away.
+        s.run(Act::TerminalColours, How::Pick(1));
+        assert_eq!(read(&s)["terminal_colours"], json!("standard"));
+        assert_eq!(s.cfg.terminal_colours.as_deref(), Some("standard"));
+        s.run(Act::TerminalColours, How::Pick(0));
+        assert!(read(&s).get("terminal_colours").is_none());
         assert_eq!(s.cfg.text_colours_dark.as_deref(), Some(dark[0].name));
     }
 
@@ -4978,6 +5010,7 @@ mod tests {
             text_colours_dark: None,
             text_colours_light: None,
             contrast: None,
+            terminal_colours: None,
         };
         let a = cfg.accounts[0].clone();
         let gh = acct.join("gh");
