@@ -518,6 +518,7 @@ fn main() {
         opacity_preview: None,
         mru: Vec::new(),
         tab_drag: None,
+        side_tab_drag: None,
         sidebar: sidebar::Sidebar::new(sidebar::saved_width()),
         side: Side::Closed,
         side_w: 0.0,
@@ -1047,15 +1048,30 @@ fn main() {
             continue;
         }
         // CRUD_CLICK=<x,y>: a click there once it's drawn (what's to click is known then), then
-        // drawn again.
+        // drawn again. <x,y>x2,y2>: pressed there and dragged to x2,y2, still held.
         if a.snapshot.is_some()
             && !clicked
-            && let Some((x, y)) = std::env::var("CRUD_CLICK").ok().and_then(|v| v.split_once(',').and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?))))
+            && let Ok(v) = std::env::var("CRUD_CLICK")
         {
             clicked = true;
-            app.input(Input::Motion { x, y, held: false }, &mut window);
-            app.input(Input::Press { x, y, button: 1, clicks: 1, mods: keys::Mods::default() }, &mut window);
-            app.input(Input::Release { x, y, button: 1 }, &mut window);
+            let point = |p: &str| p.split_once(',').and_then(|(x, y)| Some((x.trim().parse::<f32>().ok()?, y.trim().parse::<f32>().ok()?)));
+            let (from, to) = match v.split_once('>') {
+                Some((a, b)) => (point(a), point(b)),
+                None => (point(&v), None),
+            };
+            if let Some((x, y)) = from {
+                app.input(Input::Motion { x, y, held: false }, &mut window);
+                app.input(Input::Press { x, y, button: 1, clicks: 1, mods: keys::Mods::default() }, &mut window);
+                match to {
+                    Some((x2, y2)) => {
+                        for k in 1..=12 {
+                            let t = k as f32 / 12.0;
+                            app.input(Input::Motion { x: x + (x2 - x) * t, y: y + (y2 - y) * t, held: true }, &mut window);
+                        }
+                    }
+                    None => app.input(Input::Release { x, y, button: 1 }, &mut window),
+                }
+            }
             continue;
         }
         if let Some(path) = &a.snapshot {
@@ -1149,6 +1165,8 @@ struct App {
     mru: Vec<u64>,
     /// A tab held by the mouse (dragging it reorders the tabs).
     tab_drag: Option<TabDrag>,
+    /// A tab's row held in the sidebar (dragging it up or down reorders the tabs).
+    side_tab_drag: Option<TabDrag>,
     /// The sidebar, where it's at, its width as shown last frame (0: not shown), and its edge
     /// being dragged.
     sidebar: sidebar::Sidebar,
@@ -1206,8 +1224,9 @@ const RESIZE_WAIT: Duration = Duration::from_millis(500);
 
 struct TabDrag {
     id: u64,
-    /// Where the press was, and how far in from the tab's left edge.
-    press_x: f32,
+    /// Where the press was, and how far in from the tab's edge (its left in the bar, its top
+    /// in the sidebar).
+    press: f32,
     grab: f32,
     /// It has moved far enough to be a drag (not a click).
     live: bool,
@@ -1343,7 +1362,7 @@ impl App {
                     return;
                 }
                 let Some(d) = self.tab_drag.as_mut() else { return };
-                if !d.live && (x - d.press_x).abs() < 6.0 * self.scale {
+                if !d.live && (x - d.press).abs() < 6.0 * self.scale {
                     return;
                 }
                 d.live = true;
@@ -1369,7 +1388,8 @@ impl App {
                 self.end_tab_drag();
                 return;
             }
-            Input::Motion { x, y, .. } => {
+            // (A tab's row held in the sidebar follows the pointer over the bar too.)
+            Input::Motion { x, y, .. } if self.side_tab_drag.is_none() => {
                 self.chrome.hover = self.chrome.hit(*x, *y);
                 if self.chrome.hover.is_some() {
                     self.set_pointer(ui::Pointer::Hand);
@@ -1401,7 +1421,7 @@ impl App {
                     self.switch(i);
                     // Held, it can be dragged along the bar.
                     let x0 = self.chrome.tab_slots().get(i).map_or(*x, |s| s.0);
-                    self.tab_drag = Some(TabDrag { id: self.panes[self.current].id, press_x: *x, grab: x - x0, live: false });
+                    self.tab_drag = Some(TabDrag { id: self.panes[self.current].id, press: *x, grab: x - x0, live: false });
                     return;
                 }
                 Some(Hit::CloseTab(i)) => {
@@ -1461,6 +1481,10 @@ impl App {
                     }
                     sidebar::KeyOut::Do(act) => {
                         self.sidebar_act(act);
+                        return;
+                    }
+                    sidebar::KeyOut::Move(from, to) => {
+                        self.move_tab(from, to);
                         return;
                     }
                 },
@@ -2926,6 +2950,45 @@ impl App {
         let over = |x: f32, y: f32| x < w && y > bar;
         let edge = |x: f32, y: f32| (x - w).abs() <= 4.0 * self.scale && y > bar;
         match *inp {
+            // A tab's row held: it follows the pointer and changes places with the rows it passes.
+            Input::Motion { y, held, .. } if self.side_tab_drag.is_some() => {
+                if !held {
+                    self.end_side_tab_drag();
+                    return true;
+                }
+                let Some(d) = self.side_tab_drag.as_mut() else { return true };
+                if !d.live && (y - d.press).abs() < 6.0 * self.scale {
+                    return true;
+                }
+                d.live = true;
+                let (id, top) = (d.id, y - d.grab);
+                let Some(i) = self.panes.iter().position(|p| p.id == id) else {
+                    self.end_side_tab_drag();
+                    return true;
+                };
+                let slots = self.sidebar.tab_slots();
+                // (It's held among the tabs: not over the rows after them.)
+                let top = match (slots.first(), slots.last()) {
+                    (Some(f), Some(l)) => top.clamp(f.0, l.0.max(f.0)),
+                    _ => top,
+                };
+                let mut at = i;
+                if let Some(&(y0, y1)) = slots.get(i) {
+                    at = chrome::drop_slot(&slots, i, top + (y1 - y0) / 2.0);
+                    if at != i {
+                        self.move_tab(i, at);
+                    }
+                }
+                self.sidebar.drag = Some((at, top));
+                self.sidebar.hover = None;
+                self.set_pointer(ui::Pointer::Hand);
+                self.dirty = true;
+                true
+            }
+            Input::Release { button: 1, .. } if self.side_tab_drag.is_some() => {
+                self.end_side_tab_drag();
+                true
+            }
             Input::Press { x, y, button: 1, .. } if edge(x, y) => {
                 self.side_drag = true;
                 true
@@ -2965,6 +3028,16 @@ impl App {
                 self.sidebar.focused = false;
                 match (self.sidebar.at(x, y), button) {
                     (Some(sidebar::Act::Tab(i) | sidebar::Act::Close(i) | sidebar::Act::Terminal(i)), 2) => self.sidebar_act(sidebar::Act::Close(i)),
+                    (Some(sidebar::Act::Tab(i)), 1) => {
+                        if self.page_kept() {
+                            return true;
+                        }
+                        self.sidebar_act(sidebar::Act::Tab(i));
+                        // Held, it can be dragged up and down the list.
+                        if let (Some(&(top, _)), Some(p)) = (self.sidebar.tab_slots().get(i), self.panes.get(i)) {
+                            self.side_tab_drag = Some(TabDrag { id: p.id, press: y, grab: y - top, live: false });
+                        }
+                    }
                     (Some(act), 1) => self.sidebar_act(act),
                     _ => {}
                 }
@@ -3227,6 +3300,12 @@ impl App {
     fn end_tab_drag(&mut self) {
         self.tab_drag = None;
         self.chrome.drag = None;
+        self.dirty = true;
+    }
+
+    fn end_side_tab_drag(&mut self) {
+        self.side_tab_drag = None;
+        self.sidebar.drag = None;
         self.dirty = true;
     }
 

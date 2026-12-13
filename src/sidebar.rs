@@ -76,6 +76,8 @@ fn write_width(path: &Path, w: f32) {
 pub enum KeyOut {
     /// Not the sidebar's (a shortcut): it goes on.
     Pass,
+    /// Move tab .0 to .1 (Alt+Up, Alt+Down on it).
+    Move(usize, usize),
     /// Taken (a move, or nothing).
     Stay,
     /// Open (or close) this.
@@ -143,6 +145,11 @@ pub struct Sidebar {
     /// One wheel line, in pixels (a row's height, as last drawn).
     step: f32,
     hits: Vec<(Rect, Act)>,
+    /// A tab being dragged: where it is now among the tabs, and its row's top (it follows the
+    /// pointer).
+    pub drag: Option<(usize, f32)>,
+    /// Where the list's top is in the window (rows are kept from there).
+    origin: f32,
 }
 
 impl Sidebar {
@@ -159,7 +166,14 @@ impl Sidebar {
             scroll: 0.0,
             step: 0.0,
             hits: Vec::new(),
+            drag: None,
+            origin: 0.0,
         }
+    }
+
+    /// The tabs' rows as last drawn, in order: their top and bottom in the window.
+    pub fn tab_slots(&self) -> Vec<(f32, f32)> {
+        self.rows.iter().filter(|r| matches!(r.0, Act::Tab(_))).map(|r| (self.origin + r.1, self.origin + r.1 + r.2)).collect()
     }
 
     /// The keyboard goes to it, on tab `current`.
@@ -171,6 +185,24 @@ impl Sidebar {
 
     /// A key while it has the keyboard.
     pub fn key(&mut self, k: Key, m: Mods) -> KeyOut {
+        // Alt+Up, Alt+Down: the tab chosen moves, and stays chosen.
+        if m.alt
+            && !m.ctrl
+            && !m.sup
+            && matches!(k, Key::Up | Key::Down)
+            && let Some(Act::Tab(i)) = self.sel
+        {
+            let tabs = self.rows.iter().filter(|r| matches!(r.0, Act::Tab(_))).count();
+            let to = if k == Key::Up { i.checked_sub(1) } else { Some(i + 1).filter(|&t| t < tabs) };
+            return match to {
+                Some(to) => {
+                    self.sel = Some(Act::Tab(to));
+                    self.reveal = true;
+                    KeyOut::Move(i, to)
+                }
+                None => KeyOut::Stay,
+            };
+        }
         if m.ctrl || m.alt || m.sup {
             return KeyOut::Pass;
         }
@@ -274,9 +306,17 @@ impl Sidebar {
         d.clip(Some(view));
         let (x0, x1) = (view.x + pad, view.r() - pad);
         let mut y = view.y + pad - self.scroll;
+        self.origin = view.y - self.scroll;
+        let mut lifted: Option<(&Entry, Rect)> = None;
         for e in &entries {
             let h = height(e);
-            if y + h >= view.y && y <= view.b() {
+            // A tab being dragged leaves its place empty; it's drawn last, lifted, where the
+            // pointer has it.
+            if let Entry::Row { act: Act::Tab(i), .. } = e
+                && self.drag.is_some_and(|(j, _)| j == *i)
+            {
+                lifted = Some((e, Rect::new(x0, y + d.u(1.0), x1 - x0, row_h - d.u(2.0))));
+            } else if y + h >= view.y && y <= view.b() {
                 match e {
                     Entry::Title(t) => {
                         let t = d.fit(t, SMALL, true, x1 - x0 - d.u(8.0));
@@ -286,84 +326,106 @@ impl Sidebar {
                         let t = d.fit(t, SMALL, false, x1 - x0 - d.u(8.0));
                         d.text(x0 + d.u(8.0), y + note_h / 2.0, &t, SMALL, false, l.faint);
                     }
-                    Entry::Row { act, mark, name, sub, badge, current, path, activity, hue, terminal } => {
+                    Entry::Row { .. } => {
                         let rr = Rect::new(x0, y + d.u(1.0), x1 - x0, row_h - d.u(2.0));
-                        let over = self.hover.is_some_and(|h| h == *act || matches!((h, act), (Act::Close(a) | Act::Terminal(a), Act::Tab(b)) if a == *b));
-                        if *current {
-                            d.fill(rr, d.u(8.0), l.sel);
-                        } else if over {
-                            d.fill(rr, d.u(8.0), l.hover);
-                        }
-                        // The keyboard's row: washed in the accent, with a bar at its start.
-                        if self.focused && self.sel == Some(*act) {
-                            d.fill_a(rr, d.u(8.0), l.accent, 0.16);
-                            d.fill(Rect::new(rr.x + d.u(3.0), rr.y + d.u(10.0), d.u(3.0), rr.h - d.u(20.0)), d.u(1.5), l.accent);
-                        }
-                        let (cx, cy) = (rr.x + d.u(15.0), rr.cy());
-                        // A tab's dot under the pointer is its ×.
-                        match act {
-                            Act::Tab(i) => {
-                                let c = Rect::new(cx - d.u(10.0), cy - d.u(10.0), d.u(20.0), d.u(20.0));
-                                if self.hover == Some(Act::Close(*i)) {
-                                    // (A wash that shows on the current row's colour too.)
-                                    d.fill_a(c, c.h / 2.0, l.fg, 0.12);
-                                    d.cross(cx, cy, l.fg);
-                                } else {
-                                    draw_mark(d, mark, *activity, *hue, cx, cy);
-                                }
-                                self.hits.push((c.and(&view), Act::Close(*i)));
-                            }
-                            _ => draw_mark(d, mark, *activity, *hue, cx, cy),
-                        }
-                        let tx = rr.x + d.u(30.0);
-                        let right = rr.r() - d.u(10.0);
-                        let bx = match (act, terminal) {
-                            // A tab's terminal: lit when one is open; else there under the pointer
-                            // and on the current tab. Its room is kept either way.
-                            (Act::Tab(i), Some(live)) => {
-                                let tw = d.width(crate::chrome::TERM_GLYPH, BODY, false);
-                                let c = Rect::new(right - tw - d.u(10.0), cy - d.u(12.0), tw + d.u(10.0), d.u(24.0));
-                                let hot_t = self.hover == Some(Act::Terminal(*i));
-                                if *live || over || *current {
-                                    let tint = match mark {
-                                        Mark::Dot(c) | Mark::Ring(c) => *c,
-                                        Mark::Plus => l.accent,
-                                    };
-                                    if *live {
-                                        lit_glyph(d, c, tint, hot_t);
-                                    } else {
-                                        if hot_t {
-                                            d.fill_a(c, d.u(6.0), l.fg, 0.12);
-                                        }
-                                        d.text(c.x + d.u(5.0), cy, crate::chrome::TERM_GLYPH, BODY, false, if hot_t { l.fg } else { mix(l.dim, l.fg, 0.5) });
-                                    }
-                                    self.hits.push((c.and(&view), Act::Terminal(*i)));
-                                }
-                                c.x - d.u(4.0)
-                            }
-                            // Its terminals are the row's: the button just shows them lit.
-                            (Act::Home, Some(_)) => {
-                                let tw = d.width(crate::chrome::TERM_GLYPH, BODY, false);
-                                let c = Rect::new(right - tw - d.u(10.0), cy - d.u(12.0), tw + d.u(10.0), d.u(24.0));
-                                lit_glyph(d, c, l.accent, over);
-                                c.x - d.u(4.0)
-                            }
-                            _ if badge.is_empty() => right,
-                            _ => d.text_right(right, cy - d.u(8.0), badge, SMALL, false, if *current { l.fg } else { l.dim }),
-                        };
-                        let name = d.fit(name, BODY, *current, bx - tx - d.u(8.0));
-                        d.text(tx, cy - d.u(8.0), &name, BODY, *current, l.fg);
-                        // A folder keeps its end; anything else, its start.
-                        let sub = if *path { d.fit_path(sub, SMALL, false, bx - tx) } else { d.fit(sub, SMALL, false, bx - tx) };
-                        d.text(tx, cy + d.u(10.0), &sub, SMALL, false, if *current { l.fg } else { l.dim });
-                        self.hits.push((rr.and(&view), *act));
+                        self.draw_row(d, e, rr, view, false);
                     }
                 }
             }
             y += h;
         }
+        if let (Some((e, rr)), Some((_, top))) = (lifted, self.drag) {
+            let top = (top + d.u(1.0)).clamp(view.y, (view.b() - rr.h).max(view.y));
+            self.draw_row(d, e, Rect::new(rr.x, top, rr.w, rr.h), view, true);
+        }
         d.clip(None);
         d.scrollbar(view, total, view.h, self.scroll);
+    }
+
+    /// A row: a tab, the new-tab row, a session running here. `lifted`: a tab being dragged,
+    /// drawn over the rest where the pointer has it (nothing to click on it then).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_row(&mut self, d: &mut Desk, e: &Entry, rr: Rect, view: Rect, lifted: bool) {
+        let l = d.look;
+        let Entry::Row { act, mark, name, sub, badge, current, path, activity, hue, terminal } = e else { return };
+        let hits_before = self.hits.len();
+        // Lifted: it stands on a card of its own, over the rows it passes.
+        if lifted {
+            d.shadow(rr, d.u(8.0));
+            d.fill(rr, d.u(8.0), mix(l.card, l.fg, 0.04));
+        }
+        let over = self.hover.is_some_and(|h| h == *act || matches!((h, act), (Act::Close(a) | Act::Terminal(a), Act::Tab(b)) if a == *b));
+        if *current {
+            d.fill(rr, d.u(8.0), l.sel);
+        } else if over {
+            d.fill(rr, d.u(8.0), l.hover);
+        }
+        // The keyboard's row: washed in the accent, with a bar at its start.
+        if self.focused && self.sel == Some(*act) {
+            d.fill_a(rr, d.u(8.0), l.accent, 0.16);
+            d.fill(Rect::new(rr.x + d.u(3.0), rr.y + d.u(10.0), d.u(3.0), rr.h - d.u(20.0)), d.u(1.5), l.accent);
+        }
+        let (cx, cy) = (rr.x + d.u(15.0), rr.cy());
+        // A tab's dot under the pointer is its ×.
+        match act {
+            Act::Tab(i) => {
+                let c = Rect::new(cx - d.u(10.0), cy - d.u(10.0), d.u(20.0), d.u(20.0));
+                if self.hover == Some(Act::Close(*i)) {
+                    // (A wash that shows on the current row's colour too.)
+                    d.fill_a(c, c.h / 2.0, l.fg, 0.12);
+                    d.cross(cx, cy, l.fg);
+                } else {
+                    draw_mark(d, mark, *activity, *hue, cx, cy);
+                }
+                self.hits.push((c.and(&view), Act::Close(*i)));
+            }
+            _ => draw_mark(d, mark, *activity, *hue, cx, cy),
+        }
+        let tx = rr.x + d.u(30.0);
+        let right = rr.r() - d.u(10.0);
+        let bx = match (act, terminal) {
+            // A tab's terminal: lit when one is open; else there under the pointer
+            // and on the current tab. Its room is kept either way.
+            (Act::Tab(i), Some(live)) => {
+                let tw = d.width(crate::chrome::TERM_GLYPH, BODY, false);
+                let c = Rect::new(right - tw - d.u(10.0), cy - d.u(12.0), tw + d.u(10.0), d.u(24.0));
+                let hot_t = self.hover == Some(Act::Terminal(*i));
+                if *live || over || *current {
+                    let tint = match mark {
+                        Mark::Dot(c) | Mark::Ring(c) => *c,
+                        Mark::Plus => l.accent,
+                    };
+                    if *live {
+                        lit_glyph(d, c, tint, hot_t);
+                    } else {
+                        if hot_t {
+                            d.fill_a(c, d.u(6.0), l.fg, 0.12);
+                        }
+                        d.text(c.x + d.u(5.0), cy, crate::chrome::TERM_GLYPH, BODY, false, if hot_t { l.fg } else { mix(l.dim, l.fg, 0.5) });
+                    }
+                    self.hits.push((c.and(&view), Act::Terminal(*i)));
+                }
+                c.x - d.u(4.0)
+            }
+            // Its terminals are the row's: the button just shows them lit.
+            (Act::Home, Some(_)) => {
+                let tw = d.width(crate::chrome::TERM_GLYPH, BODY, false);
+                let c = Rect::new(right - tw - d.u(10.0), cy - d.u(12.0), tw + d.u(10.0), d.u(24.0));
+                lit_glyph(d, c, l.accent, over);
+                c.x - d.u(4.0)
+            }
+            _ if badge.is_empty() => right,
+            _ => d.text_right(right, cy - d.u(8.0), badge, SMALL, false, if *current { l.fg } else { l.dim }),
+        };
+        let name = d.fit(name, BODY, *current, bx - tx - d.u(8.0));
+        d.text(tx, cy - d.u(8.0), &name, BODY, *current, l.fg);
+        // A folder keeps its end; anything else, its start.
+        let sub = if *path { d.fit_path(sub, SMALL, false, bx - tx) } else { d.fit(sub, SMALL, false, bx - tx) };
+        d.text(tx, cy + d.u(10.0), &sub, SMALL, false, if *current { l.fg } else { l.dim });
+        self.hits.push((rr.and(&view), *act));
+        if lifted {
+            self.hits.truncate(hits_before);
+        }
     }
 
     /// The list, top to bottom: the tabs, then what's running here.
@@ -567,6 +629,65 @@ mod tests {
         // Shortcuts go on; Esc goes back to the conversation.
         assert_eq!(sb.key(Key::Tab, Mods { ctrl: true, ..no }), KeyOut::Pass);
         assert_eq!(sb.key(Key::Esc, no), KeyOut::Leave);
+    }
+
+    #[test]
+    fn alt_and_the_arrows_move_the_tab_chosen() {
+        let mut sb = Sidebar::new(DEFAULT);
+        sb.rows = vec![(Act::Tab(0), 8.0, 46.0), (Act::Tab(1), 54.0, 46.0), (Act::Tab(2), 100.0, 46.0), (Act::New, 146.0, 46.0)];
+        sb.focus(1);
+        let alt = Mods { alt: true, ..Mods::default() };
+        assert_eq!(sb.key(Key::Down, alt), KeyOut::Move(1, 2));
+        assert_eq!(sb.sel, Some(Act::Tab(2)), "it stays chosen");
+        assert_eq!(sb.key(Key::Down, alt), KeyOut::Stay, "the last stays last");
+        assert_eq!(sb.key(Key::Up, alt), KeyOut::Move(2, 1));
+        assert_eq!(sb.key(Key::Up, alt), KeyOut::Move(1, 0));
+        assert_eq!(sb.key(Key::Up, alt), KeyOut::Stay);
+        // Anything but a tab can't move; other Alt keys go on.
+        sb.sel = Some(Act::New);
+        assert_eq!(sb.key(Key::Up, alt), KeyOut::Pass);
+        assert_eq!(sb.key(Key::Left, alt), KeyOut::Pass);
+    }
+
+    #[test]
+    fn a_tab_dragged_is_lifted_out_of_the_list() {
+        use crate::desk::{Desk, Look, test_fonts};
+        let mut f = test_fonts();
+        let look = Look::new(&crate::theme::palette(&crate::theme::Appearance::default()));
+        let cfg = Config::load_from(Path::new("/nonexistent/crud-code/config.json"));
+        let tab = |title: &str| TabInfo {
+            title: title.into(),
+            account: "personal".into(),
+            work: false,
+            scratch: false,
+            cwd: "/tmp".into(),
+            activity: crate::chrome::Activity::Still,
+            session: String::new(),
+            hue: None,
+            terminal: false,
+        };
+        let tabs = [tab("one"), tab("two"), tab("three")];
+        let mut sb = Sidebar::new(280.0);
+        let draw = |sb: &mut Sidebar, f: &mut _| {
+            let mut d = Desk::new(f, look, 1.0);
+            sb.draw(&mut d, Rect::new(0.0, 40.0, 280.0, 700.0), &cfg, &Running::default(), &tabs, 0);
+        };
+        draw(&mut sb, &mut f);
+        let hit = |sb: &Sidebar, a: Act| sb.hits.iter().find(|h| h.1 == a).map(|h| h.0);
+        // The slots are the tabs' rows, in the window, in order.
+        let slots = sb.tab_slots();
+        assert_eq!(slots.len(), 3);
+        for (i, s) in slots.iter().enumerate() {
+            let r = hit(&sb, Act::Tab(i)).unwrap();
+            assert!(r.y >= s.0 && r.b() <= s.1 && r.b() - r.y > (s.1 - s.0) - 3.0, "{r:?} in {s:?}");
+        }
+        assert!(slots.windows(2).all(|w| w[0].1 <= w[1].0));
+        // Held between the others: its own row has nothing to click; theirs are where they were.
+        sb.drag = Some((1, slots[1].0 + 10.0));
+        draw(&mut sb, &mut f);
+        assert!(hit(&sb, Act::Tab(1)).is_none() && hit(&sb, Act::Close(1)).is_none());
+        assert!(hit(&sb, Act::Tab(0)).is_some() && hit(&sb, Act::Tab(2)).is_some());
+        assert_eq!(sb.tab_slots(), slots);
     }
 
     #[test]

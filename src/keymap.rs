@@ -149,7 +149,7 @@ static MOUSE: Section = Section {
     hue: hue::ORCHID,
     title: "The mouse",
     rows: &[
-        (&["Drag a tab"], "move it along the bar (to an end: the others scroll)"),
+        (&["Drag a tab"], "move it along the bar (to an end: the others scroll), or up and down the sidebar"),
         (&["A tab's dot", "Middle-click a tab"], "close it (in the sidebar too): under the pointer the dot is its ×"),
         (&["Wheel over the tabs", "‹ ›"], "more tabs than fit: scroll them (‹ › count those out of sight)"),
         (&["Drag the sidebar's edge"], "wider or narrower"),
@@ -178,6 +178,7 @@ static SIDEBAR: Section = Section {
         (&["↑ ↓", "Home End", "PgUp PgDn"], "choose a tab, or what's running here"),
         (&["Enter"], "go to it (a running session: open a copy in a new tab)"),
         (&["Del"], "close the tab chosen"),
+        (&["Alt+↑ ↓"], "move the tab chosen up or down"),
         (&["Esc"], "back to the conversation (the sidebar stays)"),
         (&["Ctrl+Shift+B"], "hide it"),
     ],

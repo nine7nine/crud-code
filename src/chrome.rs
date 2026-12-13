@@ -749,19 +749,19 @@ impl Chrome {
 }
 
 /// Where a dragged tab belongs: `slots` are the tabs' (left, right) in order, `i` the dragged one,
-/// `centre` the middle of the dragged pill. It passes a neighbour once its centre crosses the
-/// neighbour's middle.
+/// `centre` the middle of the dragged pill. It passes a neighbour once its centre reaches the
+/// neighbour's middle (so one held at the end of the row is in the end's place).
 pub fn drop_slot(slots: &[(f32, f32)], i: usize, centre: f32) -> usize {
     let mid = |j: usize| (slots[j].0 + slots[j].1) / 2.0;
     if i >= slots.len() {
         return i;
     }
     let mut j = i;
-    while j + 1 < slots.len() && centre > mid(j + 1) {
+    while j + 1 < slots.len() && centre >= mid(j + 1) {
         j += 1;
     }
     if j == i {
-        while j > 0 && centre < mid(j - 1) {
+        while j > 0 && centre <= mid(j - 1) {
             j -= 1;
         }
     }
