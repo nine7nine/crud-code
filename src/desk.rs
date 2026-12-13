@@ -461,11 +461,22 @@ impl<'a> Desk<'a> {
 
     /// A pill: an optional dot, a label; `lit` washes it in `tint`. Returns its rect.
     pub fn chip(&mut self, x: f32, cy: f32, dot: Option<u32>, label: &str, lit: bool, tint: u32) -> Rect {
+        let r = self.chip_rect(x, cy, dot.is_some(), label, lit, 0.0);
+        self.chip_in(r, dot, label, lit, tint);
+        r
+    }
+
+    /// Where a chip goes, `room` wider on its right (for a button of its own there).
+    pub fn chip_rect(&mut self, x: f32, cy: f32, dot: bool, label: &str, lit: bool, room: f32) -> Rect {
         let h = self.u(30.0);
-        let pad = self.u(14.0);
-        let dw = if dot.is_some() { self.u(16.0) } else { 0.0 };
-        let w = pad * 2.0 + dw + self.width(label, BODY, lit);
-        let r = Rect::new(x, (cy - h / 2.0).round(), w, h);
+        let dw = if dot { self.u(16.0) } else { 0.0 };
+        let w = self.u(14.0) * 2.0 + dw + self.width(label, BODY, lit) + room;
+        Rect::new(x, (cy - h / 2.0).round(), w, h)
+    }
+
+    /// A chip filling `r`, its label at the start.
+    pub fn chip_in(&mut self, r: Rect, dot: Option<u32>, label: &str, lit: bool, tint: u32) {
+        let (h, pad, dw) = (r.h, self.u(14.0), self.u(16.0));
         let l = self.look;
         if lit {
             self.frame(r, h / 2.0, mix(l.card, tint, 0.22), tint);
@@ -478,7 +489,17 @@ impl<'a> Desk<'a> {
             tx += dw;
         }
         self.text(tx, r.cy(), label, BODY, lit, if lit { l.fg } else { l.dim });
-        r
+    }
+
+    /// An × centred on (cx, cy), from short steps (the renderer draws axis-aligned rects).
+    pub fn cross(&mut self, cx: f32, cy: f32, c: u32) {
+        let (arm, th) = (self.u(3.5), self.u(1.4).max(1.0));
+        let steps = (arm * 2.0).ceil() as i32;
+        for k in 0..=steps {
+            let f = -arm + k as f32 * (2.0 * arm / steps as f32);
+            self.fill(Rect::new(cx + f - th / 2.0, cy + f - th / 2.0, th, th), 0.0, c);
+            self.fill(Rect::new(cx + f - th / 2.0, cy - f - th / 2.0, th, th), 0.0, c);
+        }
     }
 
     /// A small downward triangle centred at (cx, cy).

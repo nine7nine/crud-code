@@ -257,6 +257,8 @@ fn window_size(size: (usize, usize), cell: (u16, u16)) -> WindowSize {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum StripHit {
     Tab(usize),
+    /// A tab's ×.
+    Close(usize),
     New,
 }
 
@@ -276,6 +278,8 @@ pub struct Terminals {
     selecting: bool,
     /// The last cell a held or moving pointer was reported at.
     last_cell: Option<(usize, usize)>,
+    /// Where the pointer last was (window pixels): what the strip lights under it.
+    pointer: (f32, f32),
 }
 
 /// What the terminals' pump found.
@@ -290,7 +294,7 @@ pub struct Pumped {
 
 impl Terminals {
     pub fn new(wake: Waker) -> Terminals {
-        Terminals { tabs: Vec::new(), current: 0, wake, at: (0.0, 0.0), cell: (1.0, 1.0), size: (80, 24), strip: Vec::new(), held: None, selecting: false, last_cell: None }
+        Terminals { tabs: Vec::new(), current: 0, wake, at: (0.0, 0.0), cell: (1.0, 1.0), size: (80, 24), strip: Vec::new(), held: None, selecting: false, last_cell: None, pointer: (-1.0, -1.0) }
     }
 
     /// The grid's size now (columns, rows, a cell's pixels): what the next terminal starts at.
@@ -455,10 +459,22 @@ impl Terminals {
         let cy = r.cy();
         let mut x = r.x;
         let gap = d.u(6.0);
+        let (l, size) = (d.look, d.u(20.0));
         for (i, t) in self.tabs.iter().enumerate() {
-            let tint = if t.account.is_work() { d.look.work } else { d.look.accent };
-            let label = d.fit(&t.label(), desk::BODY, i == self.current, d.u(220.0));
-            let c = d.chip(x, cy, Some(tint), &label, i == self.current, tint);
+            let tint = if t.account.is_work() { l.work } else { l.accent };
+            let lit = i == self.current;
+            let label = d.fit(&t.label(), desk::BODY, lit, d.u(220.0));
+            let c = d.chip_rect(x, cy, true, &label, lit, d.u(18.0));
+            d.chip_in(c, Some(tint), &label, lit, tint);
+            // Its ×, in the round end: always there, lit under the pointer.
+            let close = Rect::new(c.r() - c.h / 2.0 - size / 2.0, c.cy() - size / 2.0, size, size);
+            let hot = close.contains(self.pointer.0, self.pointer.1);
+            if hot {
+                d.fill(close, size / 2.0, l.hover);
+            }
+            d.cross(close.x + size / 2.0, close.cy(), if hot { l.fg } else { l.dim });
+            // (Ahead of the tab, so the × wins.)
+            self.strip.push((close, StripHit::Close(i)));
             self.strip.push((c, StripHit::Tab(i)));
             x = c.r() + gap;
         }
@@ -584,6 +600,7 @@ impl Terminals {
 
     /// The pointer moved (`held`: with the left button down).
     pub fn motion(&mut self, x: f32, y: f32, held: bool) {
+        self.pointer = (x, y);
         let cell = self.cell_at(x, y);
         let (selecting, last, button) = (self.selecting, self.last_cell, self.held);
         let Some(sh) = self.tabs.get_mut(self.current) else { return };
@@ -906,6 +923,16 @@ mod tests {
         assert!(t.press(0.5, (y as f32 + 0.5) * 20.0, 1, 1, Mods::default()));
         t.motion(29.0, (y as f32 + 0.5) * 20.0, true);
         assert_eq!(t.release(29.0, (y as f32 + 0.5) * 20.0).as_deref(), Some("red"));
+        // Its tab in the strip: the × closes it, the rest selects it; the + makes another.
+        let mut f = crate::desk::test_fonts();
+        let look = crate::desk::Look::new(&crate::theme::palette(&crate::theme::Appearance::default()));
+        let mut d = Desk::new(&mut f, look, 1.0);
+        t.draw_strip(&mut d, Rect::new(0.0, 0.0, 600.0, 40.0));
+        let (tab, close) = (t.strip.iter().find(|h| h.1 == StripHit::Tab(0)).unwrap().0, t.strip.iter().find(|h| h.1 == StripHit::Close(0)).unwrap().0);
+        assert!(close.x > tab.x + tab.w / 2.0 && close.r() <= tab.r() && close.y >= tab.y && close.b() <= tab.b(), "{close:?} in {tab:?}");
+        assert_eq!(t.strip_at(close.x + close.w / 2.0, close.cy()), Some(StripHit::Close(0)));
+        assert_eq!(t.strip_at(tab.x + 4.0, tab.cy()), Some(StripHit::Tab(0)));
+        assert!(t.strip.iter().any(|h| h.1 == StripHit::New));
         // Ctrl+D ends it: its tab closes.
         t.key(Key::Char('d'), ctrl());
         assert!(until(&mut t, |t| t.tabs.is_empty()), "the tab closes when its shell ends");

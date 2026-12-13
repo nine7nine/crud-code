@@ -280,7 +280,7 @@ impl Sidebar {
                             if hot_x {
                                 d.fill(c, c.h / 2.0, l.hover);
                             }
-                            cross(d, c.x + c.w / 2.0, c.cy(), if hot_x { l.fg } else { l.dim });
+                            d.cross(c.x + c.w / 2.0, c.cy(), if hot_x { l.fg } else { l.dim });
                             self.hits.push((c.and(&view), Act::Close(i)));
                             c.x - d.u(4.0)
                         } else if badge.is_empty() {
@@ -412,17 +412,6 @@ fn draw_mark(d: &mut Desk, m: &Mark, act: crate::chrome::Activity, cx: f32, cy: 
             d.fill(Rect::new(cx - arm, cy - t / 2.0, arm * 2.0, t), t / 2.0, l.accent);
             d.fill(Rect::new(cx - t / 2.0, cy - arm, t, arm * 2.0), t / 2.0, l.accent);
         }
-    }
-}
-
-/// An × centred on (cx, cy), from short steps.
-fn cross(d: &mut Desk, cx: f32, cy: f32, c: u32) {
-    let (arm, th) = (d.u(3.5), d.u(1.4).max(1.0));
-    let steps = (arm * 2.0).ceil() as i32;
-    for k in 0..=steps {
-        let f = -arm + k as f32 * (2.0 * arm / steps as f32);
-        d.fill(Rect::new(cx + f - th / 2.0, cy + f - th / 2.0, th, th), 0.0, c);
-        d.fill(Rect::new(cx + f - th / 2.0, cy - f - th / 2.0, th, th), 0.0, c);
     }
 }
 

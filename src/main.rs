@@ -1978,6 +1978,7 @@ impl App {
             Input::Key(k, m) => self.terms.key(k, m),
             Input::Text(t) => self.terms.text(&t),
             Input::Press { x, y, button, clicks, mods } => match self.terms.strip_at(x, y) {
+                Some(StripHit::Close(i)) => self.close_terminal(i),
                 Some(StripHit::Tab(i)) if button == 2 => self.close_terminal(i),
                 Some(StripHit::Tab(i)) => self.terms.current = i,
                 Some(StripHit::New) => self.new_terminal(),
