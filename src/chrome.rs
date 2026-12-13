@@ -688,8 +688,10 @@ impl Chrome {
         // works; hollow: a scratch chat not kept). Under the pointer it's the tab's ×.
         let cr = Rect { x0: dcx - 9.0 * scale, y0: cy - 9.0 * scale, x1: dcx + 9.0 * scale, y1: cy + 9.0 * scale };
         if self.hover == Some(Hit::CloseTab(i)) && self.drag.is_none() {
-            r.circle(dcx, cy, 9.0 * scale, rgba(p.bars_fg, 0.14 * fade));
-            cross(r, dcx, cy, scale, rgba(p.bars_fg, 0.95 * fade));
+            // Red, as closing is (the slide-out asking about it has the same).
+            let red = crate::desk::Look::new(p).err;
+            r.circle(dcx, cy, 9.0 * scale, rgba(red, 0.18 * fade));
+            cross(r, dcx, cy, scale, rgba(red, fade));
         } else {
             let mark = t.hue.unwrap_or(tint);
             for part in dot_parts(t.activity, t.scratch, dot / 2.0, clock(), scale) {

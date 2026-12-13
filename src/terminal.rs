@@ -402,7 +402,7 @@ pub struct Terminals {
     /// The last cell a held or moving pointer was reported at.
     last_cell: Option<(usize, usize)>,
     /// Where the pointer last was (window pixels): what the strip lights under it.
-    pointer: (f32, f32),
+    pub pointer: (f32, f32),
     /// The usual sixteen colours rather than Crud-Code's (config: terminal_colours).
     pub standard: bool,
 }
@@ -678,13 +678,13 @@ impl Terminals {
             let label = d.fit(&t.label(), desk::BODY, lit, each);
             let c = d.chip_rect(x, cy, true, &label, lit, d.u(18.0));
             d.chip_in(c, Some(tint), &label, lit, tint);
-            // Its ×, in the round end: always there, lit under the pointer.
+            // Its ×, in the round end: always there, red under the pointer.
             let close = Rect::new(c.r() - c.h / 2.0 - size / 2.0, c.cy() - size / 2.0, size, size);
             let hot = close.contains(self.pointer.0, self.pointer.1);
             if hot {
-                d.fill(close, size / 2.0, l.hover);
+                d.fill_a(close, size / 2.0, l.err, 0.18);
             }
-            d.cross(close.x + size / 2.0, close.cy(), if hot { l.fg } else { l.dim });
+            d.cross(close.x + size / 2.0, close.cy(), if hot { l.err } else { l.dim });
             // (Ahead of the tab, so the × wins.)
             self.strip.push((close, StripHit::Close(i)));
             self.strip.push((c, StripHit::Tab(i)));

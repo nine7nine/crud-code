@@ -376,9 +376,9 @@ impl Sidebar {
             Act::Tab(i) => {
                 let c = Rect::new(cx - d.u(10.0), cy - d.u(10.0), d.u(20.0), d.u(20.0));
                 if self.hover == Some(Act::Close(*i)) {
-                    // (A wash that shows on the current row's colour too.)
-                    d.fill_a(c, c.h / 2.0, l.fg, 0.12);
-                    d.cross(cx, cy, l.fg);
+                    // Red (a wash that shows on the current row's colour too).
+                    d.fill_a(c, c.h / 2.0, l.err, 0.18);
+                    d.cross(cx, cy, l.err);
                 } else {
                     draw_mark(d, mark, *activity, *hue, cx, cy);
                 }

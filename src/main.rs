@@ -1046,7 +1046,10 @@ fn main() {
                 let ops = d.ops;
                 desk::play(&ops, &mut r, &mut app.fonts);
             }
-            // Closing something, asked: the tab slid out, over everything.
+            // Closing something, asked: the tab slid out, over everything (back in: gone).
+            if app.close_ask.as_ref().is_some_and(closing::Ask::gone) {
+                app.close_ask = None;
+            }
             if app.close_ask.is_some() {
                 let anchor = app.close_anchor();
                 let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), app.scale);
@@ -1344,13 +1347,16 @@ impl App {
             Input::Press { .. } | Input::Release { .. } if self.pointer_unsure => return,
             _ => {}
         }
-        // Closing something, asked: it has the keyboard and the pointer until it's answered.
-        if let Some(ask) = self.close_ask.as_mut() {
+        // Closing something, asked: it has the keyboard and the pointer until it's answered (put
+        // away, it slides back in, and they go where they would).
+        if let Some(ask) = self.close_ask.as_mut().filter(|a| !a.leaving()) {
             let out = match &inp {
                 Input::Key(k, m) => ask.key(*k, *m),
                 Input::Text(t) => ask.text(t),
                 Input::Press { x, y, .. } => ask.press(*x, *y),
                 Input::Motion { x, y, .. } => {
+                    // Nothing under it is under the pointer (no tab's × left lit once it's put away).
+                    (self.chrome.hover, self.sidebar.hover, self.terms.pointer) = (None, None, (*x, *y));
                     let over = ask.motion(*x, *y);
                     self.set_pointer(if over { ui::Pointer::Hand } else { ui::Pointer::Arrow });
                     closing::Out::Stay
@@ -1359,7 +1365,12 @@ impl App {
             };
             match out {
                 closing::Out::Close => self.close_asked(),
-                closing::Out::Cancel => self.close_ask = None,
+                closing::Out::Cancel => {
+                    if let Some(a) = self.close_ask.as_mut() {
+                        a.retract();
+                    }
+                    self.set_pointer(ui::Pointer::Arrow);
+                }
                 closing::Out::Stay => {}
             }
             return;

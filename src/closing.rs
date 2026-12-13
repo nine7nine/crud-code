@@ -1,11 +1,12 @@
 //! Closing a tab or a terminal asks first: the tab itself (its pill in the bar or the terminal
 //! strip, its row in the sidebar) lights up and slides out, over its neighbours (which stay put),
 //! with Cancel and Close in it, by pointer or by keyboard. What else closing it ends is said there
-//! in a word: Claude at work, a program running, a scratch chat deleted.
+//! in a word: Claude at work, a program running, a scratch chat deleted. Put away, it slides back
+//! into the tab.
 
 use std::time::{Duration, Instant};
 
-use crate::desk::{BODY, Btn, Desk, Rect, SMALL, mix};
+use crate::desk::{BODY, Btn, Desk, Op, Rect, SMALL, mix};
 use crate::keys::{Key, Mods};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -40,9 +41,10 @@ enum Choice {
     Cancel,
 }
 
-/// How long it takes to slide out, and its light to settle.
+/// How long it takes to slide out, and its light to settle; and to slide back in, put away.
 const GROW: Duration = Duration::from_millis(170);
 const GLOW: Duration = Duration::from_millis(700);
+const SHRINK: Duration = Duration::from_millis(160);
 
 pub struct Ask {
     pub what: What,
@@ -56,21 +58,40 @@ pub struct Ask {
     hits: Vec<(Rect, Choice)>,
     card: Option<Rect>,
     born: Instant,
+    /// Put away (cancelled, or a press elsewhere): sliding back into the tab since then.
+    leaving: Option<Instant>,
 }
 
 impl Ask {
     pub fn new(what: What, from: From, name: &str, warns: Vec<String>) -> Ask {
-        Ask { what, from, name: name.to_string(), warns, focus: Choice::Close, hot: None, hits: Vec::new(), card: None, born: Instant::now() }
+        Ask { what, from, name: name.to_string(), warns, focus: Choice::Close, hot: None, hits: Vec::new(), card: None, born: Instant::now(), leaving: None }
     }
 
-    /// Still sliding out or its light settling: a frame is due.
+    /// Still sliding out or its light settling, or sliding back in: a frame is due.
     pub fn animating(&self) -> bool {
-        self.born.elapsed() < GLOW
+        self.born.elapsed() < GLOW || self.leaving.is_some()
     }
 
-    /// Where it was drawn last (in the bar, it's a control: a press there doesn't move the window).
+    /// Put away: it slides back into the tab (and takes no more input), then it's [`gone`](Ask::gone).
+    pub fn retract(&mut self) {
+        self.leaving.get_or_insert_with(Instant::now);
+        (self.hits, self.hot) = (Vec::new(), None);
+    }
+
+    /// Put away, sliding back in.
+    pub fn leaving(&self) -> bool {
+        self.leaving.is_some()
+    }
+
+    /// Back in the tab: nothing more to draw.
+    pub fn gone(&self) -> bool {
+        self.leaving.is_some_and(|t| t.elapsed() >= SHRINK)
+    }
+
+    /// Where it was drawn last (in the bar, it's a control: a press there doesn't move the window;
+    /// sliding back in, it isn't).
     pub fn card(&self) -> Option<Rect> {
-        self.card
+        self.card.filter(|_| self.leaving.is_none())
     }
 
     /// A key: Enter the button lit, Esc cancels, Tab and the arrows go between the buttons. The
@@ -127,6 +148,7 @@ impl Ask {
     /// it (to the left at the window's edge); a sidebar row keeps its width.
     pub fn draw(&mut self, d: &mut Desk, anchor: Option<Rect>, win: Rect) {
         self.hits.clear();
+        let first = d.ops.len();
         let l = d.look;
         let a = anchor.unwrap_or_else(|| {
             let w = d.u(180.0);
@@ -157,25 +179,31 @@ impl Ask {
         // Its left end stays put, unless that would take it out of the window.
         let x_full = if a.x + full > win.r() - m { (win.r() - m - full).max(win.x + m) } else { a.x };
         let t = (self.born.elapsed().as_secs_f32() / GROW.as_secs_f32()).min(1.0);
-        let e = 1.0 - (1.0 - t).powi(3);
-        let w = (a.w + (full - a.w) * e).round();
-        let x = (a.x + (x_full - a.x) * e).round();
-        let pill = Rect::new(x, a.y, w, h);
+        // Put away: back in as quickly as it came out (from wherever it had got to), fading.
+        let back = self.leaving.map_or(0.0, |at| (at.elapsed().as_secs_f32() / SHRINK.as_secs_f32()).min(1.0));
+        let grown = 1.0 - (1.0 - t).powi(3);
+        let e = grown * (1.0 - (1.0 - (1.0 - back).powi(3)));
+        let at = |e: f32| Rect::new((a.x + (x_full - a.x) * e).round(), a.y, (a.w + (full - a.w) * e).round(), h);
+        let pill = at(e);
+        // Where its end had got to: the buttons stay there going back in, its end going back over
+        // them.
+        let end = at(grown).r();
         let rad = if row { d.u(8.0) } else { h / 2.0 };
 
-        // Lit: a red light that settles, a ring, and a shadow over what's beside it.
+        // Lit: a soft red light that settles into a soft red ring, and a shadow over what's
+        // beside it.
         let g = (self.born.elapsed().as_secs_f32() / GLOW.as_secs_f32()).min(1.0);
         let glow = d.u(5.0);
-        d.fill_a(pill.inset(-glow, -glow), rad + glow, l.err, 0.32 * (1.0 - g) * (1.0 - g));
+        d.fill_a(pill.inset(-glow, -glow), rad + glow, l.err, 0.2 * (1.0 - g) * (1.0 - g));
         d.shadow(pill, rad);
-        let ring = d.u(1.5).max(1.0);
-        let ground = mix(l.card, l.err, 0.10);
-        d.fill(pill, rad, mix(l.err, ground, 0.25 * g));
+        let ring = d.u(1.0).max(1.0);
+        let ground = mix(l.card, l.err, 0.08);
+        d.fill(pill, rad, mix(l.err, ground, 0.35 + 0.25 * g));
         d.fill(pill.inset(ring, ring), (rad - ring).max(0.0), ground);
 
         // Cancel, then Close at the end (they come out with its end); the keyboard's ringed.
         let by = (a.y + (h - bh) / 2.0).round();
-        let close = Rect::new(pill.r() - inset - close_w, by, close_w, bh);
+        let close = Rect::new(end - inset - close_w, by, close_w, bh);
         let cancel = Rect::new(close.x - gap - cancel_w, by, cancel_w, bh);
         // Its mark, the × asked for, and its name (the buttons slide over its end).
         let cy = pill.cy();
@@ -194,17 +222,30 @@ impl Ask {
             let shown = d.fit(&warn, SMALL, false, warn_room - d.u(12.0));
             d.text(cancel.x - warn_room, cy, &shown, SMALL, false, l.warn);
         }
-        d.clip(Some(pill));
-        for (c, label, kind, r) in [(Choice::Cancel, "Cancel", Btn::Normal, cancel), (Choice::Close, "Close", Btn::Danger, close)] {
+        // (Going back in, cut inside its round end, not square past it.)
+        d.clip(Some(if back > 0.0 { Rect::new(pill.x, pill.y, (pill.w - rad * 0.6).max(0.0), h) } else { pill }));
+        // The keyboard's button ringed in its own colour (Close's red, Cancel's grey).
+        for (c, label, kind, r, own) in [(Choice::Cancel, "Cancel", Btn::Normal, cancel, mix(l.dim, ground, 0.3)), (Choice::Close, "Close", Btn::Danger, close, mix(l.err, ground, 0.35))] {
             if self.focus == c {
                 let t = d.u(1.5).max(1.0);
-                d.fill(r.inset(-t, -t), d.u(8.0) + t, l.accent);
+                d.fill(r.inset(-t, -t), d.u(8.0) + t, own);
             }
             d.button(r, label, kind, self.hot == Some(c));
-            self.hits.push((r.and(&pill), c));
+            if self.leaving.is_none() {
+                self.hits.push((r.and(&pill), c));
+            }
         }
         d.clip(None);
         self.card = Some(pill);
+        // Sliding back in, it fades into the tab under it.
+        if back > 0.0 {
+            let a = 1.0 - back * back;
+            for op in &mut d.ops[first..] {
+                if let Op::Fill { a: oa, .. } | Op::Text { a: oa, .. } | Op::Ring { a: oa, .. } = op {
+                    *oa *= a;
+                }
+            }
+        }
     }
 }
 
@@ -292,6 +333,44 @@ mod tests {
         assert!(a.animating() && start.w < tab.w + 20.0, "it starts as the tab: {start:?}");
         let out = drawn(&mut a, Some(tab), win);
         assert!(!a.animating() && out.w > start.w + 60.0);
+    }
+
+    #[test]
+    fn put_away_it_slides_back_into_the_tab_and_fades() {
+        let win = Rect::new(0.0, 0.0, 1200.0, 800.0);
+        let tab = Rect::new(100.0, 6.0, 140.0, 30.0);
+        let mut a = Ask::new(What::Tab(3), From::Bar, "beta", Vec::new());
+        let out = drawn(&mut a, Some(tab), win);
+        assert!(a.press(5.0, 700.0) == Out::Cancel && !a.leaving(), "the press says so; the app puts it away");
+        a.retract();
+        assert!(a.leaving() && a.animating() && !a.gone() && a.card().is_none(), "no longer a control");
+        let mut f = test_fonts();
+        let look = Look::new(&crate::theme::palette(&crate::theme::Appearance::default()));
+        let mut d = Desk::new(&mut f, look, 1.0);
+        a.leaving = Some(Instant::now() - SHRINK / 2);
+        a.draw(&mut d, Some(tab), win);
+        let half = a.card.unwrap();
+        assert!(half.w < out.w - 40.0 && half.w > tab.w, "on its way back in: {half:?}");
+        assert!(a.hits.is_empty(), "its buttons take nothing now");
+        let faded = d.ops.iter().filter_map(|o| if let Op::Text { a, .. } = o { Some(*a) } else { None }).collect::<Vec<_>>();
+        assert!(!faded.is_empty() && faded.iter().all(|&x| x < 0.9), "fading: {faded:?}");
+        a.leaving = Some(Instant::now() - SHRINK);
+        assert!(a.gone());
+    }
+
+    #[test]
+    fn its_ring_and_the_keyboards_are_soft_and_its_own() {
+        let win = Rect::new(0.0, 0.0, 1200.0, 800.0);
+        let mut a = Ask::new(What::Tab(3), From::Bar, "beta", Vec::new());
+        let mut f = test_fonts();
+        let look = Look::new(&crate::theme::palette(&crate::theme::Appearance::default()));
+        let mut d = Desk::new(&mut f, look, 1.0);
+        a.born = Instant::now() - Duration::from_secs(2);
+        a.draw(&mut d, Some(Rect::new(100.0, 6.0, 140.0, 30.0)), win);
+        let fills: Vec<(Rect, u32, f32)> = d.ops.iter().filter_map(|o| if let Op::Fill { r, c, a, .. } = o { Some((*r, *c, *a)) } else { None }).collect();
+        assert!(fills.iter().all(|f| f.1 != look.accent), "the keyboard's ring isn't the theme's accent");
+        // (Its × is red, as the one clicked was; round the pill, a red only part of the way.)
+        assert!(fills.iter().all(|f| f.1 != look.err || f.0.w < 40.0 || f.2 < 0.05), "no bright red ring");
     }
 
     #[test]
