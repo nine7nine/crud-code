@@ -480,6 +480,13 @@ pub struct Pane {
     /// Counts transcripts asked for: what an earlier one still says is too late.
     load_gen: u64,
     last_esc: Option<Instant>,
+    /// Ctrl+S's stash: a prompt put aside (and its pictures).
+    stash: Option<(String, Vec<Image>)>,
+    /// Ctrl+X pressed: the next key finishes the chord (S sends now, E your editor, K stops
+    /// background agents), within a few seconds.
+    chord: Option<Instant>,
+    /// Ctrl+X Ctrl+K pressed once: again soon stops the background agents.
+    kill_at: Option<Instant>,
     /// What a pending permission would do (the diff, the file, the command), keyed by request
     /// and width.
     perm_preview: Option<(String, i32, Vec<Line>)>,
@@ -1062,6 +1069,9 @@ impl Pane {
             front: None,
             load_gen: 0,
             last_esc: None,
+            stash: None,
+            chord: None,
+            kill_at: None,
             perm_preview: None,
             geo: Geo::default(),
             sb_drag: false,
@@ -2327,7 +2337,13 @@ impl Pane {
                         g.set_styles(0);
                     }
                     None => {
-                        let hint = if self.s.busy && !perm { "type to tell Claude now: it reads it at its next step" } else { "" };
+                        let hint = if self.stash.is_some() {
+                            "ctrl+s brings back what you stashed"
+                        } else if self.s.busy && !perm {
+                            "type to tell Claude now: it reads it at its next step"
+                        } else {
+                            ""
+                        };
                         g.put_cols_yx(i_top, lm + 3, room, hint);
                     }
                 }
@@ -3454,7 +3470,7 @@ impl Pane {
 
     pub fn key(&mut self, k: Key, m: Mods) -> Fx {
         let mut fx = Fx::default();
-        let quitkey = m.ctrl && matches!(k, Key::Char('c') | Key::Char('d'));
+        let quitkey = m.ctrl && !m.shift && matches!(k, Key::Char('c') | Key::Char('d'));
         // Modal overlays take every key.
         if let Some(ov) = &mut self.overlay {
             match ov {
@@ -3524,10 +3540,12 @@ impl Pane {
             return fx;
         }
         // Ctrl+C, staged: copy a selection · stop the turn · clear the draft · confirm quitting.
+        // Ctrl+Shift+C (the CLI's copy key) only copies.
         if m.ctrl && k == Key::Char('c') {
             if self.sel.on {
                 fx.copy = self.selection_text();
                 self.sel = Selection::default();
+            } else if m.shift {
             } else if self.s.busy {
                 self.s.interrupt();
             } else if !self.ed.is_empty() || !self.images.is_empty() {
@@ -3668,22 +3686,79 @@ impl Pane {
                 _ => {}
             }
         }
+        // Ctrl+X, then Ctrl+ a key, as the official CLI: S sends now, E your editor, K stops the
+        // background agents. Anything else ends the chord and does what it does. (Ctrl+ only: a
+        // plain letter is typed as well.)
+        if let Some(at) = self.chord.take()
+            && at.elapsed() < Duration::from_secs(3)
+            && m.ctrl
+            && !m.alt
+        {
+            match k {
+                Key::Char('s') => {
+                    self.send_now(&mut fx);
+                    return fx;
+                }
+                Key::Char('e') => {
+                    self.external_editor();
+                    return fx;
+                }
+                Key::Char('k') => {
+                    self.stop_agents();
+                    return fx;
+                }
+                _ => {}
+            }
+        }
+        if m.ctrl && !m.shift && !m.alt && k == Key::Char('x') {
+            self.chord = Some(Instant::now());
+            self.toast("Ctrl+X, then: Ctrl+S send now · Ctrl+E your editor · Ctrl+K stop background agents");
+            return fx;
+        }
+        if m.alt && !m.ctrl {
+            match k {
+                // Alt+P: the model picker; Alt+O: fast mode (the engine's /fast, where it has one).
+                Key::Char('p') => {
+                    self.command("/model", &mut fx);
+                    return fx;
+                }
+                Key::Char('o') => {
+                    if self.engine_has("/fast") {
+                        self.s.submit("/fast", Vec::new());
+                    } else {
+                        self.toast("Fast mode isn't offered here (the engine has no /fast)");
+                    }
+                    return fx;
+                }
+                _ => {}
+            }
+        }
         if m.ctrl {
             match k {
                 Key::Char('l') => return fx,
                 // Ctrl+G: write the prompt in your own editor; it comes back when you close it.
                 Key::Char('g') if !m.shift => {
-                    match &self.editing {
-                        // Again while it's out: stop waiting.
-                        Some(stop) => stop.store(true, std::sync::atomic::Ordering::Relaxed),
-                        None => {
-                            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                            self.editing = Some(stop.clone());
-                            self.status_line = Some("Editing the prompt in your editor (save and close it to come back; Ctrl+G stops waiting)".into());
-                            let text = self.ed.text().to_string();
-                            self.spawn_job(move || Job::Edited(crate::platform::edit_text(&text, &stop)));
-                        }
-                    }
+                    self.external_editor();
+                    return fx;
+                }
+                // Ctrl+S: the prompt put aside, or brought back.
+                Key::Char('s') if !m.shift => {
+                    self.stash_swap();
+                    return fx;
+                }
+                // Ctrl+Enter: send now, rather than at Claude's next step.
+                Key::Enter => {
+                    self.send_now(&mut fx);
+                    return fx;
+                }
+                // The top of the conversation, or back to the latest.
+                Key::Home => {
+                    self.scroll = usize::MAX / 2;
+                    self.sel = Selection::default();
+                    return fx;
+                }
+                Key::End => {
+                    self.scroll = 0;
                     return fx;
                 }
                 Key::Char('o') => {
@@ -3749,7 +3824,8 @@ impl Pane {
                     } else if self.s.cancel_continue() {
                         self.note(Kind::Sys, "⏸ Not carrying on by itself this time: send something when you're ready.");
                     } else if !self.ed.is_empty() || !self.images.is_empty() {
-                        self.ed.clear();
+                        // Cleared into the history: ↑ brings it back.
+                        self.ed.take_submit();
                         self.images.clear();
                         self.menu = None;
                     } else if self.sending.take().is_some() {
@@ -4122,6 +4198,78 @@ impl Pane {
     }
 
     // ----------------------------------------------------------------------------- submit ---
+
+    /// Ctrl+G (Ctrl+X Ctrl+E): write the prompt in your own editor; it comes back when you close
+    /// it. Again while it's out: stop waiting.
+    fn external_editor(&mut self) {
+        match &self.editing {
+            Some(stop) => stop.store(true, std::sync::atomic::Ordering::Relaxed),
+            None => {
+                let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.editing = Some(stop.clone());
+                self.status_line = Some("Editing the prompt in your editor (save and close it to come back; Ctrl+G stops waiting)".into());
+                let text = self.ed.text().to_string();
+                self.spawn_job(move || Job::Edited(crate::platform::edit_text(&text, &stop)));
+            }
+        }
+    }
+
+    /// Ctrl+S: what's typed put aside and the prompt cleared; on an empty prompt, what was put
+    /// aside comes back. With both, they swap: nothing's lost.
+    fn stash_swap(&mut self) {
+        let here = (self.ed.text().to_string(), std::mem::take(&mut self.images));
+        let empty = here.0.is_empty() && here.1.is_empty();
+        let back = self.stash.take();
+        if !empty {
+            self.stash = Some(here);
+            self.ed.clear();
+            if back.is_none() {
+                self.toast("Stashed: Ctrl+S on an empty prompt brings it back");
+            }
+        }
+        if let Some((t, pics)) = back {
+            self.ed.set(&t);
+            self.images = pics;
+            if !empty {
+                self.toast("Stashed, and what was stashed before is back");
+            }
+        }
+        self.menu = None;
+    }
+
+    /// Ctrl+Enter (Ctrl+X Ctrl+S): while Claude works, what's typed goes with what's waiting,
+    /// right away (what Claude is writing stops); otherwise an ordinary send.
+    fn send_now(&mut self, fx: &mut Fx) {
+        if !self.s.busy {
+            self.submit(fx);
+            return;
+        }
+        if !self.ed.is_empty() || !self.images.is_empty() {
+            self.submit(fx);
+        }
+        if !self.s.send_now() {
+            self.toast("Nothing waiting to send now (Enter sends it for Claude's next step)");
+        }
+    }
+
+    /// Ctrl+X Ctrl+K: the background agents stopped, on a second press within 3 seconds.
+    fn stop_agents(&mut self) {
+        let agents: Vec<String> = self.s.tasks.iter().filter(|t| t.kind.contains("agent")).map(|t| t.id.clone()).collect();
+        let n = agents.len();
+        let s = if n == 1 { "" } else { "s" };
+        if n == 0 {
+            self.kill_at = None;
+            self.toast("No background agents running");
+        } else if self.kill_at.take().is_some_and(|t| t.elapsed() < Duration::from_secs(3)) {
+            for id in &agents {
+                self.s.stop_task(id);
+            }
+            self.note(Kind::Sys, format!("⎿ Stopping {n} background agent{s}…"));
+        } else {
+            self.kill_at = Some(Instant::now());
+            self.toast(format!("Ctrl+X Ctrl+K again to stop {n} background agent{s}"));
+        }
+    }
 
     fn submit(&mut self, fx: &mut Fx) {
         let mut text = self.ed.take_submit();
@@ -5320,6 +5468,61 @@ mod tests {
         p.s.blocks[1].text.push_str(" end");
         p.draw(&mut g, t0 + Duration::from_millis(620));
         assert!(fades(&g, "end").iter().all(|&f| f == 0));
+    }
+
+    #[test]
+    fn claude_codes_keys_stash_send_now_copy_and_jump() {
+        let account = crate::config::Account { name: "personal".into(), config_dir: Some("/nonexistent".into()), work: false };
+        let s = Session::new(account, "/tmp".into(), "true".into(), std::sync::Arc::new(|| {}));
+        let mut p = Pane::bare(s, std::sync::Arc::new(|| {}));
+        let ctrl = Mods { ctrl: true, ..Mods::default() };
+        let ctrl_shift = Mods { ctrl: true, shift: true, ..Mods::default() };
+        let type_in = |p: &mut Pane, t: &str| _ = p.text(t);
+        // Ctrl+S: put aside and cleared; on an empty prompt, back. With both, they swap.
+        type_in(&mut p, "first draft");
+        p.key(Key::Char('s'), ctrl);
+        assert_eq!((p.ed.text(), p.stash.as_ref().map(|s| s.0.as_str())), ("", Some("first draft")));
+        type_in(&mut p, "second");
+        p.key(Key::Char('s'), ctrl);
+        assert_eq!((p.ed.text(), p.stash.as_ref().map(|s| s.0.as_str())), ("first draft", Some("second")));
+        p.ed.clear();
+        p.key(Key::Char('s'), ctrl);
+        assert_eq!((p.ed.text(), p.stash.is_none()), ("second", true));
+        // Esc clears it into the history (↑ brings it back).
+        p.key(Key::Esc, Mods::default());
+        assert_eq!((p.ed.text(), p.ed.history().last().map(String::as_str)), ("", Some("second")));
+        // Ctrl+Shift+C copies only: with nothing selected it neither stops, clears nor quits.
+        type_in(&mut p, "keep me");
+        p.key(Key::Char('c'), ctrl_shift);
+        assert!(p.overlay.is_none() && p.ed.text() == "keep me");
+        // Ctrl+Home, Ctrl+End: the top, and back to the latest.
+        p.key(Key::Home, ctrl);
+        assert!(p.scroll > 1000);
+        p.key(Key::End, ctrl);
+        assert_eq!(p.scroll, 0);
+        // While Claude works: Ctrl+X Ctrl+S sends what's typed now (the turn stopped for it).
+        p.s.busy = true;
+        p.key(Key::Char('x'), ctrl);
+        p.key(Key::Char('s'), ctrl);
+        assert!(p.ed.text().is_empty(), "sent");
+        assert!(p.s.blocks.iter().any(|b| b.text.contains("interrupted: sending now")));
+        // Ctrl+X then anything else: the chord's over and the key does what it does.
+        p.key(Key::Char('x'), ctrl);
+        p.key(Key::Char('a'), ctrl);
+        assert!(p.chord.is_none() && p.ed.text().is_empty(), "Ctrl+A did what it does: nothing to move over");
+        p.key(Key::Char('s'), ctrl);
+        assert!(p.stash.is_none(), "an empty prompt and no stash: nothing");
+        // Ctrl+X Ctrl+K: twice to stop the background agents (not the shell commands).
+        p.s.tasks = vec![
+            crate::session::Task { id: "a1".into(), kind: "local_agent".into(), description: "agent".into(), started: 0 },
+            crate::session::Task { id: "b1".into(), kind: "local_bash".into(), description: "cmd".into(), started: 0 },
+        ];
+        p.key(Key::Char('x'), ctrl);
+        p.key(Key::Char('k'), ctrl);
+        assert!(!p.s.blocks.iter().any(|b| b.text.contains("Stopping")));
+        p.key(Key::Char('x'), ctrl);
+        p.key(Key::Char('k'), ctrl);
+        assert!(p.s.blocks.iter().any(|b| b.text.contains("Stopping 1 background agent…")));
     }
 
     #[test]

@@ -1913,6 +1913,26 @@ impl Session {
         self.status = "requesting".into();
     }
 
+    /// Send now (Ctrl+Enter, Ctrl+X Ctrl+S): stop what Claude is writing, so what's waiting for
+    /// its next step (and anything queued) goes right away, as the official CLI's sendNow. Nothing
+    /// waiting: nothing to hurry, the turn goes on. True if it stopped the turn.
+    pub fn send_now(&mut self) -> bool {
+        if !self.busy || (self.waiting.is_empty() && self.queue.is_empty()) {
+            return false;
+        }
+        // A plain interrupt: what's waiting stays with the engine, which runs a turn for it (and
+        // the turn's end takes what's queued here).
+        let id = self.id("int");
+        self.send(&protocol::interrupt(&id));
+        self.note(Kind::Sys, "⎿ interrupted: sending now");
+        self.perm = None;
+        self.cur_text = None;
+        self.cur_think = None;
+        self.status = "requesting".into();
+        self.version += 1;
+        true
+    }
+
     /// Stop the running turn; the engine keeps what was done so far. Messages typed during it
     /// and not yet read come back to the input box.
     pub fn interrupt(&mut self) {
@@ -2622,6 +2642,28 @@ mod tests {
         assert_eq!(strip_image_note("look  [2 images]"), "look");
         assert_eq!(strip_image_note("[1 image]"), "");
         assert_eq!(strip_image_note("see [link]"), "see [link]");
+    }
+
+    #[test]
+    fn send_now_stops_the_writing_and_keeps_what_waits() {
+        let mut s = sinking();
+        s.submit("long job", vec![]);
+        // Nothing waiting: nothing to hurry, the turn goes on.
+        assert!(!s.send_now());
+        assert!(s.busy);
+        s.submit("and this, now", vec![]);
+        let uuid = s.waiting[0].uuid.clone();
+        assert!(s.send_now());
+        let sent = s.sink.as_ref().unwrap().last().unwrap().clone();
+        assert_eq!(sent["request"]["subtype"], "interrupt");
+        assert!(sent["request"].get("cancel_queued").is_none(), "what waits stays with the engine");
+        assert_eq!(s.waiting.len(), 1);
+        // The stopped turn ends; the engine's turn for what waited follows.
+        feed(&mut s, json!({"type": "result", "subtype": "error_during_execution", "is_error": true, "result": "", "session_id": "s"}));
+        assert!(s.busy, "a turn is coming for what's waiting");
+        feed(&mut s, json!({"type": "user", "isReplay": true, "uuid": uuid, "message": {"role": "user", "content": "and this, now"}}));
+        assert!(s.waiting.is_empty() && s.busy);
+        assert_eq!(s.blocks.iter().rev().find(|b| b.kind == Kind::User).unwrap().text, "and this, now");
     }
 
     #[test]
