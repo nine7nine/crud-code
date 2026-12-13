@@ -2113,7 +2113,7 @@ impl Pane {
             let (y, x) = (hdr + body - 1, w - str_width(&note) - 3);
             clear(g, y, x - 1, x + str_width(&note) + 1);
             g.panel(Panel { shadow: true, ..pill(y, x - 1, y + 1, x + str_width(&note) + 1, COL_BRAND) });
-            g.set_fg(0x10131a);
+            g.set_fg(crate::theme::ON_FILL);
             g.put_str_yx(y, x, &note);
         }
 
@@ -2516,7 +2516,7 @@ impl Pane {
                 g.set_fg(0xc7d0e0);
                 g.set_bg(0x3a4050);
             } else {
-                g.set_fg(0x10131a);
+                g.set_fg(crate::theme::ON_FILL);
                 g.set_bg(0xc7d0e0);
             }
             g.put_char_yx(y, x, ch);

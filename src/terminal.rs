@@ -60,7 +60,7 @@ pub fn palette(standard: bool) -> &'static [u32; 16] {
 
 /// The cursor, and the character under a block of it.
 const CURSOR: u32 = 0xc7d0e0;
-const UNDER_CURSOR: u32 = 0x10131a;
+const UNDER_CURSOR: u32 = crate::theme::ON_FILL;
 /// Selected cells.
 const SELECTED: u32 = crate::ui::SEL_BG;
 

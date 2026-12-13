@@ -284,6 +284,10 @@ fn held_to(c: u32, ground: u32, ratio: f64) -> u32 {
 /// Lines rather than text (separators, borders, quote bars): contrast leaves them be.
 const LINES: [u32; 5] = [0x39435a, 0x59657e, 0x6f86b8, 0x6f5a9e, 0x2f5fb0];
 
+/// Dark text on a light fill of its own (a pill, the character under a block cursor): it's held
+/// off its fill, not the window's background, so contrast leaves it be too.
+pub const ON_FILL: u32 = 0x10131a;
+
 /// The conversation's colours for a theme: Crud-Code's palette in, the theme's out — separately for
 /// text (`fg`) and fills (`bg`), since one colour can be both (a diff gutter's text and an error).
 /// Text colours chosen apart from the theme take their places, and text is held to the contrast
@@ -359,7 +363,7 @@ impl ColourMap {
             (None, Content::ClaudeCode) => claude_code(c),
             (None, Content::Light) => light(c, bg),
         };
-        let v = if bg || LINES.contains(&c) { v } else { held_to(v, self.ground, self.contrast.ratio()) };
+        let v = if bg || LINES.contains(&c) || c == ON_FILL { v } else { held_to(v, self.ground, self.contrast.ratio()) };
         let mut memo = self.memo.borrow_mut();
         // A terminal's program can draw in any of 16 million colours: kept to a few thousand.
         if memo.len() >= 4096 {
@@ -560,6 +564,7 @@ mod tests {
             assert!((to_hsl(got).0 - to_hsl(comment).0).abs() < 0.02, "same hue");
             assert_eq!(m.fg(FG_ASSISTANT), tokyo.text);
             assert_eq!(m.fg(0x39435a), 0x39435a);
+            assert_eq!(m.fg(ON_FILL), ON_FILL, "dark on its own fill stays dark");
             assert_eq!(m.bg(ADD_BG), tokyo.add_bg);
         }
         // On a light background, darkened instead.
