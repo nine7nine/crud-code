@@ -30,6 +30,10 @@ It draws with Vulkan (SDL's GPU API), or with OpenGL where Vulkan can't start; S
 Appearance → Graphics picks one, and says which is drawing. The Vulkan shaders are committed
 compiled (`scripts/shaders.sh` remakes them with glslc), so a build needs no shader compiler.
 
+Only x86-64-v3 CPUs and newer are supported (AVX2, FMA, BMI2: Intel since Haswell in 2013, AMD
+since Zen in 2017). `.cargo/config.toml` builds for them, and so does the Arch package. Older
+CPUs are out of scope.
+
 ```sh
 crud-code [dir] [message…] [options]
 ```
