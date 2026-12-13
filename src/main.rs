@@ -39,6 +39,7 @@ mod markup;
 mod panel;
 mod pics;
 mod platform;
+mod problems;
 mod procs;
 mod profile;
 mod protocol;

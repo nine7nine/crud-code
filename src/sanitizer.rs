@@ -760,10 +760,10 @@ pub fn definition() -> Value {
     })
 }
 
-/// The log at `path` (and any `path.N` beside it, as log_path and --log-file=%p write), at most
+/// The log at `path` (and, with `siblings`, any `path.N` beside it, as log_path and --log-file=%p write), at most
 /// MOST_BYTES; read inside the tab's sandbox (bwrap's arguments) if it has one, so a sandboxed
 /// tab reads only what it could itself.
-pub fn read(path: &Path, sandbox: Option<&[String]>) -> Result<(String, bool), String> {
+pub fn read(path: &Path, sandbox: Option<&[String]>, siblings: bool) -> Result<(String, bool), String> {
     let mut out = Vec::new();
     match sandbox {
         None => {
@@ -771,7 +771,7 @@ pub fn read(path: &Path, sandbox: Option<&[String]>) -> Result<(String, bool), S
             if path.is_file() {
                 files.push(path.to_path_buf());
             }
-            if let (Some(dir), Some(name)) = (path.parent(), path.file_name().map(|n| n.to_string_lossy().into_owned())) {
+            if siblings && let (Some(dir), Some(name)) = (path.parent(), path.file_name().map(|n| n.to_string_lossy().into_owned())) {
                 let mut more: Vec<_> = std::fs::read_dir(dir)
                     .into_iter()
                     .flatten()
@@ -795,7 +795,11 @@ pub fn read(path: &Path, sandbox: Option<&[String]>) -> Result<(String, bool), S
         }
         Some(args) => {
             // A shell in the sandbox lists and reads them.
-            let script = r#"n=0; for f in "$1" "$1".[0-9]*; do [ -f "$f" ] && n=1 && cat -- "$f"; done; [ $n = 1 ] || { echo "Not found: $1." >&2; exit 2; }"#;
+            let script = if siblings {
+                r#"n=0; for f in "$1" "$1".[0-9]*; do [ -f "$f" ] && n=1 && cat -- "$f"; done; [ $n = 1 ] || { echo "Not found: $1." >&2; exit 2; }"#
+            } else {
+                r#"[ -f "$1" ] || { echo "Not found: $1." >&2; exit 2; }; cat -- "$1""#
+            };
             let mut child = std::process::Command::new("bwrap")
                 .args(args)
                 .args(["--unshare-net", "--", "sh", "-c", script, "sh"])
@@ -827,7 +831,7 @@ pub fn run(input: &Value, cwd: &Path, sandbox: Option<&[String]>) -> (String, bo
     let Some(path) = input.get("path").and_then(Value::as_str).and_then(crate::browse::on_disk) else {
         return ("`path` must be an absolute path (or ~/…).".into(), true, None);
     };
-    match read(&path, sandbox) {
+    match read(&path, sandbox, true) {
         Err(e) => (e, true, None),
         Ok((text, cut)) => {
             let mut log = parse(&text);
@@ -1391,10 +1395,10 @@ Exiting
         std::fs::write(d.join("asan.101"), ASAN).unwrap();
         std::fs::write(d.join("asan.102"), ASAN).unwrap();
         std::fs::write(d.join("asan.txt"), "not this one").unwrap();
-        let (text, cut) = read(&d.join("asan"), None).unwrap();
+        let (text, cut) = read(&d.join("asan"), None, true).unwrap();
         assert!(!cut);
         assert_eq!(parse(&text).reports, 2);
-        assert!(read(&d.join("nothing"), None).unwrap_err().starts_with("Not found"));
+        assert!(read(&d.join("nothing"), None, true).unwrap_err().starts_with("Not found"));
         let (said, bad, log) = run(&serde_json::json!({"path": d.join("asan.101").to_string_lossy()}), &d, None);
         assert!(!bad && said.contains("1 report,") && log.is_some(), "{said}");
         std::fs::remove_dir_all(&d).unwrap();

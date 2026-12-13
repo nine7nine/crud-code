@@ -680,6 +680,10 @@ fn result(o: &mut Out, b: &Block, expand: bool) {
             o.panel(t.fit.rows(|| t.guess()));
             return;
         }
+        Some(crate::panel::Panel::Problems(p)) => {
+            o.panel(p.fit.rows(|| p.guess()));
+            return;
+        }
         Some(crate::panel::Panel::Processes(live)) => {
             o.panel(live.height());
             return;
@@ -918,6 +922,7 @@ fn tool(o: &mut Out, b: &Block, expand: bool) {
         crate::thumbs::SHOW_TOOL => named(&mut head, "Show files", &sanitize(&crate::thumbs::summary(&input))),
         crate::report::TOOL => named(&mut head, "Report", &sanitize(&crate::report::title(&input))),
         crate::sanitizer::TOOL => named(&mut head, "Sanitizer log", &sanitize(&crate::config::tilde(std::path::Path::new(&s("path"))))),
+        crate::problems::TOOL => named(&mut head, "Problems", &sanitize(&crate::problems::summary(&input))),
         crate::table::TOOL => {
             let what = [s("title"), s("path")].into_iter().find(|v| !v.is_empty()).unwrap_or_else(|| "a table".into());
             named(&mut head, "Table", &sanitize(&what))

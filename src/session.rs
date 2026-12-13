@@ -166,7 +166,15 @@ fn keeps_input(tool: Option<&str>) -> bool {
 pub fn only_shows(tool: &str) -> bool {
     matches!(
         tool,
-        crate::thumbs::SHOW_TOOL | crate::gitview::GIT_TOOL | crate::report::TOOL | crate::sanitizer::TOOL | crate::procs::TOOL | crate::profile::TOOL | crate::github::TOOL | crate::table::TOOL
+        crate::thumbs::SHOW_TOOL
+            | crate::gitview::GIT_TOOL
+            | crate::report::TOOL
+            | crate::sanitizer::TOOL
+            | crate::procs::TOOL
+            | crate::profile::TOOL
+            | crate::github::TOOL
+            | crate::table::TOOL
+            | crate::problems::TOOL
     )
 }
 
@@ -1249,6 +1257,7 @@ impl Session {
                     crate::profile::definition(),
                     crate::github::definition(),
                     crate::table::definition(),
+                    crate::problems::definition(),
                 ];
                 if self.handoff_tool {
                     tools.push(ask_work_tool());
@@ -1301,6 +1310,16 @@ impl Session {
             }
             // Sampled off the window's thread (twice: CPU is a rate); a sandboxed tab sees only
             // what's in its sandbox.
+            // A build's log read and gathered off the window's thread, inside the tab's sandbox if any.
+            ("tools/call", Some(rpc_id)) if m["params"]["name"] == "show_problems" => {
+                let args = m["params"]["arguments"].clone();
+                let (cwd, sandbox, input) = (self.cwd.clone(), self.opts.sandbox.clone(), args.clone());
+                self.start_job(request_id, rpc_id.clone(), "show_problems", &args, move || {
+                    let (text, is_error, found) = crate::problems::run(&input, &cwd, sandbox.as_deref());
+                    crate::panel::Done { text, is_error, panel: found.map(|f| crate::panel::Panel::Problems(crate::problems::Shown::new(f))) }
+                });
+                return;
+            }
             ("tools/call", Some(rpc_id)) if m["params"]["name"] == "show_processes" => {
                 let args = m["params"]["arguments"].clone();
                 let root = if self.sandbox.is_some() { Some(self.engine_pid().unwrap_or(u32::MAX)) } else { None };

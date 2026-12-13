@@ -23,6 +23,8 @@ pub enum Panel {
     Processes(std::sync::Arc<crate::procs::Live>),
     /// show_profile: a flame graph and the hottest functions.
     Profile(crate::profile::Profile),
+    /// show_problems: a build's, a check's or a test run's problems.
+    Problems(crate::problems::Shown),
 }
 
 /// What a click on a panel does.
@@ -48,6 +50,8 @@ pub enum Act {
     Link(u32),
     /// A table sorted by this column (again: the other way, then not).
     Sort(u16),
+    /// A build's problems: errors only, or all again.
+    Filter,
     /// Copied: formatted (0), or as Markdown (1).
     Copy(u8),
 }
@@ -93,6 +97,7 @@ impl Panel {
             Panel::Sanitizer(s) => s.fit.changes(),
             Panel::Github(g) => g.fit.changes(),
             Panel::Table(t) => t.fit.changes(),
+            Panel::Problems(p) => p.fit.changes(),
             Panel::Processes(_) | Panel::Profile(_) => 0,
         }
     }
@@ -144,6 +149,11 @@ pub fn draw(
                     refit |= t.fit.found(rows);
                 }
             }
+            Some(Panel::Problems(p)) => {
+                if let Some(rows) = crate::problems::draw(d, band, p, at, cell, mouse, &mut hits) {
+                    refit |= p.fit.found(rows);
+                }
+            }
             None => {}
         }
     }
@@ -159,6 +169,7 @@ pub fn act(blocks: &[crate::session::Block], h: &Hit) {
         Some(Panel::Github(g)) => crate::github::act(g, h.act),
         Some(Panel::Table(t)) => crate::table::act(t, h.act),
         Some(Panel::Report(r)) => crate::report::act(r, h.act),
+        Some(Panel::Problems(p)) => crate::problems::act(p, h.act),
         _ => {}
     }
 }
@@ -169,6 +180,7 @@ pub fn copy(blocks: &[crate::session::Block], h: &Hit) -> Option<crate::copy::Cl
     match blocks.get(h.block).and_then(|b| b.panel.as_deref()) {
         Some(Panel::Table(t)) => Some(crate::table::clip(t, k)),
         Some(Panel::Report(r)) => Some(crate::report::clip(r, k)),
+        Some(Panel::Problems(p)) => Some(crate::problems::clip(p, k)),
         _ => None,
     }
 }
@@ -181,11 +193,20 @@ pub fn link(blocks: &[crate::session::Block], h: &Hit) -> Option<String> {
 
 /// The file and line a click on a place in a panel opens (a relative one is in `cwd`).
 pub fn place(blocks: &[crate::session::Block], h: &Hit, cwd: &std::path::Path) -> Option<(std::path::PathBuf, Option<u32>)> {
-    let (Some(Panel::Sanitizer(s)), Act::Place(k, st, fr)) = (blocks.get(h.block).and_then(|b| b.panel.as_deref()), h.act) else { return None };
-    let f = s.log.issues.get(k as usize)?.frame(st, fr)?;
-    let file = f.file.as_deref()?;
-    let path = if file.starts_with('/') || file.starts_with('~') { file.to_string() } else { cwd.join(file).to_string_lossy().into_owned() };
-    Some((crate::browse::on_disk(&path)?, f.line))
+    let Act::Place(k, st, fr) = h.act else { return None };
+    let (file, line) = match blocks.get(h.block).and_then(|b| b.panel.as_deref()) {
+        Some(Panel::Sanitizer(s)) => {
+            let f = s.log.issues.get(k as usize)?.frame(st, fr)?;
+            (f.file.clone()?, f.line)
+        }
+        Some(Panel::Problems(p)) => {
+            let at = crate::problems::place(p, k, st, fr)?;
+            (at.file.clone(), at.line)
+        }
+        _ => return None,
+    };
+    let path = if file.starts_with('/') || file.starts_with('~') { file } else { cwd.join(file).to_string_lossy().into_owned() };
+    Some((crate::browse::on_disk(&path)?, line))
 }
 
 /// A call's work, done: what Claude hears, whether that's an error, and what's shown.
