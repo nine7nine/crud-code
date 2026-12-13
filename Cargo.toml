@@ -46,6 +46,7 @@ wayland-client = { version = "0.31", features = ["system"] }
 wayland-protocols-plasma = { version = "0.3", features = ["client"] }
 # Bringing the window forward from a notification click (platform.rs): xdg_activation_v1.
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+alacritty_terminal = { version = "0.26", default-features = false }
 
 # sdl3-src is ours: the CMake wrapper that builds third_party/SDL with our configuration.
 [patch.crates-io]

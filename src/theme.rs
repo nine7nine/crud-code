@@ -360,7 +360,12 @@ impl ColourMap {
             (None, Content::Light) => light(c, bg),
         };
         let v = if bg || LINES.contains(&c) { v } else { held_to(v, self.ground, self.contrast.ratio()) };
-        self.memo.borrow_mut().insert((c, bg), v);
+        let mut memo = self.memo.borrow_mut();
+        // A terminal's program can draw in any of 16 million colours: kept to a few thousand.
+        if memo.len() >= 4096 {
+            memo.clear();
+        }
+        memo.insert((c, bg), v);
         v
     }
 }

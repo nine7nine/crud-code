@@ -58,6 +58,7 @@ mod sidebar;
 mod sprites;
 mod statusline;
 mod table;
+mod terminal;
 mod textarea;
 mod theme;
 mod thumbs;
@@ -494,7 +495,7 @@ fn main() {
         font_pt: a.font_pt,
         cfg,
         bin,
-        waker,
+        waker: waker.clone(),
         grid_at: (0.0, 0.0),
         clipboard: video.clipboard(),
         pointer: None,
@@ -502,6 +503,7 @@ fn main() {
         page: None,
         record: a.snapshot.is_none(),
         reopen: reopen_state.clone(),
+        terms: terminal::Terminals::new(waker.clone()),
         handoffs: handoff::Handoffs::new(),
         wheel_acc: 0.0,
         theme: a.theme.clone(),
@@ -602,6 +604,8 @@ fn main() {
     let snap_after = std::env::var("CRUD_SNAP_AFTER").ok().and_then(|v| v.parse().ok()).map(Duration::from_millis);
     let mut typed_at: Option<Instant> = None;
     let mut clicked = false;
+    // CRUD_TERMINAL=1: the terminals shown once it's ready (before --type, which goes to them).
+    let mut terminal_shown = std::env::var_os("CRUD_TERMINAL").is_none();
     while !app.quit {
         // Settings offers this window's size as the one to open at.
         if let Some(Page::Settings(st)) = &mut app.page {
@@ -625,6 +629,8 @@ fn main() {
             for p in app.panes.iter_mut() {
                 p.set_grid_size(cols, rows);
             }
+            // (And the terminals: one started now starts at its screen's size.)
+            app.terms.set_size(cols, rows, (app.fonts.m.cw as f32, app.fonts.m.ch as f32));
         }
         // Spinners tick while a turn runs; otherwise sleep until something happens.
         // The bar's animations (and the sidebar waiting on the window) draw every frame.
@@ -637,7 +643,7 @@ fn main() {
                 Some(Page::Launcher(l)) => l.animating(),
                 Some(Page::File(f, _)) => f.animating(),
                 Some(Page::Git(g)) => g.animating(),
-                None => false,
+                Some(Page::Terminal) | None => false,
             };
         // The working line's light, where it can be seen, and a busy tab's breathing dot move at 25
         // frames a second.
@@ -693,6 +699,12 @@ fn main() {
             // After --type, give what it started (an answer sent, a menu) a moment to land.
             let typed_settled = typed_at.is_none_or(|t| t.elapsed() > Duration::from_millis(600));
             let done = done && typed_settled;
+            if ready && done && !terminal_shown {
+                terminal_shown = true;
+                app.toggle_terminal();
+                typed_at = Some(Instant::now());
+                continue;
+            }
             if ready
                 && done
                 && let Some(all) = a.type_.take()
@@ -844,10 +856,12 @@ fn main() {
             .collect();
         let now = Instant::now();
         // The window's title follows the tab (task switchers, docks).
-        let want = match tabs.get(app.current) {
-            Some(t) if app.page.is_none() => format!("{} · {} — Crud-Code", t.account, t.title),
+        let want = match (tabs.get(app.current), app.terms.shown()) {
+            (_, Some(t)) if matches!(app.page, Some(Page::Terminal)) => format!("{} · {}{} — Crud-Code", t.account.name, t.label(), if t.sandboxed { " (sandboxed)" } else { "" }),
+            (Some(t), _) if app.page.is_none() => format!("{} · {} — Crud-Code", t.account, t.title),
             _ => "Crud-Code".to_string(),
         };
+        app.chrome.terminal = matches!(app.page, Some(Page::Terminal));
         if want != window.title() {
             let _ = window.set_title(&want);
         }
@@ -901,6 +915,14 @@ fn main() {
                     grid.erase();
                     let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), app.scale);
                     g.draw(&mut d, area, &grid_theme.map);
+                    ops = d.ops;
+                }
+                Some(Page::Terminal) => {
+                    grid.erase();
+                    let cell = (app.fonts.m.cw as f32, app.fonts.m.ch as f32);
+                    app.terms.draw(&mut grid, (gx, gy), cell, (grid_theme.fg, palette.background), app.focused);
+                    let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), app.scale);
+                    app.terms.draw_strip(&mut d, desk::Rect::new(gx, gy, cols as f32 * cell.0, terminal::STRIP as f32 * cell.1));
                     ops = d.ops;
                 }
                 Some(Page::File(f, _)) => {
@@ -1045,6 +1067,8 @@ struct App {
     record: bool,
     /// Reopening the tabs at start: the switch, and the tabs as last kept.
     reopen: reopen::State,
+    /// The terminals (shown as Page::Terminal).
+    terms: terminal::Terminals,
     /// Notifications clicked (on their threads): the tab, and the token to come forward with.
     clicked: Clicked,
     /// The sleep lock, held while a tab is working.
@@ -1139,6 +1163,8 @@ enum Page {
     File(Box<fileedit::FileEditor>, u64),
     /// A repository's history.
     Git(Box<gitview::GitPage>),
+    /// The terminals (their shells are in App::terms, running while it's away).
+    Terminal,
 }
 
 impl App {
@@ -1203,8 +1229,10 @@ impl App {
             _ => {}
         }
         // F1 or Ctrl+/: the sheet of every key, from anywhere.
+        let terminal = matches!(self.page, Some(Page::Terminal));
         if let Input::Key(k, m) = &inp
             && keymap::Keys::is_toggle(*k, *m)
+            && !terminal
         {
             self.keys = match self.keys {
                 Some(_) => None,
@@ -1224,8 +1252,13 @@ impl App {
             self.viewer = None;
         }
         match &inp {
-            Input::Key(Key::Char('q'), m) if m.ctrl => {
+            // (In a terminal Ctrl+Q is the shell's; Ctrl+Shift+Q quits there.)
+            Input::Key(Key::Char('q'), m) if m.ctrl && !terminal => {
                 self.quit = true;
+                return;
+            }
+            Input::Key(Key::Char('`'), m) if m.ctrl => {
+                self.toggle_terminal();
                 return;
             }
             Input::Key(Key::Char(','), m) if m.ctrl => {
@@ -1319,6 +1352,10 @@ impl App {
                 }
                 Some(Hit::Reopen) => {
                     self.toggle_reopen();
+                    return;
+                }
+                Some(Hit::Terminal) => {
+                    self.toggle_terminal();
                     return;
                 }
                 Some(Hit::Menu) => {
@@ -1557,7 +1594,7 @@ impl App {
             Some(Page::Launcher(_)) => keymap::Place::Sessions,
             Some(Page::File(..)) => keymap::Place::File,
             Some(Page::Git(_)) => keymap::Place::Git,
-            None => keymap::Place::Tab,
+            Some(Page::Terminal) | None => keymap::Place::Tab,
         }
     }
 
@@ -1776,6 +1813,10 @@ impl App {
 
     /// Input for the open page (settings or the launcher).
     fn page_input(&mut self, inp: Input) {
+        if matches!(self.page, Some(Page::Terminal)) {
+            self.term_input(inp);
+            return;
+        }
         let wheel = match inp {
             Input::Wheel { lines, .. } => self.wheel_lines(lines),
             _ => 0,
@@ -1906,8 +1947,132 @@ impl App {
                     self.page = None;
                 }
             }
-            None => {}
+            Some(Page::Terminal) | None => {}
         }
+    }
+
+    /// Input with the terminals shown: their own keys (Ctrl+Shift+T a new one, W closes it, C
+    /// and V copy and paste, Q quits; Ctrl+Tab the next; Shift+PageUp/Down the scrollback), their
+    /// tabs' strip, then the shell in front.
+    fn term_input(&mut self, inp: Input) {
+        use terminal::StripHit;
+        match inp {
+            Input::Key(Key::Char(c), m) if m.ctrl && m.shift && !m.alt => match c {
+                't' => self.new_terminal(),
+                'w' => self.close_terminal(self.terms.current),
+                'c' => {
+                    if let Some(t) = self.terms.selected() {
+                        let _ = self.clipboard.set_clipboard_text(&t);
+                    }
+                }
+                'v' => {
+                    if let Ok(t) = self.clipboard.clipboard_text() {
+                        self.terms.paste(&t);
+                    }
+                }
+                'q' => self.quit = true,
+                _ => self.terms.key(Key::Char(c), m),
+            },
+            Input::Key(Key::Tab, m) if m.ctrl && !m.alt => self.terms.cycle(m.shift),
+            Input::Key(k @ (Key::PgUp | Key::PgDown), m) if m.shift && !m.ctrl && !m.alt => self.terms.page(k == Key::PgUp),
+            Input::Key(k, m) => self.terms.key(k, m),
+            Input::Text(t) => self.terms.text(&t),
+            Input::Press { x, y, button, clicks, mods } => match self.terms.strip_at(x, y) {
+                Some(StripHit::Tab(i)) if button == 2 => self.close_terminal(i),
+                Some(StripHit::Tab(i)) => self.terms.current = i,
+                Some(StripHit::New) => self.new_terminal(),
+                // The middle button pastes what's selected anywhere (unless the program takes it).
+                None if button == 2 && !self.terms.wants_mouse(mods) => {
+                    if let Ok(t) = self.clipboard.primary_selection_text() {
+                        self.terms.paste(&t);
+                    }
+                }
+                None => _ = self.terms.press(x, y, button, clicks, mods),
+            },
+            Input::Motion { x, y, held } => {
+                self.terms.motion(x, y, held);
+                let shape = if self.terms.strip_at(x, y).is_some() { ui::Pointer::Hand } else { ui::Pointer::Text };
+                self.set_pointer(shape);
+            }
+            Input::Release { x, y, .. } => {
+                // A selection goes to the primary selection, as in any terminal.
+                if let Some(t) = self.terms.release(x, y) {
+                    let _ = self.clipboard.set_primary_selection_text(&t);
+                }
+            }
+            Input::Wheel { lines, x, y, .. } => {
+                let n = self.wheel_lines(lines);
+                self.terms.wheel(n, x, y);
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// The title bar's terminal button (Ctrl+`): the terminals, or back from them. From a tab, the
+    /// terminal for its account and folder comes to the front (started if there's none yet).
+    fn toggle_terminal(&mut self) {
+        self.dirty = true;
+        if matches!(self.page, Some(Page::Terminal)) {
+            self.page = None;
+            return;
+        }
+        if self.page_kept() {
+            return;
+        }
+        let here = if self.page.is_none() { self.panes.get(self.current).map(|p| (p.s.account.clone(), p.s.cwd.clone())) } else { None };
+        let ok = match here {
+            Some((a, cwd)) => self.terms.select(&a, &cwd) || self.open_terminal(&a, &cwd),
+            None if !self.terms.tabs.is_empty() => true,
+            None => {
+                self.new_terminal();
+                !self.terms.tabs.is_empty()
+            }
+        };
+        if ok {
+            self.keys = None;
+            self.viewer = None;
+            self.sidebar.focused = false;
+            self.page = Some(Page::Terminal);
+        }
+    }
+
+    /// A terminal beside the one in front (its account and folder), or for the tab you're on, or
+    /// the default account's in your home folder.
+    fn new_terminal(&mut self) {
+        let at = self
+            .terms
+            .shown()
+            .map(|t| (t.account.clone(), t.cwd.clone()))
+            .or_else(|| self.panes.get(self.current).map(|p| (p.s.account.clone(), p.s.cwd.clone())))
+            .or_else(|| self.cfg.account(&self.cfg.default_account).cloned().map(|a| (a, config::home())));
+        if let Some((a, cwd)) = at {
+            self.open_terminal(&a, &cwd);
+        }
+    }
+
+    /// Start a terminal; if it can't, say why (in the tab, back from the terminals).
+    fn open_terminal(&mut self, account: &config::Account, cwd: &Path) -> bool {
+        match self.terms.open(&self.cfg, account, cwd) {
+            Ok(()) => true,
+            Err(e) => {
+                if matches!(self.page, Some(Page::Terminal)) {
+                    self.page = None;
+                }
+                if let Some(p) = self.panes.get_mut(self.current) {
+                    p.toast(format!("No terminal: {e}"));
+                }
+                false
+            }
+        }
+    }
+
+    /// Close terminal `i`; with none left, back to the conversation.
+    fn close_terminal(&mut self, i: usize) {
+        self.terms.close(i);
+        if self.terms.tabs.is_empty() && matches!(self.page, Some(Page::Terminal)) {
+            self.page = None;
+        }
+        self.dirty = true;
     }
 
     /// A file or folder dropped on the window: a folder on the Sessions page opens a tab there;
@@ -2160,7 +2325,7 @@ impl App {
             Some(Page::Launcher(l)) => l.pump(),
             Some(Page::File(f, _)) => f.pump(),
             Some(Page::Git(g)) => g.pump(),
-            None => false,
+            Some(Page::Terminal) | None => false,
         };
         if let Some(Page::File(f, _)) = self.page.as_mut()
             && let Some(out) = f.take_out()
@@ -2173,6 +2338,19 @@ impl App {
             self.settings_effects(fx);
         }
         if changed {
+            self.dirty = true;
+        }
+        // The terminals: what their shells drew, put on the clipboard, or ended.
+        let shown = matches!(self.page, Some(Page::Terminal));
+        let t = self.terms.pump();
+        if let Some(c) = t.copy {
+            let _ = self.clipboard.set_clipboard_text(&c);
+        }
+        if t.changed && shown {
+            self.dirty = true;
+        }
+        if shown && self.terms.tabs.is_empty() {
+            self.page = None;
             self.dirty = true;
         }
         let mut wants = false;

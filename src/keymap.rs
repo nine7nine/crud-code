@@ -124,6 +124,20 @@ static TABS: Section = Section {
     ],
 };
 
+static TERMINALS: Section = Section {
+    hue: hue::TEAL,
+    title: "Terminals",
+    rows: &[
+        (&["Ctrl+`", ">_"], "the terminals: a shell in this tab's folder, as its account (sandboxed as its engine is); again: back"),
+        (&["Ctrl+Shift+T", "+"], "another terminal, beside the one in front"),
+        (&["Ctrl+Shift+W"], "close it (its shell ending does too)"),
+        (&["Ctrl+Tab", "Ctrl+Shift+Tab"], "the next terminal, the one before"),
+        (&["Ctrl+Shift+C", "Ctrl+Shift+V"], "copy what's selected, paste"),
+        (&["Shift+PgUp", "Shift+PgDn"], "scroll back through what it printed"),
+        (&["Ctrl+Shift+Q"], "quit (Ctrl+Q, F1 and the other keys are the shell's there)"),
+    ],
+};
+
 static MOUSE: Section = Section {
     hue: hue::ORCHID,
     title: "The mouse",
@@ -248,7 +262,7 @@ static GIT: Section = Section {
 };
 
 /// The default order: a tab's sections first, the pages after.
-static ALL: [&Section; 13] = [&WRITING, &WORKING, &READING, &LISTS, &TABS, &SIDEBAR, &MOUSE, &PICTURE, &SESSIONS, &BROWSE, &SETTINGS, &FILE, &GIT];
+static ALL: [&Section; 14] = [&WRITING, &WORKING, &READING, &LISTS, &TABS, &TERMINALS, &SIDEBAR, &MOUSE, &PICTURE, &SESSIONS, &BROWSE, &SETTINGS, &FILE, &GIT];
 
 /// The sections, those for `place` first.
 pub fn sections(place: Place) -> Vec<&'static Section> {

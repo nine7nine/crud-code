@@ -338,6 +338,9 @@ impl Grid {
     pub fn set_bg_default(&mut self) {
         self.pen.bg = Ink::NONE;
     }
+    pub fn set_fg_default(&mut self) {
+        self.pen.fg = Ink::NONE;
+    }
     pub fn set_styles(&mut self, styles: u8) {
         self.pen.styles = styles;
     }

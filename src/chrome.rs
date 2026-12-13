@@ -177,6 +177,8 @@ pub enum Hit {
     Settings,
     /// The switch for reopening the tabs at start.
     Reopen,
+    /// The terminals (shown, or back to the conversation).
+    Terminal,
     /// ☰: the sidebar.
     Menu,
     /// ‹ ›: the tabs out of sight that way.
@@ -188,6 +190,8 @@ pub struct Chrome {
     pub left: bool,
     /// Reopening the tabs at start is on (its switch, beside the settings button, lit).
     pub reopen: bool,
+    /// The terminals are shown (their button lit).
+    pub terminal: bool,
     pub hover: Option<Hit>,
     /// A tab being dragged: its index and where its left edge is (it follows the pointer).
     pub drag: Option<(usize, f32)>,
@@ -200,7 +204,7 @@ pub struct Chrome {
     scroll_max: f32,
     /// The stretch they scroll in, as last drawn.
     view: (f32, f32),
-    /// The bar from ☰ to the reopen switch: the wheel scrolls the tabs there.
+    /// The bar from ☰ to the terminal button: the wheel scrolls the tabs there.
     strip: Rect,
     /// The current tab and how many there were, as last brought into view.
     shown: Option<(usize, usize)>,
@@ -282,6 +286,7 @@ impl Chrome {
             buttons,
             left,
             reopen: false,
+            terminal: false,
             hover: None,
             drag: None,
             away: false,
@@ -461,11 +466,22 @@ impl Chrome {
             r.rounded(rx - 3.5 * u, cy - 2.5 * u, rx + 6.5 * u, cy + 6.0 * u, 2.0 * u, front);
         }
         self.hits.push((reopen, Hit::Reopen));
+        // The terminals: ">_", lit while they're shown.
+        let term = Rect { x0: reopen.x0 - 4.0 * scale - rs, y0: gear.y0, x1: reopen.x0 - 4.0 * scale, y1: gear.y1 };
+        if self.hover == Some(Hit::Terminal) {
+            r.rounded(term.x0, term.y0, term.x1, term.y1, rs / 2.0, rgba(p.bars_fg, 0.08));
+        }
+        {
+            let c = if self.terminal { rgba(p.accent, 0.95) } else { rgba(p.bars_fg, 0.6) };
+            let tw = fonts.ui_width(">_", true);
+            r.text(fonts, ((term.x0 + term.x1 - tw) / 2.0).round(), baseline - (1.0 * scale).round(), ">_", true, c);
+        }
+        self.hits.push((term, Hit::Terminal));
 
         // Where the tabs go; the current one is brought into view when it changes (or the tabs
         // do), unless one is held.
         let start = menu.x1 + 6.0 * scale;
-        let limit = reopen.x0 - 8.0 * scale;
+        let limit = term.x0 - 8.0 * scale;
         let gap = TAB_GAP * scale;
         let natural: Vec<f32> =
             tabs.iter().enumerate().map(|(i, t)| (TAB_PAD * 2.0 * scale + 10.0 * scale + 8.0 * scale + fonts.ui_width(&t.label(), i == current) + 18.0 * scale).min(TAB_MAX_W * scale)).collect();
@@ -693,10 +709,10 @@ impl Chrome {
     }
 
     /// The bar's free stretch, between the new-tab button (☰ when the tabs are away) and the
-    /// reopen switch (before the settings button).
+    /// terminal button (before the reopen switch and the settings button).
     pub fn free_span(&self) -> Option<(f32, f32)> {
         let plus = self.hits.iter().find(|h| h.1 == Hit::NewTab).or_else(|| self.hits.iter().find(|h| h.1 == Hit::Menu))?.0;
-        let gear = self.hits.iter().find(|h| h.1 == Hit::Reopen).or_else(|| self.hits.iter().find(|h| h.1 == Hit::Settings))?.0;
+        let gear = self.hits.iter().find(|h| h.1 == Hit::Terminal).or_else(|| self.hits.iter().find(|h| h.1 == Hit::Settings))?.0;
         (gear.x0 > plus.x1).then_some((plus.x1, gear.x0))
     }
 
