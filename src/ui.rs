@@ -1765,8 +1765,7 @@ impl Pane {
         let in_total = cells.last().map_or(0, |c| c.1) + 1;
         let mut in_rows = in_total.min(6);
 
-        // Zones, top to bottom: header | sep | transcript | status | perm/spinner | input | footer | pad.
-        let pad = if h >= 12 { 1 } else { 0 };
+        // Zones, top to bottom: header | sep | transcript | status | perm/spinner | input | footer.
         let footer = h >= 9;
         // The full header: three rows, then its line (through the middle of the fourth, as far
         // below them as the window's edge is above).
@@ -1777,13 +1776,13 @@ impl Pane {
         } else {
             0
         };
-        let r_footer = if footer { h - 1 - pad } else { -1 };
+        let r_footer = if footer { h - 1 } else { -1 };
         // The account's status line, under the input box: not while a question waits (as in the
         // CLI), and never more than a few rows.
         self.set_grid_size(w, h);
         let asking = self.s.perm.is_some() || self.ask.is_some() || self.handoff.is_some();
         let sl_n = if footer && h >= 16 && !asking { self.sl.rows.len().min(crate::statusline::MAX_ROWS).min((h / 6) as usize) as i32 } else { 0 };
-        let ib_bot = (if footer { r_footer - sl_n } else { h - 1 - pad }) - 1 - bx;
+        let ib_bot = (if footer { r_footer - sl_n } else { h - 1 }) - 1 - bx;
         let maxin = (ib_bot - top_rsv - 1).max(1);
         in_rows = in_rows.min(maxin);
         let i_bot = ib_bot;
@@ -6048,9 +6047,13 @@ mod tests {
         assert!(after[row as usize].contains("out 7"), "row {row}: {:?}", after[row as usize]);
         // Its header collapses it again.
         // Bring the tool's header ("$ seq 1 40") into view.
-        p.mouse(Mouse::Wheel(2), 10, 10);
-        p.draw(&mut g, now);
-        let h = screen(&g, rows, cols).iter().position(|l| l.contains("$ seq 1 40")).expect("the tool's header is on screen") as i32;
+        let header = |g: &Grid| screen(g, rows, cols).iter().position(|l| l.contains("$ seq 1 40"));
+        while header(&g).is_none() {
+            p.mouse(Mouse::Wheel(1), 10, 10);
+            p.draw(&mut g, now);
+            assert!(p.scroll < 500, "never found the tool's header");
+        }
+        let h = header(&g).unwrap() as i32;
         p.mouse(Mouse::Press { clicks: 1 }, h, 3);
         p.mouse(Mouse::Release, h, 3);
         p.draw(&mut g, now);
