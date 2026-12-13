@@ -912,6 +912,9 @@ impl Session {
                         m.push_str(&format!("\n  {label:<18} {value}"));
                     }
                 }
+                if !self.session_id.is_empty() && !m.contains(&self.session_id) {
+                    m.push_str(&format!("\n  {:<18} {}", "Session", self.session_id));
+                }
                 m.push_str(&format!("\n  {:<18} {} ({})", "Crud-Code account", self.account.name, crate::config::tilde(&self.account.dir())));
                 self.note(Kind::Sys, m);
             }

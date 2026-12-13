@@ -1058,7 +1058,7 @@ impl Pane {
         self.scroll = 0;
     }
 
-    fn toast(&mut self, t: impl Into<String>) {
+    pub fn toast(&mut self, t: impl Into<String>) {
         self.toast = Some((t.into(), Instant::now() + Duration::from_millis(1500)));
     }
 
@@ -2889,13 +2889,9 @@ impl Pane {
             0x5fd7d7
         };
         let stx = w - str_width(status);
-        let ses = if s.session_id.is_empty() { "new session".to_string() } else { format!("session {}", &s.session_id[..s.session_id.len().min(8)]) };
-        // Room for the status, however long it is ("carries on at Sat 15:01").
-        let sesx = w - STATEW.max(str_width(status)) - 2 - str_width(&ses);
-        if sesx > fx + 2 {
-            g.set_fg(0x6b6b73);
-            g.put_str_yx(row, sesx, &ses);
-        }
+        // Room for the status, however long it is ("carries on at Sat 15:01"). (The session's id
+        // is in /status.)
+        let room_x = w - STATEW.max(str_width(status)) - 2;
         // (No money figure: a plan's use shows in the header's bars and /usage.)
         if stx > fx + 1 {
             g.set_fg(scol);
@@ -2921,7 +2917,7 @@ impl Pane {
         }
         if !self.images.is_empty() {
             let note = format!("[{} image{}]", self.images.len(), if self.images.len() > 1 { "s" } else { "" });
-            let x = sesx - str_width(&note) - 12;
+            let x = room_x - str_width(&note) - 2;
             if x > fx {
                 g.set_fg(COL_BRAND);
                 g.put_str_yx(row, x, &note);

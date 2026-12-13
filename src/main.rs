@@ -43,6 +43,7 @@ mod procs;
 mod profile;
 mod protocol;
 mod render;
+mod reopen;
 mod report;
 mod robot;
 mod running;
@@ -440,9 +441,15 @@ fn main() {
         None => cfg.account_for(&cwd).clone(),
     };
     let bin = a.claude_bin.clone().or_else(|| std::env::var("CRUD_CLAUDE_BIN").ok()).or_else(|| cfg.claude_bin.clone()).unwrap_or_else(|| "claude".into());
+    // From the desktop with the reopen switch on: the tabs open last time, rather than a scratch
+    // chat (a folder, an account, --pick or --scratch asked for: as asked).
+    // CRUD_REOPEN=1 (snapshots): started as from the desktop, with the tabs kept.
+    let test_reopen = a.snapshot.is_some() && std::env::var("CRUD_REOPEN").is_ok_and(|v| v == "1");
+    let reopen_state = if a.snapshot.is_none() || test_reopen { reopen::load() } else { reopen::State::default() };
+    let restoring = reopen_state.on && !reopen_state.tabs.is_empty() && (desktop || test_reopen) && !a.pick && !a.scratch && (solo || test_reopen);
     // This is the first window: from the desktop, it starts on a scratch chat.
-    let scratch = a.scratch || (desktop && !a.pick);
-    let pick = pick && !scratch;
+    let scratch = !restoring && (a.scratch || (desktop && !a.pick));
+    let pick = pick && !scratch && !restoring;
     // --scratch: a scratch chat on --account, else the default account.
     let account = if scratch && a.account.is_none() { cfg.account(&cfg.default_account).cloned().unwrap_or(account) } else { account };
     let cwd = if scratch {
@@ -453,7 +460,7 @@ fn main() {
     } else {
         cwd
     };
-    let first_tab = (!pick).then(|| {
+    let first_tab = (!pick && !restoring).then(|| {
         let mut first = Session::new(account, cwd, bin.clone(), waker.clone());
         first.scratch = scratch;
         apply_start(&mut first, &cfg, a.model.clone(), &a.start);
@@ -471,7 +478,6 @@ fn main() {
         first
     });
 
-    let no_tab = first_tab.is_none();
     let pic_waker = waker.clone();
     let mut app = App {
         quit: false,
@@ -495,6 +501,7 @@ fn main() {
         cursor: None,
         page: None,
         record: a.snapshot.is_none(),
+        reopen: reopen_state.clone(),
         handoffs: handoff::Handoffs::new(),
         wheel_acc: 0.0,
         theme: a.theme.clone(),
@@ -560,7 +567,11 @@ fn main() {
     {
         launcher::remember(&p.s.account.name, &p.s.cwd);
     }
-    if no_tab {
+    app.chrome.reopen = app.reopen.on;
+    if restoring {
+        app.reopen_tabs();
+    }
+    if app.panes.is_empty() {
         app.open_launcher();
         if let (Some(n), Some(Page::Launcher(l))) = (&a.account, &mut app.page) {
             l.prefer(n);
@@ -1026,6 +1037,8 @@ struct App {
     page: Option<Page>,
     /// Note opened folders in the launcher's recents (not for snapshot test runs).
     record: bool,
+    /// Reopening the tabs at start: the switch, and the tabs as last kept.
+    reopen: reopen::State,
     /// Notifications clicked (on their threads): the tab, and the token to come forward with.
     clicked: Clicked,
     /// The sleep lock, held while a tab is working.
@@ -1296,6 +1309,10 @@ impl App {
                 }
                 Some(Hit::Settings) => {
                     self.toggle_settings();
+                    return;
+                }
+                Some(Hit::Reopen) => {
+                    self.toggle_reopen();
                     return;
                 }
                 Some(Hit::Menu) => {
@@ -2265,6 +2282,58 @@ impl App {
             if let Some(Page::Settings(st)) = self.page.as_mut() {
                 st.update_live(live);
             }
+        }
+        self.keep_tabs();
+    }
+
+    /// With the reopen switch on: the tabs as they are now, kept when they've changed.
+    fn keep_tabs(&mut self) {
+        if !self.record || !self.reopen.on {
+            return;
+        }
+        let tabs: Vec<reopen::Saved> = self.panes.iter().map(|p| reopen::Saved { account: p.s.account.name.clone(), cwd: p.s.cwd.clone(), session: p.s.session_id.clone() }).collect();
+        let current = self.current.min(tabs.len().saturating_sub(1));
+        if tabs != self.reopen.tabs || current != self.reopen.current {
+            (self.reopen.tabs, self.reopen.current) = (tabs, current);
+            reopen::save(&self.reopen);
+        }
+    }
+
+    /// The title bar's switch: reopening the tabs at start, on or off.
+    fn toggle_reopen(&mut self) {
+        self.reopen.on = !self.reopen.on;
+        self.chrome.reopen = self.reopen.on;
+        if !self.reopen.on {
+            self.reopen.tabs.clear();
+        }
+        if self.record {
+            reopen::save(&self.reopen);
+        }
+        self.keep_tabs();
+        let say = if self.reopen.on { "Your tabs reopen when Crud-Code starts" } else { "Tabs won't reopen at start" };
+        if let Some(p) = self.panes.get_mut(self.current) {
+            p.toast(say);
+        }
+        self.dirty = true;
+    }
+
+    /// At start: the tabs kept last time, in their folders and accounts, each on its
+    /// conversation (those whose folder or account is gone are left out).
+    fn reopen_tabs(&mut self) {
+        let kept = self.reopen.clone();
+        for t in &kept.tabs {
+            let Some(account) = self.cfg.account(&t.account).cloned() else { continue };
+            if !t.cwd.is_dir() {
+                continue;
+            }
+            if t.session.is_empty() {
+                self.spawn_tab(account, t.cwd.clone());
+            } else {
+                self.open_resumed(account, t.cwd.clone(), &t.session);
+            }
+        }
+        if !self.panes.is_empty() {
+            self.switch(kept.current.min(self.panes.len() - 1));
         }
     }
 
