@@ -64,7 +64,12 @@ scripts/check.sh          # rustfmt, clippy, the tests, then the tests under ASa
 
 SDL3 comes with the source (`third_party/SDL`, with the patches in `patches/`) and is linked
 statically, so a build needs CMake and a C compiler. The Vulkan shaders are committed already
-compiled.
+compiled, and every other dependency (the terminals' alacritty_terminal included) is a Rust crate
+that cargo fetches. On Arch:
+
+```sh
+sudo pacman -S --needed base-devel rust cmake pkgconf wayland libxkbcommon libglvnd dbus bubblewrap
+```
 
 ## Run
 
