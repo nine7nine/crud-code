@@ -128,7 +128,8 @@ static TERMINALS: Section = Section {
     hue: hue::TEAL,
     title: "Terminals",
     rows: &[
-        (&["Ctrl+`", ">_"], "the terminals: a shell in this tab's folder, as its account (sandboxed as its engine is); again: back"),
+        (&["Ctrl+`", ">_"], "the terminals (none open: one of your own, in your home folder); again: back"),
+        (&["A tab's >_"], "its terminal: a shell in its folder, as its account (sandboxed as its engine is); lit while one is open"),
         (&["Ctrl+Shift+T", "+"], "another terminal, beside the one in front"),
         (&["Ctrl+Shift+W"], "close it (its shell ending does too)"),
         (&["Ctrl+Tab", "Ctrl+Shift+Tab"], "the next terminal, the one before"),
@@ -143,7 +144,7 @@ static MOUSE: Section = Section {
     title: "The mouse",
     rows: &[
         (&["Drag a tab"], "move it along the bar (to an end: the others scroll)"),
-        (&["Middle-click a tab"], "close it (in the sidebar too)"),
+        (&["A tab's dot", "Middle-click a tab"], "close it (in the sidebar too): under the pointer the dot is its ×"),
         (&["Wheel over the tabs", "‹ ›"], "more tabs than fit: scroll them (‹ › count those out of sight)"),
         (&["Drag the sidebar's edge"], "wider or narrower"),
         (&["Drag", "Double-click"], "select text (it's also put in the middle-click paste)"),

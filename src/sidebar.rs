@@ -33,11 +33,13 @@ pub struct TabInfo {
     /// A scratch chat that isn't kept.
     pub scratch: bool,
     pub cwd: PathBuf,
-    /// "needs you", "working", "done", or "".
-    pub state: &'static str,
     /// What its dot shows.
     pub activity: crate::chrome::Activity,
     pub session: String,
+    /// The working line's colour while Claude works (its dot takes it).
+    pub hue: Option<u32>,
+    /// A terminal is open for its account and folder (its terminal button lit).
+    pub terminal: bool,
 }
 
 /// Where the width it was last left at is kept.
@@ -87,8 +89,10 @@ pub enum KeyOut {
 pub enum Act {
     /// Go to this tab.
     Tab(usize),
-    /// Close it (its ×).
+    /// Close it (its dot, under the pointer, is its ×).
     Close(usize),
+    /// Its terminal: the one open for its account and folder, else a new one.
+    Terminal(usize),
     /// The new-tab launcher.
     New,
     /// A session running on this computer (its `running::key`): a copy in a new tab.
@@ -103,7 +107,19 @@ enum Mark {
 
 enum Entry {
     Title(String),
-    Row { act: Act, mark: Mark, name: String, sub: String, badge: String, hot: bool, current: bool, path: bool, activity: crate::chrome::Activity },
+    /// `hue`: its mark's colour for now; `terminal`: a tab's terminal button (lit: one is open).
+    Row {
+        act: Act,
+        mark: Mark,
+        name: String,
+        sub: String,
+        badge: String,
+        current: bool,
+        path: bool,
+        activity: crate::chrome::Activity,
+        hue: Option<u32>,
+        terminal: Option<bool>,
+    },
     Note(String),
 }
 
@@ -222,7 +238,7 @@ impl Sidebar {
             && !self.rows.iter().any(|r| r.0 == s)
         {
             let i = match s {
-                Act::Tab(i) | Act::Close(i) => i.min(tabs.len().saturating_sub(1)),
+                Act::Tab(i) | Act::Close(i) | Act::Terminal(i) => i.min(tabs.len().saturating_sub(1)),
                 _ => 0,
             };
             self.sel = Some(if tabs.is_empty() { Act::New } else { Act::Tab(i) });
@@ -252,9 +268,9 @@ impl Sidebar {
                         let t = d.fit(t, SMALL, false, x1 - x0 - d.u(8.0));
                         d.text(x0 + d.u(8.0), y + note_h / 2.0, &t, SMALL, false, l.faint);
                     }
-                    Entry::Row { act, mark, name, sub, badge, hot, current, path, activity } => {
+                    Entry::Row { act, mark, name, sub, badge, current, path, activity, hue, terminal } => {
                         let rr = Rect::new(x0, y + d.u(1.0), x1 - x0, row_h - d.u(2.0));
-                        let over = self.hover.is_some_and(|h| h == *act || matches!((h, act), (Act::Close(a), Act::Tab(b)) if a == *b));
+                        let over = self.hover.is_some_and(|h| h == *act || matches!((h, act), (Act::Close(a) | Act::Terminal(a), Act::Tab(b)) if a == *b));
                         if *current {
                             d.fill(rr, d.u(8.0), l.sel);
                         } else if over {
@@ -266,35 +282,52 @@ impl Sidebar {
                             d.fill(Rect::new(rr.x + d.u(3.0), rr.y + d.u(10.0), d.u(3.0), rr.h - d.u(20.0)), d.u(1.5), l.accent);
                         }
                         let (cx, cy) = (rr.x + d.u(15.0), rr.cy());
-                        draw_mark(d, mark, *activity, cx, cy);
+                        // A tab's dot under the pointer is its ×.
+                        match act {
+                            Act::Tab(i) => {
+                                let c = Rect::new(cx - d.u(10.0), cy - d.u(10.0), d.u(20.0), d.u(20.0));
+                                if self.hover == Some(Act::Close(*i)) {
+                                    // (A wash that shows on the current row's colour too.)
+                                    d.fill_a(c, c.h / 2.0, l.fg, 0.12);
+                                    d.cross(cx, cy, l.fg);
+                                } else {
+                                    draw_mark(d, mark, *activity, *hue, cx, cy);
+                                }
+                                self.hits.push((c.and(&view), Act::Close(*i)));
+                            }
+                            _ => draw_mark(d, mark, *activity, *hue, cx, cy),
+                        }
                         let tx = rr.x + d.u(30.0);
                         let right = rr.r() - d.u(10.0);
-                        // A tab's ×, under the pointer (where its badge is otherwise).
-                        let closes = match act {
-                            Act::Tab(i) if over => Some(*i),
-                            _ => None,
-                        };
-                        let bx = if let Some(i) = closes {
-                            let c = Rect::new(right - d.u(20.0), cy - d.u(10.0), d.u(20.0), d.u(20.0));
-                            let hot_x = self.hover == Some(Act::Close(i));
-                            if hot_x {
-                                d.fill(c, c.h / 2.0, l.hover);
+                        let bx = match (act, terminal) {
+                            // A tab's terminal: lit when one is open; else there under the pointer
+                            // and on the current tab. Its room is kept either way.
+                            (Act::Tab(i), Some(live)) => {
+                                let tw = d.width(crate::chrome::TERM_GLYPH, BODY, false);
+                                let c = Rect::new(right - tw - d.u(10.0), cy - d.u(12.0), tw + d.u(10.0), d.u(24.0));
+                                let hot_t = self.hover == Some(Act::Terminal(*i));
+                                if *live || over || *current {
+                                    if hot_t {
+                                        d.fill_a(c, d.u(6.0), l.fg, 0.12);
+                                    }
+                                    let tint = match mark {
+                                        Mark::Dot(c) | Mark::Ring(c) => *c,
+                                        Mark::Plus => l.accent,
+                                    };
+                                    let colour = if *live {
+                                        tint
+                                    } else if hot_t {
+                                        l.fg
+                                    } else {
+                                        l.dim
+                                    };
+                                    d.text(c.x + d.u(5.0), cy, crate::chrome::TERM_GLYPH, BODY, false, colour);
+                                    self.hits.push((c.and(&view), Act::Terminal(*i)));
+                                }
+                                c.x - d.u(4.0)
                             }
-                            d.cross(c.x + c.w / 2.0, c.cy(), if hot_x { l.fg } else { l.dim });
-                            self.hits.push((c.and(&view), Act::Close(i)));
-                            c.x - d.u(4.0)
-                        } else if badge.is_empty() {
-                            right
-                        } else {
-                            // ("working" must read on the current tab's wash too: as its other lines.)
-                            let c = if *hot {
-                                l.accent
-                            } else if *current {
-                                l.fg
-                            } else {
-                                l.dim
-                            };
-                            d.text_right(right, cy - d.u(8.0), badge, SMALL, *hot, c)
+                            _ if badge.is_empty() => right,
+                            _ => d.text_right(right, cy - d.u(8.0), badge, SMALL, false, if *current { l.fg } else { l.dim }),
                         };
                         let name = d.fit(name, BODY, *current, bx - tx - d.u(8.0));
                         d.text(tx, cy - d.u(8.0), &name, BODY, *current, l.fg);
@@ -319,16 +352,18 @@ impl Sidebar {
         for (i, t) in tabs.iter().enumerate() {
             let c = colour(t.work);
             let sub = if t.scratch { format!("{} · scratch chat", t.account) } else { format!("{} · {}", t.account, tilde(&t.cwd)) };
+            // (What it's doing is its dot's to show.)
             v.push(Entry::Row {
                 act: Act::Tab(i),
                 mark: if t.scratch { Mark::Ring(c) } else { Mark::Dot(c) },
                 name: t.title.clone(),
                 sub,
-                badge: t.state.into(),
-                hot: t.state == "needs you",
+                badge: String::new(),
                 current: i == current,
                 path: !t.scratch,
                 activity: t.activity,
+                hue: t.hue,
+                terminal: Some(t.terminal),
             });
         }
         v.push(Entry::Row {
@@ -337,10 +372,11 @@ impl Sidebar {
             name: "New tab…".into(),
             sub: "A folder, or a scratch chat".into(),
             badge: String::new(),
-            hot: false,
             current: false,
             path: false,
             activity: Default::default(),
+            hue: None,
+            terminal: None,
         });
 
         v.push(Entry::Title("Running on this computer".into()));
@@ -357,22 +393,13 @@ impl Sidebar {
             if !s.kind.is_empty() && s.kind != "interactive" {
                 sub = format!("{} · {sub}", s.kind);
             }
+            // Working: its ring breathes, as a tab's dot does; anything else unusual is said.
             let badge = match s.status.as_str() {
-                "busy" => "working".to_string(),
-                "idle" | "" => String::new(),
+                "busy" | "idle" | "" => String::new(),
                 o => o.to_string(),
             };
-            v.push(Entry::Row {
-                act: Act::Here(crate::running::key(&s.session)),
-                mark: Mark::Ring(colour(work)),
-                name,
-                sub,
-                badge,
-                hot: false,
-                current: false,
-                path: true,
-                activity: Default::default(),
-            });
+            let activity = if s.status == "busy" { crate::chrome::Activity::Working } else { crate::chrome::Activity::Still };
+            v.push(Entry::Row { act: Act::Here(crate::running::key(&s.session)), mark: Mark::Ring(colour(work)), name, sub, badge, current: false, path: true, activity, hue: None, terminal: None });
         }
         if here == 0 {
             v.push(Entry::Note(if run.live_loading() && !run.live_loaded { "Looking…" } else { "Nothing else is running here." }.into()));
@@ -393,13 +420,14 @@ pub fn panel(l: &crate::desk::Look) -> u32 {
 }
 
 /// A row's mark at (cx, cy).
-fn draw_mark(d: &mut Desk, m: &Mark, act: crate::chrome::Activity, cx: f32, cy: f32) {
+fn draw_mark(d: &mut Desk, m: &Mark, act: crate::chrome::Activity, hue: Option<u32>, cx: f32, cy: f32) {
     use crate::chrome::DotPart;
     let l = d.look;
     let r = d.u(5.0);
     match m {
         // As the tab bar's: what the tab is doing.
         Mark::Dot(c) | Mark::Ring(c) => {
+            let c = &hue.unwrap_or(*c);
             for part in crate::chrome::dot_parts(act, matches!(m, Mark::Ring(_)), r, crate::chrome::clock(), d.u(1.0)) {
                 match part {
                     DotPart::Disc { r, a } => d.fill_a(Rect::new(cx - r, cy - r, r * 2.0, r * 2.0), r, *c, a),
@@ -432,6 +460,48 @@ mod tests {
         std::fs::write(&f, "nope").unwrap();
         assert_eq!(read_width(&f), DEFAULT);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_tabs_dot_is_its_close_button_and_its_end_its_terminal() {
+        use crate::desk::{Desk, Look, test_fonts};
+        let mut f = test_fonts();
+        let look = Look::new(&crate::theme::palette(&crate::theme::Appearance::default()));
+        let cfg = Config::load_from(Path::new("/nonexistent/crud-code/config.json"));
+        let tab = |title: &str, terminal: bool| TabInfo {
+            title: title.into(),
+            account: "personal".into(),
+            work: false,
+            scratch: false,
+            cwd: "/tmp".into(),
+            activity: crate::chrome::Activity::Working,
+            session: String::new(),
+            hue: Some(0x123456),
+            terminal,
+        };
+        let tabs = [tab("one", true), tab("two", false), tab("three", false)];
+        let mut sb = Sidebar::new(280.0);
+        let draw = |sb: &mut Sidebar, f: &mut _| {
+            let mut d = Desk::new(f, look, 1.0);
+            sb.draw(&mut d, Rect::new(0.0, 40.0, 280.0, 700.0), &cfg, &Running::default(), &tabs, 1);
+        };
+        draw(&mut sb, &mut f);
+        let hit = |sb: &Sidebar, a: Act| sb.hits.iter().find(|h| h.1 == a).map(|h| h.0);
+        let row = hit(&sb, Act::Tab(0)).unwrap();
+        // The dot (at the row's start) closes it; the button at its end opens its terminal.
+        let x = hit(&sb, Act::Close(0)).unwrap();
+        assert!(x.x < row.x + 30.0 && (x.cy() - row.cy()).abs() < 1.0, "{x:?} in {row:?}");
+        let t = hit(&sb, Act::Terminal(0)).expect("lit: a terminal is open");
+        assert!(t.r() > row.r() - 15.0, "{t:?} in {row:?}");
+        // No terminal: its button is on the current tab, and under the pointer, only.
+        assert!(hit(&sb, Act::Terminal(1)).is_some() && hit(&sb, Act::Terminal(2)).is_none());
+        sb.hover = Some(Act::Tab(2));
+        draw(&mut sb, &mut f);
+        assert!(hit(&sb, Act::Terminal(2)).is_some());
+        // The × and the button are found ahead of the row.
+        let first = |sb: &Sidebar, (x, y): (f32, f32)| sb.hits.iter().find(|h| h.0.contains(x, y)).map(|h| h.1);
+        assert_eq!(first(&sb, (x.x + x.w / 2.0, x.cy())), Some(Act::Close(0)));
+        assert_eq!(first(&sb, (t.x + t.w / 2.0, t.cy())), Some(Act::Terminal(0)));
     }
 
     #[test]

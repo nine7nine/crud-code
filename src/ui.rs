@@ -593,6 +593,35 @@ struct Working {
     drawn: Instant,
 }
 
+/// The working line's state (`working`) brought up to `now`: a new turn starts it again; progress,
+/// or a wait on a tool (or on nothing of Claude's), isn't Claude being quiet.
+fn working_now<'a>(working: &'a mut Option<Working>, s: &Session, now: Instant) -> &'a mut Working {
+    let (turn, progress) = (s.turn_started, (s.turn_bytes, s.blocks.len(), s.think_est.to_bits()));
+    let wk = working.get_or_insert(Working { since: turn.unwrap_or(now), turn, progress, moved: now, toks: 0.0, drawn: now });
+    if wk.turn != turn {
+        *wk = Working { since: turn.unwrap_or(wk.since), turn, progress, moved: now, toks: 0.0, drawn: now };
+    }
+    if wk.progress != progress || !s.busy || s.tool_running() {
+        (wk.progress, wk.moved) = (progress, now);
+    }
+    wk
+}
+
+impl Working {
+    /// Nothing for 3 s: drifting to red over the next 5 (0 to 1).
+    fn stall(&self, now: Instant) -> f32 {
+        ((now.saturating_duration_since(self.moved).as_secs_f32() - 3.0) / 5.0).clamp(0.0, 1.0)
+    }
+}
+
+/// Turn `turn`'s word `t` seconds in: its number, whether it's the turn's first, and how long it's
+/// been up. Where a turn starts depends on the turn; a long one moves on to the next every
+/// WORD_SECS (11 steps: they spread over the list, as no factor of its length).
+fn turn_word(turn: usize, t: f64, calm: bool) -> (usize, bool, f64) {
+    let step = if calm { 0 } else { (t / WORD_SECS) as usize };
+    (turn * 11 + step, step == 0, t - step as f64 * WORD_SECS)
+}
+
 /// The light through the working line's words: half its width, in columns.
 const SWEEP_HALF: f32 = 3.5;
 
@@ -1386,16 +1415,20 @@ impl Pane {
         }
     }
 
+    /// While Claude works: the colour of the working line's word now (its glyph's), changing with
+    /// it and reddening as it does when Claude is quiet. The tab's dot takes it.
+    pub fn working_hue(&mut self, now: Instant) -> Option<u32> {
+        if !self.s.busy {
+            return None;
+        }
+        let (calm, turn_no) = (self.calm(), self.turn_number());
+        let wk = working_now(&mut self.working, &self.s, now);
+        let (t, stall) = (now.saturating_duration_since(wk.since).as_secs_f64(), wk.stall(now));
+        let (n, first, since_word) = turn_word(turn_no, t, calm);
+        Some(ramp(word_tones(n, first, since_word), stall)[1])
+    }
+
     pub fn sidebar_info(&self, front: bool) -> crate::sidebar::TabInfo {
-        let state = if self.s.perm.is_some() || self.handoff.is_some() {
-            "needs you"
-        } else if self.s.busy {
-            "working"
-        } else if self.s.attention {
-            "done"
-        } else {
-            ""
-        };
         crate::sidebar::TabInfo {
             activity: self.activity(front),
             title: self.s.title(),
@@ -1403,8 +1436,9 @@ impl Pane {
             work: self.s.account.is_work(),
             scratch: self.s.scratch && !self.s.kept,
             cwd: self.s.cwd.clone(),
-            state,
             session: self.s.session_id.clone(),
+            hue: None,
+            terminal: false,
         }
     }
 
@@ -2315,21 +2349,14 @@ impl Pane {
             // further from the text above it (its spinner and lifted letters reach higher).
             g.nudge(spin_top, if spin == 2 { 0.5 } else { 0.22 });
             let calm = self.calm();
-            let (turn, progress) = (self.s.turn_started, (self.s.turn_bytes, self.s.blocks.len(), self.s.think_est.to_bits()));
-            let wk = self.working.get_or_insert(Working { since: turn.unwrap_or(now), turn, progress, moved: now, toks: 0.0, drawn: now });
-            if wk.turn != turn {
-                *wk = Working { since: turn.unwrap_or(wk.since), turn, progress, moved: now, toks: 0.0, drawn: now };
-            }
-            // Waiting on a tool (or not on Claude at all) isn't quiet either.
-            if wk.progress != progress || !self.s.busy || self.s.tool_running() {
-                (wk.progress, wk.moved) = (progress, now);
-            }
+            let turn = self.s.turn_started;
+            let (turn_no, busy) = (self.turn_number(), self.s.busy);
+            let wk = working_now(&mut self.working, &self.s, now);
             let el = now.saturating_duration_since(turn.unwrap_or(wk.since));
             let t = now.saturating_duration_since(wk.since).as_secs_f64();
             let secs = el.as_secs();
             let tm = if secs >= 60 { format!("{}m {:02}s", secs / 60, secs % 60) } else { format!("{secs}s") };
-            // Nothing for 3 s: drifting to red over the next 5.
-            let stall = ((now.saturating_duration_since(wk.moved).as_secs_f32() - 3.0) / 5.0).clamp(0.0, 1.0);
+            let stall = wk.stall(now);
             let toks = (self.s.turn_bytes as f64 / 3.6).max(self.s.think_est);
             let dt = now.saturating_duration_since(std::mem::replace(&mut wk.drawn, now)).as_secs_f64();
             wk.toks = if calm || toks < wk.toks { toks } else { toks - (toks - wk.toks) * (-dt / 0.3).exp() };
@@ -2338,13 +2365,9 @@ impl Pane {
             }
             let shown = wk.toks;
             let own = self.s.settings_detail.as_ref().and_then(|d| d.pointer("/effective/spinnerVerbs"));
-            // A turn's words: where it starts depends on the turn; a long one moves on to the next
-            // every WORD_SECS. (11 steps: they spread over the list, as no factor of its length.)
-            let step = if calm { 0 } else { (t / WORD_SECS) as usize };
-            let since_word = t - step as f64 * WORD_SECS;
-            let (word, seed, first) = if self.s.busy {
-                let n = self.turn_number() * 11 + step;
-                (spin_word(n, own), n, step == 0)
+            let (n, first, since_word) = turn_word(turn_no, t, calm);
+            let (word, seed, first) = if busy {
+                (spin_word(n, own), n, first)
             } else {
                 let w = self.status_line.as_deref().unwrap_or("Running");
                 (w, w.bytes().map(usize::from).sum(), true)
@@ -5302,11 +5325,18 @@ mod tests {
         let s = Session::new(account, "/tmp".into(), "true".into(), std::sync::Arc::new(|| {}));
         let mut p = Pane::bare(s, std::sync::Arc::new(|| {}));
         assert_eq!(p.activity(false), Activity::Still);
+        assert_eq!(p.working_hue(Instant::now()), None, "the account's colour");
         p.s.busy = true;
-        assert_eq!((p.activity(true), p.sidebar_info(true).state), (Activity::Working, "working"));
-        // Finished while elsewhere: a still ring, "done" (not "needs you": nothing's asked).
+        assert_eq!(p.activity(true), Activity::Working);
+        // Working, it's in the working line's colour: the turn's first word's, reddening as the
+        // line does when Claude is quiet.
+        let (t0, n) = (Instant::now(), p.turn_number() * 11);
+        assert_eq!(p.working_hue(t0), Some(ramp(TONES[n % TONES.len()], 0.0)[1]));
+        assert_eq!(p.working_hue(t0 + Duration::from_secs(9)), Some(ramp(TONES[n % TONES.len()], 1.0)[1]));
+        // Finished while elsewhere: a still ring (not pulsing: nothing's asked).
         (p.s.busy, p.s.attention) = (false, true);
-        assert_eq!((p.activity(false), p.sidebar_info(false).state), (Activity::Done, "done"));
+        assert_eq!(p.activity(false), Activity::Done);
+        assert_eq!(p.working_hue(t0), None);
         // Less movement asked for: still, but finished still shows.
         p.s.settings_detail = Some(json!({"effective": {"prefersReducedMotion": true}}));
         assert_eq!(p.activity(false), Activity::Done);

@@ -30,6 +30,8 @@ const DOT_SPACING: f32 = 22.0;
 const EDGE_MARGIN: f32 = 18.0;
 const TAB_GAP: f32 = 6.0;
 const TAB_PAD: f32 = 14.0;
+/// The terminals' mark (the title bar's button, a tab's terminal button).
+pub const TERM_GLYPH: &str = ">_";
 const TAB_MAX_W: f32 = 260.0;
 /// When they don't all fit, no tab is wider than this.
 const TAB_SQUEEZED_W: f32 = 180.0;
@@ -72,6 +74,10 @@ pub struct Tab {
     pub attention: bool,
     /// What its dot shows.
     pub activity: Activity,
+    /// The working line's colour while Claude works: the dot takes it.
+    pub hue: Option<u32>,
+    /// A terminal is open for its account and folder (its terminal button lit).
+    pub terminal: bool,
 }
 
 /// What a tab's dot shows (the tab bar's and the sidebar's alike).
@@ -171,8 +177,10 @@ pub type SharedGeom = Arc<Mutex<HitGeom>>;
 pub enum Hit {
     Button(Button),
     Tab(usize),
-    /// A tab's ×.
+    /// A tab's × (its dot, under the pointer).
     CloseTab(usize),
+    /// A tab's terminal button.
+    TabTerminal(usize),
     NewTab,
     Settings,
     /// The switch for reopening the tabs at start.
@@ -473,8 +481,8 @@ impl Chrome {
         }
         {
             let c = if self.terminal { rgba(p.accent, 0.95) } else { rgba(p.bars_fg, 0.6) };
-            let tw = fonts.ui_width(">_", true);
-            r.text(fonts, ((term.x0 + term.x1 - tw) / 2.0).round(), baseline - (1.0 * scale).round(), ">_", true, c);
+            let tw = fonts.ui_width(TERM_GLYPH, true);
+            r.text(fonts, ((term.x0 + term.x1 - tw) / 2.0).round(), baseline - (1.0 * scale).round(), TERM_GLYPH, true, c);
         }
         self.hits.push((term, Hit::Terminal));
 
@@ -483,8 +491,11 @@ impl Chrome {
         let start = menu.x1 + 6.0 * scale;
         let limit = term.x0 - 8.0 * scale;
         let gap = TAB_GAP * scale;
-        let natural: Vec<f32> =
-            tabs.iter().enumerate().map(|(i, t)| (TAB_PAD * 2.0 * scale + 10.0 * scale + 8.0 * scale + fonts.ui_width(&t.label(), i == current) + 18.0 * scale).min(TAB_MAX_W * scale)).collect();
+        let natural: Vec<f32> = tabs
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (TAB_PAD * 2.0 * scale + 10.0 * scale + 8.0 * scale + fonts.ui_width(&t.label(), i == current) + 9.0 * scale + fonts.ui_width(TERM_GLYPH, false)).min(TAB_MAX_W * scale))
+            .collect();
         let st = Strip::new(&natural, start, limit, pill_h, gap, MORE_W * scale, TAB_SQUEEZED_W * scale);
         self.view = (st.x0, st.x1);
         self.strip = Rect { x0: menu.x1, y0: 0.0, x1: limit, y1: bar_h };
@@ -652,7 +663,8 @@ impl Chrome {
         let x = rect.x0;
         let label = t.label();
         let dot = 10.0 * scale;
-        let hovered = self.hover == Some(Hit::Tab(i)) && self.drag.is_none();
+        // Anywhere on it: its pill, its dot (×) or its terminal button.
+        let hovered = matches!(self.hover, Some(Hit::Tab(j) | Hit::CloseTab(j) | Hit::TabTerminal(j)) if j == i) && self.drag.is_none();
         if lifted {
             r.rounded(rect.x0, rect.y0, rect.x1, rect.y1, pill_h / 2.0, rgba(p.bars, 0.96));
             r.rounded(rect.x0, rect.y0, rect.x1, rect.y1, pill_h / 2.0, rgba(p.bars_fg, 0.16));
@@ -661,13 +673,25 @@ impl Chrome {
         } else if hovered {
             r.rounded(rect.x0, rect.y0, rect.x1, rect.y1, pill_h / 2.0, rgba(p.bars_fg, 0.05 * fade));
         }
-        let mark = if t.work { WORK_COLOUR } else { p.accent };
+        let tint = if t.work { WORK_COLOUR } else { p.accent };
         let tx = x + TAB_PAD * scale;
-        // The account's colour (hollow: a scratch chat not kept), showing what the tab is doing.
-        for part in dot_parts(t.activity, t.scratch, dot / 2.0, clock(), scale) {
-            match part {
-                DotPart::Disc { r: rad, a } => r.circle(tx + dot / 2.0, cy, rad, rgba(mark, a * fade)),
-                DotPart::Ring { r: rad, w, a } => r.ring(tx + dot / 2.0, cy, rad, w, rgba(mark, a * fade)),
+        let dcx = tx + dot / 2.0;
+        // Its hits go ahead of the tab's own rect, so they win (when all of each shows).
+        let shows = |c: &Rect| !lifted && view.is_some_and(|(a, b)| c.x0 >= a && c.x1 <= b);
+        let at = self.hits.iter().position(|h| h.1 == Hit::Tab(i)).unwrap_or(self.hits.len());
+        // The dot: what the tab is doing, in the account's colour (the working line's while Claude
+        // works; hollow: a scratch chat not kept). Under the pointer it's the tab's ×.
+        let cr = Rect { x0: dcx - 9.0 * scale, y0: cy - 9.0 * scale, x1: dcx + 9.0 * scale, y1: cy + 9.0 * scale };
+        if self.hover == Some(Hit::CloseTab(i)) && self.drag.is_none() {
+            r.circle(dcx, cy, 9.0 * scale, rgba(p.bars_fg, 0.14 * fade));
+            cross(r, dcx, cy, scale, rgba(p.bars_fg, 0.95 * fade));
+        } else {
+            let mark = t.hue.unwrap_or(tint);
+            for part in dot_parts(t.activity, t.scratch, dot / 2.0, clock(), scale) {
+                match part {
+                    DotPart::Disc { r: rad, a } => r.circle(dcx, cy, rad, rgba(mark, a * fade)),
+                    DotPart::Ring { r: rad, w, a } => r.ring(dcx, cy, rad, w, rgba(mark, a * fade)),
+                }
             }
         }
         let fg_a = if i == current {
@@ -678,32 +702,27 @@ impl Chrome {
             0.62
         };
         let fg = if t.attention && i != current { p.accent } else { p.bars_fg };
-        // The × shows on the current tab and under the mouse; it's always there to click.
-        let ccx = rect.x1 - TAB_PAD * scale - 4.0 * scale;
-        // The title stops short of the ×: a long one is cut, with "…".
+        // The terminal button, at the end: lit in the account's colour while a terminal is open;
+        // else there on the current tab and under the pointer. Its room is kept either way.
+        let gw = fonts.ui_width(TERM_GLYPH, false);
+        let gx = (rect.x1 - TAB_PAD * scale - gw).round();
+        let tr = Rect { x0: gx - 5.0 * scale, y0: cy - 10.0 * scale, x1: gx + gw + 5.0 * scale, y1: cy + 10.0 * scale };
+        // The title stops short of it: a long one is cut, with "…".
         let text_x = tx + dot + 8.0 * scale;
-        let label = elide(fonts, &label, i == current, ccx - 12.0 * scale - text_x);
+        let label = elide(fonts, &label, i == current, gx - 8.0 * scale - text_x);
         r.text(fonts, text_x, baseline, &label, i == current, rgba(fg, fg_a * fade));
-        let cr = Rect { x0: ccx - 8.0 * scale, y0: cy - 8.0 * scale, x1: ccx + 8.0 * scale, y1: cy + 8.0 * scale };
-        let over_x = self.hover == Some(Hit::CloseTab(i)) && self.drag.is_none();
-        if i == current || hovered || over_x {
-            if over_x {
-                r.circle(ccx, cy, 8.0 * scale, rgba(p.bars_fg, 0.14 * fade));
+        let over_t = self.hover == Some(Hit::TabTerminal(i)) && self.drag.is_none();
+        if t.terminal || i == current || hovered {
+            if over_t {
+                r.rounded(tr.x0, tr.y0, tr.x1, tr.y1, 5.0 * scale, rgba(p.bars_fg, 0.14 * fade));
             }
-            let a = if over_x { 0.95 } else { 0.55 } * fade;
-            let arm = 3.5 * scale;
-            let th = (1.4 * scale).max(1.0);
-            // Two diagonals from short steps (the renderer draws axis-aligned rects).
-            let steps = (arm * 2.0).ceil() as i32;
-            for k in 0..=steps {
-                let f = -arm + k as f32 * (2.0 * arm / steps as f32);
-                r.rect(ccx + f - th / 2.0, cy + f - th / 2.0, ccx + f + th / 2.0, cy + f + th / 2.0, rgba(p.bars_fg, a));
-                r.rect(ccx + f - th / 2.0, cy - f - th / 2.0, ccx + f + th / 2.0, cy - f + th / 2.0, rgba(p.bars_fg, a));
-            }
+            let c = if t.terminal { rgba(tint, fade) } else { rgba(p.bars_fg, if over_t { 0.95 } else { 0.5 } * fade) };
+            r.text(fonts, gx, baseline, TERM_GLYPH, false, c);
         }
-        if !lifted && view.is_some_and(|(a, b)| cr.x0 >= a && cr.x1 <= b) {
-            // Ahead of the tab's own rect, so the × wins (when all of it shows).
-            let at = self.hits.iter().position(|h| h.1 == Hit::Tab(i)).unwrap_or(self.hits.len());
+        if shows(&tr) {
+            self.hits.insert(at, (tr, Hit::TabTerminal(i)));
+        }
+        if shows(&cr) {
             self.hits.insert(at, (cr, Hit::CloseTab(i)));
         }
     }
@@ -849,6 +868,17 @@ fn gnome_layout() -> Option<(bool, Vec<Button>)> {
         Some((false, right))
     } else {
         None
+    }
+}
+
+/// An × centred on (cx, cy), from short steps (the renderer draws axis-aligned rects).
+fn cross(r: &mut Renderer, cx: f32, cy: f32, scale: f32, c: [f32; 4]) {
+    let (arm, th) = (3.5 * scale, (1.4 * scale).max(1.0));
+    let steps = (arm * 2.0).ceil() as i32;
+    for k in 0..=steps {
+        let f = -arm + k as f32 * (2.0 * arm / steps as f32);
+        r.rect(cx + f - th / 2.0, cy + f - th / 2.0, cx + f + th / 2.0, cy + f + th / 2.0, c);
+        r.rect(cx + f - th / 2.0, cy - f - th / 2.0, cx + f + th / 2.0, cy - f + th / 2.0, c);
     }
 }
 

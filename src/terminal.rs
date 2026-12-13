@@ -344,6 +344,11 @@ impl Terminals {
     }
 
     /// Bring the terminal for `account` in `cwd` to the front, if there is one.
+    /// One is open for `account` in `cwd`.
+    pub fn has(&self, account: &Account, cwd: &Path) -> bool {
+        self.tabs.iter().any(|t| t.account.name == account.name && t.cwd == cwd)
+    }
+
     pub fn select(&mut self, account: &Account, cwd: &Path) -> bool {
         match self.tabs.iter().position(|t| t.account.name == account.name && t.cwd == cwd) {
             Some(i) => {
@@ -940,8 +945,9 @@ mod tests {
         let mut t = Terminals::new(Arc::new(|| {}));
         let dir = std::env::temp_dir();
         let l = Launch { program: "/bin/sh".into(), args: vec![], sandboxed: false };
-        let sh = Shell::start(personal, dir.clone(), l, (60, 10), (10, 20), Arc::new(|| {})).expect("a shell");
+        let sh = Shell::start(personal.clone(), dir.clone(), l, (60, 10), (10, 20), Arc::new(|| {})).expect("a shell");
         t.tabs.push(sh);
+        assert!(t.has(&personal, &dir) && !t.has(&personal, Path::new("/elsewhere")));
         t.text("printf '\\033[31mred\\033[0m %s\\n' \"$PWD\"\r");
         assert!(until(&mut t, |t| screen(t).contains(&format!("red {}", dir.display()))), "{}", screen(&t));
         // Drawn: the red word in the palette's red, below the strip.

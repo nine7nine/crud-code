@@ -606,7 +606,8 @@ fn main() {
     let snap_after = std::env::var("CRUD_SNAP_AFTER").ok().and_then(|v| v.parse().ok()).map(Duration::from_millis);
     let mut typed_at: Option<Instant> = None;
     let mut clicked = false;
-    // CRUD_TERMINAL=1: the terminals shown once it's ready (before --type, which goes to them).
+    // CRUD_TERMINAL=1: the terminals shown once it's ready (before --type, which goes to them), as
+    // the title bar's button does; CRUD_TERMINAL=tab: the tab's own, as its terminal button does.
     let mut terminal_shown = std::env::var_os("CRUD_TERMINAL").is_none();
     while !app.quit {
         // Settings offers this window's size as the one to open at.
@@ -703,7 +704,11 @@ fn main() {
             let done = done && typed_settled;
             if ready && done && !terminal_shown {
                 terminal_shown = true;
-                app.toggle_terminal();
+                if std::env::var("CRUD_TERMINAL").as_deref() == Ok("tab") {
+                    app.tab_terminal(app.current);
+                } else {
+                    app.toggle_terminal();
+                }
                 typed_at = Some(Instant::now());
                 continue;
             }
@@ -842,6 +847,11 @@ fn main() {
         if a.snapshot.is_some() {
             r.offscreen(pw, ph);
         }
+        let now = Instant::now();
+        // The working line's colour as it's drawn (through the theme), for the tabs' dots; and
+        // which tabs have a terminal open (their account's, in their folder).
+        let hues: Vec<Option<u32>> = app.panes.iter_mut().map(|p| p.working_hue(now).map(|c| grid_theme.map.fg(c))).collect();
+        let live: Vec<bool> = app.panes.iter().map(|p| app.terms.has(&p.s.account, &p.s.cwd)).collect();
         let tabs: Vec<Tab> = app
             .panes
             .iter()
@@ -854,9 +864,10 @@ fn main() {
                 named: app.cfg.colour_shared(&p.s.account),
                 attention: p.s.attention,
                 activity: p.activity(i == app.current),
+                hue: hues[i],
+                terminal: live[i],
             })
             .collect();
-        let now = Instant::now();
         // The window's title follows the tab (task switchers, docks).
         let want = match (tabs.get(app.current), app.terms.shown()) {
             (_, Some(t)) if matches!(app.page, Some(Page::Terminal)) => format!("{} · {}{} — Crud-Code", t.account.name, t.label(), if t.sandboxed { " (sandboxed)" } else { "" }),
@@ -871,7 +882,8 @@ fn main() {
         app.chrome.tick(now, app.scale);
         let (cx, cw, side_w) = app.content_span(pw as f32);
         app.side_w = side_w;
-        let side_tabs: Vec<sidebar::TabInfo> = if side_w > 0.0 { app.panes.iter().enumerate().map(|(i, p)| p.sidebar_info(i == app.current)).collect() } else { Vec::new() };
+        let side_tabs: Vec<sidebar::TabInfo> =
+            if side_w > 0.0 { app.panes.iter().enumerate().map(|(i, p)| sidebar::TabInfo { hue: hues[i], terminal: live[i], ..p.sidebar_info(i == app.current) }).collect() } else { Vec::new() };
         loop {
             r.begin(pw, ph);
             app.chrome.draw(&mut r, &mut app.fonts, &palette, pw as f32, ph as f32, app.scale, app.maximized, &tabs, app.current, side_w);
@@ -1348,6 +1360,10 @@ impl App {
                     self.close_tab(i);
                     return;
                 }
+                Some(Hit::TabTerminal(i)) => {
+                    self.tab_terminal(i);
+                    return;
+                }
                 Some(Hit::NewTab) => {
                     self.open_launcher();
                     return;
@@ -1375,7 +1391,7 @@ impl App {
                 None => {}
             },
             Input::Press { x, y, button: 2, .. } => {
-                if let Some(Hit::Tab(i) | Hit::CloseTab(i)) = self.chrome.hit(*x, *y) {
+                if let Some(Hit::Tab(i) | Hit::CloseTab(i) | Hit::TabTerminal(i)) = self.chrome.hit(*x, *y) {
                     self.close_tab(i);
                     return;
                 }
@@ -2015,8 +2031,8 @@ impl App {
         self.dirty = true;
     }
 
-    /// The title bar's terminal button (Ctrl+`): the terminals, or back from them. From a tab, the
-    /// terminal for its account and folder comes to the front (started if there's none yet).
+    /// The title bar's terminal button (Ctrl+`): the terminals, or back from them. With none open,
+    /// one of your own in your home folder, as a terminal of its own would start.
     fn toggle_terminal(&mut self) {
         self.dirty = true;
         if matches!(self.page, Some(Page::Terminal)) {
@@ -2026,21 +2042,42 @@ impl App {
         if self.page_kept() {
             return;
         }
-        let here = if self.page.is_none() { self.panes.get(self.current).map(|p| (p.s.account.clone(), p.s.cwd.clone())) } else { None };
-        let ok = match here {
-            Some((a, cwd)) => self.terms.select(&a, &cwd) || self.open_terminal(&a, &cwd),
-            None if !self.terms.tabs.is_empty() => true,
-            None => {
-                self.new_terminal();
-                !self.terms.tabs.is_empty()
+        if self.terms.tabs.is_empty() {
+            let Some(a) = self.personal_account() else { return };
+            if !self.open_terminal(&a, &config::home()) {
+                return;
             }
-        };
-        if ok {
-            self.keys = None;
-            self.viewer = None;
-            self.sidebar.focused = false;
-            self.page = Some(Page::Terminal);
         }
+        self.show_terminals();
+    }
+
+    /// A tab's terminal button: the terminal open for its account and folder, else a new one
+    /// there; the tab becomes the current one (the terminals go back to it).
+    fn tab_terminal(&mut self, i: usize) {
+        self.dirty = true;
+        if self.page_kept() {
+            return;
+        }
+        let Some((a, cwd)) = self.panes.get(i).map(|p| (p.s.account.clone(), p.s.cwd.clone())) else { return };
+        if i != self.current {
+            self.switch(i);
+        }
+        if self.terms.select(&a, &cwd) || self.open_terminal(&a, &cwd) {
+            self.show_terminals();
+        }
+    }
+
+    fn show_terminals(&mut self) {
+        self.keys = None;
+        self.viewer = None;
+        self.sidebar.focused = false;
+        self.page = Some(Page::Terminal);
+    }
+
+    /// Your own account: the default one unless it's a work one, else the first that isn't.
+    fn personal_account(&self) -> Option<config::Account> {
+        let default = self.cfg.account(&self.cfg.default_account);
+        default.filter(|a| !a.is_work()).or_else(|| self.cfg.accounts.iter().find(|a| !a.is_work())).or(default).cloned()
     }
 
     /// A terminal beside the one in front (its account and folder), or for the tab you're on, or
@@ -2719,6 +2756,7 @@ impl App {
         }
         match act {
             sidebar::Act::Close(i) => self.close_tab(i),
+            sidebar::Act::Terminal(i) => self.tab_terminal(i),
             sidebar::Act::Tab(i) => {
                 if self.page_kept() {
                     return;
@@ -2851,7 +2889,7 @@ impl App {
             Input::Press { x, y, button, .. } if over(x, y) => {
                 self.sidebar.focused = false;
                 match (self.sidebar.at(x, y), button) {
-                    (Some(sidebar::Act::Tab(i) | sidebar::Act::Close(i)), 2) => self.sidebar_act(sidebar::Act::Close(i)),
+                    (Some(sidebar::Act::Tab(i) | sidebar::Act::Close(i) | sidebar::Act::Terminal(i)), 2) => self.sidebar_act(sidebar::Act::Close(i)),
                     (Some(act), 1) => self.sidebar_act(act),
                     _ => {}
                 }
