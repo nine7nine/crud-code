@@ -516,11 +516,25 @@ pub(crate) fn ucol(pct: f64) -> u32 {
     }
 }
 
-/// The working line's word for turn `n`: ours, with the account's own added or instead of them
-/// (Claude Code's `spinnerVerbs` setting: {"mode": "append" or "replace", "verbs": [...]}).
+/// The working line's words (Crud-Code's own: Claude Code doesn't send its words to a front-end).
+#[rustfmt::skip]
+const WORDS: [&str; 72] = [
+    "Baking", "Churning", "Cooking", "Brewing", "Crafting", "Conjuring", "Pondering", "Noodling", "Whirring", "Computing", "Tinkering", "Simmering",
+    "Percolating", "Marinating", "Mulling", "Musing", "Sifting", "Untangling", "Weaving", "Whittling", "Sketching", "Scheming", "Plotting", "Puzzling",
+    "Juggling", "Kneading", "Fermenting", "Distilling", "Steeping", "Stewing", "Whisking", "Folding", "Glazing", "Polishing", "Chiselling", "Forging",
+    "Tempering", "Soldering", "Rewiring", "Calibrating", "Tuning", "Humming", "Ruminating", "Cogitating", "Daydreaming", "Doodling", "Riffing", "Jamming",
+    "Composing", "Orchestrating", "Rummaging", "Foraging", "Excavating", "Spelunking", "Charting", "Triangulating", "Wrangling", "Shepherding", "Assembling",
+    "Scaffolding", "Unravelling", "Deciphering", "Divining", "Brainstorming", "Hatching", "Incubating", "Sprouting", "Pruning", "Grafting", "Bubbling",
+    "Fizzing", "Smouldering",
+];
+
+/// How long a word stays on the working line in a long turn before the next takes its place.
+const WORD_SECS: f64 = 18.0;
+
+/// The working line's word `n`: ours, with the account's own added or instead of them (Claude
+/// Code's `spinnerVerbs` setting: {"mode": "append" or "replace", "verbs": [...]}).
 fn spin_word(n: usize, own: Option<&Value>) -> &str {
-    const W: [&str; 14] =
-        ["Baking", "Churning", "Cooking", "Brewing", "Crafting", "Conjuring", "Pondering", "Noodling", "Whirring", "Computing", "Tinkering", "Simmering", "Percolating", "Marinating"];
+    const W: [&str; WORDS.len()] = WORDS;
     let mine: Vec<&str> = own.and_then(|v| v.get("verbs")).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::trim).filter(|w| !w.is_empty()).collect()).unwrap_or_default();
     if own.and_then(|v| v.get("mode")).and_then(Value::as_str) == Some("replace") && !mine.is_empty() {
         return mine[n % mine.len()];
@@ -591,10 +605,73 @@ const SPIN_LOOKS: [SpinLook; 5] = {
 };
 const LETTERS: [Letters; 4] = [Letters::Sweep, Letters::Lift, Letters::Waves, Letters::Breathe];
 
-/// The working line's look for turn (or words) `n`, changing with its word: the spinners in turn,
-/// and the letters' light on its own count (five and four: every pair comes, in twenty turns).
-fn look(n: usize) -> (SpinLook, Letters) {
-    (SPIN_LOOKS[n % SPIN_LOOKS.len()], LETTERS[n % LETTERS.len()])
+/// The light along the line above the working line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum LineLight {
+    /// A beam left to right.
+    Beam,
+    /// Right to left.
+    Back,
+    /// There and back again.
+    Bounce,
+    /// Two from the middle, out to the ends.
+    Split,
+    /// Two from the ends, meeting in the middle.
+    Meet,
+    /// Soft spots coming and going along it.
+    Twinkle,
+    /// All of it glowing up and down, slowly.
+    Glow,
+}
+
+const LINE_LIGHTS: [LineLight; 7] = [LineLight::Beam, LineLight::Back, LineLight::Bounce, LineLight::Split, LineLight::Meet, LineLight::Twinkle, LineLight::Glow];
+
+/// The working line's look for word `n`, changing with its word: the spinners in turn, the
+/// letters' light and the line's on counts of their own (five, four and seven, sharing no factor:
+/// every combination comes).
+fn look(n: usize) -> (SpinLook, Letters, LineLight) {
+    (SPIN_LOOKS[n % SPIN_LOOKS.len()], LETTERS[n % LETTERS.len()], LINE_LIGHTS[n % LINE_LIGHTS.len()])
+}
+
+/// The light on a line `w` columns long, `t` seconds in.
+fn line_light(kind: LineLight, w: f32, t: f64) -> crate::grid::Light {
+    use crate::grid::Light;
+    let half = (w * 0.14).max(8.0);
+    let speed = w as f64 / 2.4;
+    let band = |at: f32| Light::Band { at, half };
+    // From the middle (or the ends) a beam's way along half the line: 0 … half the line and its
+    // width, then a rest.
+    let reach = || sweep_at(w / 2.0, half, speed / 2.0, 1.6, t) + half;
+    match kind {
+        LineLight::Beam => band(sweep_at(w, half, speed, 1.6, t)),
+        LineLight::Back => band(w - sweep_at(w, half, speed, 1.6, t)),
+        LineLight::Bounce => {
+            let run = (w + 2.0 * half) as f64;
+            let d = (t * speed) % (2.0 * run);
+            band((if d > run { 2.0 * run - d } else { d }) as f32 - half)
+        }
+        LineLight::Split => {
+            let d = reach();
+            Light::Bands { bands: [(w / 2.0 - d, 1.0), (w / 2.0 + d, 1.0), (0.0, 0.0)], half }
+        }
+        LineLight::Meet => {
+            let d = reach();
+            Light::Bands { bands: [(d - half, 1.0), (w + half - d, 1.0), (0.0, 0.0)], half }
+        }
+        LineLight::Twinkle => {
+            // Three spots, each fading in and out at a place of its own, then somewhere else.
+            const PERIOD: f64 = 2.2;
+            let spot = |k: usize| {
+                let p = t / PERIOD + k as f64 * 0.37;
+                let mut h = (p.floor() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (k as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                h ^= h >> 31;
+                let at = (h % 10_000) as f32 / 10_000.0 * w;
+                (at, ((p.fract() * std::f64::consts::PI).sin().powi(2)) as f32)
+            };
+            Light::Bands { bands: [spot(0), spot(1), spot(2)], half: (w * 0.05).max(4.0) }
+        }
+        LineLight::Glow => Light::Even((0.15 + 0.4 * (0.5 - 0.5 * (t * std::f64::consts::TAU / 3.2).cos())) as f32),
+    }
 }
 
 /// Where the light is on words `n` columns wide from column `x0`, and how far lit letters rise
@@ -608,6 +685,9 @@ fn letters_light(l: Letters, x0: f32, n: usize, t: f64) -> (crate::grid::Light, 
         Letters::Breathe => (Light::Even((0.5 - 0.5 * (t * std::f64::consts::TAU / 2.6).cos()) as f32), 0.0),
     }
 }
+
+/// Columns the working line's figures take at most (" 59m 59s · ↓ 999.9k tokens").
+const STATS_ROOM: usize = 26;
 
 /// How long words take to fade in as they stream.
 const FADE_IN: Duration = Duration::from_millis(240);
@@ -783,9 +863,10 @@ pub(crate) fn frame(y0: i32, x0: i32, y1: i32, x1: i32, fill: u32, border: u32) 
 }
 
 /// A flat bordered box whose edges run through the middle of rows `top` and `bot` (where
-/// box-drawing lines would be).
+/// box-drawing lines would be), and along the outer edges of columns x0 and x1 - 1, so it lines
+/// up with the conversation's left and right edges.
 pub(crate) fn outline(top: i32, x0: i32, bot: i32, x1: i32, fill: u32, border: u32) -> Panel {
-    Panel { y0: top as f32 + 0.5, x0: x0 as f32 + 0.5, y1: bot as f32 + 0.5, x1: x1 as f32 - 0.5, fill, border: Some(border), shadow: false, radius: 0.55 }
+    Panel { y0: top as f32 + 0.5, x0: x0 as f32, y1: bot as f32 + 0.5, x1: x1 as f32, fill, border: Some(border), shadow: false, radius: 0.55 }
 }
 
 /// A selection pill over rows [y0, y1).
@@ -1602,8 +1683,10 @@ impl Pane {
         // Zones, top to bottom: header | sep | transcript | status | perm/spinner | input | footer | pad.
         let pad = if h >= 12 { 1 } else { 0 };
         let footer = h >= 9;
+        // The full header: three rows, then its line (through the middle of the fourth, as far
+        // below them as the window's edge is above).
         let top_rsv = if h >= 13 {
-            5
+            4
         } else if h >= 8 {
             2
         } else {
@@ -2110,14 +2193,19 @@ impl Pane {
             }
             let shown = wk.toks;
             let own = self.s.settings_detail.as_ref().and_then(|d| d.pointer("/effective/spinnerVerbs"));
+            // A turn's words: where it starts depends on the turn; a long one moves on to the next
+            // every WORD_SECS. (11 steps: they spread over the list, as no factor of its length.)
+            let step = if calm { 0 } else { (t / WORD_SECS) as usize };
+            let since_word = t - step as f64 * WORD_SECS;
             let (word, seed) = if self.s.busy {
-                (spin_word(self.turn_number(), own), self.turn_number())
+                let n = self.turn_number() * 11 + step;
+                (spin_word(n, own), n)
             } else {
                 let w = self.status_line.as_deref().unwrap_or("Running");
                 (w, w.bytes().map(usize::from).sum())
             };
             // Each turn its own look, changing with its word.
-            let (spinner, letters) = look(seed);
+            let (spinner, letters, line) = look(seed);
             let ramp = ramp(stall);
             g.set_bg_default();
             g.set_styles(0);
@@ -2127,31 +2215,44 @@ impl Pane {
                 SpinLook::Star => _ = g.put_char_yx(spin_top, 0, SPIN[(t / SPIN_STEP) as usize % SPIN.len()]),
                 SpinLook::Drawn(kind) => {
                     g.put_char_yx(spin_top, 0, ' ');
-                    let size = if spin == 2 { 0.62 } else { 0.44 };
+                    // A new word's spinner grows in.
+                    let grow = (since_word / 0.35).min(1.0) as f32;
+                    let full = if spin == 2 { 0.62 } else { 0.44 };
+                    let size = full * (1.0 - (1.0 - grow).powi(3));
                     g.spinner(crate::grid::Spinner { y: spin_top, x: 0, kind, t: t as f32, colour: ramp[1], size });
                 }
             }
+            // The word, how long and how much: one phrase, lit together; the keys after, aside.
             let words = format!("{word}…");
+            let toks = if shown > 0.0 { format!(" · ↓ {} tokens", fmt_k(shown)) } else { String::new() };
+            let stats = format!(" {tm}{toks}");
             g.put_cols_yx(spin_top, 1, 1, " ");
             g.set_fg(if calm { ramp[1] } else { ramp[0] });
             let n = g.put_cols_yx(spin_top, -1, w - 2, &words);
-            let mut left = w - 2 - n;
+            let lit = n + g.put_cols_yx(spin_top, -1, w - 2 - n, &stats);
+            let mut left = w - 2 - lit;
             if !calm {
-                let (light, lift) = letters_light(letters, 2.0, n as usize, t);
-                g.sheen(crate::grid::Sheen { y: spin_top, x0: 2, x1: 2 + n, light, lift, ramp });
+                // A new word's letters come in one after another (the figures stay).
+                for i in 0..n {
+                    let f = 1.0 - ((since_word - i as f64 * 0.035) / 0.2).clamp(0.0, 1.0);
+                    if f > 0.0 {
+                        g.fade(spin_top, 2 + i, (f * 255.0).round() as u8);
+                    }
+                }
+                // Timed on room for the figures rather than their width, so the light doesn't jump
+                // as they tick over.
+                let (light, lift) = letters_light(letters, 2.0, n as usize + STATS_ROOM, t);
+                g.sheen(crate::grid::Sheen { y: spin_top, x0: 2, x1: 2 + lit, light, lift, ramp });
                 // A faint light along the line above, slower and wider than the words'.
                 if r_status >= 0 {
-                    let half = (w as f32 * 0.14).max(8.0);
                     let glow = [COL_SEP, crate::desk::mix(COL_SEP, ramp[1], 0.4), crate::desk::mix(COL_SEP, ramp[1], 0.75)];
-                    let light = crate::grid::Light::Band { at: sweep_at(w as f32, half, w as f64 / 2.4, 1.6, t), half };
-                    g.sheen(crate::grid::Sheen { y: r_status, x0: 0, x1: w, light, lift: 0.0, ramp: glow });
+                    g.sheen(crate::grid::Sheen { y: r_status, x0: 0, x1: w, light: line_light(line, w as f32, t), lift: 0.0, ramp: glow });
                 }
                 self.shimmering = true;
             }
             let edit = if self.s.waiting.is_empty() { "" } else { " · ↑ to edit what you sent" };
-            let toks = if shown > 0.0 { format!(" · ↓ {} tokens", fmt_k(shown)) } else { String::new() };
-            let (front, back) = (format!("  ({tm}{toks} · "), format!(" to interrupt{edit})"));
-            for (s, bold) in [(front.as_str(), false), ("esc", true), (back.as_str(), false)] {
+            let (front, back) = ("  (", format!(" to interrupt{edit})"));
+            for (s, bold) in [(front, false), ("esc", true), (back.as_str(), false)] {
                 g.set_styles(if bold { BOLD } else { 0 });
                 g.set_fg(if bold { 0xc4c4cc } else { 0x9a9aa2 });
                 left -= g.put_cols_yx(spin_top, -1, left, s);
@@ -2422,20 +2523,20 @@ impl Pane {
         let ctx_max = self.context_max();
         let ctx = s.context_tokens as f64;
         let ctx_s = format!("{}/{}", fmt_k(ctx), fmt_k(ctx_max));
-        if hdr >= 5 {
-            let hy = 1;
+        if hdr >= 4 {
+            let hy = 0;
             g.set_bg_default();
             g.set_fg(if work { COL_WORK } else { COL_BRAND });
             for (r, l) in crate::robot::header_rows().iter().enumerate() {
-                g.put_str_yx(hy + r as i32, 1, l);
+                g.put_str_yx(hy + r as i32, 0, l);
             }
-            let tx = 1 + crate::robot::COLS as i32 + 1;
+            let tx = crate::robot::COLS as i32 + 1;
             // The usage panel takes what's left after ~24 columns of text, up to 32; it shrinks
             // its bars first, then drops them, then goes (the compact header has the numbers).
-            let panel = (w - 1 - tx - 24).min(32);
+            let panel = (w - tx - 24).min(32);
             let panel = if panel >= 16 { panel } else { 0 };
-            let px = w - 1 - panel;
-            let text_w = if panel > 0 { px - tx - 2 } else { w - 1 - tx };
+            let px = w - panel;
+            let text_w = if panel > 0 { px - tx - 2 } else { w - tx };
             let ell = |t: &str| if str_width(t) > text_w { format!("{}…", crate::grid::clip_cols(t, (text_w - 1).max(0))) } else { t.to_string() };
             g.set_fg(0xffffff);
             g.set_styles(BOLD);
@@ -2521,13 +2622,13 @@ impl Pane {
             g.set_fg(if work { COL_WORK } else { COL_BRAND });
             g.set_styles(BOLD);
             let hc = format!("Crud-Code {}", env!("CARGO_PKG_VERSION"));
-            g.put_cols_yx(0, 1, w - 2, &hc);
+            g.put_cols_yx(0, 0, w, &hc);
             g.set_styles(0);
-            let mx = 1 + str_width(&hc) + 1;
+            let mx = str_width(&hc) + 1;
             let hm = format!("· {} · {}{} · Claude Code {version}", self.model_name(), s.account.name, if plan.is_empty() { String::new() } else { format!(" · {plan}") });
             g.set_fg(0xbcbcbc);
-            if mx < w - 2 {
-                g.put_cols_yx(0, mx, w - 1 - mx, &hm);
+            if mx < w - 1 {
+                g.put_cols_yx(0, mx, w - mx, &hm);
             }
             let mut us = String::new();
             if let Some(x) = s.five_hour {
@@ -2537,7 +2638,7 @@ impl Pane {
                 us.push_str(&format!("wk {:.0}%  ", x.used * 100.0));
             }
             us.push_str(&format!("ctx {ctx_s}"));
-            let ux = w - 1 - str_width(&us);
+            let ux = w - str_width(&us);
             if ux > mx + str_width(&hm) + 2 {
                 g.set_fg(0x8c9bb5);
                 g.put_str_yx(0, ux, &us);
@@ -2628,7 +2729,7 @@ impl Pane {
         } else {
             &norm
         };
-        let mut fx = 1;
+        let mut fx = 0;
         for (t, c) in segs {
             let len = str_width(t);
             if fx + len <= w {
@@ -2658,10 +2759,10 @@ impl Pane {
         } else {
             0x5fd7d7
         };
-        let stx = w - str_width(status) - 1;
+        let stx = w - str_width(status);
         let ses = if s.session_id.is_empty() { "new session".to_string() } else { format!("session {}", &s.session_id[..s.session_id.len().min(8)]) };
         // Room for the status, however long it is ("carries on at Sat 15:01").
-        let sesx = w - 1 - STATEW.max(str_width(status)) - 2 - str_width(&ses);
+        let sesx = w - STATEW.max(str_width(status)) - 2 - str_width(&ses);
         if sesx > fx + 2 {
             g.set_fg(0x6b6b73);
             g.put_str_yx(row, sesx, &ses);
@@ -2687,7 +2788,7 @@ impl Pane {
         if let Some(m @ ("VISUAL" | "VISUAL LINE")) = self.ed.vim_mode() {
             g.set_bg_default();
             g.set_fg(0xc792ea);
-            g.put_str_yx(row, 1, &format!("-- {m} --"));
+            g.put_str_yx(row, 0, &format!("-- {m} --"));
         }
         if !self.images.is_empty() {
             let note = format!("[{} image{}]", self.images.len(), if self.images.len() > 1 { "s" } else { "" });
@@ -4903,6 +5004,35 @@ mod tests {
     }
 
     #[test]
+    fn the_lines_light_moves_its_own_way() {
+        let w = 100.0;
+        let sheen = |kind, t| crate::grid::Sheen { y: 0, x0: 0, x1: 100, light: line_light(kind, w, t), lift: 0.0, ramp: ramp(0.0) };
+        let peak = |kind, t| (0..100).map(|x| (x, sheen(kind, t).lit(x as f32))).max_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+        for kind in LINE_LIGHTS {
+            for i in 0..300 {
+                let s = sheen(kind, i as f64 * 0.05);
+                assert!((0..100).all(|x| (0.0..=1.0).contains(&s.lit(x as f32))), "{kind:?}");
+            }
+        }
+        // Left to right, right to left; there and back.
+        assert!(peak(LineLight::Beam, 0.5).0 < peak(LineLight::Beam, 1.0).0);
+        assert!(peak(LineLight::Back, 0.5).0 > peak(LineLight::Back, 1.0).0);
+        let run = (w + 2.0 * 14.0) as f64 / (w as f64 / 2.4);
+        assert!(peak(LineLight::Bounce, 0.4 * run).0 < peak(LineLight::Bounce, 0.6 * run).0);
+        assert!(peak(LineLight::Bounce, 1.4 * run).0 > peak(LineLight::Bounce, 1.6 * run).0);
+        // Two beams, the same either side of the middle: out from it, or in from the ends.
+        for kind in [LineLight::Split, LineLight::Meet] {
+            let s = sheen(kind, 0.8);
+            assert!((0..50).all(|x| (s.lit(x as f32) - s.lit(100.0 - x as f32)).abs() < 1e-4), "{kind:?}");
+        }
+        assert!(sheen(LineLight::Split, 0.1).lit(50.0) > sheen(LineLight::Split, 0.1).lit(5.0));
+        // (They come in from past the ends.)
+        assert!(sheen(LineLight::Meet, 0.6).lit(5.0) > sheen(LineLight::Meet, 0.6).lit(50.0));
+        // Twinkling: somewhere new each time round.
+        assert_ne!(peak(LineLight::Twinkle, 1.1).0, peak(LineLight::Twinkle, 3.3).0);
+    }
+
+    #[test]
     fn every_light_stays_in_its_range() {
         use crate::grid::Light;
         for l in LETTERS {
@@ -4935,9 +5065,12 @@ mod tests {
         for le in LETTERS {
             assert!(looks.iter().any(|l| l.1 == le), "{le:?}");
         }
-        assert!(looks.windows(2).all(|w| w[0] != w[1]));
-        let pairs: std::collections::HashSet<_> = looks.iter().collect();
-        assert_eq!(pairs.len(), SPIN_LOOKS.len() * LETTERS.len(), "every pair comes");
+        for li in LINE_LIGHTS {
+            assert!(looks.iter().any(|l| l.2 == li), "{li:?}");
+        }
+        assert!(looks.windows(2).all(|w| w[0].0 != w[1].0 && w[0].1 != w[1].1 && w[0].2 != w[1].2), "each part changes");
+        let n = SPIN_LOOKS.len() * LETTERS.len() * LINE_LIGHTS.len();
+        assert_eq!((0..n).map(look).collect::<std::collections::HashSet<_>>().len(), n, "every combination comes");
     }
 
     #[test]
@@ -5011,12 +5144,26 @@ mod tests {
     }
 
     #[test]
+    fn there_are_plenty_of_words_each_its_own() {
+        let mut seen = std::collections::HashSet::new();
+        for w in WORDS {
+            assert!(seen.insert(w), "{w} twice");
+            assert!(w.ends_with("ing") && w.len() <= 14 && w.chars().all(|c| c.is_ascii_alphabetic()), "{w}");
+        }
+        // A long turn's words, a step at a time from where its turn starts: all of them come.
+        assert_eq!((0..WORDS.len()).map(|k| spin_word(3 * 11 + k, None)).collect::<std::collections::HashSet<_>>().len(), WORDS.len());
+        // And turns start in different places.
+        let starts: std::collections::HashSet<_> = (1..=20).map(|n| spin_word(n * 11, None)).collect();
+        assert_eq!(starts.len(), 20);
+    }
+
+    #[test]
     fn the_working_word_can_be_the_accounts_own() {
         // Claude Code's spinnerVerbs: added to ours, or instead of them.
         assert_eq!(spin_word(1, None), "Churning");
         let add = json!({"mode": "append", "verbs": ["Herding cats", "  "]});
-        assert_eq!(spin_word(14, Some(&add)), "Herding cats");
-        assert_eq!(spin_word(15, Some(&add)), "Baking", "blank ones left out");
+        assert_eq!(spin_word(WORDS.len(), Some(&add)), "Herding cats");
+        assert_eq!(spin_word(WORDS.len() + 1, Some(&add)), "Baking", "blank ones left out");
         let only = json!({"mode": "replace", "verbs": ["Deploying", "Shipping"]});
         assert_eq!((spin_word(0, Some(&only)), spin_word(3, Some(&only))), ("Deploying", "Shipping"));
         // Replacing with nothing keeps ours.
@@ -5360,6 +5507,28 @@ mod tests {
         assert_eq!(at(&mut p, 10.0), SPIN_PINK);
         assert_eq!(at(&mut p, 60.0), SPIN_PINK);
         assert!(p.shimmering, "the window draws often for it");
+    }
+
+    #[test]
+    fn the_light_takes_in_the_time_and_tokens_but_not_the_keys() {
+        let account = crate::config::Account { name: "personal".into(), config_dir: Some("/nonexistent".into()), work: false };
+        let mut s = Session::new(account, "/tmp".into(), "true".into(), std::sync::Arc::new(|| {}));
+        let t0 = Instant::now();
+        s.blocks.push(Block::new(Kind::User, "go"));
+        (s.busy, s.turn_started, s.turn_bytes) = (true, Some(t0), 3600);
+        let mut p = Pane::bare(s, std::sync::Arc::new(|| {}));
+        let mut g = Grid::new(30, 100);
+        // (The count eases up: a frame before, to settle.)
+        p.draw(&mut g, t0 + Duration::from_secs(1));
+        p.draw(&mut g, t0 + Duration::from_secs(5));
+        let text = |y: i32| (0..100).map(|x| g.cell(y, x).ch).collect::<String>();
+        let row = (0..30).find(|&y| text(y).contains("esc to interrupt")).expect("the working line");
+        let line = text(row);
+        assert!(line.contains("… 5s · ↓ 1.0k tokens  (esc to interrupt)"), "{line}");
+        let sheen = g.sheens().iter().find(|s| s.y == row).expect("its light");
+        let col = |pat: &str| line[..line.find(pat).unwrap()].chars().count() as i32;
+        assert_eq!(sheen.x0, 2, "from the word");
+        assert_eq!(sheen.x1, col("  ("), "to the end of the tokens");
     }
 
     #[test]

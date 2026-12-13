@@ -71,6 +71,8 @@ pub enum Light {
     Band { at: f32, half: f32 },
     /// Soft swells `every` columns apart, one of them at `at`.
     Waves { at: f32, every: f32 },
+    /// Up to three bands of `half` width: each its middle and how strong (0 to 1; 0 none).
+    Bands { bands: [(f32, f32); 3], half: f32 },
     /// All of it, this much (0 to 1).
     Even(f32),
 }
@@ -85,6 +87,13 @@ impl Sheen {
                 if d < 1.0 { 0.5 + 0.5 * (d * PI).cos() } else { 0.0 }
             }
             Light::Waves { at, every } => (0.5 + 0.5 * ((x - at) / every * 2.0 * PI).cos()).powi(3),
+            Light::Bands { bands, half } => bands
+                .iter()
+                .map(|&(at, strength)| {
+                    let d = (x - at).abs() / half;
+                    if d < 1.0 { strength.clamp(0.0, 1.0) * (0.5 + 0.5 * (d * PI).cos()) } else { 0.0 }
+                })
+                .fold(0.0, f32::max),
             Light::Even(v) => v.clamp(0.0, 1.0),
         }
     }
