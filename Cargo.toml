@@ -32,7 +32,7 @@ unicode-width = "0.2"
 libc = "0.2"
 # Safe system calls (getuid, kill 0, uname, pipes, memfd, peer credentials, getrandom); already in the
 # tree through wayland-client.
-rustix = { version = "1", features = ["fs", "net", "param", "pipe", "process", "rand", "system"] }
+rustix = { version = "1", features = ["fs", "net", "param", "pipe", "process", "rand", "system", "termios"] }
 # Vertex data to bytes for OpenGL, without unsafe casts.
 bytemuck = "1"
 # Local time for export names (no libc localtime/strftime).

@@ -95,6 +95,8 @@ pub enum Act {
     Terminal(usize),
     /// The new-tab launcher.
     New,
+    /// Your terminals in your home folder (started with no tab open).
+    Home,
     /// A session running on this computer (its `running::key`): a copy in a new tab.
     Here(u64),
 }
@@ -126,6 +128,10 @@ enum Entry {
 pub struct Sidebar {
     /// Its width, in points (dragging its edge changes it).
     pub width_pt: f32,
+    /// Terminals are open in your home folder (started with no tab open): a row for them, the
+    /// current row while they're shown.
+    pub home_terminals: bool,
+    pub home_shown: bool,
     pub hover: Option<Act>,
     /// The keyboard is in it, on `sel` (a row's click), brought into view at the next draw.
     pub focused: bool,
@@ -141,7 +147,19 @@ pub struct Sidebar {
 
 impl Sidebar {
     pub fn new(width_pt: f32) -> Sidebar {
-        Sidebar { width_pt: width_pt.clamp(MIN, MAX), hover: None, focused: false, sel: None, reveal: false, rows: Vec::new(), scroll: 0.0, step: 0.0, hits: Vec::new() }
+        Sidebar {
+            width_pt: width_pt.clamp(MIN, MAX),
+            home_terminals: false,
+            home_shown: false,
+            hover: None,
+            focused: false,
+            sel: None,
+            reveal: false,
+            rows: Vec::new(),
+            scroll: 0.0,
+            step: 0.0,
+            hits: Vec::new(),
+        }
     }
 
     /// The keyboard goes to it, on tab `current`.
@@ -326,6 +344,12 @@ impl Sidebar {
                                 }
                                 c.x - d.u(4.0)
                             }
+                            // Its terminals are the row's: the button just shows them lit.
+                            (Act::Home, Some(_)) => {
+                                let tw = d.width(crate::chrome::TERM_GLYPH, BODY, false);
+                                d.text(right - tw - d.u(5.0), cy, crate::chrome::TERM_GLYPH, BODY, false, l.accent);
+                                right - tw - d.u(14.0)
+                            }
                             _ if badge.is_empty() => right,
                             _ => d.text_right(right, cy - d.u(8.0), badge, SMALL, false, if *current { l.fg } else { l.dim }),
                         };
@@ -364,6 +388,20 @@ impl Sidebar {
                 activity: t.activity,
                 hue: t.hue,
                 terminal: Some(t.terminal),
+            });
+        }
+        if self.home_terminals {
+            v.push(Entry::Row {
+                act: Act::Home,
+                mark: Mark::Dot(l.accent),
+                name: "Terminal".into(),
+                sub: "your home folder".into(),
+                badge: String::new(),
+                current: self.home_shown,
+                path: false,
+                activity: Default::default(),
+                hue: None,
+                terminal: Some(true),
             });
         }
         v.push(Entry::Row {

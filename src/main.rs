@@ -506,6 +506,7 @@ fn main() {
         record: a.snapshot.is_none(),
         reopen: reopen_state.clone(),
         terms: terminal::Terminals::new(waker.clone()),
+        closing: None,
         handoffs: handoff::Handoffs::new(),
         wheel_acc: 0.0,
         theme: a.theme.clone(),
@@ -607,7 +608,8 @@ fn main() {
     let mut typed_at: Option<Instant> = None;
     let mut clicked = false;
     // CRUD_TERMINAL=1: the terminals shown once it's ready (before --type, which goes to them), as
-    // the title bar's button does; CRUD_TERMINAL=tab: the tab's own, as its terminal button does.
+    // the title bar's button does; CRUD_TERMINAL=tab: the tab's own, as its terminal button does;
+    // CRUD_TERMINAL=home: one in your home folder started, the tab left in front.
     let mut terminal_shown = std::env::var_os("CRUD_TERMINAL").is_none();
     while !app.quit {
         // Settings offers this window's size as the one to open at.
@@ -646,7 +648,9 @@ fn main() {
                 Some(Page::Launcher(l)) => l.animating(),
                 Some(Page::File(f, _)) => f.animating(),
                 Some(Page::Git(g)) => g.animating(),
-                Some(Page::Terminal) | None => false,
+                // (A warning in its strip goes after a moment.)
+                Some(Page::Terminal) => app.terms.warning(),
+                None => false,
             };
         // The working line's light, where it can be seen, and a busy tab's breathing dot move at 25
         // frames a second.
@@ -704,10 +708,14 @@ fn main() {
             let done = done && typed_settled;
             if ready && done && !terminal_shown {
                 terminal_shown = true;
-                if std::env::var("CRUD_TERMINAL").as_deref() == Ok("tab") {
-                    app.tab_terminal(app.current);
-                } else {
-                    app.toggle_terminal();
+                match std::env::var("CRUD_TERMINAL").as_deref() {
+                    Ok("tab") => app.tab_terminal(app.current),
+                    // Yours in your home folder, with the tab open (the sidebar's row for them).
+                    Ok("home") => {
+                        app.home_terminal();
+                        app.page = None;
+                    }
+                    _ => app.toggle_terminal(),
                 }
                 typed_at = Some(Instant::now());
                 continue;
@@ -868,7 +876,7 @@ fn main() {
         // The working line's colour as it's drawn (through the theme), for the tabs' dots; and
         // which tabs have a terminal open (their account's, in their folder).
         let hues: Vec<Option<u32>> = app.panes.iter_mut().map(|p| p.working_hue(now).map(|c| grid_theme.map.fg(c))).collect();
-        let live: Vec<bool> = app.panes.iter().map(|p| app.terms.has(&p.s.account, &p.s.cwd)).collect();
+        let live: Vec<bool> = app.panes.iter().map(|p| app.terms.has(Some(p.id))).collect();
         let tabs: Vec<Tab> = app
             .panes
             .iter()
@@ -978,6 +986,8 @@ fn main() {
             if side_w > 0.0 {
                 let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), app.scale);
                 let current = if app.page.is_none() && app.keys.is_none() && app.viewer.is_none() { app.current } else { usize::MAX };
+                app.sidebar.home_terminals = app.terms.has(None) && !app.panes.is_empty();
+                app.sidebar.home_shown = matches!(app.page, Some(Page::Terminal)) && app.terms.group.is_none();
                 app.sidebar.draw(&mut d, desk::Rect::new(0.0, bar_h, side_w, ph as f32 - bar_h), &app.cfg, &app.running.borrow(), &side_tabs, current);
                 ops.extend(d.ops);
             }
@@ -1104,6 +1114,9 @@ struct App {
     reopen: reopen::State,
     /// The terminals (shown as Page::Terminal).
     terms: terminal::Terminals,
+    /// A close that was asked about (a program running in a terminal), and when: the same close
+    /// again soon goes ahead.
+    closing: Option<(Armed, Instant)>,
     /// Notifications clicked (on their threads): the tab, and the token to come forward with.
     clicked: Clicked,
     /// The sleep lock, held while a tab is working.
@@ -2048,38 +2061,49 @@ impl App {
         self.dirty = true;
     }
 
-    /// The title bar's terminal button (Ctrl+`): the terminals, or back from them. With none open,
-    /// one of your own in your home folder, as a terminal of its own would start.
+    /// The title bar's terminal button (Ctrl+`): the tab's terminals, or back from them. With no
+    /// tab open, yours in your home folder (one starts, as a terminal of its own would).
     fn toggle_terminal(&mut self) {
         self.dirty = true;
         if matches!(self.page, Some(Page::Terminal)) {
             self.page = None;
             return;
         }
+        if !self.panes.is_empty() {
+            self.tab_terminal(self.current);
+            return;
+        }
+        self.home_terminal();
+    }
+
+    /// Your terminals in your home folder (one starts if there are none).
+    fn home_terminal(&mut self) {
+        self.dirty = true;
         if self.page_kept() {
             return;
         }
-        if self.terms.tabs.is_empty() {
+        if !self.terms.show(None) {
             let Some(a) = self.personal_account() else { return };
-            if !self.open_terminal(&a, &config::home()) {
+            if !self.open_terminal(&a, &config::home(), None) {
                 return;
             }
         }
         self.show_terminals();
     }
 
-    /// A tab's terminal button: the terminal open for its account and folder, else a new one
-    /// there; the tab becomes the current one (the terminals go back to it).
+    /// A tab's terminals (its terminal button): the one used last, else a new one in its folder,
+    /// its account's and in its sandbox; the tab becomes the current one (the terminals go back
+    /// to it).
     fn tab_terminal(&mut self, i: usize) {
         self.dirty = true;
         if self.page_kept() {
             return;
         }
-        let Some((a, cwd)) = self.panes.get(i).map(|p| (p.s.account.clone(), p.s.cwd.clone())) else { return };
+        let Some((id, a, cwd)) = self.panes.get(i).map(|p| (p.id, p.s.account.clone(), p.s.cwd.clone())) else { return };
         if i != self.current {
             self.switch(i);
         }
-        if self.terms.select(&a, &cwd) || self.open_terminal(&a, &cwd) {
+        if self.terms.show(Some(id)) || self.open_terminal(&a, &cwd, Some(id)) {
             self.show_terminals();
         }
     }
@@ -2097,23 +2121,23 @@ impl App {
         default.filter(|a| !a.is_work()).or_else(|| self.cfg.accounts.iter().find(|a| !a.is_work())).or(default).cloned()
     }
 
-    /// A terminal beside the one in front (its account and folder), or for the tab you're on, or
-    /// the default account's in your home folder.
+    /// Another terminal for the tab whose are shown (its account and folder), or another of yours
+    /// in your home folder.
     fn new_terminal(&mut self) {
-        let at = self
-            .terms
-            .shown()
-            .map(|t| (t.account.clone(), t.cwd.clone()))
-            .or_else(|| self.panes.get(self.current).map(|p| (p.s.account.clone(), p.s.cwd.clone())))
-            .or_else(|| self.cfg.account(&self.cfg.default_account).cloned().map(|a| (a, config::home())));
+        let owner = self.terms.group;
+        let at = match owner {
+            Some(id) => self.panes.iter().find(|p| p.id == id).map(|p| (p.s.account.clone(), p.s.cwd.clone())),
+            None => self.personal_account().map(|a| (a, config::home())),
+        };
         if let Some((a, cwd)) = at {
-            self.open_terminal(&a, &cwd);
+            self.open_terminal(&a, &cwd, owner);
         }
     }
 
-    /// Start a terminal; if it can't, say why (in the tab, back from the terminals).
-    fn open_terminal(&mut self, account: &config::Account, cwd: &Path) -> bool {
-        match self.terms.open(&self.cfg, account, cwd) {
+    /// Start a terminal for tab `owner`; if it can't, say why (in the tab, back from the
+    /// terminals).
+    fn open_terminal(&mut self, account: &config::Account, cwd: &Path, owner: Option<u64>) -> bool {
+        match self.terms.open(&self.cfg, account, cwd, owner) {
             Ok(()) => true,
             Err(e) => {
                 if matches!(self.page, Some(Page::Terminal)) {
@@ -2127,13 +2151,27 @@ impl App {
         }
     }
 
-    /// Close terminal `i`; with none left, back to the conversation.
+    /// Close terminal `i` (running a program: once asked again); with none of its tab's left,
+    /// back to the conversation.
     fn close_terminal(&mut self, i: usize) {
+        self.dirty = true;
+        let Some((id, prog)) = self.terms.tabs.get(i).map(|t| (t.id, t.running())) else { return };
+        if let Some(prog) = prog
+            && !self.armed(Armed::Shell(id))
+        {
+            self.closing = Some((Armed::Shell(id), Instant::now()));
+            self.terms.warn(format!("{prog} is running in it: close it again to stop it"));
+            return;
+        }
         self.terms.close(i);
-        if self.terms.tabs.is_empty() && matches!(self.page, Some(Page::Terminal)) {
+        if self.terms.shown().is_none() && matches!(self.page, Some(Page::Terminal)) {
             self.page = None;
         }
-        self.dirty = true;
+    }
+
+    /// The close asked about a moment ago is asked again: it goes ahead.
+    fn armed(&mut self, what: Armed) -> bool {
+        matches!(self.closing.take(), Some((a, at)) if a == what && at.elapsed() < terminal::WARN_FOR)
     }
 
     /// A file or folder dropped on the window: a folder on the Sessions page opens a tab there;
@@ -2410,7 +2448,7 @@ impl App {
         if t.changed && shown {
             self.dirty = true;
         }
-        if shown && self.terms.tabs.is_empty() {
+        if shown && self.terms.shown().is_none() {
             self.page = None;
             self.dirty = true;
         }
@@ -2784,6 +2822,7 @@ impl App {
                 self.switch(i);
             }
             sidebar::Act::New => self.open_launcher(),
+            sidebar::Act::Home => self.home_terminal(),
             sidebar::Act::Here(k) => {
                 let live = self.running.borrow().find(k).map(|s| (s.account, s.cwd.clone(), s.session.clone()));
                 if let Some((a, cwd, id)) = live
@@ -3172,10 +3211,26 @@ impl App {
         self.dirty = true;
     }
 
-    /// Close a tab (its engine is killed with it); the last tab closing quits.
+    /// Close a tab (its engine is killed with it, and its terminals: asked again first if one is
+    /// running a program); the last tab closing goes back to the launcher.
     fn close_tab(&mut self, i: usize) {
-        if i >= self.panes.len() {
+        let Some(id) = self.panes.get(i).map(|p| p.id) else { return };
+        if let Some(prog) = self.terms.running_in(Some(id))
+            && !self.armed(Armed::Tab(id))
+        {
+            self.closing = Some((Armed::Tab(id), Instant::now()));
+            let m = format!("{prog} is running in the tab's terminal: close the tab again to stop it too");
+            if matches!(self.page, Some(Page::Terminal)) {
+                self.terms.warn(m);
+            } else if let Some(p) = self.panes.get_mut(self.current) {
+                p.toast_for(m, terminal::WARN_FOR);
+            }
+            self.dirty = true;
             return;
+        }
+        self.terms.close_owned(Some(id));
+        if matches!(self.page, Some(Page::Terminal)) && self.terms.shown().is_none() {
+            self.page = None;
         }
         let p = self.panes.remove(i);
         let gone = p.id;
@@ -3221,6 +3276,15 @@ impl App {
         let open = self.handoffs.pump(&self.cfg, &mut self.panes, &self.mru);
         self.open_for_handoffs(open);
     }
+}
+
+/// What a close asked about was for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Armed {
+    /// A tab (its pane's id), with its terminals.
+    Tab(u64),
+    /// A terminal (its id).
+    Shell(u64),
 }
 
 const SCRATCH_NOTE: &str = "✎ A scratch chat: it isn't kept. Closing the tab deletes it, unless you /keep it (/keep <name> names it too).";

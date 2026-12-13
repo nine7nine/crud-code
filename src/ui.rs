@@ -1104,7 +1104,12 @@ impl Pane {
     }
 
     pub fn toast(&mut self, t: impl Into<String>) {
-        self.toast = Some((t.into(), Instant::now() + Duration::from_millis(1500)));
+        self.toast_for(t, Duration::from_millis(1500));
+    }
+
+    /// A toast that stays `long`.
+    pub fn toast_for(&mut self, t: impl Into<String>, long: Duration) {
+        self.toast = Some((t.into(), Instant::now() + long));
     }
 
     /// Take in what the engine and any `!` commands produced. True if anything changed.

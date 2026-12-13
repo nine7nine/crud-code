@@ -1,8 +1,11 @@
 //! Terminals: shells in tabs of their own, shown in the window's content area in place of the
 //! conversation (the title bar's terminal button, or Ctrl+`).
 //!
-//! Each belongs to an account and a folder, as a tab does. Its shell starts in that folder with
-//! that account's config directory, so `claude` typed there is that account (signed in with the
+//! Each belongs to a tab (its account, its folder, its sandbox), and the page shows that tab's
+//! own: the title bar's button opens the tab's, starting one if it has none. With no tab open it
+//! starts one of yours in your home folder (the sidebar lists those once tabs are open). Closing
+//! a tab closes its shells, asking first if one is running a program. Its shell starts in that
+//! folder with that account's config directory, so `claude` typed there is that account (signed in with the
 //! plan: the API key variables are left out, as for engines). An account whose engines are
 //! sandboxed gets its shell in the same sandbox: a work terminal sees what a work engine sees.
 //!
@@ -13,8 +16,11 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
@@ -37,6 +43,9 @@ use crate::sandbox::{self, Policy};
 
 /// Grid rows above the shell's screen, for the terminals' tabs.
 pub const STRIP: i32 = 2;
+
+/// How long a warning in the strip stays (and a second close goes ahead).
+pub const WARN_FOR: Duration = Duration::from_secs(4);
 
 /// How much each shell keeps above its screen.
 const HISTORY: usize = 10_000;
@@ -161,6 +170,10 @@ fn user_shell() -> String {
 
 /// One terminal: its shell, and the screen it draws.
 pub struct Shell {
+    /// Stable for its life.
+    pub id: u64,
+    /// The tab it belongs to (its pane's id); None: one started in your home folder, no tab open.
+    pub owner: Option<u64>,
     pub account: Account,
     pub cwd: PathBuf,
     /// What the shell calls itself (its title), if it says.
@@ -173,15 +186,28 @@ pub struct Shell {
     size: (usize, usize),
     cell: (u16, u16),
     exited: bool,
+    /// When it was last in front (its tab's terminals bring back the last one used).
+    used: u64,
+    /// The pseudo-terminal's other end, a copy: asked which program is in front.
+    master: Option<File>,
+    /// What's in front while the shell waits at its prompt: the shell, and what started it.
+    idle: Vec<String>,
 }
 
+static SHELL_IDS: AtomicU64 = AtomicU64::new(1);
+
 impl Shell {
-    /// Start `launch` in `cwd` on a `size` screen (columns, rows) of `cell`-pixel cells.
-    fn start(account: Account, cwd: PathBuf, launch: Launch, size: (usize, usize), cell: (u16, u16), wake: Waker) -> std::io::Result<Shell> {
+    /// Start `launch` in `cwd` on a `size` screen (columns, rows) of `cell`-pixel cells, for tab
+    /// `owner`.
+    #[allow(clippy::too_many_arguments)]
+    fn start(owner: Option<u64>, account: Account, cwd: PathBuf, launch: Launch, size: (usize, usize), cell: (u16, u16), wake: Waker) -> std::io::Result<Shell> {
         let size = (size.0.max(2), size.1.max(2));
         let env = HashMap::from([("TERM".to_string(), "xterm-256color".to_string()), ("COLORTERM".to_string(), "truecolor".to_string())]);
+        let base = |p: &str| Path::new(p).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let idle = [base(&launch.program)].into_iter().chain(launch.args.last().map(|a| base(a))).collect();
         let opts = tty::Options { shell: Some(tty::Shell::new(launch.program, launch.args)), working_directory: Some(cwd.clone()), drain_on_exit: false, env };
         let pty = tty::new(&opts, window_size(size, cell), 0)?;
+        let master = pty.file().try_clone().ok();
         let (etx, rx) = mpsc::channel();
         let listener = Listener { tx: etx, wake };
         let config = TermConfig { scrolling_history: HISTORY, ..TermConfig::default() };
@@ -190,13 +216,25 @@ impl Shell {
         let tx = ev.channel();
         // Its thread ends when the shell does, or when this is dropped (Shutdown).
         let _ = ev.spawn();
-        Ok(Shell { account, cwd, title: String::new(), sandboxed: launch.sandboxed, term, tx, rx, size, cell, exited: false })
+        let id = SHELL_IDS.fetch_add(1, Ordering::Relaxed);
+        Ok(Shell { id, owner, account, cwd, title: String::new(), sandboxed: launch.sandboxed, term, tx, rx, size, cell, exited: false, used: 0, master, idle })
     }
 
     fn send(&self, bytes: Vec<u8>) {
         if !bytes.is_empty() {
             let _ = self.tx.send(Msg::Input(Cow::Owned(bytes)));
         }
+    }
+
+    /// The program it's running, if it isn't waiting at its prompt: what the terminal has in
+    /// front (its foreground process group), unless that's the shell itself.
+    pub fn running(&self) -> Option<String> {
+        let pg = rustix::termios::tcgetpgrp(self.master.as_ref()?).ok()?;
+        let name = std::fs::read_to_string(format!("/proc/{}/comm", pg.as_raw_nonzero())).ok()?;
+        let name = name.trim();
+        // (A name is cut to 15 bytes there.)
+        let shell = self.idle.iter().any(|i| i == name || (name.len() >= 15 && i.starts_with(name)));
+        (!name.is_empty() && !shell).then(|| name.to_string())
     }
 
     /// The tab's words: the shell's title, else the folder's name.
@@ -273,10 +311,18 @@ pub enum StripHit {
     New,
 }
 
-/// Every terminal, the one shown, and where things were last drawn (for the mouse).
+/// Every terminal, whose are shown, the one in front, and where things were last drawn (for the
+/// mouse).
 pub struct Terminals {
     pub tabs: Vec<Shell>,
     pub current: usize,
+    /// Whose terminals the page shows: a tab's (its pane's id), or None (those in your home
+    /// folder).
+    pub group: Option<u64>,
+    /// Counts each time one comes to the front.
+    tick: u64,
+    /// Said in the strip for a moment (a program running in one about to close).
+    warn: Option<(String, Instant)>,
     wake: Waker,
     /// The screen's top-left in window pixels, and a cell's size.
     at: (f32, f32),
@@ -320,6 +366,9 @@ impl Terminals {
             last_cell: None,
             pointer: (-1.0, -1.0),
             standard: false,
+            group: None,
+            tick: 0,
+            warn: None,
         }
     }
 
@@ -329,59 +378,105 @@ impl Terminals {
         self.cell = cell;
     }
 
-    /// A new terminal for `account` in `cwd`, in front.
-    pub fn open(&mut self, cfg: &Config, account: &Account, cwd: &Path) -> Result<(), String> {
+    /// A new terminal for tab `owner` (its `account`, in `cwd`), in front.
+    pub fn open(&mut self, cfg: &Config, account: &Account, cwd: &Path, owner: Option<u64>) -> Result<(), String> {
         let policy = sandbox::policy(cfg, account, cwd, &[]);
         if policy.is_some() && !sandbox::available() {
             return Err(format!("{}'s terminals run sandboxed, but bubblewrap (bwrap) isn't installed", account.name));
         }
         let l = launch(cfg, account, cwd, policy.as_ref(), &user_shell());
         let cell = (self.cell.0.round().max(1.0) as u16, self.cell.1.round().max(1.0) as u16);
-        let sh = Shell::start(account.clone(), cwd.to_path_buf(), l, self.size, cell, self.wake.clone()).map_err(|e| format!("the shell didn't start: {e}"))?;
+        let sh = Shell::start(owner, account.clone(), cwd.to_path_buf(), l, self.size, cell, self.wake.clone()).map_err(|e| format!("the shell didn't start: {e}"))?;
         self.tabs.push(sh);
-        self.current = self.tabs.len() - 1;
+        self.group = owner;
+        self.focus(self.tabs.len() - 1);
         Ok(())
     }
 
-    /// Bring the terminal for `account` in `cwd` to the front, if there is one.
-    /// One is open for `account` in `cwd`.
-    pub fn has(&self, account: &Account, cwd: &Path) -> bool {
-        self.tabs.iter().any(|t| t.account.name == account.name && t.cwd == cwd)
+    /// Tab `owner` has a terminal open (None: one in your home folder).
+    pub fn has(&self, owner: Option<u64>) -> bool {
+        self.tabs.iter().any(|t| t.owner == owner)
     }
 
-    pub fn select(&mut self, account: &Account, cwd: &Path) -> bool {
-        match self.tabs.iter().position(|t| t.account.name == account.name && t.cwd == cwd) {
+    /// The terminals the page shows, by index.
+    fn mine(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.tabs.len()).filter(move |&i| self.tabs[i].owner == self.group)
+    }
+
+    /// Terminal `i` to the front.
+    pub fn focus(&mut self, i: usize) {
+        if let Some(t) = self.tabs.get_mut(i) {
+            self.tick += 1;
+            t.used = self.tick;
+            self.current = i;
+        }
+    }
+
+    /// Show tab `owner`'s terminals, the one used last in front; whether it has any.
+    pub fn show(&mut self, owner: Option<u64>) -> bool {
+        self.group = owner;
+        match self.mine().max_by_key(|&i| self.tabs[i].used) {
             Some(i) => {
-                self.current = i;
+                self.focus(i);
                 true
             }
             None => false,
         }
     }
 
-    pub fn close(&mut self, i: usize) {
-        if i < self.tabs.len() {
-            self.tabs.remove(i);
-            if self.current >= self.tabs.len() || self.current > i {
-                self.current = self.current.saturating_sub(1);
+    /// After some closed: the one in front stays if it's still there, else the group's last used.
+    fn settle(&mut self, front: Option<u64>) {
+        match front.and_then(|id| self.tabs.iter().position(|t| t.id == id)) {
+            Some(i) => self.current = i,
+            None => {
+                self.show(self.group);
             }
         }
     }
 
-    /// The next terminal along (or back).
-    pub fn cycle(&mut self, back: bool) {
-        let n = self.tabs.len();
-        if n > 1 {
-            self.current = if back { (self.current + n - 1) % n } else { (self.current + 1) % n };
+    pub fn close(&mut self, i: usize) {
+        if i < self.tabs.len() {
+            let front = self.shown().map(|t| t.id);
+            self.tabs.remove(i);
+            self.settle(front);
         }
     }
 
+    /// Tab `owner` closed: its terminals go with it.
+    pub fn close_owned(&mut self, owner: Option<u64>) {
+        let front = self.shown().map(|t| t.id);
+        self.tabs.retain(|t| t.owner != owner);
+        self.settle(front);
+    }
+
+    /// A program running in one of tab `owner`'s terminals (what's in front there), if any.
+    pub fn running_in(&self, owner: Option<u64>) -> Option<String> {
+        self.tabs.iter().filter(|t| t.owner == owner).find_map(Shell::running)
+    }
+
+    /// Say `s` in the strip for a moment.
+    pub fn warn(&mut self, s: impl Into<String>) {
+        self.warn = Some((s.into(), Instant::now()));
+    }
+
+    /// The next of the group's terminals along (or back).
+    pub fn cycle(&mut self, back: bool) {
+        let v: Vec<usize> = self.mine().collect();
+        let n = v.len();
+        if n > 1 {
+            let k = v.iter().position(|&i| i == self.current).unwrap_or(0);
+            self.focus(v[if back { (k + n - 1) % n } else { (k + 1) % n }]);
+        }
+    }
+
+    /// The terminal in front, if the page has one.
     pub fn shown(&self) -> Option<&Shell> {
-        self.tabs.get(self.current)
+        self.tabs.get(self.current).filter(|t| t.owner == self.group)
     }
 
     fn cur(&mut self) -> Option<&mut Shell> {
-        self.tabs.get_mut(self.current)
+        let g = self.group;
+        self.tabs.get_mut(self.current).filter(|t| t.owner == g)
     }
 
     /// Take in what every shell said; close those that ended.
@@ -393,10 +488,13 @@ impl Terminals {
             out.changed |= changed && i == self.current;
             out.copy = copy.or(out.copy);
         }
-        while let Some(i) = self.tabs.iter().position(|t| t.exited) {
-            self.close(i);
-            out.ended += 1;
+        if self.tabs.iter().any(|t| t.exited) {
+            let front = self.shown().map(|t| t.id);
+            let before = self.tabs.len();
+            self.tabs.retain(|t| !t.exited);
+            out.ended = before - self.tabs.len();
             out.changed = true;
+            self.settle(front);
         }
         out
     }
@@ -411,7 +509,8 @@ impl Terminals {
         self.cell = cell;
         self.size = size;
         let px = (cell.0.round().max(1.0) as u16, cell.1.round().max(1.0) as u16);
-        let Some(sh) = self.tabs.get_mut(self.current) else { return };
+        let group = self.group;
+        let Some(sh) = self.tabs.get_mut(self.current).filter(|t| t.owner == group) else { return };
         sh.resize(size, px);
         let term = sh.term.lock();
         let c = term.renderable_content();
@@ -486,17 +585,21 @@ impl Terminals {
         g.set_styles(0);
     }
 
-    /// The terminals' tabs across `r` (window pixels), and the keys that matter here.
+    /// The shown terminals' tabs across `r` (window pixels), narrower as there are more, and a
+    /// warning for a moment.
     pub fn draw_strip(&mut self, d: &mut Desk, r: Rect) {
         self.strip.clear();
         let cy = r.cy();
         let mut x = r.x;
         let gap = d.u(6.0);
         let (l, size) = (d.look, d.u(20.0));
-        for (i, t) in self.tabs.iter().enumerate() {
+        let mine: Vec<usize> = self.mine().collect();
+        let each = ((r.w - d.u(60.0)) / mine.len().max(1) as f32 - d.u(66.0)).clamp(d.u(40.0), d.u(220.0));
+        for i in mine {
+            let t = &self.tabs[i];
             let tint = if t.account.is_work() { l.work } else { l.accent };
             let lit = i == self.current;
-            let label = d.fit(&t.label(), desk::BODY, lit, d.u(220.0));
+            let label = d.fit(&t.label(), desk::BODY, lit, each);
             let c = d.chip_rect(x, cy, true, &label, lit, d.u(18.0));
             d.chip_in(c, Some(tint), &label, lit, tint);
             // Its ×, in the round end: always there, lit under the pointer.
@@ -513,8 +616,17 @@ impl Terminals {
         }
         let plus = d.chip(x, cy, None, "+", false, d.look.accent);
         self.strip.push((plus, StripHit::New));
-        let hints = [("Ctrl+`", "back to Claude"), ("Ctrl+Shift+T", "new"), ("Ctrl+Shift+W", "close")];
-        d.key_hints(plus.r() + d.u(18.0), cy, &hints, r.r());
+        if let Some((w, at)) = &self.warn
+            && at.elapsed() < WARN_FOR
+        {
+            let w = d.fit(w, desk::SMALL, false, r.r() - plus.r() - d.u(18.0));
+            d.text(plus.r() + d.u(18.0), cy, &w, desk::SMALL, false, l.warn);
+        }
+    }
+
+    /// A warning in the strip is up (a frame is due when it goes).
+    pub fn warning(&self) -> bool {
+        self.warn.as_ref().is_some_and(|w| w.1.elapsed() < WARN_FOR)
     }
 
     /// What's in the strip at (x, y).
@@ -605,7 +717,8 @@ impl Terminals {
     /// the screen.
     pub fn press(&mut self, x: f32, y: f32, button: u8, clicks: u8, mods: Mods) -> bool {
         let Some((row, col, side)) = self.cell_at(x, y) else { return false };
-        let Some(sh) = self.tabs.get_mut(self.current) else { return false };
+        let g = self.group;
+        let Some(sh) = self.tabs.get_mut(self.current).filter(|t| t.owner == g) else { return false };
         let mode = sh.mode();
         if mode.intersects(TermMode::MOUSE_MODE) && !mods.shift {
             if let Some(b) = button_code(button) {
@@ -636,7 +749,8 @@ impl Terminals {
         self.pointer = (x, y);
         let cell = self.cell_at(x, y);
         let (selecting, last, button) = (self.selecting, self.last_cell, self.held);
-        let Some(sh) = self.tabs.get_mut(self.current) else { return };
+        let g = self.group;
+        let Some(sh) = self.tabs.get_mut(self.current).filter(|t| t.owner == g) else { return };
         if selecting && held {
             // Past the screen's edges: its first or last row.
             let (row, col, side) = cell.unwrap_or_else(|| {
@@ -672,7 +786,8 @@ impl Terminals {
         let cell = self.cell_at(x, y);
         let held = self.held.take();
         self.last_cell = None;
-        let sh = self.tabs.get_mut(self.current)?;
+        let g = self.group;
+        let sh = self.tabs.get_mut(self.current).filter(|t| t.owner == g)?;
         if let Some(b) = held {
             let mode = sh.mode();
             if let Some((row, col, _)) = cell {
@@ -945,9 +1060,10 @@ mod tests {
         let mut t = Terminals::new(Arc::new(|| {}));
         let dir = std::env::temp_dir();
         let l = Launch { program: "/bin/sh".into(), args: vec![], sandboxed: false };
-        let sh = Shell::start(personal.clone(), dir.clone(), l, (60, 10), (10, 20), Arc::new(|| {})).expect("a shell");
+        let sh = Shell::start(Some(7), personal.clone(), dir.clone(), l, (60, 10), (10, 20), Arc::new(|| {})).expect("a shell");
         t.tabs.push(sh);
-        assert!(t.has(&personal, &dir) && !t.has(&personal, Path::new("/elsewhere")));
+        assert!(t.show(Some(7)) && t.has(Some(7)) && !t.has(Some(8)) && !t.has(None));
+        assert_eq!(t.shown().unwrap().running(), None, "at its prompt");
         t.text("printf '\\033[31mred\\033[0m %s\\n' \"$PWD\"\r");
         assert!(until(&mut t, |t| screen(t).contains(&format!("red {}", dir.display()))), "{}", screen(&t));
         // Drawn: the red word in the palette's red, below the strip.
@@ -972,5 +1088,72 @@ mod tests {
         // Ctrl+D ends it: its tab closes.
         t.key(Key::Char('d'), ctrl());
         assert!(until(&mut t, |t| t.tabs.is_empty()), "the tab closes when its shell ends");
+    }
+
+    /// A shell of `sh` for tab `owner`, in Terminals `t`.
+    fn shell(t: &mut Terminals, owner: Option<u64>) -> u64 {
+        let (personal, _) = accounts();
+        let l = Launch { program: "/bin/sh".into(), args: vec![], sandboxed: false };
+        let sh = Shell::start(owner, personal, std::env::temp_dir(), l, (60, 10), (10, 20), Arc::new(|| {})).expect("a shell");
+        let id = sh.id;
+        t.tabs.push(sh);
+        id
+    }
+
+    #[test]
+    fn each_tab_shows_its_own_terminals_and_closing_it_closes_them() {
+        let mut t = Terminals::new(Arc::new(|| {}));
+        let (a1, a2, b, home) = (shell(&mut t, Some(1)), shell(&mut t, Some(1)), shell(&mut t, Some(2)), shell(&mut t, None));
+        // Tab 1's: two, the last used in front; Ctrl+Tab goes round those two only.
+        assert!(t.show(Some(1)));
+        let front = t.shown().unwrap().id;
+        t.cycle(false);
+        assert_ne!(t.shown().unwrap().id, front);
+        t.cycle(false);
+        assert_eq!(t.shown().unwrap().id, front);
+        t.cycle(false);
+        let used = t.shown().unwrap().id;
+        assert!([a1, a2].contains(&used));
+        // Tab 2's: its one; back on tab 1, the one used last there.
+        assert!(t.show(Some(2)));
+        assert_eq!(t.shown().unwrap().id, b);
+        assert!(t.show(Some(1)));
+        assert_eq!(t.shown().unwrap().id, used);
+        // The strip shows tab 1's, not the others'.
+        let mut f = crate::desk::test_fonts();
+        let look = crate::desk::Look::new(&crate::theme::palette(&crate::theme::Appearance::default()));
+        let mut d = Desk::new(&mut f, look, 1.0);
+        t.draw_strip(&mut d, Rect::new(0.0, 0.0, 600.0, 40.0));
+        let shown: Vec<u64> = t.strip.iter().filter_map(|h| if let StripHit::Tab(i) = h.1 { Some(t.tabs[i].id) } else { None }).collect();
+        assert_eq!(shown.len(), 2);
+        assert!(shown.contains(&a1) && shown.contains(&a2));
+        // Tab 1 closes: its two go; the page has nothing of tab 1's left.
+        t.close_owned(Some(1));
+        assert!(!t.has(Some(1)) && t.shown().is_none());
+        assert_eq!(t.tabs.iter().map(|s| s.id).collect::<Vec<_>>(), vec![b, home]);
+        // Yours in your home folder are their own.
+        assert!(t.show(None));
+        assert_eq!(t.shown().unwrap().id, home);
+        assert!(!t.show(Some(9)) && t.shown().is_none(), "a tab with none");
+    }
+
+    #[test]
+    fn a_program_in_front_is_what_a_shell_is_running() {
+        let mut t = Terminals::new(Arc::new(|| {}));
+        let (personal, _) = accounts();
+        // An interactive shell (job control: the program it runs gets the terminal).
+        let l = Launch { program: "/bin/bash".into(), args: vec!["--norc".into(), "--noprofile".into(), "-i".into()], sandboxed: false };
+        let mut sh = Shell::start(Some(3), personal, std::env::temp_dir(), l, (60, 10), (10, 20), Arc::new(|| {})).expect("a shell");
+        // Started as "bash … -i": the shell is named by its program.
+        sh.idle = vec!["bash".into()];
+        t.tabs.push(sh);
+        t.show(Some(3));
+        assert!(until(&mut t, |t| t.shown().unwrap().running().is_none()), "at its prompt");
+        t.text("sleep 30\r");
+        assert!(until(&mut t, |t| t.running_in(Some(3)).as_deref() == Some("sleep")), "sleep runs in front");
+        assert_eq!(t.running_in(Some(4)), None);
+        // Ctrl+C: back at the prompt.
+        t.key(Key::Char('c'), ctrl());
+        assert!(until(&mut t, |t| t.running_in(Some(3)).is_none()), "back at its prompt");
     }
 }
