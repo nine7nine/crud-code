@@ -473,6 +473,10 @@ pub struct Session {
     pending: HashMap<String, Req>,
     /// Offer the `ask_work` tool (personal tabs, when handoffs are on).
     pub handoff_tool: bool,
+    /// Built-in tools switched off in the settings: not offered, and refused (set_tools_off).
+    tools_off: Vec<String>,
+    /// The engine has asked for our tools, so a change to them is told to it.
+    tools_listed: bool,
     /// The engine's sandbox (set by the window from the config).
     pub sandbox: Option<crate::sandbox::Policy>,
     /// Why the engine may not start (a work account that should be sandboxed, without bwrap).
@@ -577,6 +581,8 @@ impl Session {
             next_id: 0,
             pending: HashMap::new(),
             handoff_tool: false,
+            tools_off: Vec::new(),
+            tools_listed: false,
             sandbox: None,
             blocked: None,
             sandbox_said: false,
@@ -604,6 +610,24 @@ impl Session {
         match self.engine.as_mut() {
             Some(e) => e.send(v),
             None => false,
+        }
+    }
+
+    fn tool_off(&self, name: &str) -> bool {
+        self.tools_off.iter().any(|t| t == name)
+    }
+
+    /// The built-in tools switched off (the settings' `tools`). An engine that has listed them
+    /// already is told they changed, and asks again.
+    pub fn set_tools_off(&mut self, off: &[String]) {
+        if self.tools_off == off {
+            return;
+        }
+        self.tools_off = off.to_vec();
+        if self.tools_listed {
+            let id = self.id("tools");
+            let note = serde_json::json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"});
+            self.send(&protocol::control(&id, serde_json::json!({"subtype": "mcp_message", "server_name": HANDOFF_SERVER, "message": note})));
         }
     }
 
@@ -1007,6 +1031,7 @@ impl Session {
         self.opts.permission_mode = self.permission_mode.clone();
         self.busy = false;
         self.in_flight = 0;
+        self.tools_listed = false;
         self.perm = None;
         self.cur_text = None;
         self.cur_think = None;
@@ -1244,7 +1269,7 @@ impl Session {
             }
             ("initialize", _) => reply(serde_json::json!({
                 "protocolVersion": m["params"].get("protocolVersion").cloned().unwrap_or_else(|| "2025-06-18".into()),
-                "capabilities": {"tools": {}},
+                "capabilities": {"tools": {"listChanged": true}},
                 "serverInfo": {"name": "crud-code", "version": env!("CARGO_PKG_VERSION")}
             })),
             ("tools/list", _) => {
@@ -1259,10 +1284,17 @@ impl Session {
                     crate::table::definition(),
                     crate::problems::definition(),
                 ];
+                tools.retain(|t| !self.tool_off(t["name"].as_str().unwrap_or("")));
                 if self.handoff_tool {
                     tools.push(ask_work_tool());
                 }
+                self.tools_listed = true;
                 reply(serde_json::json!({ "tools": tools }))
+            }
+            // Switched off since the engine listed them (it's told, but may not have asked again).
+            ("tools/call", Some(_)) if self.tool_off(m["params"]["name"].as_str().unwrap_or("")) => {
+                let text = format!("{} is switched off in Crud-Code's settings (Built-in tools), so it isn't available.", m["params"]["name"].as_str().unwrap_or(""));
+                reply(serde_json::json!({"content": [{"type": "text", "text": text}], "isError": true}))
             }
             // Shown as its result comes in (the previews go with it): what's there, said back.
             ("tools/call", Some(_)) if m["params"]["name"] == "show_files" => {
@@ -1497,6 +1529,8 @@ impl Session {
                         self.request(Req::McpStatus { show: false });
                     }
                     Some(Req::McpAuth { name }) => self.note(Kind::Error, format!("Signing in to {name} failed: {error}")),
+                    // An engine that can't be told the tools changed: they apply from its next start.
+                    None if request_id.starts_with("crud-code-tools-") => {}
                     _ => self.note(Kind::Error, format!("engine: {error}")),
                 }
             }
@@ -2365,6 +2399,46 @@ mod tests {
         s.alive = true;
         s.caps = vec!["interrupt_cancel_queued_v1".into()];
         s
+    }
+
+    #[test]
+    fn a_tool_switched_off_is_left_out_refused_and_told_to_the_engine() {
+        let mut s = sinking();
+        let call = |s: &mut Session, method: &str, params: Value| -> Value {
+            s.mcp("r1".into(), HANDOFF_SERVER.into(), serde_json::json!({"jsonrpc": "2.0", "id": 4, "method": method, "params": params}));
+            s.sink.as_mut().unwrap().pop().unwrap()
+        };
+        let names = |v: &Value| -> Vec<String> { v["response"]["response"]["mcp_response"]["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect() };
+        let init = call(&mut s, "initialize", serde_json::json!({}));
+        assert_eq!(init["response"]["response"]["mcp_response"]["result"]["capabilities"]["tools"]["listChanged"], true, "the engine listens for changes");
+        // Off before the engine asked: left out, nothing to tell.
+        s.set_tools_off(&["show_github".into()]);
+        assert!(s.sink.as_ref().unwrap().is_empty());
+        let all = names(&call(&mut s, "tools/list", Value::Null));
+        assert!(!all.contains(&"show_github".to_string()) && all.contains(&"show_table".to_string()), "{all:?}");
+        assert_eq!(all.len(), crate::config::TOOLS.len() - 1, "every built-in is in config::TOOLS: {all:?}");
+        // Called anyway (an engine that listed it before): refused, and said why.
+        let r = call(&mut s, "tools/call", serde_json::json!({"name": "show_github", "arguments": {}}));
+        let r = &r["response"]["response"]["mcp_response"]["result"];
+        assert_eq!(r["isError"], true);
+        assert!(r["content"][0]["text"].as_str().unwrap().contains("switched off"), "{r}");
+        // Changed once it has listed them: told, once; the same again isn't.
+        s.set_tools_off(&["show_github".into(), "show_problems".into()]);
+        s.set_tools_off(&["show_github".into(), "show_problems".into()]);
+        let sent = std::mem::take(s.sink.as_mut().unwrap());
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0]["request"]["subtype"], "mcp_message");
+        assert_eq!(sent[0]["request"]["server_name"], HANDOFF_SERVER);
+        assert_eq!(sent[0]["request"]["message"]["method"], "notifications/tools/list_changed");
+        // An engine that refuses the notice: no red line.
+        let n = s.blocks.len();
+        feed(&mut s, json!({"type": "control_response", "response": {"subtype": "error", "request_id": sent[0]["request_id"], "error": "unknown subtype"}}));
+        assert_eq!(s.blocks.len(), n);
+        let all = names(&call(&mut s, "tools/list", Value::Null));
+        assert!(!all.contains(&"show_problems".to_string()) && !all.contains(&"show_github".to_string()), "{all:?}");
+        // Back on.
+        s.set_tools_off(&[]);
+        assert_eq!(names(&call(&mut s, "tools/list", Value::Null)).len(), crate::config::TOOLS.len());
     }
 
     #[test]

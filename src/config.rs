@@ -15,6 +15,7 @@
 //!   "keep_awake": true,
 //!   "auto_continue": false,
 //!   "prompt_suggestions": false,
+//!   "tools": { "show_github": false },
 //!   "window_size": [1180, 820],
 //!   "graphics": "auto",
 //!   "sandbox": {
@@ -112,6 +113,9 @@ pub struct Config {
     /// After each reply, Claude's guess at what you'll send next, in the empty input box (Tab
     /// takes it). Off unless turned on: each guess uses plan usage.
     pub prompt_suggestions: bool,
+    /// Crud-Code's own tools for Claude that are switched off (`"tools": {"show_github": false}`):
+    /// left out of what its tabs are offered. Every one is on unless switched off.
+    pub tools_off: Vec<String>,
     /// The window's size when it opens (--size wins), width × height.
     pub window_size: Option<(u32, u32)>,
     /// What draws the window (from the next start).
@@ -157,6 +161,10 @@ impl Graphics {
         }
     }
 }
+
+/// Crud-Code's own tools for Claude that can be switched off (`tools`), in the settings' order.
+/// (`ask_work` goes with handoffs.)
+pub const TOOLS: &[&str] = &["show_files", "show_git", "show_github", "show_table", "show_report", "show_problems", "show_sanitizer", "show_profile", "show_processes"];
 
 /// The window's size when nothing says otherwise.
 pub const DEFAULT_WINDOW: (u32, u32) = (1180, 820);
@@ -316,6 +324,7 @@ struct Raw {
     keep_awake: Option<bool>,
     auto_continue: Option<bool>,
     prompt_suggestions: Option<bool>,
+    tools: Option<BTreeMap<String, bool>>,
     window_size: Option<Vec<u32>>,
     graphics: Option<String>,
 }
@@ -343,10 +352,12 @@ pub fn known_keys(path: &[&str]) -> Option<&'static [&'static str]> {
             "keep_awake",
             "auto_continue",
             "prompt_suggestions",
+            "tools",
             "window_size",
             "graphics",
         ],
         ["accounts", _] => &["config_dir", "role"],
+        ["tools"] => TOOLS,
         ["handoff"] => &["enabled", "approve_out", "approve_back", "returns"],
         ["sandbox"] => &["work", "allow", "allow_ro", "personal_hides_work", "sign_commits", "accounts"],
         ["sandbox", "accounts", _] => &["mode", "allow", "allow_ro", "hide", "sign_commits"],
@@ -531,6 +542,7 @@ impl Config {
             keep_awake: raw.keep_awake.unwrap_or(true),
             auto_continue: raw.auto_continue.unwrap_or(false),
             prompt_suggestions: raw.prompt_suggestions.unwrap_or(false),
+            tools_off: raw.tools.unwrap_or_default().into_iter().filter(|(name, on)| !on && TOOLS.contains(&name.as_str())).map(|(name, _)| name).collect(),
             window_size: raw.window_size.filter(|v| v.len() == 2 && window_size_ok(v[0], v[1])).map(|v| (v[0], v[1])),
             graphics: raw.graphics.as_deref().and_then(Graphics::parse).unwrap_or_default(),
         }
@@ -603,6 +615,7 @@ mod tests {
             keep_awake: true,
             auto_continue: false,
             prompt_suggestions: false,
+            tools_off: Vec::new(),
             window_size: None,
             graphics: crate::config::Graphics::Auto,
             text_colours_dark: None,
@@ -643,6 +656,22 @@ mod tests {
         let w = c.sandbox_for(&work);
         assert_eq!((w.mode, w.allow, w.allow_ro, w.sign_commits), (SandboxMode::OwnFolders, vec![PathBuf::from("/shared")], vec![PathBuf::from("/docs")], true));
         assert!(c.sandbox_for(&personal).allow.is_empty(), "the global lists are work's");
+    }
+
+    #[test]
+    fn tools_are_on_unless_switched_off() {
+        let dir = std::env::temp_dir().join(format!("crud-cfg-tools-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("config.json");
+        std::fs::write(&p, r#"{"tools": {"show_github": false, "show_git": true, "show_nothing": false}}"#).unwrap();
+        let c = Config::load_from(&p);
+        std::fs::write(&p, "{}").unwrap();
+        let none = Config::load_from(&p);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(c.tools_off, vec!["show_github".to_string()], "only real tools, only those off");
+        assert!(none.tools_off.is_empty());
+        // Every one the settings can switch is one the editor knows.
+        assert_eq!(known_keys(&["tools"]), Some(TOOLS));
     }
 
     #[test]

@@ -29,7 +29,7 @@ desktop app. Written in Rust on SDL3, with Vulkan (OpenGL as a fallback), on Way
   - a small editor with find and replace;
   - config files checked as you type, with Claude Code's own check of settings.json.
 - **Panels:** Claude can show these in the conversation. Tables and reports copy cleanly into
-  email and Teams.
+  email and Teams. Each can be switched off in Settings → Built-in tools.
   - reports and tables
   - live processes
   - perf profiles

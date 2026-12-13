@@ -369,6 +369,7 @@ mod tests {
             keep_awake: true,
             auto_continue: false,
             prompt_suggestions: false,
+            tools_off: Vec::new(),
             window_size: None,
             graphics: crate::config::Graphics::Auto,
             text_colours_dark: None,

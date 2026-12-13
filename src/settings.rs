@@ -122,11 +122,12 @@ enum Sec {
     Folders,
     Claude,
     Work,
+    Tools,
     Appearance,
     Files,
 }
 
-const SECS: [Sec; 6] = [Sec::Accounts, Sec::Folders, Sec::Claude, Sec::Work, Sec::Appearance, Sec::Files];
+const SECS: [Sec; 7] = [Sec::Accounts, Sec::Folders, Sec::Claude, Sec::Work, Sec::Tools, Sec::Appearance, Sec::Files];
 
 impl Sec {
     fn name(self) -> &'static str {
@@ -135,6 +136,7 @@ impl Sec {
             Sec::Folders => "Folders",
             Sec::Claude => "Claude Code",
             Sec::Work => "Sandbox & handoffs",
+            Sec::Tools => "Built-in tools",
             Sec::Appearance => "Appearance",
             Sec::Files => "Files",
         }
@@ -144,6 +146,7 @@ impl Sec {
         match self {
             Sec::Claude => "Claude",
             Sec::Work => "Sandbox",
+            Sec::Tools => "Tools",
             Sec::Appearance => "Look",
             s => s.name(),
         }
@@ -154,6 +157,7 @@ impl Sec {
             Sec::Folders => "Which account a new tab opens on, by its folder.",
             Sec::Claude => "Each account's own settings.json, and what actually applies in its tabs.",
             Sec::Work => "What each account's Claude can see on this computer, and how a personal tab hands work a task.",
+            Sec::Tools => "Crud-Code's own tools for Claude: each shows you something the terminal can't, or does here what would take Claude several steps.",
             Sec::Appearance => "The window's look and feel.",
             Sec::Files => "The files behind these pages. Every write keeps the previous version as .bak.",
         }
@@ -397,6 +401,8 @@ enum Act {
     KeepAwake,
     AutoContinue,
     PromptSuggestions,
+    /// config::TOOLS' n-th built-in tool, on or off.
+    Tool(usize),
     /// The window's size when it opens: typed (or Del for the default).
     WindowSize,
     /// … or this window's.
@@ -689,9 +695,9 @@ pub struct Settings {
     /// Keyboard focus is on the section list.
     nav: bool,
     /// Per section: (row, widget) with focus.
-    focus: [(usize, usize); 6],
+    focus: [(usize, usize); SECS.len()],
     /// Per section: how far down it's scrolled (pixels).
-    scroll: [f32; 6],
+    scroll: [f32; SECS.len()],
     /// Bring the focused row into view on the next draw.
     follow: bool,
     /// The Claude Code section's account (== accounts.len(): side by side).
@@ -808,8 +814,8 @@ impl Settings {
             audit_size: None,
             sec: 0,
             nav: true,
-            focus: [(0, 0); 6],
-            scroll: [0.0; 6],
+            focus: [(0, 0); SECS.len()],
+            scroll: [0.0; SECS.len()],
             follow: false,
             cc_pick,
             draft: Draft::default(),
@@ -1195,6 +1201,7 @@ impl Settings {
             Sec::Folders => self.rows_folders(),
             Sec::Claude => self.rows_claude(),
             Sec::Work => self.rows_work(),
+            Sec::Tools => self.rows_tools(),
             Sec::Appearance => self.rows_appearance(),
             Sec::Files => self.rows_files(),
         };
@@ -1716,6 +1723,17 @@ impl Settings {
         v.push(log);
         v.push(Row::gap());
         v.push(Row::control("", "Everything above lives in Crud-Code's config.json.", vec![Widget::button("Open config.json", Act::OpenConfig)]));
+        v
+    }
+
+    fn rows_tools(&self) -> Vec<Row> {
+        let mut v = Vec::new();
+        for (i, &name) in config::TOOLS.iter().enumerate() {
+            let (label, about) = tool_about(name);
+            let on = self.raw_get(&["tools", name]).and_then(Value::as_bool).unwrap_or(true);
+            v.push(Row::control(label, format!("tools.{name}: {about}"), vec![Widget::Toggle { on, act: Act::Tool(i) }]).note(name, COL_HINT));
+        }
+        v.push(Row::hint("A tool switched off isn't offered to Claude, in open tabs too, and its calls are refused. ask_work goes with handoffs (Sandbox & handoffs)."));
         v
     }
 
@@ -2702,6 +2720,24 @@ impl Settings {
                     Ok(())
                 }),
                 None => SetFx::default(),
+            },
+            Act::Tool(i) => match (toggle(&how), config::TOOLS.get(i).copied()) {
+                (Some(on), Some(name)) => self.edit_config(&format!("{name} {}", if on { "on" } else { "off" }), |m, _| {
+                    // On is the default: only the ones switched off are written.
+                    let mut t = m.get("tools").and_then(Value::as_object).cloned().unwrap_or_default();
+                    if on {
+                        t.shift_remove(name);
+                    } else {
+                        t.insert(name.into(), json!(false));
+                    }
+                    if t.is_empty() {
+                        m.shift_remove("tools");
+                    } else {
+                        m.insert("tools".into(), Value::Object(t));
+                    }
+                    Ok(())
+                }),
+                _ => SetFx::default(),
             },
             Act::PromptSuggestions => match toggle(&how) {
                 Some(on) => self.edit_config(&format!("suggestions {}", if on { "on" } else { "off" }), |m, _| {
@@ -4217,6 +4253,22 @@ fn seed_config(cfg: &Config, home: &Path) -> Value {
 }
 
 /// The shape config.rs reads; a file that fails this would load as the defaults.
+/// A built-in tool's name on its switch, and what it gives.
+fn tool_about(name: &str) -> (&'static str, &'static str) {
+    match name {
+        "show_files" => ("Files and folders", "files and folders shown in the conversation as a small browser, with thumbnails of pictures, PDFs, documents and videos."),
+        "show_git" => ("Git history", "a repository's commits, or its changes not committed yet, on Crud-Code's git page."),
+        "show_github" => ("GitHub", "a GitHub profile or repository: its figures, languages, recent commits and workflow runs, through gh as the tab's own login."),
+        "show_table" => ("Tables", "rows, or a CSV or TSV file, as a sortable table that copies formatted into mail, Teams or a document."),
+        "show_report" => ("Reports", "work done (builds, tests, runs) summed up as a panel of figures, tables and bars."),
+        "show_problems" => ("Problems", "a build's, a check's or a test run's problems read from its log, and PowerShell scripts checked without running them."),
+        "show_sanitizer" => ("Sanitizer logs", "AddressSanitizer, ThreadSanitizer, UBSan and Valgrind findings, each problem once, with its stacks."),
+        "show_profile" => ("CPU profiles", "a perf recording or folded stacks as a flame graph, with the hottest functions."),
+        "show_processes" => ("Processes", "running processes or threads, live: CPU, memory, threads and scheduling."),
+        _ => ("", ""),
+    }
+}
+
 pub(crate) fn check_config(v: &Value) -> Result<(), String> {
     let m = v.as_object().ok_or("not an object")?;
     let is = |k: &str, ok: fn(&Value) -> bool| -> Result<(), String> { if m.get(k).is_none_or(|x| x.is_null() || ok(x)) { Ok(()) } else { Err(format!("{k} has the wrong type")) } };
@@ -4230,6 +4282,7 @@ pub(crate) fn check_config(v: &Value) -> Result<(), String> {
     is("notifications", Value::is_boolean)?;
     is("keep_awake", Value::is_boolean)?;
     is("auto_continue", Value::is_boolean)?;
+    is("tools", |t| t.as_object().is_some_and(|t| t.values().all(Value::is_boolean)))?;
     is("folders", |f| f.as_object().is_some_and(|f| f.values().all(Value::is_string)))?;
     is("accounts", |a| {
         a.as_object().is_some_and(|a| {
@@ -4480,6 +4533,7 @@ mod tests {
             keep_awake: true,
             auto_continue: false,
             prompt_suggestions: false,
+            tools_off: Vec::new(),
             window_size: None,
             graphics: crate::config::Graphics::Auto,
             text_colours_dark: None,
@@ -4541,6 +4595,29 @@ mod tests {
         let mut names: Vec<String> = fs::read_dir(t.0.join("acct-work")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         names.sort();
         assert_eq!(names, ["settings.json", "settings.json.bak"]);
+    }
+
+    #[test]
+    fn a_built_in_tool_switched_off_is_written_and_on_again_leaves_no_key() {
+        let (_t, mut s) = setup("tools");
+        let read = |s: &Settings| -> Value { serde_json::from_str(&fs::read_to_string(&s.paths.config).unwrap()).unwrap() };
+        let at = |name: &str| config::TOOLS.iter().position(|t| *t == name).unwrap();
+        s.sec = SECS.iter().position(|x| *x == Sec::Tools).unwrap();
+        let rows = s.rows();
+        let on: Vec<bool> = rows.iter().flat_map(|r| &r.widgets).filter_map(|w| if let Widget::Toggle { on, act: Act::Tool(_) } = w { Some(*on) } else { None }).collect();
+        assert_eq!(on, vec![true; config::TOOLS.len()], "a switch for each, all on");
+        assert!(rows.iter().all(|r| r.widgets.is_empty() || !r.label.is_empty()), "each has a name");
+        s.run(Act::Tool(at("show_github")), How::Toggle(false));
+        s.run(Act::Tool(at("show_problems")), How::Toggle(false));
+        assert_eq!(read(&s)["tools"], json!({"show_github": false, "show_problems": false}));
+        assert_eq!(s.cfg.tools_off, vec!["show_github".to_string(), "show_problems".to_string()]);
+        let off = s.rows().iter().flat_map(|r| r.widgets.clone()).filter(|w| matches!(w, Widget::Toggle { on: false, .. })).count();
+        assert_eq!(off, 2);
+        s.run(Act::Tool(at("show_github")), How::Toggle(true));
+        assert_eq!(read(&s)["tools"], json!({"show_problems": false}));
+        s.run(Act::Tool(at("show_problems")), How::Toggle(true));
+        assert!(read(&s).get("tools").is_none(), "all on: nothing written");
+        assert!(s.cfg.tools_off.is_empty());
     }
 
     #[test]
@@ -5010,6 +5087,7 @@ mod tests {
             keep_awake: true,
             auto_continue: false,
             prompt_suggestions: false,
+            tools_off: Vec::new(),
             window_size: None,
             graphics: crate::config::Graphics::Auto,
             text_colours_dark: None,
