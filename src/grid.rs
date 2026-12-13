@@ -160,6 +160,9 @@ pub struct Spinner {
     pub colour: u32,
     /// Its radius, in rows (held clear of the cell two along).
     pub size: f32,
+    /// The spinner before it (a new word's): it morphs out of that one, `mix` of the way (0‥1).
+    pub prev: Option<Spin>,
+    pub mix: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -168,10 +171,14 @@ pub enum Spin {
     Pulse,
     /// Petals around a middle, blooming one after another as the flower turns.
     Petals,
-    /// Two comets chasing round a faint track.
+    /// Two drops circling, melting into one as they change places and parting again.
     Orbit,
     /// A square turning, its corners melting round and back; a smaller one turning the other way.
     Morph,
+    /// An atom: three orbits round a nucleus, an electron going round each.
+    Atom,
+    /// A triangle turning, its corners melting round and back; a smaller one turning the other way.
+    Prism,
 }
 
 #[derive(Clone, Copy, Default)]

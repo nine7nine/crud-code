@@ -101,6 +101,28 @@ type Run = (usize, usize, Option<[i32; 4]>, Option<u64>);
 
 /// A quad's words (see [`QW`]): floats by their bits, the uv rectangle as 16-bit fractions two to
 /// a word, colours as 8-bit RGBA, in memory's order (what the backends read them as).
+/// The signed distance from (x, y) to an equilateral triangle centred on (0, 0), pointing up when
+/// `turn` is 0 (radians, clockwise), `reach` from its middle to its corners, its corners rounded
+/// `round` of the way to a circle (0‥1).
+fn rounded_triangle(x: f32, y: f32, turn: f32, reach: f32, round: f32) -> f32 {
+    let k = 3f32.sqrt();
+    let (s, c) = turn.sin_cos();
+    // Turned back, and up being up.
+    let (px, py) = (x * c + y * s, -(-x * s + y * c));
+    // Rounding shrinks the corners in by `rho` and grows it back out by as much (its inner
+    // circle, the middle of its sides, stays put).
+    let inner = reach / 2.0;
+    let rho = inner * round.clamp(0.0, 0.95);
+    let half = ((inner - rho) * k).max(1e-3);
+    let mut px = px.abs() - half;
+    let mut py = py + half / k;
+    if px + k * py > 0.0 {
+        (px, py) = ((px - k * py) / 2.0, (-k * px - py) / 2.0);
+    }
+    px -= px.clamp(-2.0 * half, 0.0);
+    -(px * px + py * py).sqrt() * py.signum() - rho
+}
+
 #[allow(clippy::too_many_arguments)]
 fn quad_words(mid: [f32; 2], reach: [f32; 2], half: [f32; 2], radius: f32, kind: f32, angle: f32, uv: [f32; 4], [l, r]: [[f32; 4]; 2]) -> [u32; QW] {
     // Rounded by adding a half and cutting (`as` also clamps to the type's range, and takes NaN to
@@ -359,14 +381,56 @@ impl Renderer {
         self.push([cx, cy], [hw + 1.0, hh + 1.0], [hw, hh], radius, kind, angle, [w[0], w[1], w[0], w[1]], [p, p]);
     }
 
-    /// A drawn spinner around (cx, cy), `r` pixels from its middle to its edge, in `rgb`.
+    /// A drawn spinner around (cx, cy), `r` pixels from its middle to its edge, in `rgb`. A new
+    /// word's morphs out of the last one's: that one shrinking and fading as this one grows in.
     fn spinner(&mut self, s: &crate::grid::Spinner, cx: f32, cy: f32, r: f32, rgb: [f32; 4]) {
+        match s.prev {
+            Some(prev) if s.mix < 1.0 => {
+                let e = 1.0 - (1.0 - s.mix.max(0.0)).powi(3);
+                let with = |a: f32| [rgb[0], rgb[1], rgb[2], rgb[3] * a];
+                self.spin(prev, s.t, cx, cy, r * (1.0 - 0.65 * e), with(1.0 - e));
+                self.spin(s.kind, s.t, cx, cy, r * (0.35 + 0.65 * e), with(e));
+            }
+            _ => self.spin(s.kind, s.t, cx, cy, r, rgb),
+        }
+    }
+
+    /// A shape given by its signed distance from (cx, cy) (pixels; less than 0 inside), drawn a pixel
+    /// at a time, its edge antialiased: what rounded boxes can't make (a triangle, drops melting
+    /// together, an ellipse's line). `reach`: how far from (cx, cy) it can go.
+    fn shape(&mut self, cx: f32, cy: f32, reach: f32, c: [f32; 4], sdf: impl Fn(f32, f32) -> f32) {
+        let (x0, x1) = ((cx - reach - 1.0).floor() as i32, (cx + reach + 1.0).ceil() as i32);
+        let (y0, y1) = ((cy - reach - 1.0).floor() as i32, (cy + reach + 1.0).ceil() as i32);
+        for y in y0..y1 {
+            // Whole pixels in a row go as one.
+            let mut run: Option<i32> = None;
+            for x in x0..=x1 {
+                let a = if x < x1 { (0.5 - sdf(x as f32 + 0.5 - cx, y as f32 + 0.5 - cy)).clamp(0.0, 1.0) } else { 0.0 };
+                if a >= 0.999 {
+                    run.get_or_insert(x);
+                    continue;
+                }
+                if let Some(s) = run.take() {
+                    self.rect(s as f32, y as f32, x as f32, y as f32 + 1.0, c);
+                }
+                if a > 0.004 {
+                    self.rect(x as f32, y as f32, x as f32 + 1.0, y as f32 + 1.0, [c[0], c[1], c[2], c[3] * a]);
+                }
+            }
+        }
+    }
+
+    /// One spinner of `kind`, `t` seconds in; `rgb`'s alpha fades all of it.
+    #[allow(clippy::too_many_arguments)]
+    fn spin(&mut self, kind: crate::grid::Spin, t: f32, cx: f32, cy: f32, r: f32, rgb: [f32; 4]) {
         use crate::grid::Spin;
         use std::f32::consts::{PI, TAU};
-        let c = |a: f32| [rgb[0], rgb[1], rgb[2], a.clamp(0.0, 1.0)];
-        let t = s.t;
+        if rgb[3] <= 0.004 || r < 0.5 {
+            return;
+        }
+        let c = |a: f32| [rgb[0], rgb[1], rgb[2], (a * rgb[3]).clamp(0.0, 1.0)];
         let ease = |x: f32| 0.5 - 0.5 * (x * PI).cos();
-        match s.kind {
+        match kind {
             Spin::Pulse => {
                 // Every 1.6 s the dot swells and settles; rings leave it, growing and fading.
                 let p = (t / 1.6).fract();
@@ -389,16 +453,20 @@ impl Renderer {
                 }
             }
             Spin::Orbit => {
-                // Two comets round a faint track, tails fading behind them.
-                let track = r * 0.68;
-                self.ring(cx, cy, track, (r * 0.07).max(0.8), c(0.16));
-                for k in 0..2 {
-                    let head = t * TAU / 1.2 + k as f32 * PI;
-                    for j in 0..7 {
-                        let (a, f) = (head - j as f32 * 0.24, 1.0 - j as f32 / 7.0);
-                        self.circle(cx + a.cos() * track, cy + a.sin() * track, r * (0.08 + 0.16 * f), c(f * f));
-                    }
-                }
+                // Two drops going round; every 2.4 s they draw in, melt into one (a little fuller)
+                // as they change places, and part again.
+                let turn = t * TAU / 1.8;
+                let near = (0.5 - 0.5 * ((t / 2.4).fract() * TAU).cos()).powi(3);
+                let d = r * 0.46 * (1.0 - near);
+                let drop = r * (0.22 + 0.06 * near);
+                let (ax, ay) = (turn.cos() * d, turn.sin() * d);
+                let k = r * 0.34;
+                self.shape(cx, cy, r, c(0.95), |x, y| {
+                    let d1 = ((x - ax).powi(2) + (y - ay).powi(2)).sqrt() - drop;
+                    let d2 = ((x + ax).powi(2) + (y + ay).powi(2)).sqrt() - drop;
+                    let h = (0.5 + 0.5 * (d2 - d1) / k).clamp(0.0, 1.0);
+                    d2 + (d1 - d2) * h - k * h * (1.0 - h)
+                });
             }
             Spin::Morph => {
                 // A quarter turn every 1.2 s, easing in and out, its corners melting round and
@@ -410,6 +478,48 @@ impl Renderer {
                 self.rounded_turned(cx, cy, h, h, h * (0.2 + 0.8 * round), a, c(0.9), 4.0 + (r * 0.13).max(1.0));
                 let h2 = r * 0.28;
                 self.rounded_turned(cx, cy, h2, h2, h2 * (1.0 - 0.8 * round), -a * 1.5, c(0.85), 1.0);
+            }
+            Spin::Atom => {
+                // Three orbits a third of a turn apart, the lot turning slowly; an electron round
+                // each, a third of the way behind the last; the nucleus beating.
+                let (a, b) = (r * 0.9, r * 0.32);
+                let spin = t * 0.35;
+                let line = (r * 0.08).max(0.9);
+                let tilts = [spin, spin + TAU / 3.0, spin + 2.0 * TAU / 3.0];
+                self.shape(cx, cy, r, c(0.38), |x, y| {
+                    let mut best = f32::MAX;
+                    for f in tilts {
+                        let (s, co) = f.sin_cos();
+                        let (qx, qy) = (x * co + y * s, -x * s + y * co);
+                        let k0 = ((qx / a).powi(2) + (qy / b).powi(2)).sqrt();
+                        let k1 = ((qx / (a * a)).powi(2) + (qy / (b * b)).powi(2)).sqrt().max(1e-6);
+                        best = best.min((k0 * (k0 - 1.0) / k1).abs() - line / 2.0);
+                    }
+                    best
+                });
+                for (i, f) in tilts.into_iter().enumerate() {
+                    let u = t * TAU / 1.1 + i as f32 * TAU / 3.0;
+                    let (s, co) = f.sin_cos();
+                    let (ex, ey) = (a * u.cos(), b * u.sin());
+                    self.circle(cx + ex * co - ey * s, cy + ex * s + ey * co, (r * 0.12).max(1.2), c(1.0));
+                }
+                let beat = (0.5 - 0.5 * (t * TAU / 1.6).cos()).powi(2);
+                self.circle(cx, cy, r * (0.15 + 0.05 * beat), c(0.9));
+            }
+            Spin::Prism => {
+                // A third of a turn every 1.2 s, easing in and out, its corners melting round and
+                // back; inside, a smaller one turning the other way, the other way round.
+                let q = t / 1.2;
+                let a = (q.floor() + ease(q.fract())) * TAU / 3.0;
+                let round = ease((t / 2.4).fract() * 2.0);
+                let line = (r * 0.13).max(1.0);
+                let outer = r * 0.86;
+                self.shape(cx, cy, r, c(0.9), |x, y| {
+                    let d = rounded_triangle(x, y, a, outer, 0.12 + 0.72 * round);
+                    (d + line / 2.0).abs() - line / 2.0
+                });
+                let inner = r * 0.36;
+                self.shape(cx, cy, inner, c(0.85), |x, y| rounded_triangle(x, y, -a * 1.5, inner, 0.84 - 0.72 * round));
             }
         }
     }
@@ -728,6 +838,60 @@ mod tests {
         }
         assert_eq!(row_key(&row), key, "the same row, the same key");
         assert_ne!(row_key(&row[..row.len() - 1]), key, "a shorter row, another key");
+    }
+
+    #[test]
+    fn a_rounded_triangle_is_measured_from_its_edge() {
+        use super::rounded_triangle as tri;
+        use std::f32::consts::TAU;
+        // Sharp: its corners `reach` from the middle (the top one up), its sides half that.
+        assert!(tri(0.0, -10.0, 0.0, 10.0, 0.0).abs() < 1e-3);
+        assert!((tri(0.0, 0.0, 0.0, 10.0, 0.0) + 5.0).abs() < 1e-3, "inside: as far as its sides");
+        assert!((tri(0.0, 5.0, 0.0, 10.0, 0.0)).abs() < 1e-3, "the bottom side");
+        assert!(tri(0.0, 10.0, 0.0, 10.0, 0.0) > 4.9, "below it: out");
+        // Turned a third, it's itself again; rounded, the sides stay and the corners come in.
+        assert!((tri(3.0, -4.0, TAU / 3.0, 10.0, 0.0) - tri(3.0, -4.0, 0.0, 10.0, 0.0)).abs() < 1e-3);
+        assert!(tri(0.0, 5.0, 0.0, 10.0, 0.8).abs() < 1e-3);
+        assert!(tri(0.0, -9.0, 0.0, 10.0, 0.8) > 1.0, "a rounded corner is in from where it was");
+    }
+
+    #[test]
+    fn every_spinner_keeps_to_its_place_and_morphs_into_the_next() {
+        use crate::grid::{Spin, Spinner};
+        use crate::render::{Back, Renderer};
+        let kinds = [Spin::Pulse, Spin::Petals, Spin::Orbit, Spin::Morph, Spin::Atom, Spin::Prism];
+        let (cx, cy, r) = (40.0, 30.0, 9.0);
+        let drawn = |s: Spinner| {
+            let mut re = Renderer::with(Back::Quads, String::new());
+            re.begin(100, 60);
+            re.spinner(&s, cx, cy, r, [0.5, 0.6, 0.9, 1.0]);
+            // Each quad's middle and its reach: (x, y, w, h, alpha).
+            re.v.as_chunks::<{ super::QW }>()
+                .0
+                .iter()
+                .map(|q| {
+                    let f = |i: usize| f32::from_bits(q[i]);
+                    (f(0), f(1), f(2), f(3), q[11].to_ne_bytes()[3])
+                })
+                .collect::<Vec<_>>()
+        };
+        for kind in kinds {
+            for t in [0.0, 0.37, 1.1, 1.9, 2.6] {
+                let quads = drawn(Spinner { y: 0, x: 0, kind, t, colour: 0, size: 0.4, prev: None, mix: 1.0 });
+                assert!(!quads.is_empty(), "{kind:?} at {t}");
+                for (x, y, w, h, _) in &quads {
+                    // (A quad's reach takes a pixel more, for its antialiased edge.)
+                    let far = ((x - cx).abs() + w - 1.0).max((y - cy).abs() + h - 1.0);
+                    assert!(far <= r + 2.5, "{kind:?} at {t}: a quad reaches {far} from the middle");
+                }
+            }
+        }
+        // Mid-morph, both are there, each faded; done, only the new one.
+        let half = drawn(Spinner { y: 0, x: 0, kind: Spin::Prism, t: 0.5, colour: 0, size: 0.4, prev: Some(Spin::Atom), mix: 0.4 });
+        let new = drawn(Spinner { y: 0, x: 0, kind: Spin::Prism, t: 0.5, colour: 0, size: 0.4, prev: Some(Spin::Atom), mix: 1.0 });
+        let old = drawn(Spinner { y: 0, x: 0, kind: Spin::Atom, t: 0.5, colour: 0, size: 0.4, prev: None, mix: 1.0 });
+        assert!(half.len() > new.len() && half.iter().all(|q| q.4 < 255), "{} {}", half.len(), new.len());
+        assert!(old.iter().any(|q| q.4 == 255) && new.iter().any(|q| q.4 > 200));
     }
 
     #[test]

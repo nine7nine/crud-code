@@ -451,6 +451,8 @@ pub struct Pane {
     arrivals: Option<Arrivals>,
     /// The working line moved in the last frame drawn (the window draws more often for it).
     pub shimmering: bool,
+    /// The status word at the footer's end, and when it became that (a ripple goes through it).
+    status_seen: Option<(String, Instant)>,
     /// The account's own status line (settings.json `statusLine`), under the input box.
     sl: crate::statusline::StatusLine,
     /// `--name`: the session's name, given once it has an id.
@@ -636,6 +638,11 @@ fn turn_word(turn: usize, t: f64, calm: bool) -> (usize, bool, f64) {
 /// The light through the working line's words: half its width, in columns.
 const SWEEP_HALF: f32 = 3.5;
 
+/// The footer's status word: how long the ripple through it takes when it changes, and how often
+/// (seconds) a glint goes through it while Claude works.
+const STATUS_RIPPLE: Duration = Duration::from_millis(550);
+const STATUS_GLINT: f64 = 3.2;
+
 /// Where the light's middle is in words `n` columns wide, `t` seconds into the turn (columns from
 /// the first): it sweeps left to right from off one end to off the other, rests, goes again.
 fn sweep(n: usize, t: f64) -> f32 {
@@ -668,9 +675,9 @@ enum Letters {
     Breathe,
 }
 
-const SPIN_LOOKS: [SpinLook; 5] = {
+const SPIN_LOOKS: [SpinLook; 7] = {
     use crate::grid::Spin::*;
-    [SpinLook::Star, SpinLook::Drawn(Pulse), SpinLook::Drawn(Petals), SpinLook::Drawn(Orbit), SpinLook::Drawn(Morph)]
+    [SpinLook::Star, SpinLook::Drawn(Pulse), SpinLook::Drawn(Petals), SpinLook::Drawn(Orbit), SpinLook::Drawn(Morph), SpinLook::Drawn(Atom), SpinLook::Drawn(Prism)]
 };
 const LETTERS: [Letters; 4] = [Letters::Sweep, Letters::Lift, Letters::Waves, Letters::Breathe];
 
@@ -696,10 +703,10 @@ enum LineLight {
 const LINE_LIGHTS: [LineLight; 7] = [LineLight::Beam, LineLight::Back, LineLight::Bounce, LineLight::Split, LineLight::Meet, LineLight::Twinkle, LineLight::Glow];
 
 /// The working line's look for word `n`, changing with its word: the spinners in turn, the
-/// letters' light and the line's on counts of their own (five, four and seven, sharing no factor:
-/// every combination comes).
+/// letters' light and the line's on counts of their own (seven, four and seven; the line's a step
+/// further on each time round the spinners, so every combination comes).
 fn look(n: usize) -> (SpinLook, Letters, LineLight) {
-    (SPIN_LOOKS[n % SPIN_LOOKS.len()], LETTERS[n % LETTERS.len()], LINE_LIGHTS[n % LINE_LIGHTS.len()])
+    (SPIN_LOOKS[n % SPIN_LOOKS.len()], LETTERS[n % LETTERS.len()], LINE_LIGHTS[(n + n / SPIN_LOOKS.len()) % LINE_LIGHTS.len()])
 }
 
 /// The light on a line `w` columns long, `t` seconds in.
@@ -1060,6 +1067,7 @@ impl Pane {
             working: None,
             arrivals: None,
             shimmering: false,
+            status_seen: None,
             sl: Default::default(),
             sl_size: None,
             select_tail: None,
@@ -1507,6 +1515,7 @@ impl Pane {
             || !self.jobs.is_empty()
             || self.toast.as_ref().is_some_and(|(_, t)| Instant::now() < *t)
             || self.redraw_until.is_some_and(|t| Instant::now() < t + Duration::from_millis(150))
+            || self.status_seen.as_ref().is_some_and(|(_, at)| at.elapsed() < STATUS_RIPPLE)
             || (self.sel.drag && self.drag_edge.0 != 0)
     }
 
@@ -2429,11 +2438,17 @@ impl Pane {
                 SpinLook::Star => _ = g.put_char_yx(spin_top, 0, SPIN[(t / SPIN_STEP) as usize % SPIN.len()]),
                 SpinLook::Drawn(kind) => {
                     g.put_char_yx(spin_top, 0, ' ');
-                    // A new word's spinner grows in.
+                    // A new word's spinner morphs out of the last one's; the turn's first (or one
+                    // after the star) grows in.
+                    let prev = match look(seed.wrapping_sub(1)).0 {
+                        SpinLook::Drawn(p) if busy && !first && p != kind => Some(p),
+                        _ => None,
+                    };
+                    let mix = (since_word / 0.45).min(1.0) as f32;
                     let grow = (since_word / 0.35).min(1.0) as f32;
                     let full = if spin == 2 { 0.62 } else { 0.44 };
-                    let size = full * (1.0 - (1.0 - grow).powi(3));
-                    g.spinner(crate::grid::Spinner { y: spin_top, x: 0, kind, t: t as f32, colour: ramp[1], size });
+                    let size = if prev.is_some() { full } else { full * (1.0 - (1.0 - grow).powi(3)) };
+                    g.spinner(crate::grid::Spinner { y: spin_top, x: 0, kind, t: t as f32, colour: ramp[1], size, prev, mix });
                 }
             }
             // The word, how long and how much: one phrase, lit together; the keys after, aside.
@@ -2544,8 +2559,10 @@ impl Pane {
         // (What's drawn from here on goes over the working line: its spinner and light don't
         // show through a toast, the / menu or a note.)
         let under = g.panels().len();
-        if r_footer >= 0 {
-            self.draw_footer(g, r_footer, w, modecol);
+        if r_footer >= 0
+            && let Some((status, x, col)) = self.draw_footer(g, r_footer, w, modecol)
+        {
+            self.status_light(g, r_footer, &status, x, col, now);
         }
 
         // ---- overlays ----
@@ -2907,7 +2924,8 @@ impl Pane {
         }
     }
 
-    fn draw_footer(&self, g: &mut Grid, row: i32, w: i32, modecol: u32) {
+    /// The footer; where its status word went, if it did: (the word, its column, its colour).
+    fn draw_footer(&self, g: &mut Grid, row: i32, w: i32, modecol: u32) -> Option<(String, i32, u32)> {
         let s = &self.s;
         g.set_bg_default();
         let norm: [(&str, u32); 15] = [
@@ -3021,10 +3039,12 @@ impl Pane {
         // Room for the status, however long it is ("carries on at Sat 15:01"). (The session's id
         // is in /status.)
         let mut room_x = w - STATEW.max(str_width(status)) - 2;
+        let mut shown = None;
         // (No money figure: a plan's use shows in the header's bars and /usage.)
         if stx > fx + 1 {
             g.set_fg(scol);
             g.put_str_yx(row, stx, status);
+            shown = Some((status.to_string(), stx, scol));
             // The prompt cache's time left, beside it: "cache 38m · idle".
             if let Some((t, col)) = self.cache_left(crate::session::now_secs()) {
                 let x = stx - 3 - str_width(&t);
@@ -3050,6 +3070,36 @@ impl Pane {
                 g.put_str_yx(row, x, &note);
             }
         }
+        shown
+    }
+
+    /// The status word's light: a ripple through it, its letters rising, when it changes; while
+    /// Claude works, a glint through it now and then.
+    fn status_light(&mut self, g: &mut Grid, y: i32, status: &str, x: i32, col: u32, now: Instant) {
+        let at = match &self.status_seen {
+            Some((s, at)) if s == status => *at,
+            // (The first one seen is just there.)
+            None => now.checked_sub(Duration::from_secs(60)).unwrap_or(now),
+            Some(_) => now,
+        };
+        self.status_seen = Some((status.to_string(), at));
+        let since = now.saturating_duration_since(at).as_secs_f64();
+        let n = str_width(status) as f32;
+        let half = 2.5;
+        let across = |f: f64| x as f32 - half + (n + 2.0 * half) * f as f32;
+        let ramp = [col, col, crate::desk::mix(col, 0xffffff, 0.6)];
+        let ripple = STATUS_RIPPLE.as_secs_f64();
+        let (light, lift) = if since < ripple {
+            let f = since / ripple;
+            (crate::grid::Light::Band { at: across(1.0 - (1.0 - f).powi(3)), half }, 0.14)
+        } else if self.s.busy && (since - ripple) % STATUS_GLINT < 0.8 {
+            (crate::grid::Light::Band { at: across((since - ripple) % STATUS_GLINT / 0.8), half }, 0.0)
+        } else {
+            return;
+        };
+        g.sheen(crate::grid::Sheen { y, x0: x, x1: x + n as i32, light, was: None, lift, ramp });
+        // Smoothly: drawn as often as the working line's light.
+        self.shimmering = true;
     }
 
     fn draw_menu(&mut self, g: &mut Grid, box_top: i32, hdr: i32, w: i32) {
@@ -6107,6 +6157,41 @@ mod tests {
         // A format jiff can't use: no time rather than a crash.
         assert_eq!(stamp(at, "%H:%M %", &jiff::tz::TimeZone::UTC), "");
         assert_eq!(stamp(at, "%I:%M %p", &jiff::tz::TimeZone::UTC), "01:23 AM");
+    }
+
+    #[test]
+    fn the_status_word_ripples_when_it_changes_and_glints_while_claude_works() {
+        let account = crate::config::Account { name: "personal".into(), config_dir: Some("/nonexistent".into()), work: false };
+        let mut s = Session::new(account, "/tmp".into(), "true".into(), std::sync::Arc::new(|| {}));
+        s.alive = true;
+        s.status = "idle".into();
+        let mut p = Pane::bare(s, std::sync::Arc::new(|| {}));
+        let mut g = Grid::new(24, 120);
+        let lit =
+            |g: &Grid, word: &str| g.sheens().iter().find(|sh| (0..120).map(|x| g.cell(sh.y, x).ch).collect::<String>().trim_end().ends_with(word) && sh.x1 - sh.x0 == word.len() as i32).copied();
+        let t0 = Instant::now();
+        // The first word seen is just there.
+        p.draw(&mut g, t0);
+        assert!(lit(&g, "idle").is_none());
+        // Changed: a ripple goes through it, its letters rising, and it's drawn often meanwhile.
+        p.s.status = "tool".into();
+        p.draw(&mut g, t0 + Duration::from_millis(10));
+        let first = lit(&g, "tool").expect("a ripple");
+        assert!(first.lift > 0.0 && p.shimmering && p.animating());
+        p.draw(&mut g, t0 + Duration::from_millis(300));
+        let later = lit(&g, "tool").expect("still rippling");
+        let at = |sh: crate::grid::Sheen| if let crate::grid::Light::Band { at, .. } = sh.light { at } else { f32::NAN };
+        assert!(at(later) > at(first), "it moves along");
+        // Done, and idle: still. Working: a glint now and then, its letters staying put.
+        p.draw(&mut g, t0 + Duration::from_millis(2000));
+        assert!(lit(&g, "tool").is_none());
+        p.s.busy = true;
+        let glints = (0..40).filter_map(|k| {
+            p.draw(&mut g, t0 + Duration::from_millis(2000 + k * 100));
+            lit(&g, "tool")
+        });
+        let glints: Vec<_> = glints.collect();
+        assert!(!glints.is_empty() && glints.len() < 40 && glints.iter().all(|sh| sh.lift == 0.0), "{}", glints.len());
     }
 
     #[test]
