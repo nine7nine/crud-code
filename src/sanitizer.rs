@@ -910,7 +910,8 @@ pub fn draw(d: &mut crate::desk::Desk, band: &crate::pics::Band, s: &Shown, at: 
     let x = at.0 + band.col as f32 * cw;
     let top = at.1 + band.row as f32 * ch;
     let full = band.cols as f32 * cw;
-    let w = (full - d.u(10.0)).min(d.u(1100.0)).max(d.u(160.0));
+    // As wide as the conversation: no dead space beside it.
+    let w = (full - d.u(10.0)).max(d.u(160.0));
     let mut h = None;
     for &(y0, y1) in &band.open {
         let clip = Rect::new(x - 2.0, at.1 + y0 as f32 * ch, full + 4.0, (y1 - y0) as f32 * ch);

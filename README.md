@@ -241,8 +241,11 @@ it too.
   they are, not the log. A work tab's log is read inside its sandbox.
 - **GitHub repositories:** ask about your GitHub, your repositories or one repository's stats
   and Claude uses Crud-Code's `show_github` tool rather than running `gh` itself. Your (or
-  someone's) repositories in a panel, latest first: each with its description, what it's forked
-  from, its language, stars, forks and when it was last pushed to. Or one repository: its
+  someone's) profile in a panel: the last year's contributions calendar (GitHub's greens; the
+  pointer over a day says how many), what they were (commits, pull requests, issues, reviews),
+  the repositories most contributed to, the best day and the streaks; then the repositories,
+  latest first, each with its description, what it's forked from, its language, stars, forks
+  and when it was last pushed to. Or one repository: its
   stars, forks, watchers, open issues and pull requests and latest release, its topics, a bar of
   its languages, its recent commits and its workflow runs (passed, failed or running). A click
   on a repository or commit opens it on GitHub. Claude hears a short summary. Crud-Code runs the

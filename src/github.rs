@@ -91,9 +91,35 @@ pub struct Detail {
     pub runs: Vec<Run>,
 }
 
+/// A day on the contributions calendar: how many, and GitHub's level for it (0 none, 1–4 its
+/// quartiles).
+#[derive(Clone, Copy, Debug)]
+pub struct Day {
+    pub date: jiff::civil::Date,
+    pub count: u32,
+    pub level: u8,
+    /// 0 Sunday … 6 Saturday.
+    pub weekday: u8,
+}
+
+/// Someone's last year on GitHub: the calendar, and what the contributions were.
+#[derive(Clone, Debug, Default)]
+pub struct Activity {
+    pub total: u64,
+    /// Week by week, oldest first.
+    pub weeks: Vec<Vec<Day>>,
+    pub commits: u64,
+    pub prs: u64,
+    pub issues: u64,
+    pub reviews: u64,
+    /// Repositories committed to, and the most committed to: (owner/name, page, commits).
+    pub repos: u64,
+    pub top: Vec<(String, String, u64)>,
+}
+
 #[derive(Debug)]
 pub enum Data {
-    List { owner: String, repos: Vec<Repo>, cut: bool },
+    List { owner: String, repos: Vec<Repo>, cut: bool, activity: Option<Activity> },
     One(Box<Detail>),
 }
 
@@ -147,7 +173,88 @@ pub fn list(json: &str, owner: &str, limit: u64) -> Result<Data, String> {
     repos.sort_by_key(|r| std::cmp::Reverse(r.when));
     let owner = repos.first().and_then(|r| r.full.split_once('/')).map_or(owner.to_string(), |(o, _)| o.to_string());
     let cut = repos.len() as u64 >= limit;
-    Ok(Data::List { owner, repos, cut })
+    Ok(Data::List { owner, repos, cut, activity: None })
+}
+
+/// What's asked of GitHub for someone's activity (GraphQL).
+const ACTIVITY: &str = "contributionsCollection { totalCommitContributions totalIssueContributions totalPullRequestContributions totalPullRequestReviewContributions totalRepositoriesWithContributedCommits contributionCalendar { totalContributions weeks { contributionDays { date contributionCount contributionLevel weekday } } } commitContributionsByRepository(maxRepositories: 3) { repository { nameWithOwner url } contributions { totalCount } } }";
+
+/// The GraphQL answer about the viewer (or a user): their activity, if they have one (an
+/// organisation hasn't).
+pub fn activity(json: &str) -> Option<Activity> {
+    let v: Value = serde_json::from_str(json).ok()?;
+    let c = &v["data"].as_object()?.values().next()?["contributionsCollection"];
+    let cal = &c["contributionCalendar"];
+    let weeks: Vec<Vec<Day>> = cal["weeks"]
+        .as_array()?
+        .iter()
+        .map(|w| {
+            w["contributionDays"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|d| {
+                    Some(Day {
+                        date: d["date"].as_str()?.parse().ok()?,
+                        count: u32::try_from(d["contributionCount"].as_u64()?).ok()?,
+                        level: match d["contributionLevel"].as_str()? {
+                            "FIRST_QUARTILE" => 1,
+                            "SECOND_QUARTILE" => 2,
+                            "THIRD_QUARTILE" => 3,
+                            "FOURTH_QUARTILE" => 4,
+                            _ => 0,
+                        },
+                        weekday: d["weekday"].as_u64()?.min(6) as u8,
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .filter(|w| !w.is_empty())
+        .collect();
+    let n = |k: &str| c[k].as_u64().unwrap_or(0);
+    Some(Activity {
+        total: cal["totalContributions"].as_u64()?,
+        weeks,
+        commits: n("totalCommitContributions"),
+        prs: n("totalPullRequestContributions"),
+        issues: n("totalIssueContributions"),
+        reviews: n("totalPullRequestReviewContributions"),
+        repos: n("totalRepositoriesWithContributedCommits"),
+        top: c["commitContributionsByRepository"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| {
+                let name = r["repository"]["nameWithOwner"].as_str()?.to_string();
+                let url = r["repository"]["url"].as_str().map_or_else(|| format!("https://github.com/{name}"), str::to_string);
+                Some((name, url, r["contributions"]["totalCount"].as_u64().unwrap_or(0)))
+            })
+            .collect(),
+    })
+}
+
+/// "3,162".
+fn thousands(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (k, c) in s.chars().enumerate() {
+        if k > 0 && (s.len() - k).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// "99%", "0.2%", "<0.1%".
+fn share(n: u64, of: u64) -> String {
+    let p = n as f64 * 100.0 / of.max(1) as f64;
+    match p {
+        _ if n == 0 => "0%".into(),
+        p if p >= 10.0 => format!("{p:.0}%"),
+        p if p >= 0.1 => format!("{p:.1}%"),
+        _ => "<0.1%".into(),
+    }
 }
 
 /// `gh repo view`'s JSON, with `gh api …/commits` and `gh run list` (when they answered).
@@ -199,7 +306,10 @@ pub fn detail(json: &str, commits: Option<&str>, runs: Option<&str>) -> Result<D
 impl Shown {
     pub fn new(data: Data) -> Shown {
         let links = match &data {
-            Data::List { owner, repos, .. } => std::iter::once(format!("https://github.com/{owner}")).chain(repos.iter().map(|r| r.url.clone())).collect(),
+            // Their page, their repositories, then those they've committed to most.
+            Data::List { owner, repos, activity, .. } => {
+                std::iter::once(format!("https://github.com/{owner}")).chain(repos.iter().map(|r| r.url.clone())).chain(activity.iter().flat_map(|a| a.top.iter().map(|t| t.1.clone()))).collect()
+            }
             Data::One(d) => std::iter::once(d.repo.url.clone()).chain(d.commits.iter().map(|c| format!("{}/commit/{}", d.repo.url, c.sha))).collect(),
         };
         Shown { data, links, all: Default::default(), fit: crate::panel::Fit::default() }
@@ -208,9 +318,10 @@ impl Shown {
     /// Rows it might take before it's drawn and known.
     pub fn guess(&self) -> usize {
         match &self.data {
-            Data::List { repos, .. } => {
+            Data::List { repos, activity, .. } => {
+                let more = if activity.is_some() { 17.0 } else { 0.0 };
                 let n = if self.all.load(std::sync::atomic::Ordering::Relaxed) { repos.len() } else { repos.len().min(SHOWN) };
-                (4.0 + repos.iter().take(n).map(|r| if r.line().is_empty() { 1.8 } else { 2.5 }).sum::<f32>() + if n < repos.len() { 1.8 } else { 0.0 }).ceil() as usize
+                (4.0 + more + repos.iter().take(n).map(|r| if r.line().is_empty() { 1.8 } else { 2.5 }).sum::<f32>() + if n < repos.len() { 1.8 } else { 0.0 }).ceil() as usize
             }
             Data::One(d) => (9.5 + if d.languages.is_empty() { 0.0 } else { 4.0 } + d.commits.len() as f32 * 1.6 + 2.0 + d.runs.len() as f32 * 1.6 + 2.0).ceil() as usize,
         }
@@ -220,17 +331,30 @@ impl Shown {
     pub fn reply(&self) -> String {
         let n = count;
         match &self.data {
-            Data::List { owner, repos, cut } => {
+            Data::List { owner, repos, cut, activity } => {
                 let stars: u64 = repos.iter().map(|r| r.stars).sum();
                 let forks = repos.iter().filter(|r| r.fork).count();
                 let names: Vec<&str> = repos.iter().take(8).map(|r| r.name.as_str()).collect();
+                let did = activity.as_ref().map_or(String::new(), |a| {
+                    let top: Vec<&str> = a.top.iter().map(|t| t.0.as_str()).collect();
+                    format!(
+                        " {} contributions in the last year ({}, {}, {}, {}){}.",
+                        thousands(a.total),
+                        n(a.commits, "commit"),
+                        n(a.prs, "pull request"),
+                        n(a.issues, "issue"),
+                        n(a.reviews, "review"),
+                        if top.is_empty() { String::new() } else { format!(", most to {}", top.join(", ")) }
+                    )
+                });
                 format!(
-                    "Shown to the user: {owner}'s {}{} ({} in all{}). Most recently changed: {}. They see the list (each with its description, language, stars and when it changed), so there's no need to repeat it.",
+                    "Shown to the user: {owner}'s {}{} ({} in all{}). Most recently changed: {}.{did} They see the list (each with its description, language, stars and when it changed){}, so there's no need to repeat it.",
                     if *cut { "most recent " } else { "" },
                     n(repos.len() as u64, "repository"),
                     n(stars, "star"),
                     if forks > 0 { format!(", {forks} of them forks") } else { String::new() },
-                    names.join(", ")
+                    names.join(", "),
+                    if activity.is_some() { " and the contributions calendar" } else { "" }
                 )
             }
             Data::One(d) => {
@@ -288,7 +412,7 @@ fn count(k: u64, one: &str) -> String {
 pub fn definition() -> Value {
     serde_json::json!({
         "name": "show_github",
-        "description": "Show the user GitHub repositories in Crud-Code, the app this conversation runs in, as a neat panel: someone's (by default the user's own) repositories with their descriptions, languages, stars, forks and when they last changed; or one repository's figures (stars, forks, watchers, open issues and pull requests, latest release), languages, recent commits and workflow runs. Use it whenever the user asks about their GitHub, their repositories or a repository's stats, instead of running gh or git yourself. Crud-Code runs the GitHub CLI for it, logged in as this tab's account. You get back a short summary; the user sees the rest, so don't repeat it.",
+        "description": "Show the user GitHub repositories in Crud-Code, the app this conversation runs in, as a neat panel: someone's (by default the user's own) profile, with the last year's contributions calendar and what they were, then their repositories with their descriptions, languages, stars, forks and when they last changed; or one repository's figures (stars, forks, watchers, open issues and pull requests, latest release), languages, recent commits and workflow runs. Use it whenever the user asks about their GitHub, their repositories or a repository's stats, instead of running gh or git yourself. Crud-Code runs the GitHub CLI for it, logged in as this tab's account. You get back a short summary; the user sees the rest, so don't repeat it.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -412,7 +536,17 @@ pub fn run(input: &Value, ctx: &Ctx) -> (String, bool, Option<Shown>) {
         let mut args = vec!["repo", "list"];
         args.extend(owner_arg);
         args.extend(["--limit", &limit_s, "--json", "name,nameWithOwner,description,isFork,isPrivate,isArchived,stargazerCount,forkCount,primaryLanguage,updatedAt,pushedAt,url,parent"]);
-        gh(ctx, &args).and_then(|v| list(&v, owner_arg.unwrap_or("you"), limit))
+        gh(ctx, &args).and_then(|v| list(&v, owner_arg.unwrap_or("you"), limit)).map(|mut data| {
+            // Their last year, as GitHub's profile has it (an organisation has none).
+            if let Data::List { activity, .. } = &mut data {
+                let got = match owner_arg {
+                    None => gh(ctx, &["api", "graphql", "-f", &format!("query=query {{ viewer {{ login {ACTIVITY} }} }}")]),
+                    Some(o) => gh(ctx, &["api", "graphql", "-f", &format!("query=query($login: String!) {{ user(login: $login) {{ login {ACTIVITY} }} }}"), "-f", &format!("login={o}")]),
+                };
+                *activity = got.ok().and_then(|j| crate::github::activity(&j));
+            }
+            data
+        })
     };
     match got {
         Ok(data) => {
@@ -489,7 +623,8 @@ pub fn draw(d: &mut Desk, band: &Band, s: &Shown, at: (f32, f32), cell: (f32, f3
     let x = at.0 + band.col as f32 * cw;
     let top = at.1 + band.row as f32 * ch;
     let full = band.cols as f32 * cw;
-    let w = (full - d.u(10.0)).min(d.u(1000.0)).max(d.u(160.0));
+    // As wide as the conversation: no dead space beside it.
+    let w = (full - d.u(10.0)).max(d.u(160.0));
     let mut h = None;
     for &(y0, y1) in &band.open {
         let clip = Rect::new(x - 2.0, at.1 + y0 as f32 * ch, full + 4.0, (y1 - y0) as f32 * ch);
@@ -600,6 +735,247 @@ fn header(
     h
 }
 
+/// A contributions level's colour: GitHub's greens (its light or dark ones), none a faint square.
+fn level_colour(l: &desk::Look, level: u8) -> u32 {
+    const DARK: [u32; 4] = [0x0e4429, 0x006d32, 0x26a641, 0x39d353];
+    const LIGHT: [u32; 4] = [0x9be9a8, 0x40c463, 0x30a14e, 0x216e39];
+    match level {
+        0 => desk::mix(l.card, l.fg, 0.08),
+        k => (if l.light { LIGHT } else { DARK })[usize::from(k.min(4) - 1)],
+    }
+}
+
+/// "Contributed to A, B and 15 other repositories", as words that wrap (a repository's name is
+/// one, and a link: `link` the first's).
+fn contributed(a: &Activity, link: usize) -> Vec<(String, Option<usize>)> {
+    if a.top.is_empty() {
+        return format!("{} commits in the last year.", thousands(a.commits)).split(' ').map(|w| (w.to_string(), None)).collect();
+    }
+    let others = a.repos.saturating_sub(a.top.len() as u64);
+    let mut out: Vec<(String, Option<usize>)> = vec![("Contributed".into(), None), ("to".into(), None)];
+    let n = a.top.len();
+    for (k, t) in a.top.iter().enumerate() {
+        // "A, B and C" when they're all; "A, B, C and 15 other repositories" when not.
+        if k + 1 == n && k > 0 && others == 0 {
+            out.push(("and".into(), None));
+        }
+        let comma = if others > 0 { k + 1 < n } else { k + 2 < n };
+        out.push((format!("{}{}", t.0, if comma { "," } else { "" }), Some(link + k)));
+    }
+    if others > 0 {
+        let rest = format!("and {others} other {}", if others == 1 { "repository" } else { "repositories" });
+        out.extend(rest.split(' ').map(|w| (w.to_string(), None)));
+    }
+    out
+}
+
+/// Its best day, longest run of days with contributions, and the run up to today (or
+/// yesterday, if there are none yet today).
+fn streaks(a: &Activity) -> (Option<Day>, usize, usize) {
+    let all: Vec<&Day> = a.weeks.iter().flatten().collect();
+    let best = all.iter().filter(|d| d.count > 0).max_by_key(|d| (d.count, d.date)).map(|d| **d);
+    let (mut longest, mut run) = (0, 0);
+    for d in &all {
+        run = if d.count > 0 { run + 1 } else { 0 };
+        longest = longest.max(run);
+    }
+    let skip = usize::from(all.last().is_some_and(|d| d.count == 0));
+    let current = all.iter().rev().skip(skip).take_while(|d| d.count > 0).count();
+    (best, longest, current)
+}
+
+/// "1 day", "23 days".
+fn days(n: usize) -> String {
+    format!("{n} day{}", if n == 1 { "" } else { "s" })
+}
+
+/// The overview: a contributions calendar and what they were (beside it if there's room, else
+/// under it), each under its title. `link`: the first repository's link. Its height.
+#[allow(clippy::too_many_arguments)]
+fn overview(d: &mut Desk, a: &Activity, link: usize, x: f32, y: f32, w: f32, mouse: Option<(f32, f32)>, hit: &mut dyn FnMut(Rect, crate::panel::Act)) -> f32 {
+    let l = d.look;
+    let (pad, gap) = (d.u(16.0), d.u(10.0));
+    let bp = crate::report::pitch(d, desk::BODY);
+    let lp = crate::report::pitch(d, desk::SMALL);
+    let under = |r: &Rect| mouse.is_some_and(|(mx, my)| r.contains(mx, my));
+    // The calendar's squares as big as fill it; side by side with the rest if that still leaves
+    // that room; the latest weeks only if even small ones won't fit.
+    let label_w = d.width("Wed", desk::SMALL, false) + d.u(8.0);
+    let (most, least, room) = (d.u(22.0), d.u(9.0), d.u(340.0));
+    let all = a.weeks.len().max(1);
+    let heading = format!("{} contribution{} in the last year", thousands(a.total), if a.total == 1 { "" } else { "s" });
+    // (At least as wide as its heading, and its dates beside Less ■■■■■ More.)
+    let least_w = 2.0 * pad + (d.width(&heading, desk::BODY, true)).max(d.width("Mmm 00, 0000 – Mmm 00, 0000", desk::SMALL, false) + d.u(150.0));
+    let fit = (w - 2.0 * pad - label_w) / all as f32;
+    let cal_need = (2.0 * pad + label_w + all as f32 * most).max(least_w);
+    let beside = fit > most && w - cal_need - gap >= room;
+    let col = if beside { most } else { fit.max(least) };
+    let shown = (((w - 2.0 * pad - label_w) / col).floor() as usize).clamp(1, all).min(a.weeks.len());
+    let weeks = &a.weeks[a.weeks.len() - shown..];
+    let cal_w = if beside { cal_need } else { w };
+    let sq = (col * 0.8).round();
+    let cal_h = pad + bp + d.u(8.0) + lp + 6.0 * col + sq + d.u(10.0) + lp + pad;
+    // What they were: where to, then each kind as a bar.
+    let (ax, aw) = if beside { (x + cal_w + gap, w - cal_w - gap) } else { (x, w) };
+    let kinds = [("Commits", a.commits), ("Pull requests", a.prs), ("Issues", a.issues), ("Code reviews", a.reviews)];
+    let of: u64 = kinds.iter().map(|k| k.1).sum();
+    let row_h = d.u(30.0);
+    let words = contributed(a, link);
+    let space = d.width(" ", desk::BODY, false);
+    // The words laid from (x0, y0) within `w0`, drawn if `draw`: their height.
+    let flow = |d: &mut Desk, x0: f32, y0: f32, w0: f32, draw: bool, hit: &mut dyn FnMut(Rect, crate::panel::Act)| -> f32 {
+        let (mut px, mut py) = (x0, y0);
+        for (t, to) in &words {
+            let tw = d.width(t, desk::BODY, to.is_some());
+            if px > x0 && px + tw > x0 + w0 {
+                (px, py) = (x0, py + bp);
+            }
+            if draw {
+                let cy = py + bp / 2.0;
+                match to {
+                    Some(k) => {
+                        let name = t.trim_end_matches(',');
+                        let nw = d.width(name, desk::BODY, true);
+                        let q = Rect::new(px, py, nw, bp);
+                        let c = if under(&q) { l.fg } else { l.accent };
+                        d.text(px, cy, name, desk::BODY, true, c);
+                        if name.len() < t.len() {
+                            d.text(px + nw, cy, ",", desk::BODY, false, l.dim);
+                        }
+                        if under(&q) {
+                            d.fill(Rect::new(px, (cy + bp * 0.32).round(), nw, d.u(1.0).max(1.0)), 0.0, c);
+                        }
+                        hit(q, crate::panel::Act::Link(*k as u32));
+                    }
+                    None => {
+                        d.text(px, cy, t, desk::BODY, false, l.dim);
+                    }
+                }
+            }
+            px += tw + space;
+        }
+        py + bp - y0
+    };
+    let words_h = flow(d, ax + pad, 0.0, aw - 2.0 * pad, false, &mut |_, _| {});
+    let figs_h = d.u(10.0) + bp + lp + d.u(4.0);
+    let act_h = pad + words_h + d.u(10.0) + kinds.len() as f32 * row_h + figs_h + pad - d.u(4.0);
+    let card_h = if beside { cal_h.max(act_h) } else { cal_h };
+    let title_h = bp + d.u(10.0);
+    let title = |d: &mut Desk, tx: f32, ty: f32, t: &str| {
+        d.text(tx + d.u(4.0), ty + d.u(4.0) + bp / 2.0, t, desk::BODY, true, l.accent);
+    };
+    // The calendar.
+    title(d, x, y, "Contributions");
+    let top = y + title_h;
+    d.card(Rect::new(x, top, cal_w, card_h));
+    let ix = x + pad;
+    d.text(ix, top + pad + bp / 2.0, &heading, desk::BODY, true, l.fg);
+    let months_y = top + pad + bp + d.u(8.0);
+    let gx = ix + label_w;
+    let gy = months_y + lp;
+    // Months, where each starts (none crowding the next).
+    let mut marks: Vec<(usize, jiff::civil::Date)> = Vec::new();
+    for (k, wk) in weeks.iter().enumerate() {
+        let first = wk[0].date;
+        if k == 0 || weeks[k - 1][0].date.month() != first.month() {
+            marks.push((k, first));
+        }
+    }
+    let crowd = (d.width("Mmm", desk::SMALL, false) / col).ceil() as usize + 1;
+    for (n, &(k, date)) in marks.iter().enumerate() {
+        if marks.get(n + 1).is_some_and(|&(next, _)| next - k < crowd) {
+            continue;
+        }
+        d.text((gx + k as f32 * col).round(), months_y + lp / 2.0, &date.strftime("%b").to_string(), desk::SMALL, false, l.dim);
+    }
+    for (row, name) in [(1.0, "Mon"), (3.0, "Wed"), (5.0, "Fri")] {
+        d.text(ix, gy + row * col + sq / 2.0, name, desk::SMALL, false, l.dim);
+    }
+    let mut hovered: Option<Day> = None;
+    let rad = (sq * 0.22).round();
+    for (k, wk) in weeks.iter().enumerate() {
+        for day in wk {
+            let q = Rect::new((gx + k as f32 * col).round(), (gy + f32::from(day.weekday) * col).round(), sq, sq);
+            if under(&q) {
+                hovered = Some(*day);
+                let o = d.u(1.5);
+                d.fill(Rect::new(q.x - o, q.y - o, q.w + 2.0 * o, q.h + 2.0 * o), rad + o, l.fg);
+            }
+            d.fill(q, rad, level_colour(&l, day.level));
+        }
+    }
+    // The day under the pointer (else the year's dates), and Less ■■■■■ More.
+    let by = gy + 6.0 * col + sq + d.u(10.0) + lp / 2.0;
+    let said = match hovered {
+        Some(day) => {
+            let when = day.date.strftime("%A, %b %-d, %Y");
+            match day.count {
+                0 => format!("No contributions on {when}"),
+                1 => format!("1 contribution on {when}"),
+                n => format!("{} contributions on {when}", thousands(u64::from(n))),
+            }
+        }
+        None => match (weeks.first().and_then(|w| w.first()), weeks.last().and_then(|w| w.last())) {
+            (Some(a0), Some(z)) => format!("{} – {}", a0.date.strftime("%b %-d, %Y"), z.date.strftime("%b %-d, %Y")),
+            _ => String::new(),
+        },
+    };
+    let lsq = sq.min(d.u(11.0));
+    let mut lx = x + cal_w - pad - d.width("More", desk::SMALL, false);
+    d.text(lx, by, "More", desk::SMALL, false, l.dim);
+    for level in (0..5).rev() {
+        lx -= lsq + d.u(3.0);
+        d.fill(Rect::new(lx, (by - lsq / 2.0).round(), lsq, lsq), (lsq * 0.22).round(), level_colour(&l, level));
+    }
+    let lw = d.width("Less", desk::SMALL, false);
+    lx -= d.u(5.0) + lw;
+    d.text(lx, by, "Less", desk::SMALL, false, l.dim);
+    let said = d.fit(&said, desk::SMALL, false, (lx - d.u(12.0) - ix).max(d.u(40.0)));
+    d.text(ix, by, &said, desk::SMALL, false, if hovered.is_some() { l.fg } else { l.faint });
+    // What they were.
+    let (at, ah) = if beside {
+        title(d, ax, y, "Activity");
+        (top, card_h)
+    } else {
+        title(d, ax, top + card_h + gap, "Activity");
+        (top + card_h + gap + title_h, act_h)
+    };
+    d.card(Rect::new(ax, at, aw, ah));
+    let words_h = flow(d, ax + pad, at + pad, aw - 2.0 * pad, true, hit);
+    let mut ry = at + pad + words_h + d.u(10.0);
+    let label_col = kinds.iter().map(|k| d.width(k.0, desk::BODY, false)).fold(0.0, f32::max) + d.u(16.0);
+    let value_col = kinds.iter().map(|k| d.width(&format!("{} · {}", thousands(k.1), share(k.1, of)), desk::BODY, false)).fold(0.0, f32::max) + d.u(14.0);
+    for (k, (name, n)) in kinds.iter().enumerate() {
+        let cy = ry + row_h / 2.0;
+        d.text(ax + pad, cy, name, desk::BODY, false, l.fg);
+        let (bx, bw, bh) = (ax + pad + label_col, (aw - 2.0 * pad - label_col - value_col).max(d.u(20.0)), d.u(8.0));
+        d.fill(Rect::new(bx, (cy - bh / 2.0).round(), bw, bh), bh / 2.0, desk::mix(l.card, l.fg, 0.1));
+        if *n > 0 {
+            let fw = bw * *n as f32 / of.max(1) as f32;
+            d.fill(Rect::new(bx, (cy - bh / 2.0).round(), fw.max(bh), bh), bh / 2.0, if k == 0 { level_colour(&l, 3) } else { l.accent });
+        }
+        d.text_right(ax + aw - pad, cy, &format!("{} · {}", thousands(*n), share(*n, of)), desk::BODY, false, if *n > 0 { l.fg } else { l.faint });
+        ry += row_h;
+    }
+    // Its best day and streaks, side by side.
+    let (best, longest, current) = streaks(a);
+    let figs = [
+        (best.map_or("–".to_string(), |b| thousands(u64::from(b.count))), best.map_or("Best day".to_string(), |b| format!("Best day, {}", b.date.strftime("%b %-d")))),
+        (days(longest), "Longest streak".to_string()),
+        (days(current), "Current streak".to_string()),
+    ];
+    let fy = ry + d.u(10.0);
+    d.row_line(ax + d.u(1.0), ax + aw - d.u(1.0), fy - d.u(5.0));
+    let fw = (aw - 2.0 * pad) / figs.len() as f32;
+    for (k, (value, label)) in figs.iter().enumerate() {
+        let fx = ax + pad + k as f32 * fw;
+        d.text(fx, fy + bp / 2.0, value, desk::BODY, true, l.fg);
+        let t = d.fit(label, desk::SMALL, false, fw - d.u(8.0));
+        d.text(fx, fy + bp + lp / 2.0, &t, desk::SMALL, false, l.dim);
+    }
+    if beside { title_h + card_h } else { title_h + card_h + gap + title_h + act_h }
+}
+
 /// The panel drawn from (x, top), `w` wide: its height.
 fn lay(d: &mut Desk, s: &Shown, x: f32, top: f32, w: f32, mouse: Option<(f32, f32)>, hit: &mut dyn FnMut(Rect, crate::panel::Act)) -> f32 {
     use crate::panel::Act;
@@ -612,12 +988,15 @@ fn lay(d: &mut Desk, s: &Shown, x: f32, top: f32, w: f32, mouse: Option<(f32, f3
     let n = count;
     let mut y = top + d.u(4.0);
     match &s.data {
-        Data::List { owner, repos, cut } => {
+        Data::List { owner, repos, cut, activity } => {
             let stars: u64 = repos.iter().map(|r| r.stars).sum();
             let forks: u64 = repos.iter().map(|r| r.forks).sum();
             let sub = format!("{}{} · {} · {}", if *cut { "Latest " } else { "" }, n(repos.len() as u64, "repository"), n(stars, "star"), n(forks, "fork"));
             let initial = owner.chars().next().map_or("?".into(), |c| c.to_uppercase().to_string());
             y += header(d, x, y, w, &initial, "", owner, &[sub], &[], mouse, hit) + gap;
+            if let Some(a) = activity {
+                y += overview(d, a, 1 + repos.len(), x, y, w, mouse, hit) + gap;
+            }
             if repos.is_empty() {
                 return y - top;
             }
@@ -885,11 +1264,11 @@ mod tests {
 
     #[test]
     fn a_list_of_repositories_is_read_and_told_short() {
-        let Ok(Data::List { owner, repos, cut }) = list(LIST, "you", 30) else { panic!() };
+        let Ok(Data::List { owner, repos, cut, .. }) = list(LIST, "you", 30) else { panic!() };
         assert_eq!((owner.as_str(), repos.len(), cut), ("nine7nine", 2, false));
         assert_eq!((repos[1].stars, repos[1].fork, repos[1].parent.as_deref()), (3, true, Some("someone/upstream")));
         assert_eq!(repos[0].when, "2026-12-12T22:07:58Z".parse::<jiff::Timestamp>().unwrap().as_second(), "pushed, the later");
-        let s = Shown::new(Data::List { owner, repos, cut });
+        let s = Shown::new(Data::List { owner, repos, cut, activity: None });
         assert_eq!(s.links, ["https://github.com/nine7nine", "https://github.com/nine7nine/crud-code", "https://github.com/nine7nine/ffwebapps"]);
         let said = s.reply();
         assert!(said.starts_with("Shown to the user: nine7nine's 2 repositories (3 stars in all, 1 of them forks). Most recently changed: crud-code, ffwebapps."), "{said}");
@@ -919,7 +1298,11 @@ mod tests {
         assert!(!name_ok("a/b", false), "an owner has no slash");
         let (said, bad, _) = run(&serde_json::json!({"repo": "--version"}), &Ctx::default());
         assert!(bad && said.starts_with("Not a repository"), "{said}");
-        assert_eq!(link(&Shown::new(Data::List { owner: "x".into(), repos: vec![Repo { url: "file:///etc/passwd".into(), ..Repo::default() }], cut: false }), 1), None, "GitHub's pages only");
+        assert_eq!(
+            link(&Shown::new(Data::List { owner: "x".into(), repos: vec![Repo { url: "file:///etc/passwd".into(), ..Repo::default() }], cut: false, activity: None }), 1),
+            None,
+            "GitHub's pages only"
+        );
     }
 
     #[test]
@@ -942,12 +1325,56 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    const ACTIVITY_JSON: &str = r#"{"data":{"viewer":{"login":"nine7nine","contributionsCollection":{"totalCommitContributions":3142,"totalIssueContributions":1,"totalPullRequestContributions":5,"totalPullRequestReviewContributions":0,"totalRepositoriesWithContributedCommits":18,"contributionCalendar":{"totalContributions":3162,"weeks":[{"contributionDays":[{"date":"2026-11-29","contributionCount":0,"contributionLevel":"NONE","weekday":0},{"date":"2026-11-30","contributionCount":12,"contributionLevel":"FIRST_QUARTILE","weekday":1}]},{"contributionDays":[{"date":"2026-12-06","contributionCount":3,"contributionLevel":"FIRST_QUARTILE","weekday":0},{"date":"2026-12-12","contributionCount":84,"contributionLevel":"FOURTH_QUARTILE","weekday":6}]}]},"commitContributionsByRepository":[{"repository":{"nameWithOwner":"nine7nine/wine-nspa-src","url":"https://github.com/nine7nine/wine-nspa-src"},"contributions":{"totalCount":1734}},{"repository":{"nameWithOwner":"nine7nine/Wine-NSPA","url":"https://github.com/nine7nine/Wine-NSPA"},"contributions":{"totalCount":339}}]}}}}"#;
+
+    #[test]
+    fn someones_year_is_read_and_told() {
+        let a = activity(ACTIVITY_JSON).expect("an activity");
+        assert_eq!((a.total, a.commits, a.prs, a.issues, a.reviews, a.repos), (3162, 3142, 5, 1, 0, 18));
+        assert_eq!((a.weeks.len(), a.weeks[1][1].count, a.weeks[1][1].level, a.weeks[1][1].weekday), (2, 84, 4, 6));
+        assert_eq!(a.top.iter().map(|t| t.0.as_str()).collect::<Vec<_>>(), ["nine7nine/wine-nspa-src", "nine7nine/Wine-NSPA"]);
+        let words: Vec<String> = contributed(&a, 3).into_iter().map(|w| w.0).collect();
+        assert_eq!(words.join(" "), "Contributed to nine7nine/wine-nspa-src, nine7nine/Wine-NSPA and 16 other repositories");
+        let all = Activity { repos: 2, ..a.clone() };
+        assert_eq!(contributed(&all, 3).into_iter().map(|w| w.0).collect::<Vec<_>>().join(" "), "Contributed to nine7nine/wine-nspa-src and nine7nine/Wine-NSPA");
+        assert!(activity(r#"{"data":{"user":null}}"#).is_none(), "an organisation has none");
+        let (best, longest, current) = streaks(&a);
+        assert_eq!((best.map(|b| b.count), longest, current), (Some(84), 3, 3), "Nov 30, Dec 6 and 12 run on in the calendar's order");
+        assert_eq!((thousands(3162), thousands(999), thousands(1_234_567)), ("3,162".to_string(), "999".to_string(), "1,234,567".to_string()));
+        assert_eq!((share(3142, 3148), share(5, 3148), share(1, 3148), share(0, 3148)), ("100%".to_string(), "0.2%".to_string(), "<0.1%".to_string(), "0%".to_string()));
+        let Ok(Data::List { owner, repos, cut, .. }) = list(LIST, "you", 30) else { panic!() };
+        let s = Shown::new(Data::List { owner, repos, cut, activity: Some(a) });
+        assert_eq!(s.links[3], "https://github.com/nine7nine/wine-nspa-src", "after the repositories");
+        let said = s.reply();
+        assert!(said.contains(" 3,162 contributions in the last year (3142 commits, 5 pull requests, 1 issue, 0 reviews), most to nine7nine/wine-nspa-src, nine7nine/Wine-NSPA."), "{said}");
+    }
+
     #[test]
     fn both_draw_and_say_what_they_should() {
         let mut f = desk::test_fonts();
         let look = desk::Look::new(&crate::theme::palette(&crate::theme::Appearance::default()));
+        let with_year = || {
+            let Ok(Data::List { owner, repos, cut, .. }) = list(LIST, "you", 30) else { panic!() };
+            Data::List { owner, repos, cut, activity: activity(ACTIVITY_JSON) }
+        };
         for (data, want) in [
             (list(LIST, "you", 30).unwrap(), vec!["nine7nine", "crud-code", "Fork", "★ 3", "Open on GitHub"]),
+            (
+                with_year(),
+                vec![
+                    "Contributions",
+                    "3,162 contributions in the last year",
+                    "Mon",
+                    "Less",
+                    "More",
+                    "Activity",
+                    "Contributed",
+                    "nine7nine/wine-nspa-src",
+                    "Commits",
+                    "3,142 · 100%",
+                    "Nov 29, 2026 – Dec 12, 2026",
+                ],
+            ),
             (detail(VIEW, Some(COMMITS), Some(RUNS)).unwrap(), vec!["crud-code", "Stars", "Open issues", "v0.4.0", "Languages", "Rust", "6a0ce6f", "pages-build-deployment"]),
         ] {
             let s = Shown::new(data);

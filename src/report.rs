@@ -13,8 +13,6 @@ pub const TOOL: &str = "mcp__crud__show_report";
 const MOST_ROWS: usize = 500;
 /// A sparkline's values at most.
 const MOST_SPARK: usize = 40;
-/// The panel's width at most (UI units): wider reads badly.
-const MOST_W: f32 = 940.0;
 
 /// What Claude is told about it (tools/list).
 pub fn definition() -> Value {
@@ -612,7 +610,8 @@ pub fn draw(d: &mut Desk, band: &Band, rep: &Report, at: (f32, f32), cell: (f32,
     let x = at.0 + band.col as f32 * cw;
     let top = at.1 + band.row as f32 * ch;
     let full = band.cols as f32 * cw;
-    let w = (full - d.u(10.0)).min(d.u(MOST_W)).max(d.u(160.0));
+    // As wide as the conversation: no dead space beside it.
+    let w = (full - d.u(10.0)).max(d.u(160.0));
     let mut h = None;
     for &(y0, y1) in &band.open {
         let clip = Rect::new(x - 2.0, at.1 + y0 as f32 * ch, full + 4.0, (y1 - y0) as f32 * ch);
