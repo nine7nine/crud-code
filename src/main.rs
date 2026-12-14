@@ -2291,12 +2291,11 @@ impl App {
         }
     }
 
-    /// Closing terminal `i`, asked first (its pill slides out, saying what's running in it).
+    /// Closing terminal `i`, asked first (its pill slides out).
     fn ask_close_terminal(&mut self, i: usize, from: closing::From) {
         self.dirty = true;
         let Some(t) = self.terms.tabs.get(i) else { return };
-        let warns = t.running().map(|prog| format!("stops {prog}")).into_iter().collect();
-        self.close_ask = Some(closing::Ask::new(closing::What::Shell(t.id), from, &t.label(), warns));
+        self.close_ask = Some(closing::Ask::new(closing::What::Shell(t.id), from, &t.label()));
     }
 
     /// Close terminal `i` (asked already); with none of its tab's left, back to the conversation.
@@ -3447,26 +3446,11 @@ impl App {
         self.close_tab_now(i);
     }
 
-    /// Closing tab `i`, asked first: it slides out (in the bar or the sidebar), saying in a word
-    /// what else that ends.
+    /// Closing tab `i`, asked first: it slides out (in the bar or the sidebar).
     fn ask_close_tab(&mut self, i: usize, from: closing::From) {
         self.dirty = true;
         let Some(p) = self.panes.get(i) else { return };
-        let mut stops: Vec<String> = Vec::new();
-        if p.s.busy {
-            stops.push("Claude".into());
-        }
-        if let Some(prog) = self.terms.running_in(Some(p.id)) {
-            stops.push(prog);
-        }
-        let mut warns = Vec::new();
-        if !stops.is_empty() {
-            warns.push(format!("stops {}", stops.join(" and ")));
-        }
-        if p.s.scratch && !p.s.kept {
-            warns.push("deletes the scratch chat".to_string());
-        }
-        self.close_ask = Some(closing::Ask::new(closing::What::Tab(p.id), from, &p.s.title(), warns));
+        self.close_ask = Some(closing::Ask::new(closing::What::Tab(p.id), from, &p.s.title()));
     }
 
     /// What was asked about, closed (if it's still there).
