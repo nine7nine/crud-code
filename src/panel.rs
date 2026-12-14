@@ -56,8 +56,8 @@ pub enum Act {
     Copy(u8),
     /// A report's section folded to its title, or open again.
     Fold(u16),
-    /// A report's long section shown whole, or its first rows again.
-    Rest(u16),
+    /// A long list's window (its number): the wheel scrolls it while the pointer is over it.
+    Scroll(u16),
 }
 
 /// A panel as tall as what it shows. Its text is measured when it's drawn, so the rows it needs
@@ -175,6 +175,18 @@ pub fn act(blocks: &[crate::session::Block], h: &Hit) {
         Some(Panel::Report(r)) => crate::report::act(r, h.act),
         Some(Panel::Problems(p)) => crate::problems::act(p, h.act),
         _ => {}
+    }
+}
+
+/// The wheel over a long list's window in a panel (`lines` up, or down if less than none):
+/// whether it moved (at its end it doesn't, and the conversation scrolls).
+pub fn scroll(blocks: &[crate::session::Block], h: &Hit, lines: f32) -> bool {
+    let Act::Scroll(k) = h.act else { return false };
+    match blocks.get(h.block).and_then(|b| b.panel.as_deref()) {
+        Some(Panel::Report(r)) => crate::report::scroll(r, k, lines),
+        Some(Panel::Table(t)) => crate::table::scroll(t, lines),
+        Some(Panel::Github(g)) => crate::github::scroll(g, lines),
+        _ => false,
     }
 }
 

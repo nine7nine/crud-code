@@ -535,6 +535,9 @@ struct Row {
     widgets: Vec<Widget>,
     /// Side-by-side values (text, colour).
     cols: Vec<(String, u32)>,
+    /// Words that would have Claude use it, between the label and the widgets (a built-in
+    /// tool's).
+    example: String,
 }
 
 impl Row {
@@ -1849,9 +1852,11 @@ impl Settings {
     fn rows_tools(&self) -> Vec<Row> {
         let mut v = Vec::new();
         for (i, &name) in config::TOOLS.iter().enumerate() {
-            let (label, about) = tool_about(name);
+            let (label, about, example) = tool_about(name);
             let on = self.raw_get(&["tools", name]).and_then(Value::as_bool).unwrap_or(true);
-            v.push(Row::control(label, format!("tools.{name}: {about}"), vec![Widget::Toggle { on, act: Act::Tool(i) }]).note(name, COL_HINT));
+            let mut row = Row::control(label, format!("tools.{name}: {about}"), vec![Widget::Toggle { on, act: Act::Tool(i) }]).note(name, COL_HINT);
+            row.example = format!("“{example}”");
+            v.push(row);
         }
         v.push(Row::hint("A tool switched off isn't offered to Claude, in open tabs too, and its calls are refused. ask_work goes with handoffs (Sandbox & handoffs)."));
         v
@@ -4222,6 +4227,15 @@ impl Settings {
                 let s = d.fit(&rl.sub, SMALL, false, room);
                 d.text(x0, sy, &s, SMALL, false, tone(rl.sub_col, &l));
             }
+            // Its example, in a column of its own, while there's room.
+            if !r.example.is_empty() && !rl.stacked {
+                let lw = d.width(&r.label, BODY, false).max(d.width(&rl.sub, SMALL, false));
+                let ex = x0 + (lw + d.u(32.0)).max((x1 - x0) * 0.3);
+                if first_w - d.u(24.0) - ex > d.u(140.0) {
+                    let t = d.fit(&r.example, BODY, false, first_w - d.u(24.0) - ex);
+                    d.text(ex, rr.cy(), &t, BODY, false, crate::desk::mix(l.fg, l.dim, 0.3));
+                }
+            }
         } else if let (Some(Widget::Radio { label, on, .. }), false) = (r.widgets.first(), rl.sub.is_empty()) {
             // Beside the theme's name.
             let x = x0 + d.u(32.0) + d.width(label, BODY, *on) + d.u(12.0);
@@ -4499,8 +4513,9 @@ fn blocks(rows: &[Row]) -> Vec<Block> {
     {
         b.wide = true;
     }
+    // A side-by-side table spans them, and so do rows with an example between label and switch.
     for b in &mut v {
-        if b.rows.iter().any(|&i| !rows[i].cols.is_empty()) {
+        if b.rows.iter().any(|&i| !rows[i].cols.is_empty() || !rows[i].example.is_empty()) {
             b.wide = true;
         }
     }
@@ -4769,23 +4784,29 @@ fn seed_config(cfg: &Config, home: &Path) -> Value {
 }
 
 /// The shape config.rs reads; a file that fails this would load as the defaults.
-/// A built-in tool's name on its switch, and what it gives.
-fn tool_about(name: &str) -> (&'static str, &'static str) {
+/// A built-in tool's name on its switch, what it gives, and a few words that would have Claude
+/// use it.
+fn tool_about(name: &str) -> (&'static str, &'static str, &'static str) {
     match name {
-        "show_files" => ("Files and folders", "files and folders shown in the conversation as a small browser, with thumbnails of pictures, PDFs, documents and videos."),
-        "show_git" => ("Git history", "a repository's commits, or its changes not committed yet, on Crud-Code's git page."),
-        "show_github" => ("GitHub", "a GitHub profile or repository: its figures, languages, recent commits and workflow runs, through gh as the tab's own login."),
-        "show_table" => ("Tables", "rows, or a CSV or TSV file, as a sortable table that copies formatted into mail, Teams or a document."),
-        "show_report" => ("Reports", "a long piece of work summed up: its parts as bars that open, with tables, lists and progress."),
-        "show_problems" => ("Problems", "a build's, a check's or a test run's problems read from its log, and PowerShell scripts checked without running them."),
-        "show_sanitizer" => ("Sanitizer logs", "AddressSanitizer, ThreadSanitizer, UBSan and Valgrind findings, each problem once, with its stacks."),
-        "show_profile" => ("CPU profiles", "a perf recording or folded stacks as a flame graph, with the hottest functions."),
-        "show_processes" => ("Processes", "running processes or threads, live: CPU, memory, threads and scheduling."),
+        "show_files" => {
+            ("Files and folders", "files and folders shown in the conversation as a small browser, with thumbnails of pictures, PDFs, documents and videos.", "show me what's in ~/Downloads")
+        }
+        "show_git" => ("Git history", "a repository's commits, or its changes not committed yet, on Crud-Code's git page.", "what changed here this week?"),
+        "show_github" => {
+            ("GitHub", "a GitHub profile or repository: its figures, languages, recent commits and workflow runs, through gh as the tab's own login.", "how is this repo doing on GitHub?")
+        }
+        "show_table" => ("Tables", "rows, or a CSV or TSV file, as a sortable table that copies formatted into mail, Teams or a document.", "compare these hosts in a table"),
+        "show_report" => ("Reports", "a long piece of work summed up: its parts as bars that open, with tables, lists and progress.", "sum up what you did overnight"),
+        "show_problems" => ("Problems", "a build's, a check's or a test run's problems read from its log, and PowerShell scripts checked without running them.", "build it and show me what's wrong"),
+        "show_sanitizer" => ("Sanitizer logs", "AddressSanitizer, ThreadSanitizer, UBSan and Valgrind findings, each problem once, with its stacks.", "run the tests under ASan"),
+        "show_profile" => ("CPU profiles", "a perf recording or folded stacks as a flame graph, with the hottest functions.", "profile it and show me where the time goes"),
+        "show_processes" => ("Processes", "running processes or threads, live: CPU, memory, threads and scheduling.", "what's using my CPU?"),
         "show_packages" => (
             "Packages",
             "this Arch system's packages answered here: updates, orphans, why a package is installed, its libraries, files and history, searches, owners, a built package or PKGBUILD checked.",
+            "which packages are orphans?",
         ),
-        _ => ("", ""),
+        _ => ("", "", ""),
     }
 }
 
@@ -5134,6 +5155,7 @@ mod tests {
         let rows = s.rows();
         let on: Vec<bool> = rows.iter().flat_map(|r| &r.widgets).filter_map(|w| if let Widget::Toggle { on, act: Act::Tool(_) } = w { Some(*on) } else { None }).collect();
         assert_eq!(on, vec![true; config::TOOLS.len()], "a switch for each, all on");
+        assert!(config::TOOLS.iter().all(|t| !tool_about(t).0.is_empty() && !tool_about(t).2.is_empty()), "each named, with an example");
         assert!(rows.iter().all(|r| r.widgets.is_empty() || !r.label.is_empty()), "each has a name");
         s.run(Act::Tool(at("show_github")), How::Toggle(false));
         s.run(Act::Tool(at("show_problems")), How::Toggle(false));

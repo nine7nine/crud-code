@@ -22,9 +22,8 @@ pub const TOOL: &str = "mcp__crud__show_table";
 const MOST_ROWS: usize = 10_000;
 const MOST_COLS: usize = 40;
 const MOST_CELL: usize = 500;
-/// Rows shown at first, and more each "Show more".
-const SHOWN: usize = 25;
-const MORE: usize = 100;
+/// Rows a long table's window shows; the wheel scrolls the rest through it.
+const SHOWN: usize = 15;
 /// A file's bytes read at most.
 const MOST_BYTES: u64 = 16 << 20;
 
@@ -53,11 +52,12 @@ pub struct Cell {
     pub status: Option<Status>,
 }
 
-/// How it's shown: sorted by a column (descending?), how many rows, and what was copied when.
+/// How it's shown: sorted by a column (descending?), how far its rows are scrolled, and what
+/// was copied when.
 #[derive(Debug, Default)]
 pub struct View {
     pub sort: Option<(usize, bool)>,
-    pub shown: usize,
+    pub scrolls: crate::bars::Scrolls,
     pub copied: Option<(Instant, u8)>,
 }
 
@@ -383,13 +383,18 @@ impl Table {
             Some(Value::Object(o)) => Some(columns.iter().map(|c| o.get(&c.name).map(cell).unwrap_or_default()).collect()),
             _ => None,
         };
-        Ok(Table { title: s("title"), note: s("note"), columns, rows, totals, cut, source, view: Mutex::new(View { shown: SHOWN, ..View::default() }), fit: Fit::default() })
+        Ok(Table { title: s("title"), note: s("note"), columns, rows, totals, cut, source, view: Mutex::new(View::default()), fit: Fit::default() })
     }
 
     /// Rows it might take before it's drawn and known.
     pub fn guess(&self) -> usize {
-        let shown = self.view.lock().map_or(SHOWN, |v| v.shown).min(self.rows.len());
+        let shown = self.window();
         (4.5 + shown as f32 * 1.5 + if self.totals.is_some() { 1.5 } else { 0.0 }).ceil() as usize
+    }
+
+    /// The rows its window shows: all of them, unless it's long.
+    fn window(&self) -> usize {
+        if self.rows.len() > SHOWN + 1 { SHOWN } else { self.rows.len() }
     }
 
     /// The rows in the order shown (sorted, if it is).
@@ -586,6 +591,11 @@ pub fn markdown(t: &Table) -> String {
 }
 
 /// A click: sorted by a column (again: the other way, then not), more rows, copied.
+/// The wheel over its rows: whether they scrolled.
+pub fn scroll(t: &Table, lines: f32) -> bool {
+    t.view.lock().is_ok_and(|mut v| v.scrolls.wheel(0, lines))
+}
+
 pub fn act(t: &Table, a: Act) {
     let Ok(mut v) = t.view.lock() else { return };
     match a {
@@ -599,7 +609,6 @@ pub fn act(t: &Table, a: Act) {
                 _ => Some((c, first_desc)),
             };
         }
-        Act::More => v.shown += MORE,
         Act::Copy(k) => v.copied = Some((Instant::now(), k)),
         _ => {}
     }
@@ -713,7 +722,7 @@ fn lay(d: &mut Desk, t: &Table, x: f32, top: f32, w: f32, most_h: f32, mouse: Op
     let under = |r: &Rect| mouse.is_some_and(|(mx, my)| r.contains(mx, my));
     let (pad, cpad) = (d.u(crate::bars::PAD), d.u(12.0));
     let row_h = d.u(30.0);
-    let (sort, shown, copied) = t.view.lock().map(|v| (v.sort, v.shown, v.copied)).unwrap_or((None, SHOWN, None));
+    let (sort, copied, off) = t.view.lock().map(|v| (v.sort, v.copied, v.scrolls.off(0, d.s))).unwrap_or((None, None, 0.0));
     let order = t.order();
     // The header line: its note and size (its title is the panel's), and the copy buttons.
     let bx = copy::buttons(d, x + w, top + d.u(2.0), copied, mouse, true, hit) - d.u(8.0);
@@ -761,10 +770,11 @@ fn lay(d: &mut Desk, t: &Table, x: f32, top: f32, w: f32, most_h: f32, mouse: Op
         hit(q, Act::Sort(c as u16));
     }
     y = hy + row_h + d.u(2.0);
-    // The rows, as many as asked for and fit.
+    // The rows: a long table's in a window, as many as SHOWN (and fit), that the wheel scrolls.
     let foot_h = d.u(34.0);
     let fit_rows = (((top + most_h - y - foot_h - if t.totals.is_some() { row_h } else { 0.0 } - pad) / row_h).floor().max(1.0)) as usize;
-    let showing = shown.min(order.len()).min(fit_rows);
+    let showing = t.window().min(order.len()).min(fit_rows);
+    let long = showing < order.len();
     let draw_row = |d: &mut Desk, y: f32, row: &[Cell], bold: bool| {
         let cy = y + row_h / 2.0;
         for (c, col) in t.columns.iter().enumerate() {
@@ -809,16 +819,29 @@ fn lay(d: &mut Desk, t: &Table, x: f32, top: f32, w: f32, most_h: f32, mouse: Op
             }
         }
     };
-    for (k, &i) in order.iter().take(showing).enumerate() {
+    let (win_top, view_h, full) = (y, showing as f32 * row_h, order.len() as f32 * row_h);
+    let off = if long { off.min(full - view_h) } else { 0.0 };
+    let rows_at = d.ops.len();
+    // (Only those in the window are drawn.)
+    let first = (off / row_h).floor() as usize;
+    let last = (((off + view_h) / row_h).ceil() as usize).min(order.len());
+    for (k, &i) in order.iter().enumerate().take(last).skip(first) {
+        let y = win_top - off + k as f32 * row_h;
         if k > 0 {
             d.row_line(tx + d.u(4.0), tx + tw - d.u(4.0), y);
         }
         let q = Rect::new(tx, y + 1.0, tw, row_h - 2.0);
-        if under(&q) {
+        if under(&q) && mouse.is_some_and(|(_, my)| my >= win_top && my < win_top + view_h) {
             d.fill(q, d.u(6.0), l.hover);
         }
         draw_row(d, y, &t.rows[i], false);
-        y += row_h;
+    }
+    y = win_top + view_h;
+    if long {
+        crate::bars::window(d, rows_at, Rect::new(x, win_top, w, view_h), full, off, Vec::new(), 0, hit);
+        if let Ok(mut v) = t.view.lock() {
+            v.scrolls.room(0, full - view_h, d.s);
+        }
     }
     if let Some(tot) = &t.totals {
         let line = d.u(2.0).max(1.0);
@@ -826,28 +849,10 @@ fn lay(d: &mut Desk, t: &Table, x: f32, top: f32, w: f32, most_h: f32, mouse: Op
         draw_row(d, y, tot, true);
         y += row_h;
     }
-    // What isn't shown: more to show, or that Copy has them all.
-    let left = order.len() - showing;
-    if left > 0 || t.cut > 0 {
+    // Rows past those read: that it's only the first of them.
+    if t.cut > 0 {
         d.row_line(tx + d.u(4.0), tx + tw - d.u(4.0), y);
-        let cy = y + foot_h / 2.0;
-        if left > 0 && showing < fit_rows {
-            let label = format!("Show {} more", left.min(MORE));
-            let q = Rect::new(tx, y + d.u(3.0), d.width(&label, desk::BODY, true) + 2.0 * cpad, foot_h - d.u(6.0));
-            if under(&q) {
-                d.fill(q, d.u(6.0), l.hover);
-            }
-            d.text(tx + cpad, cy, &label, desk::BODY, true, l.accent);
-            hit(q, Act::More);
-        }
-        let all = if t.cut > 0 {
-            format!("The first {MOST_ROWS} rows of {n}")
-        } else if showing >= fit_rows {
-            format!("{showing} of {} shown: Copy has them all", order.len())
-        } else {
-            format!("{showing} of {} shown", order.len())
-        };
-        d.text_right(tx + tw - cpad, cy, &all, desk::SMALL, false, l.dim);
+        d.text_right(tx + tw - cpad, y + foot_h / 2.0, &format!("The first {MOST_ROWS} rows of {n}"), desk::SMALL, false, l.dim);
         y += foot_h;
     }
     y += d.u(6.0);
@@ -978,12 +983,21 @@ mod tests {
             assert!((last - (w - 4.0)).abs() < 1.5, "{last} of {w}");
             assert!(h > 150.0);
         }
-        // Many rows: some shown, then "Show more".
+        // Many rows: as many as its window shows, that the wheel scrolls (to its end, and no
+        // further), drawing those in view.
         let many = Table::new(&serde_json::json!({"rows": (0..60).map(|i| vec![i]).collect::<Vec<_>>()}), None).unwrap();
-        let mut d = Desk::new(&mut f, look, 1.0);
-        let mut more = false;
-        lay(&mut d, &many, 0.0, 0.0, 800.0, 5000.0, None, &mut |_, a| more |= a == Act::More);
-        assert!(more);
+        let drawn = |f: &mut crate::fonts::Fonts| {
+            let mut d = Desk::new(f, look, 1.0);
+            let mut win = false;
+            let h = lay(&mut d, &many, 0.0, 0.0, 800.0, 5000.0, None, &mut |_, a| win |= a == Act::Scroll(0));
+            let texts: Vec<String> = d.ops.iter().filter_map(|o| if let desk::Op::Text { s, .. } = o { Some(s.clone()) } else { None }).collect();
+            (h, win, texts)
+        };
+        let (h, win, texts) = drawn(&mut f);
+        assert!(win && texts.iter().any(|t| t == "14") && !texts.iter().any(|t| t == "30"), "{texts:?}");
+        assert!(scroll(&many, -3.0) && scroll(&many, -100.0) && !scroll(&many, -1.0), "down to its end, then no further");
+        let (h2, _, texts) = drawn(&mut f);
+        assert!(h2 == h && texts.iter().any(|t| t == "59") && !texts.iter().any(|t| t == "20"), "the same height, its last rows: {texts:?}");
         assert!(many.reply().contains("60 rows by 1 column"));
     }
 }

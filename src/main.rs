@@ -1659,16 +1659,12 @@ impl App {
             Input::Motion { x, y, held } => {
                 self.mouse = (x, y);
                 let (row, col) = self.cell_at(x, y);
-                let shape = if self.pic_at(x, y).is_some() || self.browse_at(x, y).is_some() || self.panel_hits.iter().any(|h| h.r.contains(x, y)) {
-                    ui::Pointer::Hand
-                } else {
-                    self.panes[cur].pointer(row, col)
-                };
+                let shape = if self.pic_at(x, y).is_some() || self.browse_at(x, y).is_some() || self.panel_click(x, y).is_some() { ui::Pointer::Hand } else { self.panes[cur].pointer(row, col) };
                 self.set_pointer(shape);
                 if !held { self.panes[cur].mouse(Mouse::Hover, row, col) } else { self.panes[cur].mouse(Mouse::Drag, row, col) }
             }
-            Input::Press { x, y, button: 1, .. } if self.panel_hits.iter().any(|h| h.r.contains(x, y)) => {
-                if let Some(h) = self.panel_hits.iter().find(|h| h.r.contains(x, y)).copied() {
+            Input::Press { x, y, button: 1, .. } if self.panel_click(x, y).is_some() => {
+                if let Some(h) = self.panel_click(x, y) {
                     // What was clicked stays under the pointer while the panel grows or shrinks.
                     // A copy button: the table or report on the clipboard, formatted (HTML, and
                     // plain text for what can't take it) or as Markdown; the button says so a moment.
@@ -1744,6 +1740,16 @@ impl App {
                 self.panes[cur].mouse(Mouse::Release, row, col)
             }
             Input::Wheel { lines, x, y, .. } => {
+                // A long list in a panel under the pointer scrolls, until its end.
+                let list = self.panel_hits.iter().find(|h| matches!(h.act, panel::Act::Scroll(_)) && h.r.contains(x, y)).copied();
+                let up = if self.cfg.reverse_scroll { -lines } else { lines };
+                if let Some(h) = list
+                    && panel::scroll(&self.panes[cur].s.blocks, &h, up)
+                {
+                    self.wheel_acc = 0.0;
+                    self.dirty = true;
+                    return;
+                }
                 let n = self.wheel_lines(lines);
                 if n == 0 {
                     return;
@@ -2787,6 +2793,11 @@ impl App {
 
     /// Whole wheel steps from a (possibly fractional) wheel delta. Touchpads and smooth-scrolling
     /// wheels send a fraction of a step per event; rounding each one alone gives nothing at all.
+    /// What a click at (x, y) on a panel does (a list's window only takes the wheel).
+    fn panel_click(&self, x: f32, y: f32) -> Option<panel::Hit> {
+        self.panel_hits.iter().find(|h| h.r.contains(x, y) && !matches!(h.act, panel::Act::Scroll(_))).copied()
+    }
+
     fn wheel_lines(&mut self, lines: f32) -> i32 {
         let lines = if self.cfg.reverse_scroll { -lines } else { lines };
         if lines.signum() != self.wheel_acc.signum() {

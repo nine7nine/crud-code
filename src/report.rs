@@ -232,9 +232,9 @@ impl Section {
     fn items(&self) -> usize {
         self.bullets.len() + self.rows.len() + self.progress.len()
     }
-    /// Those shown, before it's opened whole.
-    fn first(&self) -> usize {
-        if self.items() <= SHOWN + 1 { self.items() } else { SHOWN }
+    /// Long: its items scroll in a window as tall as its first SHOWN.
+    fn long(&self) -> bool {
+        self.items() > SHOWN + 1
     }
     /// The worst its marks say, if a failure or a warning.
     fn worst(&self) -> Option<Status> {
@@ -255,23 +255,14 @@ impl Section {
     }
 }
 
-/// What the user did to it: copied it, opened or closed sections, opened long ones whole.
+/// What the user did to it: copied it, opened or closed sections, scrolled long ones.
 #[derive(Debug, Default)]
 struct View {
     /// Copied (formatted: 0, Markdown: 1), when: its button says so a moment.
     copied: Option<(Instant, u8)>,
     /// Sections the other way from how they start (closed; a report's only one, open).
     flipped: Vec<usize>,
-    whole: Vec<usize>,
-}
-
-/// A section as the user left it.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct Fold {
-    /// Open under its bar.
-    open: bool,
-    /// Long, and opened whole.
-    whole: bool,
+    scrolls: crate::bars::Scrolls,
 }
 
 #[derive(Debug)]
@@ -387,15 +378,13 @@ impl Report {
             r += if s.title.is_empty() { 0.0 } else { 1.6 };
             if s.has_body() && (shown.len() == 1 || s.open || s.title.is_empty()) {
                 r += 0.4 + s.text.split('\n').filter(|p| !p.trim().is_empty()).map(|p| lines(p, room)).sum::<f32>();
-                let mut left = s.first();
+                // (A long one: its first SHOWN, in its window.)
+                let mut left = if s.long() { SHOWN } else { s.items() };
                 r += s.bullets.iter().take(left).map(|b| lines(&b.text, room - 2.0) + 0.15).sum::<f32>();
                 left = left.saturating_sub(s.bullets.len());
                 r += s.rows.len().min(left) as f32 * 1.3 + if s.columns.is_empty() { 0.0 } else { 1.1 };
                 left = left.saturating_sub(s.rows.len());
                 r += s.progress.len().min(left) as f32 * 1.4;
-                if s.items() > s.first() {
-                    r += 1.4;
-                }
             }
         }
         (r + 0.8).ceil() as usize
@@ -837,13 +826,17 @@ pub fn markdown(r: &Report) -> String {
     text.trim().to_string() + "\n"
 }
 
-/// A click on it: a copy button says so a moment; a section folds or opens, or opens whole.
+/// The wheel over long section `k`: whether it scrolled.
+pub fn scroll(r: &Report, k: u16, lines: f32) -> bool {
+    r.view.lock().is_ok_and(|mut v| v.scrolls.wheel(k as usize, lines))
+}
+
+/// A click on it: a copy button says so a moment; a section folds or opens.
 pub fn act(r: &Report, a: Act) {
     let Ok(mut v) = r.view.lock() else { return };
     match a {
         Act::Copy(k) => v.copied = Some((Instant::now(), k)),
         Act::Fold(k) => crate::bars::flip(&mut v.flipped, k as usize),
-        Act::Rest(k) => crate::bars::flip(&mut v.whole, k as usize),
         _ => {}
     }
 }
@@ -888,9 +881,9 @@ const COL_GAP: f32 = 18.0;
 fn lay(d: &mut Desk, rep: &Report, x: f32, top: f32, w: f32, mouse: Option<(f32, f32)>, hit: &mut dyn FnMut(Rect, Act)) -> f32 {
     let l = d.look;
     let bp = pitch(d, desk::BODY);
-    let (copied, flipped, whole) = match rep.view.lock() {
-        Ok(v) => (v.copied, v.flipped.clone(), v.whole.clone()),
-        Err(_) => (None, Vec::new(), Vec::new()),
+    let (copied, flipped, offs): (_, _, Vec<f32>) = match rep.view.lock() {
+        Ok(v) => (v.copied, v.flipped.clone(), (0..rep.sections.len()).map(|k| v.scrolls.off(k, d.s)).collect()),
+        Err(_) => (None, Vec::new(), vec![0.0; rep.sections.len()]),
     };
     // Its status and summary, the copy buttons beside them (its title is the call's own line).
     let y = top + d.u(2.0);
@@ -924,9 +917,15 @@ fn lay(d: &mut Desk, rep: &Report, x: f32, top: f32, w: f32, mouse: Option<(f32,
     let card_top = bottom + d.u(8.0);
     let mark = d.ops.len();
     let mut y = card_top;
+    let mut rooms = Vec::new();
     for (j, &k) in shown.iter().enumerate() {
         let open = (alone || rep.sections[k].open) != flipped.contains(&k);
-        y = section(d, &rep.sections[k], k, HUES[j % HUES.len()], x, y, w, Fold { open, whole: whole.contains(&k) }, lead, mouse, hit);
+        y = section(d, &rep.sections[k], k, HUES[j % HUES.len()], x, y, w, open.then_some(offs[k]), lead, mouse, hit, &mut rooms);
+    }
+    if let Ok(mut v) = rep.view.lock() {
+        for (k, most) in rooms {
+            v.scrolls.room(k, most, d.s);
+        }
     }
     y += d.u(3.0);
     under_card(d, mark, Rect::new(x, card_top, w, y - card_top));
@@ -966,16 +965,31 @@ fn preview(s: &Section) -> String {
 }
 
 /// Section `k` from `top` in the report's card at `x`, `w` wide: its bar (a chevron, its title
-/// and count; closed, the worst of its marks and a glimpse of it from `lead` along), then, open,
-/// what it holds. The y after it.
+/// and count; closed, the worst of its marks and a glimpse of it from `lead` along), then, open
+/// (`open`: how far its list is scrolled), what it holds; how far a long one's list can scroll
+/// goes in `rooms`. The y after it.
 #[allow(clippy::too_many_arguments)]
-fn section(d: &mut Desk, s: &Section, k: usize, hue: u32, x: f32, top: f32, w: f32, st: Fold, lead: f32, mouse: Option<(f32, f32)>, hit: &mut dyn FnMut(Rect, Act)) -> f32 {
+fn section(
+    d: &mut Desk,
+    s: &Section,
+    k: usize,
+    hue: u32,
+    x: f32,
+    top: f32,
+    w: f32,
+    open: Option<f32>,
+    lead: f32,
+    mouse: Option<(f32, f32)>,
+    hit: &mut dyn FnMut(Rect, Act),
+    rooms: &mut Vec<(usize, f32)>,
+) -> f32 {
     let l = d.look;
     let pad = d.u(PAD);
     let ix = x + pad;
     let tx = ix + d.u(18.0);
     let body = s.has_body();
-    let open = body && (st.open || s.title.is_empty());
+    let off = open.unwrap_or(0.0);
+    let open = body && (open.is_some() || s.title.is_empty());
     let mut y = top + d.u(3.0);
     if !s.title.is_empty() {
         let title = plain(&s.title);
@@ -991,15 +1005,16 @@ fn section(d: &mut Desk, s: &Section, k: usize, hue: u32, x: f32, top: f32, w: f
     if open {
         // (Under its title, and as far in.)
         let inset = if s.title.is_empty() { 0.0 } else { tx - ix };
-        y = contents(d, s, k, x + inset, y, w - inset, st.whole, mouse, hit);
+        y = contents(d, s, k, x + inset, y, w - inset, off, mouse, hit, rooms);
     }
     y
 }
 
 /// What section `k` holds, from `top` between `x` and `x + w` (padded): its text, bullets, table
-/// and bars, a long one's first few until it's opened whole. The y after it.
+/// and bars; a long one's in a window as tall as its first SHOWN, scrolled `off` (a table's
+/// names stay over it), how far it can go put in `rooms`. The y after it.
 #[allow(clippy::too_many_arguments)]
-fn contents(d: &mut Desk, s: &Section, k: usize, x: f32, top: f32, w: f32, whole: bool, mouse: Option<(f32, f32)>, hit: &mut dyn FnMut(Rect, Act)) -> f32 {
+fn contents(d: &mut Desk, s: &Section, k: usize, x: f32, top: f32, w: f32, off: f32, mouse: Option<(f32, f32)>, hit: &mut dyn FnMut(Rect, Act), rooms: &mut Vec<(usize, f32)>) -> f32 {
     let l = d.look;
     let pad = d.u(PAD);
     let bp = pitch(d, desk::BODY);
@@ -1007,7 +1022,6 @@ fn contents(d: &mut Desk, s: &Section, k: usize, x: f32, top: f32, w: f32, whole
     let (ix, iw) = (x + pad, w - 2.0 * pad);
     let mut y = top + d.u(if s.title.is_empty() { 8.0 } else { 0.0 });
     let total = s.items();
-    let mut left = if whole { total } else { s.first() };
     if !s.text.trim().is_empty() {
         for para in s.text.split('\n').filter(|p| !p.trim().is_empty()) {
             for line in wrap(d, para, desk::BODY, iw) {
@@ -1019,28 +1033,48 @@ fn contents(d: &mut Desk, s: &Section, k: usize, x: f32, top: f32, w: f32, whole
             y += d.u(6.0);
         }
     }
+    let long = s.long();
+    let off = if long { off } else { 0.0 };
+    // A long table alone: its names stay put over its rows.
+    let names_apart = long && s.bullets.is_empty() && !s.columns.is_empty();
+    if names_apart {
+        y = table(d, s, x, y, w, true, false, 0, mouse).0;
+    }
+    let win_top = y;
+    let mark = d.ops.len();
+    // (In the window, the pointer only where it shows.)
+    let m = if long { mouse.filter(|&(_, my)| my >= win_top) } else { mouse };
+    y -= off;
+    // Where its first SHOWN end: the window's foot.
+    let mut cut: Option<f32> = None;
+    let mut count = 0;
     // Bullets: a mark (its status, or a dot), then the text.
     let tx = ix + d.u(20.0);
-    for b in s.bullets.iter().take(left) {
+    for b in &s.bullets {
         let lines = wrap(d, &b.text, desk::BODY, ix + iw - tx);
         badge(d, ix + d.u(7.0), y + bp / 2.0, b.status, d.u(7.0), desk::SMALL);
         for (j, line) in lines.iter().enumerate() {
             draw_line(d, tx, y + bp / 2.0 + j as f32 * lp, line, desk::BODY, l.fg);
         }
         y += bp + (lines.len() - 1) as f32 * lp + d.u(3.0);
+        count += 1;
+        if count == SHOWN {
+            cut = Some(y);
+        }
     }
-    left = left.saturating_sub(s.bullets.len());
-    if left > 0 && (!s.rows.is_empty() || !s.columns.is_empty()) {
+    if !s.rows.is_empty() || (!s.columns.is_empty() && !names_apart) {
         if !s.bullets.is_empty() {
             y += d.u(6.0);
         }
-        y = table(d, s, x, y, w, left, mouse);
-        left = left.saturating_sub(s.rows.len());
+        let (ny, at) = table(d, s, x, y, w, !names_apart, true, SHOWN.saturating_sub(count), m);
+        y = ny;
+        cut = cut.or(at);
+        count += s.rows.len();
     }
-    if left > 0 && !s.progress.is_empty() {
+    if !s.progress.is_empty() {
         let lw = s.progress.iter().map(|p| d.width(&plain(&p.label), desk::BODY, false)).fold(0.0, f32::max).min(iw * 0.38);
         let vw = s.progress.iter().map(|p| d.width(&p.said, desk::BODY, false)).fold(0.0, f32::max) + d.u(24.0);
-        for p in s.progress.iter().take(left) {
+        for p in &s.progress {
             let rh = bp + d.u(8.0);
             let cy = y + rh / 2.0;
             let label = d.fit(&plain(&p.label), desk::BODY, false, lw);
@@ -1056,20 +1090,20 @@ fn contents(d: &mut Desk, s: &Section, k: usize, x: f32, top: f32, w: f32, whole
                 badge(d, ix + iw - d.u(7.0), cy, Some(st), d.u(7.0), desk::SMALL);
             }
             y += rh;
+            count += 1;
+            if count == SHOWN {
+                cut = Some(y);
+            }
         }
     }
-    // A long one: the rest, or its first few again.
-    if total > s.first() {
-        let rest = if whole { 0 } else { total - s.first() };
-        let said = if rest > 0 { format!("Show {rest} more") } else { "Show fewer".to_string() };
-        let rh = bp + d.u(8.0);
-        let q = Rect::new(x + d.u(4.0), y + d.u(2.0), w - d.u(8.0), rh - d.u(4.0));
-        if mouse.is_some_and(|(mx, my)| q.contains(mx, my)) {
-            d.fill(q, d.u(8.0), l.hover);
-        }
-        hit(q, Act::Rest(k.min(u16::MAX as usize) as u16));
-        d.text(ix, y + rh / 2.0, &said, desk::BODY, true, l.accent);
-        y += rh;
+    // A long one: its window, as tall as its first SHOWN, that the wheel scrolls.
+    if long && let Some(c) = cut {
+        let full = y - (win_top - off);
+        let view = c - (win_top - off);
+        let win = Rect::new(x, win_top, w, view);
+        crate::bars::window(d, mark, win, full, off, Vec::new(), k.min(u16::MAX as usize) as u16, hit);
+        rooms.push((k, full - view));
+        y = win_top + view;
     }
     y + d.u(8.0)
 }
@@ -1102,10 +1136,11 @@ fn fit_columns(cols: &[(f32, f32)], room: f32) -> Vec<f32> {
     }
 }
 
-/// A section's table in its card at `x`, `w` wide, from `y` (its first `most` rows): the y after
-/// it. Text too long for its column wraps.
+/// A section's table in its card at `x`, `w` wide, from `y`: its names (if `names`) and its rows
+/// (if `rows`). The y after it, and after its first `cut` rows (if it has more). Text too long
+/// for its column wraps.
 #[allow(clippy::too_many_arguments)]
-fn table(d: &mut Desk, s: &Section, x: f32, y: f32, w: f32, most: usize, mouse: Option<(f32, f32)>) -> f32 {
+fn table(d: &mut Desk, s: &Section, x: f32, y: f32, w: f32, names: bool, rows: bool, cut: usize, mouse: Option<(f32, f32)>) -> (f32, Option<f32>) {
     let l = d.look;
     let bp = pitch(d, desk::BODY);
     let colgap = d.u(COL_GAP);
@@ -1123,7 +1158,7 @@ fn table(d: &mut Desk, s: &Section, x: f32, y: f32, w: f32, most: usize, mouse: 
         })
         .collect();
     let mut y = y;
-    if !s.columns.is_empty() {
+    if names && !s.columns.is_empty() {
         let hh = d.u(24.0);
         for (c, h) in s.columns.iter().enumerate().take(n) {
             let t = d.fit(&plain(h), desk::SMALL, true, cw[c]);
@@ -1135,9 +1170,12 @@ fn table(d: &mut Desk, s: &Section, x: f32, y: f32, w: f32, most: usize, mouse: 
         }
         y += hh;
     }
-    let shown = s.rows.len().min(most);
+    if !rows {
+        return (y, None);
+    }
     let lp = tight(d);
-    for (k, row) in s.rows[..shown].iter().enumerate() {
+    let mut at = None;
+    for (k, row) in s.rows.iter().enumerate() {
         if k > 0 {
             d.row_line(x + d.u(1.0), x + w - d.u(1.0), y);
         }
@@ -1151,12 +1189,15 @@ fn table(d: &mut Desk, s: &Section, x: f32, y: f32, w: f32, most: usize, mouse: 
             draw_val(d, xs[c], y + d.u(3.0) + bp / 2.0, cw[c], v, right(c), if c == 0 { l.fg } else { desk::mix(l.fg, l.dim, 0.3) }, lp);
         }
         y += rh;
+        if k + 1 == cut && cut < s.rows.len() {
+            at = Some(y);
+        }
     }
-    if s.more > 0 && shown == s.rows.len() {
-        d.text(ix, y + d.u(3.0) + bp / 2.0, &format!("{} more row{} not shown", s.more, if s.more == 1 { "" } else { "s" }), desk::SMALL, false, l.faint);
+    if s.more > 0 {
+        d.text(ix, y + d.u(3.0) + bp / 2.0, &format!("{} more row{} not shown", s.more, if s.more == 1 { "" } else { "s" }), desk::SMALL, false, l.dim);
         y += bp + d.u(6.0);
     }
-    y
+    (y, at)
 }
 
 #[cfg(test)]
@@ -1324,17 +1365,34 @@ mod tests {
     }
 
     #[test]
-    fn a_long_section_shows_its_first_rows_until_its_opened_whole() {
+    fn a_long_section_scrolls_in_a_window_as_tall_as_its_first_rows() {
         let r = Report::new(&serde_json::json!({"sections": [bullets("x", 30), bullets("y", 13)]}));
         act(&r, Act::Fold(0));
         act(&r, Act::Fold(1));
-        let (_, t, h) = drawn(&r, 900.0);
-        assert!(t.iter().any(|s| s == "x item 11") && !t.iter().any(|s| s == "x item 12"), "{t:?}");
-        assert!(t.iter().any(|s| s == "Show 18 more"), "{t:?}");
-        assert!(t.iter().any(|s| s == "y item 12") && t.iter().filter(|s| s.starts_with("Show")).count() == 1, "one more than the first few: all of them, no button: {t:?}");
-        act(&r, Act::Rest(0));
-        let (_, t, whole) = drawn(&r, 900.0);
-        assert!(t.iter().any(|s| s == "x item 29") && t.iter().any(|s| s == "Show fewer") && whole > h, "{t:?}");
+        let windows = |r: &Report| {
+            let mut f = desk::test_fonts();
+            let mut d = Desk::new(&mut f, desk_look(), 1.0);
+            let mut wins = Vec::new();
+            let h = lay(&mut d, r, 0.0, 0.0, 900.0, None, &mut |q, a| {
+                if let Act::Scroll(k) = a {
+                    wins.push((k, q));
+                }
+            });
+            (h, wins, texts(&d))
+        };
+        let (h, wins, t) = windows(&r);
+        // Only the long one has a window (one more than its first few shows them all), and no
+        // "Show more".
+        assert_eq!(wins.iter().map(|w| w.0).collect::<Vec<_>>(), [0], "{wins:?}");
+        assert!(!t.iter().any(|s| s.starts_with("Show")), "{t:?}");
+        let bp = { pitch(&mut Desk::new(&mut desk::test_fonts(), desk_look(), 1.0), desk::BODY) };
+        assert!(wins[0].1.h < 14.0 * bp && wins[0].1.h > 11.0 * bp, "about twelve bullets tall: {} ({bp})", wins[0].1.h);
+        // The wheel scrolls it down to its end and no further, then back; it keeps its height.
+        assert!(scroll(&r, 0, -2.0) && scroll(&r, 0, -100.0) && !scroll(&r, 0, -1.0), "down to its end");
+        let (scrolled, _, _) = windows(&r);
+        assert_eq!(scrolled, h, "the same height scrolled");
+        assert!(scroll(&r, 0, 100.0) && !scroll(&r, 0, 1.0), "back to its top, and no further");
+        assert!(!scroll(&r, 1, -1.0), "the short one doesn't scroll");
     }
 
     #[test]

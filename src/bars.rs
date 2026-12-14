@@ -217,3 +217,62 @@ pub fn flip(set: &mut Vec<usize>, k: usize) {
         None => set.push(k),
     }
 }
+
+/// How far a wheel's line moves a list (logical pixels).
+pub const WHEEL: f32 = 60.0;
+
+/// Long lists scrolled in their windows: each one's (its number, how far down, how far it goes),
+/// in logical pixels.
+#[derive(Debug, Default)]
+pub struct Scrolls(Vec<(usize, f32, f32)>);
+
+impl Scrolls {
+    /// List `k`'s offset, in physical pixels at `scale`.
+    pub fn off(&self, k: usize, scale: f32) -> f32 {
+        self.0.iter().find(|e| e.0 == k).map_or(0.0, |e| (e.1 * scale).round())
+    }
+    /// How far list `k` can go (physical pixels at `scale`), as it was just drawn: its offset kept
+    /// within it.
+    pub fn room(&mut self, k: usize, most: f32, scale: f32) {
+        let most = (most / scale).max(0.0);
+        match self.0.iter_mut().find(|e| e.0 == k) {
+            Some(e) => (e.1, e.2) = (e.1.min(most), most),
+            None => self.0.push((k, 0.0, most)),
+        }
+    }
+    /// The wheel over list `k` (`lines` up, or down if less than none): whether it moved (at
+    /// its end it doesn't, and the conversation scrolls instead).
+    pub fn wheel(&mut self, k: usize, lines: f32) -> bool {
+        let Some(e) = self.0.iter_mut().find(|e| e.0 == k) else { return false };
+        let to = (e.1 - lines * WHEEL).clamp(0.0, e.2);
+        let moved = (to - e.1).abs() > 0.01;
+        e.1 = to;
+        moved
+    }
+}
+
+/// A long list's window, `win`, onto what was drawn since `mark` (from `win.y - off`, `full`
+/// tall): it's clipped to it, with a thumb at its right saying where it is. The clicks gathered
+/// while it was drawn (`inner`) go to `hit` as far as they're in it, then the window itself, for
+/// the wheel (as list `k`).
+#[allow(clippy::too_many_arguments)]
+pub fn window(d: &mut Desk, mark: usize, win: Rect, full: f32, off: f32, inner: Vec<(Rect, crate::panel::Act)>, k: u16, hit: &mut dyn FnMut(Rect, crate::panel::Act)) {
+    let l = d.look;
+    let now = d.clip_now();
+    let c = now.map_or(win, |c| win.and(&c));
+    d.ops.insert(mark, desk::Op::Clip(Some(c)));
+    d.ops.push(desk::Op::Clip(now));
+    if full > win.h + 0.5 {
+        let tw = d.u(4.0);
+        let th = (win.h * win.h / full).max(d.u(24.0)).min(win.h);
+        let ty = win.y + (win.h - th) * (off / (full - win.h)).clamp(0.0, 1.0);
+        d.fill(Rect::new(win.r() - tw - d.u(3.0), ty.round(), tw, th.round()), tw / 2.0, desk::mix(l.card, l.fg, if l.light { 0.22 } else { 0.28 }));
+    }
+    for (r, a) in inner {
+        let r = r.and(&win);
+        if r.w > 0.0 && r.h > 0.0 {
+            hit(r, a);
+        }
+    }
+    hit(win, crate::panel::Act::Scroll(k));
+}

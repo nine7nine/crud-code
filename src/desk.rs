@@ -241,6 +241,11 @@ impl<'a> Desk<'a> {
         self.ops.push(Op::Clip(r));
     }
 
+    /// The clip in force now (the last set).
+    pub fn clip_now(&self) -> Option<Rect> {
+        self.ops.iter().rev().find_map(|o| if let Op::Clip(c) = o { Some(*c) } else { None }).flatten()
+    }
+
     /// A soft shadow under `r` (popovers, dialogs).
     pub fn shadow(&mut self, r: Rect, rad: f32) {
         for (k, a) in [(1.0f32, 0.16f32), (3.0, 0.10), (6.0, 0.06), (10.0, 0.035)] {

@@ -15,7 +15,7 @@ use crate::pics::Band;
 pub const TOOL: &str = "mcp__crud__show_github";
 /// Repositories listed at most, and shown before "Show more".
 const MOST_REPOS: u64 = 100;
-const SHOWN: usize = 15;
+const SHOWN: usize = 12;
 /// `gh` given this long a call.
 const MOST_TIME: Duration = Duration::from_secs(40);
 
@@ -129,7 +129,8 @@ pub enum Data {
 pub struct Shown {
     pub data: Data,
     pub links: Vec<String>,
-    pub all: std::sync::atomic::AtomicBool,
+    /// The repositories' window, scrolled.
+    pub scrolls: std::sync::Mutex<crate::bars::Scrolls>,
     /// Its parts' bars opened or shut against how they start.
     pub flipped: std::sync::Mutex<Vec<usize>>,
     pub fit: crate::panel::Fit,
@@ -314,18 +315,25 @@ impl Shown {
             }
             Data::One(d) => std::iter::once(d.repo.url.clone()).chain(d.commits.iter().map(|c| format!("{}/commit/{}", d.repo.url, c.sha))).collect(),
         };
-        Shown { data, links, all: Default::default(), flipped: Default::default(), fit: crate::panel::Fit::default() }
+        Shown { data, links, scrolls: Default::default(), flipped: Default::default(), fit: crate::panel::Fit::default() }
     }
 
     /// Rows it might take before it's drawn and known.
     pub fn guess(&self) -> usize {
         match &self.data {
             Data::List { repos, activity, .. } => {
-                let more = if activity.is_some() { 17.0 } else { 0.0 };
-                let n = if self.all.load(std::sync::atomic::Ordering::Relaxed) { repos.len() } else { repos.len().min(SHOWN) };
-                (4.0 + more + repos.iter().take(n).map(|r| if r.line().is_empty() { 1.8 } else { 2.5 }).sum::<f32>() + if n < repos.len() { 1.8 } else { 0.0 }).ceil() as usize
+                // Its header, the year's bar open (about 13), the repositories' bar and those its
+                // window shows.
+                let year = if activity.is_some() { 15.0 } else { 0.0 };
+                let n = if repos.len() > SHOWN + 1 { SHOWN } else { repos.len() };
+                (3.0 + year + 2.4 + repos.iter().take(n).map(|r| if r.line().is_empty() { 1.5 } else { 2.4 }).sum::<f32>()).ceil() as usize
             }
-            Data::One(d) => (9.5 + if d.languages.is_empty() { 0.0 } else { 4.0 } + d.commits.len() as f32 * 1.6 + 2.0 + d.runs.len() as f32 * 1.6 + 2.0).ceil() as usize,
+            Data::One(d) => {
+                // Its header (two lines, say), its bars, the commits open (and the runs, if one failed).
+                let failed = d.runs.iter().any(|r| r.ok == Some(false));
+                let bars = [!d.languages.is_empty(), !d.commits.is_empty(), !d.runs.is_empty()].iter().filter(|b| **b).count() as f32;
+                (4.0 + bars * 2.0 + d.commits.len() as f32 * 1.4 + if failed { d.runs.len() as f32 * 1.4 } else { 0.0 } + 1.0).ceil() as usize
+            }
         }
     }
 
@@ -607,16 +615,17 @@ fn lang_colour(name: &str) -> u32 {
     }
 }
 
-/// A click: every repository listed, or a part opened or shut.
+/// The wheel over the repositories' window: whether it scrolled.
+pub fn scroll(s: &Shown, lines: f32) -> bool {
+    s.scrolls.lock().is_ok_and(|mut v| v.wheel(0, lines))
+}
+
+/// A click: a part opened or shut.
 pub fn act(s: &Shown, a: crate::panel::Act) {
-    match a {
-        crate::panel::Act::More => s.all.store(true, std::sync::atomic::Ordering::Relaxed),
-        crate::panel::Act::Fold(k) => {
-            if let Ok(mut v) = s.flipped.lock() {
-                crate::bars::flip(&mut v, k as usize);
-            }
-        }
-        _ => {}
+    if let crate::panel::Act::Fold(k) = a
+        && let Ok(mut v) = s.flipped.lock()
+    {
+        crate::bars::flip(&mut v, k as usize);
     }
 }
 
@@ -948,7 +957,6 @@ fn lay(d: &mut Desk, s: &Shown, x: f32, top: f32, w: f32, mouse: Option<(f32, f3
     let n = count;
     let soft = desk::mix(l.fg, l.dim, 0.3);
     let flipped: Vec<usize> = s.flipped.lock().map(|v| v.clone()).unwrap_or_default();
-    let all = s.all.load(std::sync::atomic::Ordering::Relaxed);
     let mut y = top;
     let right = bars::buttons(d, x + w, y + d.u(2.0), &[("Open on GitHub", Act::Link(0))], mouse, hit);
     // The header, then its parts.
@@ -1072,7 +1080,17 @@ fn lay(d: &mut Desk, s: &Shown, x: f32, top: f32, w: f32, mouse: Option<(f32, f3
         match (&s.data, p.id) {
             (Data::List { activity: Some(a), repos, .. }, 0) => y += overview(d, a, 1 + repos.len(), x, y, w, mouse, hit),
             (Data::List { repos, .. }, _) => {
-                let shown = if all { repos.len() } else { repos.len().min(SHOWN) };
+                // As many as SHOWN in a window the wheel scrolls; the clicks in it gathered for it.
+                let shown = repos.len();
+                let long = shown > SHOWN + 1;
+                let off = if long { s.scrolls.lock().map_or(0.0, |v| v.off(0, d.s)) } else { 0.0 };
+                let win_top = y;
+                let mark = d.ops.len();
+                let mut inner: Vec<(Rect, Act)> = Vec::new();
+                let mouse = if long { mouse.filter(|&(_, my)| my >= win_top) } else { mouse };
+                let under = |r: &Rect| mouse.is_some_and(|(mx, my)| r.contains(mx, my));
+                let mut cut = None;
+                y -= off;
                 // The right-hand columns: language, stars, forks, when; as wide as their widest.
                 let when_w = repos[..shown].iter().map(|r| d.width(&ago(r.when), desk::SMALL, false)).fold(0.0, f32::max);
                 let lang_w = repos[..shown].iter().filter_map(|r| r.language.as_deref()).map(|n| d.width(n, desk::SMALL, false) + d.u(15.0)).fold(0.0, f32::max);
@@ -1090,7 +1108,7 @@ fn lay(d: &mut Desk, s: &Shown, x: f32, top: f32, w: f32, mouse: Option<(f32, f3
                     if under(&q) {
                         d.fill(q, d.u(7.0), l.hover);
                     }
-                    hit(q, Act::Link(k as u32 + 1));
+                    inner.push((q, Act::Link(k as u32 + 1)));
                     let line1 = if below.is_empty() { y + rh / 2.0 } else { y + d.u(15.0) };
                     let name_room = if wide { x_lang - d.u(16.0) } else { ir - when_w - d.u(16.0) } - tx;
                     let name = d.fit(&r.name, desk::BODY, true, name_room.max(d.u(40.0)));
@@ -1116,11 +1134,21 @@ fn lay(d: &mut Desk, s: &Shown, x: f32, top: f32, w: f32, mouse: Option<(f32, f3
                     }
                     d.text_right(ir, line1, &ago(r.when), desk::SMALL, false, l.dim);
                     y += rh;
+                    if k + 1 == SHOWN {
+                        cut = Some(y);
+                    }
                 }
-                if shown < repos.len() {
-                    let (q, ny) = bars::more(d, &format!("Show {} more", repos.len() - shown), x, y, w, tx, mouse);
-                    hit(q, Act::More);
-                    y = ny;
+                match cut.filter(|_| long) {
+                    Some(c) => {
+                        let full = y - (win_top - off);
+                        let view = c - (win_top - off);
+                        bars::window(d, mark, Rect::new(x, win_top, w, view), full, off, inner, 0, hit);
+                        if let Ok(mut v) = s.scrolls.lock() {
+                            v.room(0, full - view, d.s);
+                        }
+                        y = win_top + view;
+                    }
+                    None => inner.into_iter().for_each(|(r, a)| hit(r, a)),
                 }
             }
             (Data::One(dt), 0) => {
