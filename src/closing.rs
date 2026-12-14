@@ -1,6 +1,8 @@
 //! Closing a tab or a terminal asks first: the tab itself (its pill in the bar or the terminal
 //! strip, its row in the sidebar) lights up and slides out, over its neighbours (which stay put),
 //! with Cancel and Close in it, by pointer or by keyboard: its name and the buttons, nothing more.
+//! A tab running on a host also has End (Close only puts it away here; End stops it there), and
+//! one that isn't open here only End.
 //! Put away, it slides back into the tab.
 
 use std::time::{Duration, Instant};
@@ -14,6 +16,8 @@ pub enum What {
     Tab(u64),
     /// A terminal (its id).
     Shell(u64),
+    /// A host's tab that isn't open here (main's host index, its tab id there).
+    Host(usize, u64),
 }
 
 /// Where the close was asked from: that's what slides out.
@@ -29,6 +33,8 @@ pub enum From {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Out {
     Close,
+    /// Stopped where it runs.
+    End,
     Cancel,
     /// Taken; nothing to do.
     Stay,
@@ -37,6 +43,7 @@ pub enum Out {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Choice {
     Close,
+    End,
     Cancel,
 }
 
@@ -49,6 +56,8 @@ pub struct Ask {
     pub what: What,
     pub from: From,
     name: String,
+    /// Its buttons after Cancel: Close, End, or both.
+    choices: Vec<Choice>,
     /// The button with the keyboard.
     focus: Choice,
     hot: Option<Choice>,
@@ -61,7 +70,19 @@ pub struct Ask {
 
 impl Ask {
     pub fn new(what: What, from: From, name: &str) -> Ask {
-        Ask { what, from, name: name.to_string(), focus: Choice::Close, hot: None, hits: Vec::new(), card: None, born: Instant::now(), leaving: None }
+        Ask { what, from, name: name.to_string(), choices: vec![Choice::Close], focus: Choice::Close, hot: None, hits: Vec::new(), card: None, born: Instant::now(), leaving: None }
+    }
+
+    /// Running on a host: End too (`close`: Close as well, for a tab open here).
+    pub fn ending(mut self, close: bool) -> Ask {
+        self.choices = if close { vec![Choice::Close, Choice::End] } else { vec![Choice::End] };
+        self.focus = self.choices[0];
+        self
+    }
+
+    /// What the key that asked (and y) does: its first button.
+    fn first(&self) -> Out {
+        self.choose(self.choices[0])
     }
 
     /// Still sliding out or its light settling, or sliding back in: a frame is due.
@@ -99,11 +120,14 @@ impl Ask {
             Key::Esc => Out::Cancel,
             Key::Enter if plain => self.choose(self.focus),
             Key::Tab | Key::Left | Key::Right if !m.ctrl && !m.alt => {
-                self.focus = if self.focus == Choice::Close { Choice::Cancel } else { Choice::Close };
+                let all: Vec<Choice> = std::iter::once(Choice::Cancel).chain(self.choices.iter().copied()).collect();
+                let at = all.iter().position(|&c| c == self.focus).unwrap_or(0);
+                let back = k == Key::Left || (k == Key::Tab && m.shift);
+                self.focus = all[if back { (at + all.len() - 1) % all.len() } else { (at + 1) % all.len() }];
                 Out::Stay
             }
-            Key::Char('w' | 'W') if m.ctrl && m.shift => Out::Close,
-            Key::Del if plain && self.from == From::Sidebar => Out::Close,
+            Key::Char('w' | 'W') if m.ctrl && m.shift => self.first(),
+            Key::Del if plain && self.from == From::Sidebar => self.first(),
             _ => Out::Stay,
         }
     }
@@ -112,7 +136,7 @@ impl Ask {
     pub fn text(&mut self, t: &str) -> Out {
         match t {
             " " => self.choose(self.focus),
-            "y" | "Y" => Out::Close,
+            "y" | "Y" => self.first(),
             "n" | "N" => Out::Cancel,
             _ => Out::Stay,
         }
@@ -136,6 +160,7 @@ impl Ask {
     fn choose(&self, c: Choice) -> Out {
         match c {
             Choice::Close => Out::Close,
+            Choice::End => Out::End,
             Choice::Cancel => Out::Cancel,
         }
     }
@@ -164,9 +189,15 @@ impl Ask {
         let bh = (h - d.u(8.0)).clamp(d.u(20.0), d.u(28.0));
         let inset = ((h - bh) / 2.0).round().max(d.u(3.0));
         let gap = d.u(6.0);
-        let close_w = d.width("Close", BODY, true) + d.u(20.0);
-        let cancel_w = d.width("Cancel", BODY, true) + d.u(20.0);
-        let buttons_w = cancel_w + gap + close_w;
+        let label = |c: Choice| match c {
+            Choice::Close => "Close",
+            Choice::End => "End",
+            Choice::Cancel => "Cancel",
+        };
+        // Cancel, then its buttons (the last, the one that ends it, red).
+        let all: Vec<Choice> = std::iter::once(Choice::Cancel).chain(self.choices.iter().copied()).collect();
+        let widths: Vec<f32> = all.iter().map(|&c| d.width(label(c), BODY, true) + d.u(20.0)).collect();
+        let buttons_w = widths.iter().sum::<f32>() + gap * (all.len() - 1) as f32;
         let name_w = d.width(&self.name, BODY, true).min((a.w - name_x - d.u(12.0)).max(d.u(48.0)));
         let m = d.u(6.0);
         let most = (win.w - 2.0 * m).max(a.w);
@@ -198,8 +229,14 @@ impl Ask {
 
         // Cancel, then Close at the end (they come out with its end); the keyboard's ringed.
         let by = (a.y + (h - bh) / 2.0).round();
-        let close = Rect::new(end - inset - close_w, by, close_w, bh);
-        let cancel = Rect::new(close.x - gap - cancel_w, by, cancel_w, bh);
+        let mut rects = vec![Rect::default(); all.len()];
+        let mut x = end - inset;
+        for i in (0..all.len()).rev() {
+            x -= widths[i];
+            rects[i] = Rect::new(x, by, widths[i], bh);
+            x -= gap;
+        }
+        let cancel = rects[0];
         // Its mark, the × asked for, and its name (the buttons slide over its end).
         let cy = pill.cy();
         let mx = pill.x + mark_x;
@@ -215,7 +252,9 @@ impl Ask {
         // (Going back in, cut inside its round end, not square past it.)
         d.clip(Some(if back > 0.0 { Rect::new(pill.x, pill.y, (pill.w - rad * 0.6).max(0.0), h) } else { pill }));
         // The keyboard's button ringed in its own colour (Close's red, Cancel's grey).
-        for (c, label, kind, r, own) in [(Choice::Cancel, "Cancel", Btn::Normal, cancel, mix(l.dim, ground, 0.3)), (Choice::Close, "Close", Btn::Danger, close, mix(l.err, ground, 0.35))] {
+        for (i, (&c, &r)) in all.iter().zip(&rects).enumerate() {
+            let (kind, own) = if i > 0 && i + 1 == all.len() { (Btn::Danger, mix(l.err, ground, 0.35)) } else { (Btn::Normal, mix(l.dim, ground, 0.3)) };
+            let label = label(c);
             if self.focus == c {
                 let t = d.u(1.5).max(1.0);
                 d.fill(r.inset(-t, -t), d.u(8.0) + t, own);
@@ -274,6 +313,30 @@ mod tests {
         assert_eq!(a.key(Key::Del, no), Out::Stay);
         let mut s = Ask::new(What::Tab(7), From::Sidebar, "beta");
         assert_eq!(s.key(Key::Del, no), Out::Close);
+    }
+
+    #[test]
+    fn a_hosts_tab_is_closed_here_or_ended_there() {
+        let no = Mods::default();
+        // Open here: Close (only put away here) has the keyboard; End is past it, then Cancel.
+        let mut a = Ask::new(What::Tab(7), From::Sidebar, "beta").ending(true);
+        assert_eq!(a.key(Key::Enter, no), Out::Close);
+        assert_eq!(a.text("y"), Out::Close);
+        a.key(Key::Tab, no);
+        assert_eq!(a.key(Key::Enter, no), Out::End);
+        a.key(Key::Tab, no);
+        assert_eq!(a.key(Key::Enter, no), Out::Cancel);
+        a.key(Key::Left, no);
+        assert_eq!(a.key(Key::Enter, no), Out::End);
+        let pill = drawn(&mut a, Some(Rect::new(10.0, 300.0, 270.0, 44.0)), Rect::new(0.0, 0.0, 1200.0, 800.0));
+        let at = |c: Choice| a.hits.iter().find(|h| h.1 == c).map(|h| h.0.x);
+        assert!(at(Choice::Cancel) < at(Choice::Close) && at(Choice::Close) < at(Choice::End) && pill.w == 270.0, "Cancel, Close, End along the row");
+        // Not open here: only End.
+        let mut b = Ask::new(What::Host(0, 3), From::Sidebar, "beta").ending(false);
+        assert_eq!(b.key(Key::Enter, no), Out::End);
+        assert_eq!(b.key(Key::Del, no), Out::End);
+        drawn(&mut b, Some(Rect::new(10.0, 300.0, 270.0, 44.0)), Rect::new(0.0, 0.0, 1200.0, 800.0));
+        assert!(b.hits.iter().all(|h| h.1 != Choice::Close));
     }
 
     #[test]

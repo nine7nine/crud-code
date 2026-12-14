@@ -126,6 +126,8 @@ pub enum Act {
     Here(u64),
     /// A host's tab not open here (its host's index, its id there): opened in a new tab.
     HostTab(usize, u64),
+    /// Its dot, under the pointer its ×: ended there (asked first).
+    EndHost(usize, u64),
     /// The new-tab launcher on another computer (its host's index).
     NewOn(usize),
 }
@@ -185,6 +187,11 @@ impl Sidebar {
         self.hits.iter().find(|h| h.1 == Act::Tab(i) && h.0.h > 0.0).map(|h| h.0)
     }
 
+    /// Where a host's tab not open here was drawn last (its row).
+    pub fn host_row(&self, host: usize, tab: u64) -> Option<Rect> {
+        self.hits.iter().find(|h| h.1 == Act::HostTab(host, tab) && h.0.h > 0.0).map(|h| h.0)
+    }
+
     /// The tabs' rows as last drawn, in order: their top and bottom in the window.
     pub fn tab_slots(&self) -> Vec<(f32, f32)> {
         // (In the tabs' order: another computer's are further down, under it.)
@@ -242,6 +249,7 @@ impl Sidebar {
             Key::Del => {
                 return match at.map(|i| acts[i]) {
                     Some(Act::Tab(t)) => KeyOut::Do(Act::Close(t)),
+                    Some(Act::HostTab(h, t)) => KeyOut::Do(Act::EndHost(h, t)),
                     _ => KeyOut::Stay,
                 };
             }
@@ -372,7 +380,9 @@ impl Sidebar {
             d.shadow(rr, d.u(8.0));
             d.fill(rr, d.u(8.0), mix(l.card, l.fg, 0.04));
         }
-        let over = self.hover.is_some_and(|h| h == *act || matches!((h, act), (Act::Close(a) | Act::Terminal(a), Act::Tab(b)) if a == *b));
+        let over = self.hover.is_some_and(|h| {
+            h == *act || matches!((h, act), (Act::Close(a) | Act::Terminal(a), Act::Tab(b)) if a == *b) || matches!((h, act), (Act::EndHost(a, b), Act::HostTab(c, e)) if a == *c && b == *e)
+        });
         if *current {
             d.fill(rr, d.u(8.0), l.sel);
         } else if over {
@@ -396,6 +406,16 @@ impl Sidebar {
                     draw_mark(d, mark, *activity, *hue, cx, cy);
                 }
                 self.hits.push((c.and(&view), Act::Close(*i)));
+            }
+            Act::HostTab(h, t) => {
+                let c = Rect::new(cx - d.u(10.0), cy - d.u(10.0), d.u(20.0), d.u(20.0));
+                if self.hover == Some(Act::EndHost(*h, *t)) {
+                    d.fill_a(c, c.h / 2.0, l.err, 0.18);
+                    d.cross(cx, cy, l.err);
+                } else {
+                    draw_mark(d, mark, *activity, *hue, cx, cy);
+                }
+                self.hits.push((c.and(&view), Act::EndHost(*h, *t)));
             }
             _ => draw_mark(d, mark, *activity, *hue, cx, cy),
         }

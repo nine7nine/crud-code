@@ -1147,8 +1147,19 @@ fn main() {
         // CRUD_CLICK=<x,y>: a click there once it's drawn (what's to click is known then), then
         // drawn again. <x,y>x2,y2>: pressed there and dragged to x2,y2, still held. Steps
         // separated by ; are taken a frame apart; wait:<ms> lets that long go by;
-        // wheel:<x,y,lines> turns the wheel there (up, or down if less than none).
+        // wheel:<x,y,lines> turns the wheel there (up, or down if less than none); type:<text>
+        // types it, and enter presses Enter.
         if let Some(v) = clicks.pop() {
+            if let Some(t) = v.strip_prefix("type:") {
+                app.input(Input::Text(t.to_string()), &mut window);
+                app.dirty = true;
+                continue;
+            }
+            if v.trim() == "enter" {
+                app.input(Input::Key(Key::Enter, keys::Mods::default()), &mut window);
+                app.dirty = true;
+                continue;
+            }
             if let Some(ms) = v.trim().strip_prefix("wait:").and_then(|m| m.parse().ok()) {
                 std::thread::sleep(Duration::from_millis(ms));
                 app.pump_engines(&mut window);
@@ -1474,6 +1485,7 @@ impl App {
             };
             match out {
                 closing::Out::Close => self.close_asked(),
+                closing::Out::End => self.end_asked(),
                 closing::Out::Cancel => {
                     if let Some(a) = self.close_ask.as_mut() {
                         a.retract();
@@ -2780,13 +2792,7 @@ impl App {
             }
             settings::HostAct::Stop { host, tab } => {
                 let Some(r) = at(host) else { return };
-                let (tx, wake) = (self.host_tx.clone(), self.waker.clone());
-                r.ask(serde_json::json!({"op": "close", "tab": tab}), move |a| {
-                    if let Err(e) = a {
-                        let _ = tx.send(HostDone::Failed(e));
-                        wake();
-                    }
-                });
+                self.end_on_host(&r, tab);
             }
         }
         self.dirty = true;
@@ -3495,11 +3501,17 @@ impl App {
     /// A sidebar row chosen (a click, or Enter): a tab, closing one, a new tab, a copy of a
     /// session running here. Anything but closing goes on to what was chosen.
     fn sidebar_act(&mut self, act: sidebar::Act) {
-        if !matches!(act, sidebar::Act::Close(_)) {
+        if !matches!(act, sidebar::Act::Close(_) | sidebar::Act::EndHost(..)) {
             self.sidebar.focused = false;
         }
         match act {
             sidebar::Act::Close(i) => self.ask_close_tab(i, closing::From::Sidebar),
+            sidebar::Act::EndHost(hi, tab) => {
+                let Some(r) = self.hosts.get(hi) else { return };
+                let info = r.tabs().into_iter().find(|t| t["tab"].as_u64() == Some(tab)).unwrap_or_default();
+                let name = info["title"].as_str().unwrap_or("").to_string();
+                self.close_ask = Some(closing::Ask::new(closing::What::Host(hi, tab), closing::From::Sidebar, &name).ending(false));
+            }
             sidebar::Act::Terminal(i) => self.tab_terminal(i),
             sidebar::Act::Tab(i) => {
                 if self.page_kept() {
@@ -3685,6 +3697,7 @@ impl App {
                 self.sidebar.focused = false;
                 match (self.sidebar.at(x, y), button) {
                     (Some(sidebar::Act::Tab(i) | sidebar::Act::Close(i) | sidebar::Act::Terminal(i)), 2) => self.sidebar_act(sidebar::Act::Close(i)),
+                    (Some(sidebar::Act::HostTab(h, t) | sidebar::Act::EndHost(h, t)), 2) => self.sidebar_act(sidebar::Act::EndHost(h, t)),
                     (Some(sidebar::Act::Tab(i)), 1) => {
                         if self.page_kept() {
                             return true;
@@ -3990,7 +4003,40 @@ impl App {
     fn ask_close_tab(&mut self, i: usize, from: closing::From) {
         self.dirty = true;
         let Some(p) = self.panes.get(i) else { return };
-        self.close_ask = Some(closing::Ask::new(closing::What::Tab(p.id), from, &p.s.title()));
+        let ask = closing::Ask::new(closing::What::Tab(p.id), from, &p.s.title());
+        // On a host: Close puts it away here, End stops it there.
+        self.close_ask = Some(if p.s.link().is_some() { ask.ending(true) } else { ask });
+    }
+
+    /// End, asked: the tab stopped where it runs (and closed here, if it's open).
+    fn end_asked(&mut self) {
+        let Some(ask) = self.close_ask.take() else { return };
+        self.dirty = true;
+        let (r, tab) = match ask.what {
+            closing::What::Tab(id) => {
+                let Some(i) = self.panes.iter().position(|p| p.id == id) else { return };
+                let Some(l) = self.panes[i].s.link().map(|l| (l.remote.clone(), l.tab)) else { return self.close_tab_now(i) };
+                self.close_tab_now(i);
+                l
+            }
+            closing::What::Host(hi, tab) => match self.hosts.get(hi) {
+                Some(r) => (r.clone(), tab),
+                None => return,
+            },
+            closing::What::Shell(_) => return,
+        };
+        self.end_on_host(&r, tab);
+    }
+
+    /// Host `r`'s tab `tab` stopped there (a scratch chat not kept is deleted there).
+    fn end_on_host(&self, r: &Arc<host::Remote>, tab: u64) {
+        let (tx, wake) = (self.host_tx.clone(), self.waker.clone());
+        r.ask(serde_json::json!({"op": "close", "tab": tab}), move |a| {
+            if let Err(e) = a {
+                let _ = tx.send(HostDone::Failed(e));
+                wake();
+            }
+        });
     }
 
     /// What was asked about, closed (if it's still there).
@@ -4007,6 +4053,11 @@ impl App {
                 if let Some(i) = self.terms.tabs.iter().position(|t| t.id == id) {
                     self.close_terminal(i);
                 }
+            }
+            // (Not open here: only End.)
+            closing::What::Host(..) => {
+                self.close_ask = Some(ask);
+                self.end_asked();
             }
         }
     }
@@ -4033,6 +4084,13 @@ impl App {
                     return None;
                 };
                 if matches!(self.page, Some(Page::Terminal)) { self.terms.strip_tab(i) } else { None }
+            }
+            closing::What::Host(hi, tab) => {
+                let row = if self.side_w > 0.0 { self.sidebar.host_row(hi, tab) } else { None };
+                if row.is_none() {
+                    self.close_ask = None;
+                }
+                row
             }
         }
     }
