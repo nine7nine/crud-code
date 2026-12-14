@@ -403,6 +403,8 @@ enum Act {
     KeepAwake,
     AutoContinue,
     PromptSuggestions,
+    /// A plan usage switch: its config key.
+    Usage(&'static str),
     /// config::TOOLS' n-th built-in tool, on or off.
     Tool(usize),
     /// The window's size when it opens: typed (or Del for the default).
@@ -2075,6 +2077,26 @@ impl Settings {
             "prompt_suggestions: after each reply, Claude guesses what you might send next. It shows faintly in the empty input box, and Tab takes it. Each guess uses a little plan usage. Tabs started from now on.",
             vec![Widget::Toggle { on, act: Act::PromptSuggestions }],
         ));
+        v.push(Row::gap());
+        v.push(Row::heading("Plan usage"));
+        for (key, default, label, help) in [
+            (
+                "short_skills",
+                true,
+                "Skills listed in short",
+                "short_skills: each skill's description in Claude's list of skills is cut to 100 characters, a smaller start to every request. Every skill stays. Tabs started from now on.",
+            ),
+            (
+                "background_compacting",
+                false,
+                "Compact long conversations in the background",
+                "background_compacting: Claude Code compacts a long conversation while it's idle, or prepares the summary ahead, each a Claude call. Off: it compacts when it has to. Tabs started from now on.",
+            ),
+            ("background_memory", false, "Consolidate memory in the background", "background_memory: Claude Code goes over its memory in the background, with Claude calls. Tabs started from now on."),
+        ] {
+            let on = self.raw_get(&[key]).and_then(Value::as_bool).unwrap_or(default);
+            v.push(Row::control(label, help, vec![Widget::Toggle { on, act: Act::Usage(key) }]));
+        }
         v
     }
 
@@ -3239,6 +3261,13 @@ impl Settings {
             Act::PromptSuggestions => match toggle(&how) {
                 Some(on) => self.edit_config(&format!("suggestions {}", if on { "on" } else { "off" }), |m, _| {
                     m.insert("prompt_suggestions".into(), json!(on));
+                    Ok(())
+                }),
+                None => SetFx::default(),
+            },
+            Act::Usage(key) => match toggle(&how) {
+                Some(on) => self.edit_config(&format!("{} {}", key.replace('_', " "), if on { "on" } else { "off" }), |m, _| {
+                    m.insert(key.into(), json!(on));
                     Ok(())
                 }),
                 None => SetFx::default(),
@@ -5082,6 +5111,9 @@ mod tests {
             keep_awake: true,
             auto_continue: false,
             prompt_suggestions: false,
+            short_skills: true,
+            background_compacting: false,
+            background_memory: false,
             tools_off: Vec::new(),
             custom_theme: None,
             text_custom_dark: Vec::new(),
@@ -5731,6 +5763,9 @@ mod tests {
             keep_awake: true,
             auto_continue: false,
             prompt_suggestions: false,
+            short_skills: true,
+            background_compacting: false,
+            background_memory: false,
             tools_off: Vec::new(),
             custom_theme: None,
             text_custom_dark: Vec::new(),

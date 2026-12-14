@@ -1155,6 +1155,7 @@ fn prepare(s: &mut Session, cfg: &config::Config) {
     }
     s.handoff_tool = !s.account.is_work() && handoff::available(cfg);
     s.suggestions = cfg.prompt_suggestions;
+    s.usage = cfg.usage_settings();
     s.set_tools_off(&cfg.tools_off);
     s.sandbox = sandbox::policy(cfg, &s.account, &s.cwd, &s.opts.add_dirs);
     // Work engines use their own GitHub CLI login (and so git's gh credential helper does too),
@@ -2641,6 +2642,7 @@ impl App {
         for (i, p) in self.panes.iter_mut().enumerate() {
             p.s.auto_continue = self.cfg.auto_continue;
             p.s.suggestions = self.cfg.prompt_suggestions;
+            p.s.usage = self.cfg.usage_settings();
             p.s.set_tools_off(&self.cfg.tools_off);
             if !p.s.suggestions {
                 p.s.suggestion = None;

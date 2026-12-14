@@ -429,6 +429,8 @@ pub struct Session {
     /// Ask the engine for a guess at the next prompt after each turn (the prompt_suggestions
     /// setting; from the next engine started).
     pub suggestions: bool,
+    /// The plan usage switches' settings for Claude Code (Config::usage_settings).
+    pub usage: serde_json::Map<String, Value>,
     /// The engine's latest guess at what the user sends next (shown in the empty input box).
     pub suggestion: Option<String>,
     /// The engine said the plan's limit is reached: when it resets (epoch seconds; 0: not said).
@@ -560,6 +562,7 @@ impl Session {
             mcp_ready: false,
             auto_continue: false,
             suggestions: false,
+            usage: serde_json::Map::new(),
             suggestion: None,
             limited: None,
             continue_at: None,
@@ -1023,7 +1026,9 @@ impl Session {
         // The session link and Co-Authored-By stay off Claude's commits unless the account turns
         // them on (Settings › Claude Code).
         let user = std::fs::read_to_string(self.account.dir().join("settings.json")).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).unwrap_or(Value::Null);
-        self.opts.settings = crate::engine::attribution_off(&user).map(|v| v.to_string());
+        let mut over = crate::engine::attribution_off(&user).and_then(|v| v.as_object().cloned()).unwrap_or_default();
+        over.extend(self.usage.clone());
+        self.opts.settings = (!over.is_empty()).then(|| Value::Object(over).to_string());
         if let Some(p) = &self.sandbox
             && !self.sandbox_said
         {

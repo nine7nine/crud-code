@@ -123,6 +123,13 @@ pub struct Config {
     /// After each reply, Claude's guess at what you'll send next, in the empty input box (Tab
     /// takes it). Off unless turned on: each guess uses plan usage.
     pub prompt_suggestions: bool,
+    /// Claude's list of skills with each description cut short (`short_skills`): a smaller start
+    /// to every request. On unless turned off.
+    pub short_skills: bool,
+    /// Claude Code compacting long conversations while idle or ahead of time, and consolidating
+    /// its memory, in the background: Claude calls each, off unless turned on.
+    pub background_compacting: bool,
+    pub background_memory: bool,
     /// Crud-Code's own tools for Claude that are switched off (`"tools": {"show_github": false}`):
     /// left out of what its tabs are offered. Every one is on unless switched off.
     pub tools_off: Vec<String>,
@@ -208,6 +215,22 @@ pub enum Pick {
 }
 
 impl Config {
+    /// What the plan usage switches tell Claude Code, through its tabs' `--settings`.
+    pub fn usage_settings(&self) -> serde_json::Map<String, serde_json::Value> {
+        let mut m = serde_json::Map::new();
+        if self.short_skills {
+            m.insert("skillListingMaxDescChars".into(), 100.into());
+        }
+        if !self.background_compacting {
+            m.insert("idleCompaction".into(), false.into());
+            m.insert("precomputeCompactionEnabled".into(), false.into());
+        }
+        if !self.background_memory {
+            m.insert("autoDreamEnabled".into(), false.into());
+        }
+        m
+    }
+
     /// As it would be with `c` picked for `p` (the window shows it while it's being picked).
     pub fn with_colour(&self, p: Pick, c: u32) -> Config {
         let mut cfg = self.clone();
@@ -400,6 +423,9 @@ struct Raw {
     keep_awake: Option<bool>,
     auto_continue: Option<bool>,
     prompt_suggestions: Option<bool>,
+    short_skills: Option<bool>,
+    background_compacting: Option<bool>,
+    background_memory: Option<bool>,
     tools: Option<BTreeMap<String, bool>>,
     window_size: Option<Vec<u32>>,
     graphics: Option<String>,
@@ -431,6 +457,9 @@ pub fn known_keys(path: &[&str]) -> Option<&'static [&'static str]> {
             "keep_awake",
             "auto_continue",
             "prompt_suggestions",
+            "short_skills",
+            "background_compacting",
+            "background_memory",
             "tools",
             "window_size",
             "graphics",
@@ -630,6 +659,9 @@ impl Config {
             keep_awake: raw.keep_awake.unwrap_or(true),
             auto_continue: raw.auto_continue.unwrap_or(false),
             prompt_suggestions: raw.prompt_suggestions.unwrap_or(false),
+            short_skills: raw.short_skills.unwrap_or(true),
+            background_compacting: raw.background_compacting.unwrap_or(false),
+            background_memory: raw.background_memory.unwrap_or(false),
             tools_off: raw.tools.unwrap_or_default().into_iter().filter(|(name, on)| !on && TOOLS.contains(&name.as_str())).map(|(name, _)| name).collect(),
             window_size: raw.window_size.filter(|v| v.len() == 2 && window_size_ok(v[0], v[1])).map(|v| (v[0], v[1])),
             graphics: raw.graphics.as_deref().and_then(Graphics::parse).unwrap_or_default(),
@@ -703,6 +735,9 @@ mod tests {
             keep_awake: true,
             auto_continue: false,
             prompt_suggestions: false,
+            short_skills: true,
+            background_compacting: false,
+            background_memory: false,
             tools_off: Vec::new(),
             custom_theme: None,
             text_custom_dark: Vec::new(),
