@@ -162,6 +162,9 @@ fn keeps_input(tool: Option<&str>) -> bool {
     matches!(tool, Some("Read" | "Bash" | "AskUserQuestion" | crate::report::TOOL | crate::table::TOOL))
 }
 
+/// What Claude is told about Crud-Code (its MCP server's instructions, in Claude's system prompt).
+const INSTRUCTIONS: &str = "Commands for the user to run themselves go alone in a ```sh block: Crud-Code gives it a button that puts the command in a terminal tab, where sudo and anything else that asks for a password or needs a terminal works. Don't tell them to type a command with a leading ! instead: that runs without a terminal.";
+
 /// Crud-Code's tools that only show the user something, asking nothing of them.
 pub fn only_shows(tool: &str) -> bool {
     matches!(
@@ -1274,7 +1277,8 @@ impl Session {
             ("initialize", _) => reply(serde_json::json!({
                 "protocolVersion": m["params"].get("protocolVersion").cloned().unwrap_or_else(|| "2025-06-18".into()),
                 "capabilities": {"tools": {"listChanged": true}},
-                "serverInfo": {"name": "crud-code", "version": env!("CARGO_PKG_VERSION")}
+                "serverInfo": {"name": "crud-code", "version": env!("CARGO_PKG_VERSION")},
+                "instructions": INSTRUCTIONS
             })),
             ("tools/list", _) => {
                 let mut tools = vec![

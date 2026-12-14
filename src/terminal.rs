@@ -202,8 +202,23 @@ pub struct Shell {
 /// it's ready by taking pastes whole.
 const READY: Duration = Duration::from_millis(1500);
 
+/// Whether a command needs a terminal: it asks for a password (sudo, su, ssh…), or is a program
+/// you work in (an editor, a pager, top). Typed with `!`, it goes to the tab's terminal instead.
+pub fn needs_terminal(cmd: &str) -> bool {
+    const ASKS: &[&str] = &[
+        "sudo", "doas", "su", "passwd", "ssh", "sftp", "scp", "mosh", "telnet", "makepkg", "yay", "paru", "vi", "vim", "nvim", "nano", "emacs", "micro", "helix", "hx", "less", "more", "man", "top",
+        "htop", "btop", "atop", "watch", "tmux", "screen", "mc", "ranger", "nnn", "fzf", "mysql", "psql", "sqlite3", "python", "python3", "ipython", "node", "irb", "gdb", "lldb",
+    ];
+    // Each command of a line (`cd x && sudo make install`), past its variables.
+    cmd.split(['\n', ';', '|', '&']).any(|part| {
+        let mut words = part.split_whitespace().skip_while(|w| w.contains('=') && !w.starts_with('-'));
+        words.next().is_some_and(|w| ASKS.contains(&w.rsplit('/').next().unwrap_or(w)))
+    })
+}
+
 /// A shell block's code as a command for the prompt: without the blank lines around it, and a
-/// console transcript's commands only, their "$ " taken off (when it starts with one).
+/// console transcript's commands only, their "$ " (or Claude Code's "! ") taken off (when it
+/// starts with one).
 pub fn command_text(code: &str) -> String {
     let lines: Vec<&str> = code.lines().collect();
     let (a, b) = (lines.iter().position(|l| !l.trim().is_empty()), lines.iter().rposition(|l| !l.trim().is_empty()));
@@ -212,14 +227,12 @@ pub fn command_text(code: &str) -> String {
     if let Some(last) = lines.last_mut() {
         *last = last.trim_end();
     }
-    if !lines[0].starts_with("$ ") {
-        return lines.join("\n");
-    }
+    let Some(p) = ["$ ", "! "].into_iter().find(|p| lines[0].starts_with(p)) else { return lines.join("\n") };
     // A transcript: the "$ " lines (and their continuations), not what they printed.
     let mut out: Vec<&str> = Vec::new();
     let mut more = false;
     for l in &lines {
-        if let Some(c) = l.strip_prefix("$ ") {
+        if let Some(c) = l.strip_prefix(p) {
             out.push(c);
         } else if more {
             out.push(l);
@@ -1262,6 +1275,18 @@ mod tests {
         // A console transcript: the commands, not what they printed; continued lines go along.
         assert_eq!(command_text("$ uname -r\n7.3.8-rt2\n$ perf record -g \\\n    ./bench\n[ perf record: Woken up 1 times ]"), "uname -r\nperf record -g \\\n    ./bench");
         assert_eq!(command_text("  \n "), "");
+        // Claude Code's `!` lines.
+        assert_eq!(command_text("! sudo journalctl --vacuum-time=2d"), "sudo journalctl --vacuum-time=2d");
+    }
+
+    #[test]
+    fn commands_that_ask_for_a_password_or_take_the_screen_need_a_terminal() {
+        for yes in ["sudo journalctl --vacuum-time=2d", "cd /srv && sudo make install", "FOO=1 sudo true", "/usr/bin/ssh host", "makepkg -si", "journalctl | less"] {
+            assert!(needs_terminal(yes), "{yes}");
+        }
+        for no in ["ls -la", "git status", "cargo build --release", "echo sudo", "grep -r su ."] {
+            assert!(!needs_terminal(no), "{no}");
+        }
     }
 
     #[test]

@@ -1476,6 +1476,10 @@ fn fence_open(line: &str) -> Option<Fence> {
 /// installed here. Not a line of output ("test result: ok") or of another language ("import os").
 fn commands(body: &[&str]) -> bool {
     let Some(first) = body.iter().map(|l| l.trim()).find(|l| !l.is_empty() && !(l.starts_with('#') && !l.starts_with("#!"))) else { return false };
+    // Claude Code's `! command`.
+    if let Some(rest) = first.strip_prefix("! ") {
+        return commands(&[rest]);
+    }
     if first.starts_with("$ ") || first.starts_with("#!") && first.contains("sh") {
         return true;
     }
@@ -4093,6 +4097,7 @@ mod tests {
             "RUSTFLAGS=-Ctarget-cpu=native ./build.sh",
             "#!/bin/bash\necho hi",
             "/bin/sh -c true",
+            "! sudo journalctl --rotate --vacuum-time=2d",
         ] {
             assert!(run(yes), "{yes}");
         }

@@ -4383,7 +4383,13 @@ impl Pane {
             return;
         }
         if let Some(cmd) = text.strip_prefix('!').filter(|c| !c.trim().is_empty()) {
-            self.run_bang(cmd.trim().to_string());
+            // One that asks for a password or takes the screen goes to the tab's terminal, at its
+            // prompt; the rest run here, their output going with your next message.
+            if crate::terminal::needs_terminal(cmd) {
+                fx.to_terminal = Some(cmd.trim().to_string());
+            } else {
+                self.run_bang(cmd.trim().to_string());
+            }
             return;
         }
         if let Some(note) = text.strip_prefix('#').filter(|c| !c.trim().is_empty()) {
@@ -4487,10 +4493,23 @@ impl Pane {
         self.s.version += 1;
         self.scroll = 0;
         let (tx, rx) = channel();
-        let cwd = self.s.cwd.clone();
+        let (cwd, sandbox) = (self.s.cwd.clone(), self.s.opts.sandbox.clone());
         let wake = self.wake.clone();
         std::thread::spawn(move || {
-            let r = std::process::Command::new("sh").arg("-c").arg(format!("{cmd} 2>&1")).current_dir(&cwd).stdin(std::process::Stdio::null()).output();
+            // In the tab's sandbox, if any, like everything else its tab runs.
+            let mut c = match &sandbox {
+                Some(sb) => {
+                    let mut c = std::process::Command::new("bwrap");
+                    c.args(sb).arg("--chdir").arg(&cwd).arg("--").arg("sh");
+                    c
+                }
+                None => {
+                    let mut c = std::process::Command::new("sh");
+                    c.current_dir(&cwd);
+                    c
+                }
+            };
+            let r = c.arg("-c").arg(format!("{cmd} 2>&1")).stdin(std::process::Stdio::null()).output();
             let (out, ok) = match r {
                 Ok(o) => (String::from_utf8_lossy(&o.stdout).into_owned(), o.status.success()),
                 Err(e) => (format!("failed to run: {e}"), false),
