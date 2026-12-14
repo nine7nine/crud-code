@@ -176,6 +176,9 @@ pub fn only_shows(tool: &str) -> bool {
             | crate::table::TOOL
             | crate::problems::TOOL
             | crate::packages::TOOL
+            | crate::system::TOOL
+            | crate::network::TOOL
+            | crate::jsonview::TOOL
     )
 }
 
@@ -1288,6 +1291,7 @@ impl Session {
                 if crate::packages::available() {
                     tools.push(crate::packages::definition());
                 }
+                tools.extend([crate::system::definition(), crate::network::definition(), crate::jsonview::definition()]);
                 tools.retain(|t| !self.tool_off(t["name"].as_str().unwrap_or("")));
                 if self.handoff_tool {
                     tools.push(ask_work_tool());
@@ -1397,6 +1401,22 @@ impl Session {
                 let (cwd, sandbox, input) = (self.cwd.clone(), self.opts.sandbox.clone(), args.clone());
                 self.start_job(request_id, rpc_id.clone(), "show_packages", &args, move || {
                     let (text, is_error, r) = crate::packages::run(&input, &cwd, sandbox.as_deref());
+                    crate::panel::Done { text, is_error, panel: r.map(crate::panel::Panel::Report) }
+                });
+                return;
+            }
+            // This computer's state, its network's or a domain's, or a JSON file's shape, worked out
+            // off the window's thread (inside the tab's sandbox, if any).
+            ("tools/call", Some(rpc_id)) if matches!(m["params"]["name"].as_str(), Some("show_system" | "show_network" | "show_json")) => {
+                let args = m["params"]["arguments"].clone();
+                let name = m["params"]["name"].as_str().unwrap_or("").to_string();
+                let (cwd, sandbox, input) = (self.cwd.clone(), self.opts.sandbox.clone(), args.clone());
+                self.start_job(request_id, rpc_id.clone(), &name.clone(), &args, move || {
+                    let (text, is_error, r) = match name.as_str() {
+                        "show_system" => crate::system::run(&input, &cwd, sandbox.as_deref()),
+                        "show_network" => crate::network::run(&input, sandbox.as_deref()),
+                        _ => crate::jsonview::run(&input, &cwd, sandbox.as_deref()),
+                    };
                     crate::panel::Done { text, is_error, panel: r.map(crate::panel::Panel::Report) }
                 });
                 return;

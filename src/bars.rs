@@ -225,12 +225,12 @@ pub fn all(starts: &[(usize, bool)], flipped: &mut Vec<usize>) {
     *flipped = starts.iter().filter(|&&(_, s)| s != open).map(|&(k, _)| k).collect();
 }
 
-/// The button opening every bar ("Expand all"), or shutting them all ("Collapse all"), its
+/// The button opening every bar ("Expand"), or shutting them all ("Collapse"), its
 /// right edge at `right`, as long as it stays right of `left` (none for fewer than two bars):
 /// the x left of it.
 #[allow(clippy::too_many_arguments)]
 pub fn all_button(d: &mut Desk, left: f32, right: f32, y: f32, starts: &[(usize, bool)], flipped: &[usize], mouse: Option<(f32, f32)>, hit: &mut dyn FnMut(Rect, crate::panel::Act)) -> f32 {
-    let label = if all_open(starts, flipped) { "Collapse all" } else { "Expand all" };
+    let label = if all_open(starts, flipped) { "Collapse" } else { "Expand" };
     if starts.len() < 2 || right - d.width(label, desk::BODY, true) - d.u(26.0) < left {
         return right;
     }

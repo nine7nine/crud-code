@@ -135,7 +135,7 @@ pub fn md_table(cols: &[(String, bool)], rows: &[Row]) -> Vec<String> {
 #[allow(clippy::too_many_arguments)]
 pub fn buttons(d: &mut Desk, right: f32, y: f32, copied: Option<(Instant, u8)>, mouse: Option<(f32, f32)>, md: bool, hit: &mut dyn FnMut(Rect, Act)) -> f32 {
     let mut bx = right;
-    let kinds: &[(u8, &str)] = if md { &[(1, "Markdown"), (0, "Copy")] } else { &[(0, "Copy")] };
+    let kinds: &[(u8, &str)] = if md { &[(0, "Copy"), (1, "MD")] } else { &[(0, "Copy")] };
     for &(k, label) in kinds {
         let done = copied.is_some_and(|(at, which)| which == k && at.elapsed() < COPIED_FOR);
         let label = if done { "Copied ✓" } else { label };

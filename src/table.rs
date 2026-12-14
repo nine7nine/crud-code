@@ -971,7 +971,7 @@ mod tests {
             let mut acts = Vec::new();
             let h = lay(&mut d, &t, 0.0, 0.0, w, 5000.0, None, &mut |r, a| acts.push((r, a)));
             let texts: Vec<String> = d.ops.iter().filter_map(|o| if let desk::Op::Text { s, .. } = o { Some(s.clone()) } else { None }).collect();
-            for want in ["Copy", "Markdown", "Host", "db-01", "failed", "Total"] {
+            for want in ["Copy", "MD", "Host", "db-01", "failed", "Total"] {
                 assert!(texts.iter().any(|s| s.contains(want)), "{want} in {texts:?}");
             }
             // Its title is the panel's; the header line says its note and size.

@@ -868,7 +868,7 @@ pub struct View {
     /// Problems' bars opened or shut against how they start.
     pub flipped: Vec<usize>,
     /// The problems' bars as they start (each one's number, and whether it starts open), as
-    /// last drawn: what "Expand all" and "Collapse all" turn.
+    /// last drawn: what "Expand" and "Collapse" turn.
     pub starts: Vec<(usize, bool)>,
 }
 

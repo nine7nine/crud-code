@@ -184,10 +184,19 @@ fn cmd_full(prog: &str, args: &[&str], sandbox: Option<&[String]>, dir: Option<&
 
 /// As cmd_full, with these variables set.
 fn cmd_env(prog: &str, args: &[&str], sandbox: Option<&[String]>, dir: Option<&Path>, secs: u64, env: &[(&str, &str)]) -> Result<(String, String, bool), String> {
+    command(prog, args, sandbox, dir, secs, env, false)
+}
+
+/// `prog` run (in the tab's sandbox if any, with the network only if `net`), for at most `secs`:
+/// its output, its errors, whether it succeeded.
+pub(crate) fn command(prog: &str, args: &[&str], sandbox: Option<&[String]>, dir: Option<&Path>, secs: u64, env: &[(&str, &str)], net: bool) -> Result<(String, String, bool), String> {
     let mut c = match sandbox {
         Some(sb) => {
             let mut c = Command::new("bwrap");
-            c.args(sb).arg("--unshare-net");
+            c.args(sb);
+            if !net {
+                c.arg("--unshare-net");
+            }
             if let Some(d) = dir {
                 c.arg("--chdir").arg(d);
             }
@@ -763,7 +772,7 @@ impl Link {
 
 // ----------------------------------------------------------------------------------- words ---
 
-fn size(n: u64) -> String {
+pub(crate) fn size(n: u64) -> String {
     match n {
         0..1_000 => format!("{n} bytes"),
         1_000..1_000_000 => format!("{:.0} kB", n as f64 / 1e3),

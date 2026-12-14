@@ -4806,6 +4806,9 @@ fn tool_about(name: &str) -> (&'static str, &'static str, &'static str) {
             "this Arch system's packages answered here: updates, orphans, why a package is installed, its libraries, files and history, searches, owners, a built package or PKGBUILD checked.",
             "which packages are orphans?",
         ),
+        "show_system" => ("System", "this computer's state answered here: uptime, memory, disks and what could go from them, failed services, the journal's errors.", "why is my disk full?"),
+        "show_network" => ("Network", "addresses, the route out, what's listening and connected, and a domain's records, mail settings and certificate.", "what ports are open?"),
+        "show_json" => ("JSON", "a JSON file's shape: its keys as a tree with types and sizes, and which keys a list's objects have.", "what's in this JSON file?"),
         _ => ("", "", ""),
     }
 }

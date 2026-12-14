@@ -134,7 +134,7 @@ pub struct Shown {
     /// Its parts' bars opened or shut against how they start.
     pub flipped: std::sync::Mutex<Vec<usize>>,
     /// Its parts as they start (each one's number, and whether it starts open), as last drawn:
-    /// what "Expand all" and "Collapse all" turn.
+    /// what "Expand" and "Collapse" turn.
     pub starts: std::sync::Mutex<Vec<(usize, bool)>>,
     pub fit: crate::panel::Fit,
 }

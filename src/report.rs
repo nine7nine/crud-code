@@ -25,6 +25,8 @@ const SHORT: usize = 6;
 const OPEN_ROWS: usize = 16;
 /// A sparkline's values at most.
 const MOST_SPARK: usize = 40;
+/// A chart's points (or bars) at most.
+const MOST_POINTS: usize = 400;
 
 /// What Claude is told about it (tools/list).
 pub fn definition() -> Value {
@@ -43,7 +45,7 @@ pub fn definition() -> Value {
     });
     serde_json::json!({
         "name": "show_report",
-        "description": "Show the user a report in Crud-Code, the app this conversation runs in: a status, a short summary, and sections of bullets, tables and progress bars, drawn as tiles side by side that the user can fold, a long section showing its first rows until opened. Use it only to sum up a long piece of work with several parts (an overnight run, a round of builds and tests, a series of benchmarks or fixes); a short answer reads better as text. Give each section a short title. Table cells and bullets can carry a status (a coloured mark), a bar or a sparkline. Text takes **bold** and `code`. The user reads it there, so don't repeat or sum it up afterwards.",
+        "description": "Show the user a report in Crud-Code, the app this conversation runs in: a status, a short summary, and sections of bullets, tables, progress bars, trees and charts, drawn as bars that open. Use it only to sum up a long piece of work with several parts (an overnight run, a round of builds and tests, a series of benchmarks or fixes); a short answer reads better as text. Give each section a short title. Table cells and bullets can carry a status (a coloured mark), a bar or a sparkline. Text takes **bold** and `code`. The user reads it there, so don't repeat or sum it up afterwards.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -62,6 +64,13 @@ pub fn definition() -> Value {
                         "total": {"type": "number", "description": "Left out: `done` is a percentage."},
                         "status": status()
                     }, "required": ["label", "done"]}},
+                    "tree": {"type": "array", "description": "Things within things (folders, a hierarchy): strings, or {text, value, status, bar (0 to 1), children}.", "items": {"anyOf": [{"type": "string"}, {"type": "object"}]}},
+                    "chart": {"type": "object", "description": "Figures drawn: kind line (over time) or bars (side by side; left out: bars up to 12 points, else a line), labels, series [{name, values}], unit.", "properties": {
+                        "kind": {"type": "string", "enum": ["line", "bars"]},
+                        "labels": {"type": "array", "items": {"type": ["string", "number"]}},
+                        "series": {"type": "array", "items": {"type": "object", "properties": {"name": {"type": "string"}, "values": {"type": "array", "items": {"type": ["number", "null"]}}}}},
+                        "unit": {"type": "string"}
+                    }},
                     "open": {"type": "boolean", "description": "Shown open at first. Left out on every section: the short ones start open, the long ones closed."}
                 }}}
             },
@@ -226,15 +235,141 @@ struct Section {
     open: bool,
     /// What its bar shows of it, closed (else a glimpse of its rows or bullets).
     preview: String,
+    /// Things within things, in order, each with how deep it is.
+    tree: Vec<Node>,
+    chart: Option<Chart>,
+}
+
+/// A tree's node: how deep, its words, its value (words, a mark, a bar), whether it holds others.
+#[derive(Debug)]
+struct Node {
+    depth: usize,
+    text: String,
+    value: Val,
+    parent: bool,
+}
+
+/// Figures drawn: a line over time, or bars side by side.
+#[derive(Debug)]
+struct Chart {
+    line: bool,
+    labels: Vec<String>,
+    series: Vec<(String, Vec<f64>)>,
+    unit: String,
+}
+
+impl Chart {
+    /// Its points (or bars) along.
+    fn len(&self) -> usize {
+        self.series.iter().map(|s| s.1.len()).max().unwrap_or(0)
+    }
+    /// The `i`-th label (or its number).
+    fn label(&self, i: usize) -> String {
+        self.labels.get(i).cloned().unwrap_or_else(|| (i + 1).to_string())
+    }
+    fn said(&self, v: f64) -> String {
+        if v.is_nan() {
+            return "–".into();
+        }
+        let n = number(v);
+        if self.unit.is_empty() {
+            n
+        } else if self.unit == "%" {
+            format!("{n}%")
+        } else {
+            format!("{n} {}", self.unit)
+        }
+    }
+    /// Lines (rows) it takes, about.
+    fn rows(&self) -> usize {
+        if self.line { 7 } else { self.len() }
+    }
+    /// As a table: a label, then each series' value.
+    fn table(&self) -> (Vec<(String, bool)>, Vec<copy::Row>) {
+        let mut cols = vec![(String::new(), false)];
+        cols.extend(self.series.iter().enumerate().map(|(j, s)| (if s.0.is_empty() { format!("{}", j + 1) } else { s.0.clone() }, true)));
+        let rows =
+            (0..self.len()).map(|i| (false, std::iter::once((self.label(i), None)).chain(self.series.iter().map(|s| (self.said(s.1.get(i).copied().unwrap_or(f64::NAN)), None))).collect())).collect();
+        (cols, rows)
+    }
+}
+
+/// A tree's nodes from `v` (strings, or {text, value, status, bar, children}), at `depth`, into
+/// `out`, as many as `left` allows.
+fn nodes(v: Option<&Value>, depth: usize, out: &mut Vec<Node>, left: &mut usize) {
+    for n in v.and_then(Value::as_array).into_iter().flatten() {
+        if *left == 0 {
+            return;
+        }
+        let (text, value, kids) = match n {
+            Value::String(t) => (t.trim().to_string(), Val::default(), None),
+            Value::Object(o) => {
+                let v = serde_json::json!({"value": o.get("value").cloned().unwrap_or(Value::Null), "status": o.get("status").cloned().unwrap_or(Value::Null), "bar": o.get("bar").cloned().unwrap_or(Value::Null)});
+                (o.get("text").and_then(Value::as_str).unwrap_or("").trim().to_string(), Val::of(&v), o.get("children"))
+            }
+            _ => continue,
+        };
+        *left -= 1;
+        let at = out.len();
+        out.push(Node { depth, text, value, parent: false });
+        if depth < 8 {
+            nodes(kids, depth + 1, out, left);
+            out[at].parent = out.len() > at + 1;
+        }
+    }
+}
+
+/// A chart from `v`: {kind, labels, series: [{name, values}], unit} (or a bare `values`).
+fn chart_of(v: &Value) -> Option<Chart> {
+    let o = v.as_object()?;
+    let figs = |a: Option<&Value>| -> Vec<f64> { a.and_then(Value::as_array).into_iter().flatten().take(MOST_POINTS).map(|v| v.as_f64().filter(|f| f.is_finite()).unwrap_or(f64::NAN)).collect() };
+    let mut series: Vec<(String, Vec<f64>)> = o
+        .get("series")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .take(6)
+        .map(|s| (s.get("name").and_then(Value::as_str).unwrap_or("").trim().to_string(), figs(s.get("values"))))
+        .filter(|s| s.1.iter().any(|v| !v.is_nan()))
+        .collect();
+    if series.is_empty() {
+        let v = figs(o.get("values"));
+        if v.iter().any(|v| !v.is_nan()) {
+            series.push((String::new(), v));
+        }
+    }
+    if series.is_empty() {
+        return None;
+    }
+    let labels: Vec<String> = o
+        .get("labels")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .take(MOST_POINTS)
+        .map(|l| match l {
+            Value::String(s) => s.trim().to_string(),
+            Value::Number(n) => number(n.as_f64().unwrap_or(0.0)),
+            _ => String::new(),
+        })
+        .collect();
+    let n = series.iter().map(|s| s.1.len()).max().unwrap_or(0);
+    let line = match o.get("kind").and_then(Value::as_str) {
+        Some("line") => true,
+        Some("bars") => false,
+        _ => n > 12,
+    };
+    let unit = o.get("unit").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    Some(Chart { line, labels, series, unit })
 }
 
 impl Section {
     fn has_body(&self) -> bool {
-        !self.text.trim().is_empty() || !self.bullets.is_empty() || !self.rows.is_empty() || !self.columns.is_empty() || !self.progress.is_empty()
+        !self.text.trim().is_empty() || !self.bullets.is_empty() || !self.rows.is_empty() || !self.columns.is_empty() || !self.progress.is_empty() || !self.tree.is_empty() || self.chart.is_some()
     }
-    /// Its bullets, rows and bars.
+    /// Its bullets, rows, bars and nodes (a chart: about the rows it takes).
     fn items(&self) -> usize {
-        self.bullets.len() + self.rows.len() + self.progress.len()
+        self.bullets.len() + self.rows.len() + self.progress.len() + self.tree.len() + self.chart.as_ref().map_or(0, Chart::rows)
     }
     /// About how many lines it takes, open.
     fn size(&self) -> usize {
@@ -246,7 +381,8 @@ impl Section {
     }
     /// The worst its marks say, if a failure or a warning.
     fn worst(&self) -> Option<Status> {
-        let marks = self.bullets.iter().map(|b| b.status).chain(self.rows.iter().flatten().map(|v| v.status)).chain(self.progress.iter().map(|p| p.status));
+        let marks =
+            self.bullets.iter().map(|b| b.status).chain(self.rows.iter().flatten().map(|v| v.status)).chain(self.progress.iter().map(|p| p.status)).chain(self.tree.iter().map(|n| n.value.status));
         let mut worst = None;
         for m in marks.flatten() {
             match m {
@@ -271,7 +407,7 @@ struct View {
     /// Sections the other way from how they start (closed; a report's only one, open).
     flipped: Vec<usize>,
     /// Those that fold, as they start (each one's number, and whether it starts open), as last
-    /// drawn: what "Expand all" and "Collapse all" turn.
+    /// drawn: what "Expand" and "Collapse" turn.
     starts: Vec<(usize, bool)>,
     scrolls: crate::bars::Scrolls,
 }
@@ -280,6 +416,8 @@ struct View {
 pub struct Report {
     title: String,
     status: Option<Status>,
+    /// Its status as the call said it ("Healthy", "Expiring"), if a short word.
+    said: String,
     summary: String,
     sections: Vec<Section>,
     pub fit: crate::panel::Fit,
@@ -312,6 +450,11 @@ fn numeric(rows: &[&Vec<Value>], c: usize) -> bool {
 }
 
 impl Report {
+    /// Its status's word: as the call said it, or the status's own.
+    fn word(&self, s: Status) -> String {
+        if self.said.is_empty() { s.word().to_string() } else { self.said.clone() }
+    }
+
     pub fn new(input: &Value) -> Report {
         let s = |v: Option<&Value>| v.and_then(Value::as_str).map(str::trim).unwrap_or("").to_string();
         let mut left = MOST_ROWS;
@@ -363,6 +506,8 @@ impl Report {
                 let status = Status::of(p.get("status")).or((frac >= 1.0).then_some(Status::Ok));
                 sec.progress.push(Prog { label: s(p.get("label")), frac, said, status });
             }
+            nodes(v.get("tree"), 0, &mut sec.tree, &mut left);
+            sec.chart = v.get("chart").and_then(chart_of);
             sections.push(sec);
         }
         // Nobody said which start open: the short ones do, as far as about a screenful.
@@ -379,6 +524,16 @@ impl Report {
         Report {
             title: s(input.get("title")),
             status: Status::of(input.get("status")),
+            said: input
+                .get("status")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|w| w.chars().count() <= 12 && Status::parse(w).is_some())
+                .map(|w| match w.to_lowercase().as_str() {
+                    "ok" => "OK".to_string(),
+                    w => w[..1].to_uppercase() + &w[1..],
+                })
+                .unwrap_or_default(),
             summary: s(input.get("summary")),
             sections,
             fit: crate::panel::Fit::default(),
@@ -409,6 +564,9 @@ impl Report {
                 r += s.rows.len().min(left) as f32 * 1.3 + if s.columns.is_empty() { 0.0 } else { 1.1 };
                 left = left.saturating_sub(s.rows.len());
                 r += s.progress.len().min(left) as f32 * 1.4;
+                left = left.saturating_sub(s.progress.len());
+                r += s.tree.len().min(left) as f32 * 1.3;
+                r += s.chart.as_ref().map_or(0.0, |c| if c.line { 9.0 } else { c.len() as f32 * 1.4 });
             }
         }
         (r + 0.8).ceil() as usize
@@ -738,7 +896,7 @@ pub fn html(r: &Report) -> String {
     let font = copy::FONT;
     let mut h = String::from("<meta charset=\"utf-8\">");
     if !r.title.is_empty() || r.status.is_some() {
-        let pill = r.status.map_or(String::new(), |s| format!(" {}", copy::pill(s.word(), s)));
+        let pill = r.status.map_or(String::new(), |s| format!(" {}", copy::pill(&r.word(s), s)));
         h.push_str(&format!("<p style=\"{font};font-size:18px;font-weight:600;margin:0 0 6px 0\">{}{pill}</p>", marks_html(&r.title)));
     }
     if !r.summary.is_empty() {
@@ -769,6 +927,14 @@ pub fn html(r: &Report) -> String {
         if !s.progress.is_empty() {
             h.push_str(&copy::html_table(&[(String::new(), false), (String::new(), true)], false, &copy_progress(s)));
         }
+        for n in &s.tree {
+            let v = if n.value.text.is_empty() { String::new() } else { format!(" <span style=\"color:{}\">{}</span>", copy::DIM, marks_html(&n.value.text)) };
+            h.push_str(&format!("<div style=\"{font};margin:1px 0 1px {}px\">{}{v}</div>", n.depth * 18, marks_html(&n.text)));
+        }
+        if let Some(c) = &s.chart {
+            let (cols, rows) = c.table();
+            h.push_str(&copy::html_table(&cols, true, &rows));
+        }
     }
     h
 }
@@ -778,8 +944,8 @@ pub fn text(r: &Report) -> String {
     let mut out: Vec<String> = Vec::new();
     if !r.title.is_empty() || r.status.is_some() {
         out.push(match r.status {
-            Some(s) if !r.title.is_empty() => format!("{} ({})", plain(&r.title), s.word()),
-            Some(s) => s.word().to_string(),
+            Some(s) if !r.title.is_empty() => format!("{} ({})", plain(&r.title), r.word(s)),
+            Some(s) => r.word(s),
             None => plain(&r.title),
         });
     }
@@ -803,6 +969,11 @@ pub fn text(r: &Report) -> String {
             }
         }
         out.extend(copy::text_table(&[(String::new(), false), (String::new(), true)], false, &copy_progress(s)));
+        out.extend(s.tree.iter().map(|n| format!("{}{}{}", "  ".repeat(n.depth), plain(&n.text), if n.value.text.is_empty() { String::new() } else { format!("  {}", plain(&n.value.text)) })));
+        if let Some(c) = &s.chart {
+            let (cols, rows) = c.table();
+            out.extend(copy::text_table(&cols, true, &rows));
+        }
     }
     out.join("\n").trim().to_string() + "\n"
 }
@@ -812,7 +983,7 @@ pub fn markdown(r: &Report) -> String {
     let md = |s: &str| clean(s);
     let mut out: Vec<String> = Vec::new();
     if !r.title.is_empty() || r.status.is_some() {
-        let status = r.status.map_or(String::new(), |s| format!(" · {} {}", s.mark(), s.word()));
+        let status = r.status.map_or(String::new(), |s| format!(" · {} {}", s.mark(), r.word(s)));
         out.push(format!("## {}{status}", md(&r.title)).replace("##  · ", "## "));
     }
     if !r.summary.is_empty() {
@@ -842,6 +1013,12 @@ pub fn markdown(r: &Report) -> String {
             }
         }
         out.extend(s.progress.iter().map(|p| format!("- {}: {}{}", md(&p.label), p.said, if p.status == Some(Status::Ok) { " ✓" } else { "" })));
+        out.extend(s.tree.iter().map(|n| format!("{}- {}{}", "  ".repeat(n.depth), md(&n.text), if n.value.text.is_empty() { String::new() } else { format!(": {}", md(&n.value.text)) })));
+        if let Some(c) = &s.chart {
+            out.push(String::new());
+            let (cols, rows) = c.table();
+            out.extend(copy::md_table(&cols, &rows));
+        }
     }
     let mut text = out.join("\n");
     while text.contains("\n\n\n") {
@@ -927,8 +1104,9 @@ fn lay(d: &mut Desk, rep: &Report, x: f32, top: f32, w: f32, mouse: Option<(f32,
     let cy = y + bh / 2.0;
     let mut sx = x + d.u(2.0);
     if let Some(s) = rep.status {
-        let pw = d.width(s.word(), desk::SMALL, true) + d.u(20.0);
-        crate::bars::pill(d, sx + pw, cy, s.word(), s.colour(&l));
+        let word = rep.word(s);
+        let pw = d.width(&word, desk::SMALL, true) + d.u(20.0);
+        crate::bars::pill(d, sx + pw, cy, &word, s.colour(&l));
         sx += pw + d.u(10.0);
     }
     let mut bottom = y + bh;
@@ -996,6 +1174,25 @@ fn preview(s: &Section) -> String {
     }
     if !s.progress.is_empty() {
         return s.progress.iter().map(|p| format!("{} {}", plain(&p.label), p.said)).collect::<Vec<_>>().join(", ");
+    }
+    if !s.tree.is_empty() {
+        return s
+            .tree
+            .iter()
+            .filter(|n| n.depth == 0)
+            .map(|n| if n.value.text.is_empty() { plain(&n.text) } else { format!("{} {}", plain(&n.text), plain(&n.value.text)) })
+            .collect::<Vec<_>>()
+            .join("  ·  ");
+    }
+    if let Some(c) = &s.chart {
+        if !c.line {
+            return (0..c.len()).map(|i| format!("{} {}", c.label(i), c.said(c.series[0].1.get(i).copied().unwrap_or(f64::NAN)))).collect::<Vec<_>>().join("  ·  ");
+        }
+        let all = || c.series.iter().flat_map(|s| s.1.iter().copied()).filter(|v| !v.is_nan());
+        let (lo, hi) = (all().fold(f64::MAX, f64::min), all().fold(f64::MIN, f64::max));
+        let names: Vec<&str> = c.series.iter().map(|s| s.0.as_str()).filter(|n| !n.is_empty()).collect();
+        let what = if names.is_empty() { format!("{} points", c.len()) } else { names.join(", ") };
+        return format!("{what}  ·  {} to {}", c.said(lo), c.said(hi));
     }
     plain(s.text.lines().find(|p| !p.trim().is_empty()).unwrap_or(""))
 }
@@ -1132,6 +1329,40 @@ fn contents(d: &mut Desk, s: &Section, k: usize, x: f32, top: f32, w: f32, off: 
             }
         }
     }
+    // A tree: each node under its parent, a guide for each level, its value at the right.
+    if !s.tree.is_empty() {
+        if count > 0 {
+            y += d.u(6.0);
+        }
+        let ind = d.u(18.0);
+        let vw = s.tree.iter().map(|n| val_w(d, &n.value)).fold(0.0, f32::max).min(iw * 0.45);
+        let guide = desk::mix(l.card, l.fg, if l.light { 0.14 } else { 0.16 });
+        let soft = desk::mix(l.fg, l.dim, 0.3);
+        for n in &s.tree {
+            let rh = bp + d.u(6.0);
+            let cy = y + rh / 2.0;
+            for lvl in 0..n.depth {
+                d.fill(Rect::new((ix + lvl as f32 * ind + d.u(5.0)).round(), y, d.u(1.0).max(1.0), rh), 0.0, guide);
+            }
+            let tx = ix + n.depth as f32 * ind;
+            let t = d.fit(&plain(&n.text), desk::BODY, n.parent, (ix + iw - vw - d.u(16.0) - tx).max(d.u(30.0)));
+            d.text(tx, cy, &t, desk::BODY, n.parent, if n.depth == 0 { l.fg } else { soft });
+            if vw > 0.0 {
+                draw_val(d, ix + iw - vw, cy, vw, &n.value, true, soft, lp);
+            }
+            y += rh;
+            count += 1;
+            if count == SHOWN {
+                cut = Some(y);
+            }
+        }
+    }
+    if let Some(c) = &s.chart {
+        if count > 0 {
+            y += d.u(6.0);
+        }
+        y = if c.line { line_chart(d, c, ix, y, iw) } else { bar_chart(d, c, ix, y, iw, &mut count, &mut cut) };
+    }
     // A long one: its window, as tall as its first SHOWN, that the wheel scrolls.
     if long && let Some(c) = cut {
         let full = y - (win_top - off);
@@ -1142,6 +1373,133 @@ fn contents(d: &mut Desk, s: &Section, k: usize, x: f32, top: f32, w: f32, off: 
         y = win_top + view;
     }
     y + d.u(8.0)
+}
+
+/// A series' colour: the accent alone, else each in a hue of its own (as readable as text).
+fn series_colour(l: &desk::Look, c: &Chart, j: usize) -> u32 {
+    if c.series.len() == 1 { l.accent } else { desk::mix(crate::bars::HUES[j % crate::bars::HUES.len()], l.fg, 0.35) }
+}
+
+/// Bars side by side from `y`, a row each (its label, its series' bars, its value): the y after.
+fn bar_chart(d: &mut Desk, c: &Chart, x: f32, y: f32, w: f32, count: &mut usize, cut: &mut Option<f32>) -> f32 {
+    let l = d.look;
+    let bp = pitch(d, desk::BODY);
+    let n = c.len();
+    let hi = c.series.iter().flat_map(|s| s.1.iter().copied()).filter(|v| !v.is_nan()).fold(0.0, f64::max);
+    let lw = (0..n).map(|i| d.width(&c.label(i), desk::BODY, false)).fold(0.0, f32::max).min(w * 0.38);
+    let said = |i: usize| c.series.iter().map(|s| c.said(s.1.get(i).copied().unwrap_or(f64::NAN))).collect::<Vec<_>>().join(" / ");
+    let vw = (0..n).map(|i| d.width(&said(i), desk::BODY, false)).fold(0.0, f32::max) + d.u(16.0);
+    let (bx, br) = (x + lw + d.u(14.0), x + w - vw);
+    let k = c.series.len() as f32;
+    let (bh, gap) = (if k > 1.0 { d.u(5.0) } else { d.u(6.0) }, d.u(2.0));
+    let mut y = y;
+    // Named series: a key first.
+    if c.series.len() > 1 {
+        let mut kx = bx;
+        for (j, s) in c.series.iter().enumerate() {
+            let cy = y + bp / 2.0;
+            d.fill(Rect::new(kx, (cy - d.u(4.0)).round(), d.u(8.0), d.u(8.0)), d.u(4.0), series_colour(&l, c, j));
+            kx += d.u(14.0) + d.text(kx + d.u(14.0), cy, &s.0, desk::SMALL, false, l.dim) + d.u(16.0);
+        }
+        y += bp;
+    }
+    for i in 0..n {
+        let rh = bp + d.u(8.0);
+        let cy = y + rh / 2.0;
+        let t = d.fit(&c.label(i), desk::BODY, false, lw);
+        d.text(x, cy, &t, desk::BODY, false, l.fg);
+        if br > bx + d.u(20.0) {
+            let top = cy - (k * bh + (k - 1.0) * gap) / 2.0;
+            for (j, s) in c.series.iter().enumerate() {
+                let v = s.1.get(i).copied().unwrap_or(f64::NAN);
+                let f = if hi > 0.0 && !v.is_nan() { (v / hi).clamp(0.0, 1.0) } else { 0.0 };
+                bar(d, bx, top + j as f32 * (bh + gap) + bh / 2.0, br - bx, bh, f, series_colour(&l, c, j));
+            }
+        }
+        d.text_right(x + w, cy, &said(i), desk::BODY, false, desk::mix(l.fg, l.dim, 0.3));
+        y += rh;
+        *count += 1;
+        if *count == SHOWN {
+            *cut = Some(y);
+        }
+    }
+    y
+}
+
+/// A line over time from `y`, `w` wide: a key for named series, its range at the left, a line
+/// for each series, its first, middle and last labels under it. The y after.
+fn line_chart(d: &mut Desk, c: &Chart, x: f32, y: f32, w: f32) -> f32 {
+    let l = d.look;
+    let sp = (d.line_h(desk::SMALL) * crate::bars::SMALL_LINE).round();
+    let mut y = y + d.u(4.0);
+    if c.series.iter().any(|s| !s.0.is_empty()) {
+        let mut kx = x;
+        for (j, s) in c.series.iter().enumerate() {
+            let cy = y + sp / 2.0;
+            d.fill(Rect::new(kx, (cy - d.u(4.0)).round(), d.u(8.0), d.u(8.0)), d.u(4.0), series_colour(&l, c, j));
+            kx += d.u(14.0) + d.text(kx + d.u(14.0), cy, &s.0, desk::SMALL, false, l.dim) + d.u(16.0);
+        }
+        y += sp + d.u(4.0);
+    }
+    let all = || c.series.iter().flat_map(|s| s.1.iter().copied()).filter(|v| !v.is_nan());
+    let (mut lo, mut hi) = (all().fold(f64::MAX, f64::min), all().fold(f64::MIN, f64::max));
+    if hi - lo < 1e-9 {
+        (lo, hi) = (lo - 1.0, hi + 1.0);
+    }
+    let marks = [hi, (lo + hi) / 2.0, lo];
+    let aw = marks.iter().map(|&v| d.width(&c.said(v), desk::SMALL, false)).fold(0.0, f32::max) + d.u(10.0);
+    let (px, pw, ph) = (x + aw, (w - aw).max(d.u(40.0)), d.u(132.0));
+    let grid = desk::mix(l.card, l.fg, if l.light { 0.1 } else { 0.12 });
+    for (k, &v) in marks.iter().enumerate() {
+        let gy = (y + ph * k as f32 / 2.0).round();
+        d.fill(Rect::new(px, gy, pw, d.u(1.0).max(1.0)), 0.0, grid);
+        d.text_right(px - d.u(10.0), gy, &c.said(v), desk::SMALL, false, l.dim);
+    }
+    let n = c.len();
+    let at = |i: usize, v: f64| (px + if n > 1 { pw * i as f32 / (n - 1) as f32 } else { pw / 2.0 }, y + ph * (1.0 - ((v - lo) / (hi - lo)) as f32));
+    let th = d.u(2.0).max(1.0);
+    for (j, s) in c.series.iter().enumerate() {
+        let col = series_colour(&l, c, j);
+        for i in 1..s.1.len() {
+            let (a, b) = (s.1[i - 1], s.1[i]);
+            if a.is_nan() || b.is_nan() {
+                continue;
+            }
+            let ((x0, y0), (x1, y1)) = (at(i - 1, a), at(i, b));
+            // A column at a time, each covering the line's rise across it.
+            let mut cx = x0.round();
+            while cx < x1.round() {
+                let t0 = (cx - x0) / (x1 - x0).max(1.0);
+                let t1 = (cx + 1.0 - x0) / (x1 - x0).max(1.0);
+                let (ya, yb) = (y0 + (y1 - y0) * t0.clamp(0.0, 1.0), y0 + (y1 - y0) * t1.clamp(0.0, 1.0));
+                let (top, bot) = (ya.min(yb), ya.max(yb));
+                d.fill(Rect::new(cx, (top - th / 2.0).round(), 1.0, (bot - top + th).round().max(1.0)), 0.0, col);
+                cx += 1.0;
+            }
+        }
+        if n <= 40 {
+            for (i, &v) in s.1.iter().enumerate().filter(|(_, v)| !v.is_nan()) {
+                let (cx, cy) = at(i, v);
+                let r = d.u(2.5);
+                d.fill(Rect::new((cx - r).round(), (cy - r).round(), 2.0 * r, 2.0 * r), r, col);
+            }
+        }
+    }
+    // Its labels under it: the first, the middle and the last.
+    let ly = y + ph + sp / 2.0 + d.u(4.0);
+    if n > 0 {
+        let first = c.label(0);
+        d.text(px, ly, &first, desk::SMALL, false, l.dim);
+        if n > 2 {
+            let mid = c.label(n / 2);
+            let mw = d.width(&mid, desk::SMALL, false);
+            d.text(at(n / 2, lo).0 - mw / 2.0, ly, &mid, desk::SMALL, false, l.dim);
+        }
+        if n > 1 {
+            d.text_right(px + pw, ly, &c.label(n - 1), desk::SMALL, false, l.dim);
+        }
+    }
+    y + ph + sp + d.u(8.0)
 }
 
 /// A table's columns: as narrow as they go without cutting a word (a column of figures doesn't
@@ -1299,7 +1657,7 @@ mod tests {
         let mut d = Desk::new(&mut f, look, 1.0);
         let mut acts = Vec::new();
         let h = lay(&mut d, &r, 0.0, 0.0, 900.0, None, &mut |q, a| acts.push((q, a)));
-        assert_eq!(acts.iter().map(|a| a.1).collect::<Vec<_>>(), [Act::Copy(1), Act::Copy(0), Act::All, Act::Fold(0), Act::Fold(1), Act::Fold(2)]);
+        assert_eq!(acts.iter().map(|a| a.1).collect::<Vec<_>>(), [Act::Copy(0), Act::Copy(1), Act::All, Act::Fold(0), Act::Fold(1), Act::Fold(2)]);
         assert!(acts.iter().all(|a| a.0.r() <= 900.5 && a.0.y + a.0.h <= h), "{acts:?} in {h}");
         assert!(acts[..3].iter().all(|a| a.0.y < 10.0), "{acts:?}");
         assert!(acts[2].0.r() < acts[1].0.x, "expand or collapse all, left of Copy: {acts:?}");
@@ -1368,12 +1726,12 @@ mod tests {
     #[test]
     fn its_sections_are_bars_in_one_card_that_open_and_close() {
         let r = Report::new(&sample());
-        // Short, they start open; "Collapse all" shuts them.
+        // Short, they start open; "Collapse" shuts them.
         let (_, t, _) = drawn(&r, 900.0);
-        assert!(t.iter().any(|s| s == "Collapse all") && t.iter().any(|s| s == "1 crash"), "{t:?}");
+        assert!(t.iter().any(|s| s == "Collapse") && t.iter().any(|s| s == "1 crash"), "{t:?}");
         act(&r, Act::All);
         let (c, t, h) = drawn(&r, 900.0);
-        assert!(t.iter().any(|s| s == "Expand all"), "{t:?}");
+        assert!(t.iter().any(|s| s == "Expand"), "{t:?}");
         assert_eq!(c.len(), 1, "one card: {c:?}");
         assert!(c[0].h <= 3.0 * (crate::bars::BAR + 3.0) + 3.5, "three bars, closed: {c:?}");
         for want in ["What changed", "Parser handles {}  ·  Crash in lexer.rs", "fuzz-1, fuzz-2", "Parser 8 / 10, Docs 100%"] {
@@ -1388,11 +1746,11 @@ mod tests {
         assert!(h2 > h + 60.0 && c2[0].y == c[0].y, "{h} → {h2}");
         act(&r, Act::Fold(1));
         assert_eq!(drawn(&r, 900.0).2, h, "closed again: as it was");
-        // One open of three: "Expand all" opens the rest; then it says "Collapse all".
+        // One open of three: "Expand" opens the rest; then it says "Collapse".
         act(&r, Act::Fold(0));
         act(&r, Act::All);
         let (_, t, _) = drawn(&r, 900.0);
-        assert!(t.iter().any(|s| s == "1 crash") && t.iter().any(|s| s == "What changed") && t.iter().any(|s| s == "Collapse all"), "{t:?}");
+        assert!(t.iter().any(|s| s == "1 crash") && t.iter().any(|s| s == "What changed") && t.iter().any(|s| s == "Collapse"), "{t:?}");
         assert!(!t.iter().any(|s| s == "fuzz-1, fuzz-2"), "{t:?}");
         // A report's only section starts open.
         let one = Report::new(&serde_json::json!({"sections": [bullets("a", 3)]}));

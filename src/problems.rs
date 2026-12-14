@@ -2392,7 +2392,7 @@ pub struct View {
     /// Files' bars opened or closed from how they start.
     pub flipped: Vec<usize>,
     /// The files' bars as they start (each one's number, and whether it starts open), as last
-    /// drawn: what "Expand all" and "Collapse all" turn.
+    /// drawn: what "Expand" and "Collapse" turn.
     pub starts: Vec<(usize, bool)>,
 }
 
@@ -2620,7 +2620,7 @@ fn lay(d: &mut crate::desk::Desk, s: &Shown, x: f32, top: f32, w: f32, mouse: Op
             toggles.push((if code_all { "Hide code" } else { "Show code" }, Act::Stacks));
         }
         if starts.len() > 1 {
-            toggles.push((if bars::all_open(&starts, &flipped) { "Collapse all" } else { "Expand all" }, Act::All));
+            toggles.push((if bars::all_open(&starts, &flipped) { "Collapse" } else { "Expand" }, Act::All));
         }
         while !toggles.is_empty() && right - toggles.iter().map(|t| d.width(t.0, desk::BODY, true) + d.u(34.0)).sum::<f32>() < x + d.u(320.0) {
             toggles.remove(0);
@@ -3604,7 +3604,7 @@ NameError: name 'undefined_name' is not defined
         for a in [Act::Copy(0), Act::Filter, Act::Stacks, Act::Open(0), Act::Place(0, 0, 0)] {
             assert!(acts.iter().any(|x| x.1 == a), "{a:?}");
         }
-        assert!(!acts.iter().any(|x| x.1 == Act::Copy(1)) && !texts.iter().any(|t| t == "Markdown"), "no Markdown for build errors");
+        assert!(!acts.iter().any(|x| x.1 == Act::Copy(1)) && !texts.iter().any(|t| t == "MD"), "no Markdown for build errors");
         // A place in a row that opens: the click opens its file, not the row.
         let at = acts.iter().find(|x| x.1 == Act::Place(0, 0, 0)).unwrap().0;
         assert_eq!(acts.iter().find(|x| x.0.contains(at.x + at.w / 2.0, at.y + at.h / 2.0)).map(|x| x.1), Some(Act::Place(0, 0, 0)));
