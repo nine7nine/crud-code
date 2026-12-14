@@ -29,7 +29,7 @@ const MOST_WARNINGS_TOLD: usize = 12;
 /// The log's last lines, shown when nothing in it was a problem.
 const TAIL: usize = 15;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Sev {
     Error,
     Warning,
@@ -47,7 +47,7 @@ impl Sev {
 }
 
 /// Who said it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Tool {
     Gcc,
     Clang,
@@ -138,7 +138,7 @@ impl Tool {
 
 /// A place in a file: as given, then made absolute (from the folder the tool ran in), then
 /// short (from the tab's folder) to show.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Place {
     pub file: String,
     pub line: Option<u32>,
@@ -166,14 +166,14 @@ impl Place {
 
 /// A line kept with a problem: its code as the tool printed it (`code`), or a note; with the
 /// place it names, if any.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Line {
     pub text: String,
     pub place: Option<Place>,
     pub code: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Problem {
     pub sev: Sev,
     pub tool: Tool,
@@ -220,7 +220,7 @@ impl Problem {
 }
 
 /// A log, read: its problems (errors first, a file's together, in its order).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Found {
     /// The log's path, as shown.
     pub path: String,

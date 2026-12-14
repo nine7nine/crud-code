@@ -20,13 +20,13 @@ const SHOWN: usize = 12;
 const MOST_TIME: Duration = Duration::from_secs(40);
 
 /// Where `gh` runs: a work tab's sandbox (bwrap's arguments), its own login.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Ctx {
     pub sandbox: Option<Vec<String>>,
     pub gh_dir: Option<String>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Repo {
     pub name: String,
     /// owner/name.
@@ -56,7 +56,7 @@ impl Repo {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Commit {
     pub sha: String,
     pub message: String,
@@ -64,7 +64,7 @@ pub struct Commit {
     pub when: i64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Run {
     /// Passed, failed; none: still running (or queued).
     pub ok: Option<bool>,
@@ -74,7 +74,7 @@ pub struct Run {
     pub when: i64,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Detail {
     pub repo: Repo,
     pub watchers: u64,
@@ -93,8 +93,22 @@ pub struct Detail {
 
 /// A day on the contributions calendar: how many, and GitHub's level for it (0 none, 1–4 its
 /// quartiles).
-#[derive(Clone, Copy, Debug)]
+/// A day as "2026-12-14" (sent to another computer's window).
+mod date_text {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(d: &jiff::civil::Date, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(d)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<jiff::civil::Date, D::Error> {
+        String::deserialize(d)?.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Day {
+    #[serde(with = "date_text")]
     pub date: jiff::civil::Date,
     pub count: u32,
     pub level: u8,
@@ -103,7 +117,7 @@ pub struct Day {
 }
 
 /// Someone's last year on GitHub: the calendar, and what the contributions were.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Activity {
     pub total: u64,
     /// Week by week, oldest first.
@@ -117,7 +131,7 @@ pub struct Activity {
     pub top: Vec<(String, String, u64)>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub enum Data {
     List { owner: String, repos: Vec<Repo>, cut: bool, activity: Option<Activity> },
     One(Box<Detail>),

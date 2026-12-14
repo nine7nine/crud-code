@@ -434,6 +434,11 @@ impl Host {
                 let lines: Vec<Value> = t.log.iter().filter(|e| e["n"].as_u64().unwrap_or(0) >= from).cloned().collect();
                 Some(json!({"ev": "log", "tab": tab, "lines": lines}))
             }
+            // A live panel's figures now (a window on another computer showing it asks each second).
+            "panel" => {
+                let now = t.and_then(|t| t.s.shared.get(v["key"].as_str().unwrap_or(""))).and_then(|p| p.now());
+                Some(json!({"ev": "panel", "tab": tab, "view": now}))
+            }
             "history" => {
                 let Some(t) = t else { return Some(json!({"ev": "error", "error": "that tab is gone"})) };
                 let text = t.hist.as_ref().map(|(p, len)| history_text(p, *len)).unwrap_or_default();
@@ -997,7 +1002,7 @@ impl Remote {
         self.changed();
     }
 
-    fn log(&self, v: &Value) {
+    fn log(self: &Arc<Self>, v: &Value) {
         let tab = v["tab"].as_u64().unwrap_or(0);
         let mine = lock(&self.st).mine.clone();
         let mut routes = lock(&self.routes);
@@ -1015,6 +1020,13 @@ impl Remote {
                     continue;
                 }
                 Ev::Sent(i.clone())
+            } else if let (Some(key), Some(w)) = (e["panel"].as_str(), e.get("wire")) {
+                let (me, k) = (Arc::downgrade(self), key.to_string());
+                let fetch: crate::procs::Fetch = Box::new(move || me.upgrade()?.ask_now(json!({"op": "panel", "tab": tab, "key": k})).ok().map(|v| v["view"].clone()).filter(|v| !v.is_null()));
+                match crate::panel::Panel::from_wire(w, fetch, self.wake.clone()) {
+                    Some(p) => Ev::Panel(key.to_string(), Arc::new(p)),
+                    None => continue,
+                }
             } else if e.get("restart").is_some() {
                 Ev::Restart
             } else if let Some(c) = e.get("closed") {

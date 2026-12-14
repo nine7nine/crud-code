@@ -508,6 +508,8 @@ pub struct Session {
     /// Display tools' calls being worked on, and what they'll show, waiting for their results.
     jobs: Vec<ToolJob>,
     panels: HashMap<String, std::sync::Arc<crate::panel::Panel>>,
+    /// A host tab's live panels, by key: windows on other computers ask for their figures.
+    pub shared: HashMap<String, std::sync::Arc<crate::panel::Panel>>,
     /// JSON-RPC ids of calls the engine gave up on (the turn was interrupted).
     pub mcp_cancelled: Vec<Value>,
     /// The tag of the turn now running (a handoff's id), 0 for the user's own.
@@ -614,6 +616,7 @@ impl Session {
             git_wanted: None,
             jobs: Vec::new(),
             panels: HashMap::new(),
+            shared: HashMap::new(),
             mcp_cancelled: Vec::new(),
             cur_tag: 0,
             tagged_done: Vec::new(),
@@ -1254,6 +1257,18 @@ impl Session {
         by
     }
 
+    /// A host tab's panel: in its log for windows on other computers (a live one kept, for them
+    /// to ask for its figures).
+    fn share(&mut self, key: &str, p: &std::sync::Arc<crate::panel::Panel>) {
+        let Some(l) = self.log.as_mut() else { return };
+        if let Some(w) = p.to_wire() {
+            l.push(serde_json::json!({"panel": key, "wire": w}));
+        }
+        if matches!(**p, crate::panel::Panel::Processes(_)) {
+            self.shared.insert(key.to_string(), p.clone());
+        }
+    }
+
     /// Rebuild the tool indexes after the blocks were replaced wholesale.
     pub fn reindex(&mut self) {
         self.seen_tools = self.blocks.iter().filter_map(|b| b.tool_use_id.clone()).collect();
@@ -1366,6 +1381,9 @@ impl Session {
                     self.pending.clear();
                     self.reset_turns();
                 }
+                Ev::Panel(key, p) => {
+                    self.panels.insert(key, p);
+                }
                 Ev::Junk => {}
                 Ev::Closed => self.engine_closed(),
             }
@@ -1392,7 +1410,9 @@ impl Session {
         let any = !done.is_empty();
         for (request_id, rpc_id, key, d) in done {
             if let Some(p) = d.panel {
-                self.panels.insert(key, std::sync::Arc::new(p));
+                let p = std::sync::Arc::new(p);
+                self.share(&key, &p);
+                self.panels.insert(key, p);
             }
             let rpc = serde_json::json!({"jsonrpc": "2.0", "id": rpc_id, "result": {"content": [{"type": "text", "text": d.text}], "isError": d.is_error}});
             self.answer_engine(&protocol::mcp_reply(&request_id, rpc));
@@ -1506,7 +1526,9 @@ impl Session {
                 let args = &m["params"]["arguments"];
                 let (text, bad) = crate::report::reply(args);
                 if !bad {
-                    self.panels.insert(crate::panel::key("show_report", args), std::sync::Arc::new(crate::panel::Panel::Report(crate::report::Report::new(args))));
+                    let (key, p) = (crate::panel::key("show_report", args), std::sync::Arc::new(crate::panel::Panel::Report(crate::report::Report::new(args))));
+                    self.share(&key, &p);
+                    self.panels.insert(key, p);
                 }
                 reply(serde_json::json!({"content": [{"type": "text", "text": text}], "isError": bad}))
             }
@@ -1868,7 +1890,8 @@ impl Session {
                     b.is_error = r.is_error;
                     // A file read or written that the conversation can't show as text: its preview.
                     // Files shown with show_files: to browse.
-                    if b.pics.is_empty() && !b.is_error && matches!(tool.as_deref(), Some("Read" | "Write" | crate::thumbs::SHOW_TOOL)) {
+                    // (Not for a tab running on another computer: these would be this one's files.)
+                    if b.pics.is_empty() && !b.is_error && self.hosted != Some(false) && matches!(tool.as_deref(), Some("Read" | "Write" | crate::thumbs::SHOW_TOOL)) {
                         let call = self.blocks.iter().rev().find(|t| t.kind == Kind::Tool && t.tool_use_id.as_deref() == Some(r.tool_use_id.as_str()));
                         match (tool.as_deref(), call.and_then(|t| t.input.as_ref())) {
                             (Some(crate::thumbs::SHOW_TOOL), Some(input)) => {

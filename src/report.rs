@@ -94,7 +94,7 @@ pub fn title(input: &Value) -> String {
     plain(input.get("title").and_then(Value::as_str).unwrap_or(""))
 }
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Status {
     Ok,
     Warn,
@@ -422,6 +422,8 @@ pub struct Report {
     sections: Vec<Section>,
     pub fit: crate::panel::Fit,
     view: Mutex<View>,
+    /// What it was made from (to send to another computer's window).
+    pub spec: Value,
 }
 
 /// True if the column (after its header) is numbers, figures with units, or empty: set right.
@@ -522,6 +524,7 @@ impl Report {
             }
         }
         Report {
+            spec: input.clone(),
             title: s(input.get("title")),
             status: Status::of(input.get("status")),
             said: input

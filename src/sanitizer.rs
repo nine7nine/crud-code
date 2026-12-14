@@ -17,7 +17,7 @@ const MOST_FRAMES: usize = 48;
 /// Problems Claude hears about at most.
 const MOST_TOLD: usize = 20;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Tool {
     Asan,
     Lsan,
@@ -42,7 +42,7 @@ impl Tool {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Frame {
     pub func: String,
     pub file: Option<String>,
@@ -74,14 +74,14 @@ impl Frame {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Stack {
     /// What the sanitizer said over it ("freed by thread T0 here"); empty for the first, often.
     pub title: String,
     pub frames: Vec<Frame>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Issue {
     pub tool: Tool,
     /// What it is: "heap-use-after-free", "Direct leak", "signed integer overflow", "Invalid read".
@@ -176,7 +176,7 @@ pub fn label(title: &str) -> String {
 }
 
 /// A log, read: its problems (worst first: errors as they came, then leaks, biggest first).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Log {
     /// Where it was, as shown.
     pub path: String,

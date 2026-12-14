@@ -32,7 +32,7 @@ const TOLD_TOTAL: usize = 8;
 const THREAD: &str = "[thread]";
 
 /// A call-tree node: a function as called from its parent's.
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct Node {
     pub name: u32,
     pub dso: u32,
@@ -45,7 +45,7 @@ pub struct Node {
 }
 
 /// A function, all its calls together.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Func {
     pub name: u32,
     pub dso: u32,
@@ -69,7 +69,7 @@ pub struct State {
     pub zoom: u32,
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct Profile {
     pub path: String,
     pub names: Vec<String>,
@@ -85,7 +85,12 @@ pub struct Profile {
     pub threads: usize,
     /// Something to say (cut short, perf's complaint).
     pub note: Option<String>,
+    #[serde(skip, default = "start_state")]
     pub state: Mutex<State>,
+}
+
+fn start_state() -> Mutex<State> {
+    Mutex::new(State { tab: Tab::Flame, zoom: 0 })
 }
 
 // ------------------------------------------------------------------------------ building ---
@@ -190,7 +195,7 @@ impl Builder {
             .map(|(d, _)| *d);
         let threads = self.nodes[0].kids.iter().filter(|&&k| Some(self.nodes[k as usize].dso) == thread).count();
         let note = note.or_else(|| self.cut.then(|| format!("Its call tree was cut at {MOST_NODES} frames.")));
-        Profile { path, names: self.names, dsos: self.dsos, nodes: self.nodes, samples: self.samples, funcs, main_dso, threads, note, state: Mutex::new(State { tab: Tab::Flame, zoom: 0 }) }
+        Profile { path, names: self.names, dsos: self.dsos, nodes: self.nodes, samples: self.samples, funcs, main_dso, threads, note, state: start_state() }
     }
 }
 

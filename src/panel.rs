@@ -27,6 +27,48 @@ pub enum Panel {
     Problems(crate::problems::Shown),
 }
 
+impl Panel {
+    /// What it is, to send to another computer's window.
+    pub fn to_wire(&self) -> Option<Value> {
+        let to = |v: Result<Value, serde_json::Error>| v.ok();
+        Some(match self {
+            Panel::Report(r) => serde_json::json!({"report": r.spec}),
+            Panel::Table(t) => serde_json::json!({"table": to(serde_json::to_value(t))?}),
+            Panel::Github(g) => serde_json::json!({"github": to(serde_json::to_value(&g.data))?}),
+            Panel::Sanitizer(s) => serde_json::json!({"sanitizer": to(serde_json::to_value(&s.log))?}),
+            Panel::Problems(p) => serde_json::json!({"problems": to(serde_json::to_value(&p.found))?}),
+            Panel::Profile(p) => serde_json::json!({"profile": to(serde_json::to_value(p))?}),
+            Panel::Processes(l) => serde_json::json!({"processes": l.wire()}),
+        })
+    }
+
+    /// One another computer's tab made; `fetch` asks there for a live one's figures now.
+    pub fn from_wire(v: &Value, fetch: crate::procs::Fetch, wake: crate::engine::Waker) -> Option<Panel> {
+        fn de<T: serde::de::DeserializeOwned>(v: &Value) -> Option<T> {
+            serde_json::from_value(v.clone()).ok()
+        }
+        let (kind, d) = v.as_object()?.iter().next()?;
+        Some(match kind.as_str() {
+            "report" => Panel::Report(crate::report::Report::new(d)),
+            "table" => Panel::Table(de(d)?),
+            "github" => Panel::Github(crate::github::Shown::new(de(d)?)),
+            "sanitizer" => Panel::Sanitizer(crate::sanitizer::Shown::new(de(d)?)),
+            "problems" => Panel::Problems(crate::problems::Shown::new(de(d)?)),
+            "profile" => Panel::Profile(de(d)?),
+            "processes" => Panel::Processes(std::sync::Arc::new(crate::procs::Live::remote(d, fetch, wake)?)),
+            _ => return None,
+        })
+    }
+
+    /// A live one's figures now, for another computer's window (keeping it fresh while asked).
+    pub fn now(&self) -> Option<Value> {
+        match self {
+            Panel::Processes(l) => Some(l.now()),
+            _ => None,
+        }
+    }
+}
+
 /// What a click on a panel does.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Act {
@@ -266,5 +308,34 @@ mod tests {
         assert!(!fit.found(20), "the same again: nothing to do");
         assert_eq!(fit.changes(), 1);
         assert!(fit.found(9999) && fit.rows(|| 0) == MOST_ROWS, "no taller than a line can say");
+    }
+
+    #[test]
+    fn panels_made_on_another_computer_show_here() {
+        let wake: crate::engine::Waker = std::sync::Arc::new(|| {});
+        let none = || -> crate::procs::Fetch { Box::new(|| None) };
+        let trip = |p: &Panel, f| Panel::from_wire(&p.to_wire().unwrap(), f, wake.clone()).unwrap();
+        let spec = serde_json::json!({"title": "Disk", "sections": [{"title": "Use", "bullets": ["/ 40%"]}]});
+        assert!(matches!(trip(&Panel::Report(crate::report::Report::new(&spec)), none()), Panel::Report(r) if r.spec == spec));
+        let t = crate::table::Table::new(&serde_json::json!({"title": "T", "columns": ["a", "b"], "rows": [[1, "x"], [2, "y"]]}), None).unwrap();
+        let Panel::Table(back) = trip(&Panel::Table(t), none()) else { panic!() };
+        assert_eq!((back.title.as_str(), back.rows.len(), back.columns.len()), ("T", 2, 2));
+        assert!(matches!(trip(&Panel::Problems(crate::problems::Shown::new(crate::problems::Found::default())), none()), Panel::Problems(_)));
+        assert!(matches!(trip(&Panel::Sanitizer(crate::sanitizer::Shown::new(crate::sanitizer::Log::default())), none()), Panel::Sanitizer(_)));
+        // Processes: what's there, then its figures asked from there while it's shown.
+        let me = std::process::id();
+        let live = std::sync::Arc::new(crate::procs::Live::new(crate::procs::Spec::from(&serde_json::json!({"pids": [me]}), None), wake.clone()));
+        let there = live.now();
+        assert!(there["rows"].as_array().is_some_and(|r| r.iter().any(|r| r["pid"] == me)));
+        let mut later = there.clone();
+        later["title"] = "asked again".into();
+        let Panel::Processes(here) = trip(&Panel::Processes(live), Box::new(move || Some(later.clone()))) else { panic!() };
+        assert_eq!(here.view.lock().unwrap().rows.first().map(|r| r.pid), Some(me));
+        here.drawn();
+        let t0 = std::time::Instant::now();
+        while here.view.lock().unwrap().title != "asked again" {
+            assert!(t0.elapsed() < std::time::Duration::from_secs(5), "its figures come from there");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
     }
 }

@@ -28,7 +28,7 @@ const SHOWN: usize = 15;
 const MOST_BYTES: u64 = 16 << 20;
 
 /// What a column holds, which says how it's drawn.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Kind {
     Text,
     Number,
@@ -36,7 +36,7 @@ pub enum Kind {
     Status,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Column {
     pub name: String,
     pub kind: Kind,
@@ -45,7 +45,7 @@ pub struct Column {
 }
 
 /// A cell: what it says, its figure (for sorting, totals and bars), its status (as a pill).
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Cell {
     pub text: String,
     pub num: Option<f64>,
@@ -61,7 +61,7 @@ pub struct View {
     pub copied: Option<(Instant, u8)>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct Table {
     pub title: String,
     pub note: String,
@@ -72,7 +72,9 @@ pub struct Table {
     pub cut: usize,
     /// The file it's from.
     pub source: Option<String>,
+    #[serde(skip)]
     pub view: Mutex<View>,
+    #[serde(skip)]
     pub fit: Fit,
 }
 

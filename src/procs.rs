@@ -34,7 +34,7 @@ const IDLE: Duration = Duration::from_secs(3);
 const PF_KTHREAD: u64 = 0x0020_0000;
 
 /// What a ranked list is ranked by.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Sort {
     #[default]
     Cpu,
@@ -47,7 +47,7 @@ pub enum Sort {
 }
 
 /// A state they're in (for a process, any of its threads).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum State {
     Running,
     Blocked,
@@ -93,7 +93,7 @@ impl State {
 /// each under its parent, with their children. Else ranked: the first `limit` by `sort`, picked
 /// when first shown. Either narrowed by kind, user and state; in a sandboxed tab, only what's in
 /// its sandbox (under `root`).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Spec {
     pub names: Vec<String>,
     pub pids: Vec<u32>,
@@ -626,7 +626,7 @@ fn tree(procs: &HashMap<u32, &Proc>, chosen: &HashSet<u32>, cmp: &dyn Fn(&Proc, 
 // --------------------------------------------------------------------------- sampling ---
 
 /// A process (or thread) as shown.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Row {
     pub pid: u32,
     /// The id it's shown with (a sandbox's own).
@@ -655,7 +655,7 @@ pub struct Row {
 }
 
 /// What its memory figures are.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Mem {
     #[default]
     Pss,
@@ -664,7 +664,7 @@ pub enum Mem {
 }
 
 /// What the panel shows, as last sampled.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct View {
     pub title: String,
     pub rows: Vec<Row>,
@@ -840,6 +840,9 @@ fn sample(spec: &Spec, before: &mut Before, view: &mut View, me: u32) {
     before.at = Some(now);
 }
 
+/// Another computer's figures now, asked there (a live panel in a tab running on it).
+pub type Fetch = Box<dyn Fn() -> Option<serde_json::Value> + Send + Sync>;
+
 /// The panel's processes, kept fresh by a thread while it's on screen.
 pub struct Live {
     pub view: Mutex<View>,
@@ -854,6 +857,8 @@ pub struct Live {
     wake: Waker,
     /// The panel's process rows, fixed when it's made (it keeps its size).
     pub rows: usize,
+    /// Another computer's processes: asked there rather than sampled here.
+    fetch: Option<Fetch>,
 }
 
 impl std::fmt::Debug for Live {
@@ -871,7 +876,49 @@ impl Live {
         std::thread::sleep(Duration::from_millis(500));
         sample(&spec, &mut before, &mut view, me);
         let rows = view.rows.len().clamp(1, spec.limit.clamp(1, MOST));
-        Live { view: Mutex::new(view), spec, before: Mutex::new(before), drawn: AtomicU64::new(0), running: AtomicBool::new(false), stopped: AtomicBool::new(false), born: Instant::now(), wake, rows }
+        Live {
+            view: Mutex::new(view),
+            spec,
+            before: Mutex::new(before),
+            drawn: AtomicU64::new(0),
+            running: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
+            born: Instant::now(),
+            wake,
+            rows,
+            fetch: None,
+        }
+    }
+
+    /// What another computer's window needs to show it.
+    pub fn wire(&self) -> serde_json::Value {
+        serde_json::json!({"spec": self.spec, "rows": self.rows, "view": *self.view.lock().unwrap_or_else(|p| p.into_inner())})
+    }
+
+    /// One shown in a tab running on another computer: its figures come from there.
+    pub fn remote(d: &serde_json::Value, fetch: Fetch, wake: Waker) -> Option<Live> {
+        let spec: Spec = serde_json::from_value(d["spec"].clone()).ok()?;
+        let view: View = serde_json::from_value(d["view"].clone()).ok()?;
+        let rows = d["rows"].as_u64().map_or(1, |r| r as usize).clamp(1, MOST);
+        Some(Live {
+            view: Mutex::new(view),
+            spec,
+            before: Mutex::new(Before::default()),
+            drawn: AtomicU64::new(0),
+            running: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
+            born: Instant::now(),
+            wake,
+            rows,
+            fetch: Some(fetch),
+        })
+    }
+
+    /// Its figures now, for another computer's window (which asks every second while it shows
+    /// them: they're kept fresh meanwhile).
+    pub fn now(self: &Arc<Self>) -> serde_json::Value {
+        self.drawn();
+        serde_json::to_value(&*self.view.lock().unwrap_or_else(|p| p.into_inner())).unwrap_or_default()
     }
 
     /// The panel's height in cell rows.
@@ -896,7 +943,12 @@ impl Live {
                     return;
                 }
                 let mut view = me.view.lock().map(|v| v.clone()).unwrap_or_default();
-                if let Ok(mut b) = me.before.lock() {
+                if let Some(f) = &me.fetch {
+                    match f().and_then(|v| serde_json::from_value(v).ok()) {
+                        Some(v) => view = v,
+                        None => continue,
+                    }
+                } else if let Ok(mut b) = me.before.lock() {
                     sample(&me.spec, &mut b, &mut view, uid);
                 }
                 if let Ok(mut v) = me.view.lock() {
@@ -1476,6 +1528,7 @@ mod tests {
             born: Instant::now(),
             wake: Arc::new(|| {}),
             rows: 4,
+            fetch: None,
         };
         let said = live.reply();
         assert!(said.starts_with("Shown to the user, live"), "{said}");
