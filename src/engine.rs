@@ -148,6 +148,11 @@ pub enum Ev {
     Link(bool),
     /// A panel a host tab's tool made on another computer, for its result to show.
     Panel(String, std::sync::Arc<crate::panel::Panel>),
+    /// Files a host tab's tool result shows on another computer (a browser, previews): that
+    /// result's tool use id, then them.
+    Files(String, Option<crate::browse::Browse>, Vec<crate::pics::Pic>),
+    /// A host tab's Claude showed the git page (show_git): its folder there, and changes first.
+    Git(std::path::PathBuf, bool),
     /// A line that wasn't JSON (skipped).
     Junk,
     /// stdout closed: the engine exited (or is about to).

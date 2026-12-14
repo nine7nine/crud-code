@@ -1381,8 +1381,19 @@ impl Session {
                     self.pending.clear();
                     self.reset_turns();
                 }
+                Ev::Git(dir, changes) => {
+                    self.git_wanted = Some((dir, changes));
+                    self.version += 1;
+                }
                 Ev::Panel(key, p) => {
                     self.panels.insert(key, p);
+                }
+                Ev::Files(id, browse, pics) => {
+                    if let Some(b) = self.blocks.iter_mut().rev().find(|b| b.kind == Kind::Result && b.tool_use_id.as_deref() == Some(id.as_str())) {
+                        b.pics = pics;
+                        b.browse = browse.map(Box::new);
+                        self.version += 1;
+                    }
                 }
                 Ev::Junk => {}
                 Ev::Closed => self.engine_closed(),
@@ -1639,7 +1650,11 @@ impl Session {
                         let dir = if p.is_file() { p.parent().map_or(p.clone(), std::path::Path::to_path_buf) } else { p.clone() };
                         let what = if changes { "the changes not committed yet" } else { "the history" };
                         let text = format!("Shown to the user: {what} of the repository at {}, on Crud-Code's git page. Nothing of it is sent to you.", dir.display());
-                        self.git_wanted = Some((dir, changes));
+                        // A host tab's: for the windows showing it.
+                        match self.log.as_mut() {
+                            Some(l) => l.push(serde_json::json!({"git": dir, "changes": changes})),
+                            None => self.git_wanted = Some((dir, changes)),
+                        }
                         self.version += 1;
                         (text, false)
                     }
@@ -1908,6 +1923,28 @@ impl Session {
                         (tool.as_deref(), self.blocks.iter().rev().find(|t| t.kind == Kind::Tool && t.tool_use_id.as_deref() == Some(r.tool_use_id.as_str())).and_then(|t| t.input.as_ref()))
                     {
                         b.panel = self.panels.remove(&crate::panel::key(t, input));
+                    }
+                    // A host tab's: the files it shows, for windows on other computers to show.
+                    if let Some(l) = self.log.as_mut()
+                        && (b.browse.is_some() || !b.pics.is_empty())
+                    {
+                        let files: Vec<Value> = b
+                            .pics
+                            .iter()
+                            .filter_map(|p| match &p.src {
+                                crate::pics::Src::Thumb(path) => {
+                                    let (what, size) = crate::thumbs::card(path);
+                                    Some(serde_json::json!([path.to_string_lossy(), what, size]))
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        let browse = b.browse.as_ref().map(|br| {
+                            serde_json::json!({"dir": br.dir.as_ref().map(|d| d.to_string_lossy()), "whole": br.whole, "folders": br.folders.iter().map(|f| f.to_string_lossy()).collect::<Vec<_>>()})
+                        });
+                        if !files.is_empty() || browse.is_some() {
+                            l.push(serde_json::json!({"files_for": r.tool_use_id, "browse": browse, "files": files}));
+                        }
                     }
                     // A Read's or Bash's result keeps the call's input: its path (or command) picks
                     // the highlighting. Answers to Claude's questions find their chips in it.

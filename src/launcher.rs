@@ -182,6 +182,8 @@ pub struct StartOn {
     pub resume: Option<String>,
     pub fork: bool,
     pub tab: Option<u64>,
+    /// A new scratch chat there (no folder).
+    pub scratch: bool,
 }
 
 /// Subsequence match of `q` in `hay` (both lowercase): a score, higher is better.
@@ -745,7 +747,7 @@ impl Launcher {
     fn start_on(&self, account: &str, cwd: &str, resume: Option<String>, fork: bool, tab: Option<u64>) -> LaunchFx {
         let Some(a) = &self.away else { return LaunchFx::default() };
         let remote = self.computers[a.at].remote.clone();
-        LaunchFx { start_on: Some(StartOn { remote, account: account.to_string(), cwd: cwd.to_string(), resume, fork, tab }), ..LaunchFx::default() }
+        LaunchFx { start_on: Some(StartOn { remote, account: account.to_string(), cwd: cwd.to_string(), resume, fork, tab, scratch: false }), ..LaunchFx::default() }
     }
 
     pub fn animating(&self) -> bool {
@@ -844,7 +846,7 @@ impl Launcher {
         } else {
             let q = self.query.trim().to_lowercase();
             // A scratch chat is always on offer (and found by typing "scratch"), here.
-            if self.away.is_none() && (q.is_empty() || fuzzy(&q, "scratch chat", "scratch").is_some()) {
+            if q.is_empty() || fuzzy(&q, "scratch chat", "scratch").is_some() {
                 self.rows.push(Row { path: crate::scratch::dir(), last: None, at: None, scratch: true, name: None });
             }
             let mut scored: Vec<(i64, usize)> = Vec::new();
@@ -884,11 +886,21 @@ impl Launcher {
 
     /// Ctrl+N: a scratch chat, on the account picked with Tab, else the default one.
     fn scratch(&self) -> LaunchFx {
-        if self.away.is_some() {
-            return LaunchFx::default();
-        }
         let i = self.manual.unwrap_or_else(|| self.cfg.accounts.iter().position(|a| a.name == self.cfg.default_account).unwrap_or(0));
-        LaunchFx { scratch: self.cfg.accounts.get(i).cloned(), ..LaunchFx::default() }
+        self.scratch_on(i)
+    }
+
+    /// A scratch chat on account `i`, on the computer picked.
+    fn scratch_on(&self, i: usize) -> LaunchFx {
+        let Some(a) = self.cfg.accounts.get(i) else { return LaunchFx::default() };
+        if self.away.is_some() {
+            let mut fx = self.start_on(&a.name, "", None, false, None);
+            if let Some(s) = fx.start_on.as_mut() {
+                s.scratch = true;
+            }
+            return fx;
+        }
+        LaunchFx { scratch: Some(a.clone()), ..LaunchFx::default() }
     }
 
     /// The account a row would open with: Tab's pick, else the folder mapping, else the account
@@ -927,11 +939,11 @@ impl Launcher {
     fn open_selected(&self) -> LaunchFx {
         let Some(r) = self.rows.get(self.sel) else { return LaunchFx::default() };
         let Some(a) = self.cfg.accounts.get(self.account_for_row(r)).cloned() else { return LaunchFx::default() };
+        if r.scratch {
+            return self.scratch_on(self.account_for_row(r));
+        }
         if self.away.is_some() {
             return self.start_on(&a.name, &r.path.to_string_lossy(), None, false, None);
-        }
-        if r.scratch {
-            return LaunchFx { scratch: Some(a), ..LaunchFx::default() };
         }
         LaunchFx { open: Some((a, r.path.clone())), ..LaunchFx::default() }
     }
@@ -987,9 +999,10 @@ impl Launcher {
 
         // Header: the title and what to do; Browse (and Back) at the right.
         let th = d.line_h(TITLE);
-        d.text(x0, y + th / 2.0, "Session", TITLE, true, l.fg);
-        let sub_y = y + th + d.u(12.0);
         let on = self.away_name().map(String::from);
+        let title = on.as_ref().map_or_else(|| "Session".to_string(), |c| format!("Session on {c}"));
+        d.text(x0, y + th / 2.0, &title, TITLE, true, l.fg);
+        let sub_y = y + th + d.u(12.0);
         let sub = match (self.view, &on) {
             (View::Folders, None) => "Pick a folder to work in, or a scratch chat. The account follows the folder.".to_string(),
             (View::Folders, Some(c)) => format!("Pick a folder on {c} to work in. The account follows the folder."),
@@ -1176,8 +1189,9 @@ impl Launcher {
         let hy = area.b() - hint_h / 2.0 - d.u(4.0);
         let mut hints = vec![("Enter", "open"), ("Tab", "account"), ("↑ ↓", "move")];
         if self.away.is_none() {
-            hints.extend([("Ctrl+O", "browse"), ("Ctrl+N", "scratch")]);
+            hints.push(("Ctrl+O", "browse"));
         }
+        hints.push(("Ctrl+N", "scratch"));
         if !self.computers.is_empty() {
             hints.push(("Ctrl+E", "computer"));
         }
@@ -2086,8 +2100,12 @@ mod tests {
         let accounts = vec![Account { name: "personal".into(), config_dir: None, work: false }, Account { name: "work".into(), config_dir: None, work: true }];
         tx.send((0, Said::Info { accounts, default: "personal".into(), folders: Vec::new(), entries: vec![entry("/home/me/proj")], home: "/home/me".into() })).unwrap();
         l.pump();
-        assert_eq!(l.rows.len(), 1, "its folders, no scratch chat");
-        assert_eq!(l.account_for_row(&l.rows[0]), 1, "its own last account there");
+        assert_eq!(l.rows.len(), 2, "a scratch chat there, and its folders");
+        assert!(l.rows[0].scratch);
+        let fx = l.open_selected();
+        let s = fx.start_on.expect("a scratch chat there");
+        assert!(s.scratch && s.cwd.is_empty() && s.account == "personal" && fx.scratch.is_none(), "made there, on its default account");
+        assert_eq!(l.account_for_row(&l.rows[1]), 1, "its own last account there");
         // A typed path is that computer's: ~ is its home, its folders listed from there.
         l.query = "~/pr".into();
         l.refilter();

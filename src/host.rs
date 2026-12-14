@@ -16,7 +16,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -431,7 +431,7 @@ impl Host {
             }
             "list" => Some(json!({"ev": "tabs", "tabs": self.list()})),
             "new" => Some(match self.new_tab(v) {
-                Ok(id) => json!({"ev": "new", "tab": id}),
+                Ok(id) => json!({"ev": "new", "tab": id, "info": self.list().into_iter().find(|t| t["tab"] == id)}),
                 Err(e) => json!({"ev": "error", "error": e}),
             }),
             "attach" => {
@@ -441,7 +441,7 @@ impl Host {
                     t.subs.push(c);
                 }
                 let lines: Vec<Value> = t.log.iter().filter(|e| e["n"].as_u64().unwrap_or(0) >= from).cloned().collect();
-                Some(json!({"ev": "log", "tab": tab, "lines": lines}))
+                Some(json!({"ev": "log", "tab": tab, "lines": lines, "old": true}))
             }
             // What the New tab page needs to start tabs here: the accounts, the folder mappings and
             // the folders worth offering.
@@ -452,6 +452,51 @@ impl Host {
                     let accounts: Vec<Value> = cfg.accounts.iter().map(|a| json!({"name": a.name, "work": a.is_work()})).collect();
                     let folders: Vec<Value> = cfg.folders.iter().map(|(p, a)| json!([p, a])).collect();
                     json!({"ev": "launcher", "accounts": accounts, "default": cfg.default_account, "folders": folders, "entries": crate::launcher::gather_wire(&cfg), "home": crate::config::home()})
+                });
+                None
+            }
+            // The git page of a window on another computer: git run here, in the tab's sandbox.
+            "git" => {
+                let Some(t) = t else { return Some(json!({"ev": "error", "error": "that tab is gone"})) };
+                let git = crate::gitview::Git { dir: PathBuf::from(v["dir"].as_str().unwrap_or("")), sandbox: t.s.opts.sandbox.clone(), away: None };
+                let q = v.clone();
+                self.later(c, v, move || git.answer(&q));
+                None
+            }
+            // A file's preview made here (px 0: a picture itself), for a window on another computer.
+            "picture" => {
+                let (path, px) = (PathBuf::from(v["path"].as_str().unwrap_or("")), v["px"].as_u64().unwrap_or(0) as u32);
+                self.later(c, v, move || {
+                    let got = if px > 0 {
+                        crate::thumbs::thumbnail(&path, px)
+                    } else if crate::thumbs::whole(&crate::thumbs::pic(&path)).is_some() {
+                        crate::thumbs::read_picture(&path)
+                    } else {
+                        Err("it isn't a picture".into())
+                    };
+                    match got {
+                        Ok(b) => json!({"ev": "picture", "data": crate::ui::base64_of(&b)}),
+                        Err(e) => json!({"ev": "error", "error": e}),
+                    }
+                });
+                None
+            }
+            // A folder's folders and files (a file browser going into it there).
+            "files" => {
+                let dir = PathBuf::from(v["path"].as_str().unwrap_or(""));
+                self.later(c, v, move || {
+                    let (folders, files) = crate::browse::list(&dir);
+                    let files: Vec<Value> = files
+                        .iter()
+                        .filter_map(|p| match &p.src {
+                            crate::pics::Src::Thumb(path) => {
+                                let (what, size) = crate::thumbs::card(path);
+                                Some(json!([path.to_string_lossy(), what, size]))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    json!({"ev": "files", "folders": folders.iter().map(|f| f.to_string_lossy()).collect::<Vec<_>>(), "files": files})
                 });
                 None
             }
@@ -515,16 +560,48 @@ impl Host {
             "close" => {
                 let Some(i) = self.tabs.iter().position(|t| t.id == tab) else { return Some(json!({"ev": "closed", "tab": tab})) };
                 let t = self.tabs.remove(i);
-                for s in t.subs {
+                for &s in &t.subs {
                     self.say(s, &json!({"ev": "gone", "tab": tab}));
                 }
+                // (A scratch chat not kept goes once its engine has stopped.)
+                if t.s.scratch && !t.s.kept {
+                    let folder = t.s.cwd.clone();
+                    std::thread::spawn(move || {
+                        drop(t);
+                        crate::scratch::discard(&folder);
+                    });
+                }
                 Some(json!({"ev": "closed", "tab": tab}))
+            }
+            // /keep in a scratch tab: kept here, under `name`.
+            "keep" => {
+                if let Some(t) = t
+                    && t.s.scratch
+                {
+                    let name = v["name"].as_str().unwrap_or("").to_string();
+                    t.s.kept = true;
+                    t.s.scratch_name = Some(name.clone());
+                    if v["named"] == true {
+                        t.s.name = Some(name.clone());
+                    }
+                    crate::scratch::keep(&t.s.cwd, &name);
+                    if !t.s.session_id.is_empty() {
+                        let _ = crate::history::set_name(&t.s.account, &t.s.cwd, &t.s.session_id.clone(), &name);
+                    }
+                }
+                None
             }
             "stop" if self.relayed.contains(&c) => Some(json!({"ev": "error", "error": "the host is stopped from its own computer"})),
             "stop" => {
                 let _ = std::fs::remove_file(socket_path());
-                // (exit runs no destructors: the engines go first.)
-                self.tabs.clear();
+                // (exit runs no destructors: the engines go first, then scratch chats not kept.)
+                for t in std::mem::take(&mut self.tabs) {
+                    let folder = (t.s.scratch && !t.s.kept).then(|| t.s.cwd.clone());
+                    drop(t);
+                    if let Some(f) = folder {
+                        crate::scratch::discard(&f);
+                    }
+                }
                 std::process::exit(0)
             }
             _ => None,
@@ -549,7 +626,8 @@ impl Host {
             .iter()
             .map(|t| {
                 json!({"tab": t.id, "account": t.s.account.name, "work": t.s.account.is_work(), "cwd": t.s.cwd, "title": t.s.title(), "busy": t.s.busy,
-                    "status": t.s.status, "asks": t.s.perm.is_some(), "alive": t.s.alive, "resumed": t.hist.is_some(), "session": t.s.session_id})
+                    "status": t.s.status, "asks": t.s.perm.is_some(), "alive": t.s.alive, "resumed": t.hist.is_some(), "session": t.s.session_id,
+                    "scratch": t.s.scratch, "kept": t.s.kept, "name": t.s.scratch_name})
             })
             .collect()
     }
@@ -560,14 +638,34 @@ impl Host {
         let name = v["account"].as_str().unwrap_or("");
         let account = if name.is_empty() { self.cfg.account(&self.cfg.default_account) } else { self.cfg.account(name) };
         let account = account.cloned().ok_or_else(|| format!("there's no account {name} here"))?;
-        let cwd = crate::config::expand(v["cwd"].as_str().unwrap_or("~"));
+        let cwd = match v["cwd"].as_str().filter(|c| !c.is_empty()) {
+            Some(c) => crate::config::expand(c),
+            None if v["scratch"] == true => crate::scratch::open(&account).map_err(|e| format!("couldn't make a scratch folder: {e}"))?,
+            None => crate::config::home(),
+        };
         if !cwd.is_dir() {
             return Err(format!("{} isn't a folder here", crate::config::tilde(&cwd)));
         }
-        let resume = v["resume"].as_str().filter(|r| !r.is_empty()).map(String::from);
+        // A scratch chat: deleted when its tab closes here, unless kept (a kept one goes on where
+        // it left off).
+        let scratch = crate::scratch::is_scratch(&cwd);
+        let kept = if scratch { crate::scratch::kept_in(&cwd) } else { None };
+        let mut resume = v["resume"].as_str().filter(|r| !r.is_empty()).map(String::from);
+        if kept.is_some() && resume.is_none() {
+            resume = crate::history::list(&account, &cwd, 1).into_iter().next().map(|st| st.id);
+        }
         let hist = resume.as_deref().and_then(|id| crate::history::session(&account, &cwd, id)).and_then(|st| Some((st.path.clone(), std::fs::metadata(&st.path).ok()?.len())));
-        crate::launcher::remember(&account.name, &cwd);
+        if scratch {
+            if kept.is_none() {
+                crate::scratch::adopt(&cwd);
+            }
+        } else {
+            crate::launcher::remember(&account.name, &cwd);
+        }
         let mut s = Session::new(account, cwd, self.bin.clone(), self.wake.clone());
+        s.scratch = scratch;
+        s.kept = kept.is_some();
+        s.scratch_name = kept.map(|c| c.name).filter(|n| !n.is_empty());
         crate::prepare(&mut s, &self.cfg);
         // Handoffs are a window's business.
         s.handoff_tool = false;
@@ -583,6 +681,11 @@ impl Host {
         let mut out = Vec::new();
         for t in &mut self.tabs {
             t.s.pump();
+            // A scratch chat's sessions written down as they get ids (to delete with it).
+            if t.s.scratch && !t.s.kept && !t.s.session_id.is_empty() && !t.s.scratch_ids.contains(&t.s.session_id) {
+                t.s.scratch_ids.push(t.s.session_id.clone());
+                crate::scratch::add_session(&t.s.cwd, &t.s.session_id);
+            }
             let Some(l) = t.s.log.as_mut() else { continue };
             if l.is_empty() {
                 continue;
@@ -641,6 +744,9 @@ struct Route {
     last: u64,
 }
 
+/// A connection's questions waiting for answers, by id.
+type Waiting = Arc<Mutex<HashMap<u64, Sender<Value>>>>;
+
 type Routes = Arc<Mutex<HashMap<u64, Route>>>;
 
 type Pipes = (Box<dyn Read + Send>, Box<dyn Write + Send>, Option<Arc<Mutex<String>>>, Option<UnixStream>);
@@ -650,7 +756,8 @@ struct Client {
     me: u64,
     w: Mutex<Box<dyn Write + Send>>,
     alive: AtomicBool,
-    replies: Mutex<Receiver<Value>>,
+    /// Questions waiting for their answers (by id): several can be asked at once.
+    waiting: Waiting,
     asked: AtomicU64,
     /// ssh, for a host on another computer.
     child: Arc<Mutex<Option<Child>>>,
@@ -668,20 +775,11 @@ impl Client {
     fn ask(&self, mut v: Value, secs: u64) -> Option<Value> {
         let id = self.asked.fetch_add(1, Ordering::Relaxed) + 1;
         v["id"] = json!(id);
-        let rx = lock(&self.replies);
-        while rx.try_recv().is_ok() {}
-        if !self.send(&v) {
-            return None;
-        }
-        let until = Instant::now() + Duration::from_secs(secs);
-        loop {
-            let left = until.checked_duration_since(Instant::now())?;
-            match rx.recv_timeout(left) {
-                Ok(r) if r["re"].as_u64() == Some(id) => return Some(r),
-                Ok(_) => {}
-                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => return None,
-            }
-        }
+        let (tx, rx) = channel();
+        lock(&self.waiting).insert(id, tx);
+        let r = if self.send(&v) { rx.recv_timeout(Duration::from_secs(secs)).ok() } else { None };
+        lock(&self.waiting).remove(&id);
+        r
     }
 }
 
@@ -1013,15 +1111,20 @@ impl Remote {
         if let Some(t) = socket {
             let _ = t.set_read_timeout(None);
         }
-        let (rtx, rrx) = channel();
-        let client = Arc::new(Client { me, w: Mutex::new(w), alive: AtomicBool::new(true), replies: Mutex::new(rrx), asked: 0.into(), child });
+        let waiting: Waiting = Arc::default();
+        let client = Arc::new(Client { me, w: Mutex::new(w), alive: AtomicBool::new(true), waiting: waiting.clone(), asked: 0.into(), child });
         let (me2, weak) = (self.clone(), Arc::downgrade(&client));
-        std::thread::spawn(move || me2.read(br, rtx, weak));
+        std::thread::spawn(move || me2.read(br, waiting, weak));
         Ok((client, hello))
     }
 
     /// The connection's reader: entries to their tabs, the tab list, replies.
-    fn read(self: Arc<Self>, br: BufReader<Box<dyn Read + Send>>, rtx: Sender<Value>, client: std::sync::Weak<Client>) {
+    fn read(self: Arc<Self>, br: BufReader<Box<dyn Read + Send>>, waiting: Waiting, client: std::sync::Weak<Client>) {
+        let answer = |v: Value| {
+            if let Some(tx) = v["re"].as_u64().and_then(|re| lock(&waiting).remove(&re)) {
+                let _ = tx.send(v);
+            }
+        };
         let mut lines = br.lines();
         while let Some(Ok(line)) = lines.next() {
             let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
@@ -1038,13 +1141,9 @@ impl Remote {
                 Some("tabs") => {
                     lock(&self.st).tabs = v["tabs"].as_array().cloned().unwrap_or_default();
                     self.changed();
-                    if v.get("re").is_some() {
-                        let _ = rtx.send(v);
-                    }
+                    answer(v);
                 }
-                _ => {
-                    let _ = rtx.send(v);
-                }
+                _ => answer(v),
             }
         }
         if let Some(c) = client.upgrade() {
@@ -1063,6 +1162,8 @@ impl Remote {
     fn log(self: &Arc<Self>, v: &Value) {
         let tab = v["tab"].as_u64().unwrap_or(0);
         let mine = lock(&self.st).mine.clone();
+        // (What was there before it was attached: pages Claude opened then aren't opened again.)
+        let old = v["old"] == true;
         let mut routes = lock(&self.routes);
         let Some(r) = routes.get_mut(&tab) else { return };
         for e in v["lines"].as_array().into_iter().flatten() {
@@ -1085,6 +1186,22 @@ impl Remote {
                     Some(p) => Ev::Panel(key.to_string(), Arc::new(p)),
                     None => continue,
                 }
+            } else if let Some(dir) = e["git"].as_str() {
+                if old {
+                    continue;
+                }
+                Ev::Git(PathBuf::from(dir), e["changes"] == true)
+            } else if let Some(id) = e["files_for"].as_str() {
+                let me = Arc::downgrade(self);
+                let away = crate::pics::Away::new(Box::new(move |v| me.upgrade().ok_or_else(|| "it's gone".to_string())?.ask_now(v)), self.wake.clone());
+                let browse = e["browse"].as_object().map(|b| crate::browse::Browse {
+                    dir: b.get("dir").and_then(Value::as_str).map(|d| Arc::from(Path::new(d))),
+                    whole: b.get("whole").and_then(Value::as_bool) == Some(true),
+                    folders: b.get("folders").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(|f| Arc::from(Path::new(f))).collect(),
+                    away: Some(away.clone()),
+                    ..Default::default()
+                });
+                Ev::Files(id.to_string(), browse, away.files(&e["files"]))
             } else if e.get("restart").is_some() {
                 Ev::Restart
             } else if let Some(c) = e.get("closed") {
@@ -1168,6 +1285,11 @@ impl Link {
     /// The host's engine started again (resuming or forking a conversation).
     pub fn restart(&self, resume: Option<&str>, fork: bool) {
         self.remote.send(json!({"op": "restart", "tab": self.tab, "resume": resume, "fork": fork}), true);
+    }
+
+    /// /keep in a scratch tab: kept where it runs, as `name` (`named`: the tab's name too).
+    pub fn keep(&self, name: &str, named: bool) {
+        self.remote.send(json!({"op": "keep", "tab": self.tab, "name": name, "named": named}), true);
     }
 
     /// The host is this computer (its tools' panels can be drawn here).

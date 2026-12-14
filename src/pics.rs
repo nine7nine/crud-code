@@ -40,6 +40,82 @@ pub enum Src {
     InFile { path: Arc<Path>, at: u64, n: u32 },
     /// A preview of this file (thumbs.rs): a PDF read, an SVG written.
     Thumb(Arc<Path>),
+    /// The same of a file on another computer, made there.
+    Away(Arc<AwayFile>),
+}
+
+/// A folder's listing from another computer: the folder, its folders and its files.
+pub type Listing = (PathBuf, Vec<Arc<Path>>, Vec<Pic>);
+
+/// Files on another computer (a tab running there): its host lists its folders and makes their
+/// previews, asked for as they're wanted.
+pub struct Away {
+    ask: Box<dyn Fn(serde_json::Value) -> Result<serde_json::Value, String> + Send + Sync>,
+    wake: Waker,
+    /// A folder's listing that's come, for its browser to show.
+    arrived: Mutex<Option<Listing>>,
+}
+
+impl std::fmt::Debug for Away {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("Away")
+    }
+}
+
+/// A file there: what it is and how big, as that computer said; `whole`: the picture itself, not
+/// its preview.
+#[derive(Clone)]
+pub struct AwayFile {
+    pub path: Arc<Path>,
+    pub what: String,
+    pub size: String,
+    pub whole: bool,
+    pub away: Arc<Away>,
+}
+
+impl Away {
+    /// `ask`: a question to that computer's host, and its answer.
+    pub fn new(ask: Box<dyn Fn(serde_json::Value) -> Result<serde_json::Value, String> + Send + Sync>, wake: Waker) -> Arc<Away> {
+        Arc::new(Away { ask, wake, arrived: Mutex::new(None) })
+    }
+
+    /// Files as its host lists them (`[path, what, size]` each).
+    pub fn files(self: &Arc<Self>, v: &serde_json::Value) -> Vec<Pic> {
+        let s = |v: &serde_json::Value| v.as_str().unwrap_or("").to_string();
+        v.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|f| {
+                let path = f[0].as_str()?;
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                ("away", path, f[2].as_str()).hash(&mut h);
+                Some(Pic { key: h.finish(), src: Src::Away(Arc::new(AwayFile { path: Arc::from(Path::new(path)), what: s(&f[1]), size: s(&f[2]), whole: false, away: self.clone() })) })
+            })
+            .collect()
+    }
+
+    /// A file's preview `px` big (0: the picture itself), made there.
+    pub fn picture(&self, path: &Path, px: u32) -> Result<Vec<u8>, String> {
+        let v = (self.ask)(serde_json::json!({"op": "picture", "path": path, "px": px}))?;
+        v["data"].as_str().and_then(|d| from_base64(d.as_bytes())).ok_or_else(|| "it didn't come".to_string())
+    }
+
+    /// Go to folder `dir` there: its listing shows once it's come.
+    pub fn list(self: &Arc<Self>, dir: &Path) {
+        let (me, dir) = (self.clone(), dir.to_path_buf());
+        std::thread::spawn(move || {
+            let Ok(v) = (me.ask)(serde_json::json!({"op": "files", "path": dir})) else { return };
+            let folders = v["folders"].as_array().into_iter().flatten().filter_map(serde_json::Value::as_str).map(|p| Arc::from(Path::new(p))).collect();
+            let files = me.files(&v["files"]);
+            *me.arrived.lock().unwrap_or_else(|p| p.into_inner()) = Some((dir, folders, files));
+            (me.wake)();
+        });
+    }
+
+    /// A folder's listing, if one has come since.
+    pub fn take(&self) -> Option<Listing> {
+        self.arrived.lock().unwrap_or_else(|p| p.into_inner()).take()
+    }
 }
 
 /// A picture, and what it's known by (the same picture read twice is known the same).
@@ -56,6 +132,7 @@ impl std::fmt::Debug for Pic {
             Src::File(p) => write!(f, "Pic({})", p.display()),
             Src::InFile { at, n, .. } => write!(f, "Pic(line at {at}, #{n})"),
             Src::Thumb(p) => write!(f, "Pic(preview of {})", p.display()),
+            Src::Away(a) => write!(f, "Pic(preview of {}, there)", a.path.display()),
         }
     }
 }
@@ -464,6 +541,7 @@ fn work(queue: Queue, tx: mpsc::Sender<Done>, wake: Waker) {
             Src::File(p) => crate::thumbs::read_picture(p).and_then(|b| decode(&b, w.max)),
             Src::InFile { path, at, n } => crate::history::picture(path, *at, *n).and_then(|b| decode(&b, w.max)),
             Src::Thumb(p) => crate::thumbs::thumbnail(p, w.max.0.max(w.max.1)).and_then(|b| decode(&b, w.max)),
+            Src::Away(a) => a.away.picture(&a.path, if a.whole { 0 } else { w.max.0.max(w.max.1) }).and_then(|b| decode(&b, w.max)),
         };
         if tx.send(Done { key: w.key, max: w.max, out }).is_err() {
             return;
@@ -656,7 +734,7 @@ pub fn draw_bands(r: &mut Renderer, d: &mut Desk, pics: &mut Pics, bands: &[Band
                 match (g, &p.src) {
                     // A file's preview on a light tile, as file managers show them (a font's
                     // letters, an SVG's shapes are drawn on nothing).
-                    (Ok(_), Src::Thumb(_)) => {
+                    (Ok(_), Src::Thumb(_) | Src::Away(_)) => {
                         r.rounded(q.x, q.y, q.r(), q.b(), rad, [0.94, 0.94, 0.94, 1.0]);
                         r.pic(tex_key(p.key, max), q.x, q.y, q.r(), q.b(), rad);
                     }
@@ -665,6 +743,7 @@ pub fn draw_bands(r: &mut Renderer, d: &mut Desk, pics: &mut Pics, bands: &[Band
                         let (what, size) = pics.cards.entry(p.key).or_insert_with(|| crate::thumbs::card(path)).clone();
                         file_card(d, *q, rad, path, &what, &size);
                     }
+                    (Err(Some(_)), Src::Away(a)) => file_card(d, *q, rad, &a.path, &a.what, &a.size),
                     (Err(why), _) => placeholder(d, *q, rad, why),
                 }
                 let hit = q.and(&clip);

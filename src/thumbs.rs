@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
-use crate::pics::{Pic, Src};
+use crate::pics::{AwayFile, Pic, Src};
 
 /// The kinds previewed: extension, MIME type (as shared-mime-info names it), what it's called.
 const KINDS: &[(&str, &str, &str)] = &[
@@ -139,6 +139,13 @@ pub fn pic(path: &Path) -> Pic {
 /// A file's picture shown whole (in the picture page), if it's one Crud-Code decodes itself: the
 /// file, not its preview.
 pub fn whole(p: &Pic) -> Option<Pic> {
+    // (Another computer's: the picture made there, whole.)
+    if let Src::Away(a) = &p.src {
+        kind(&a.path, true).filter(|k| own_picture(k.0))?;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (p.key, "whole").hash(&mut h);
+        return Some(Pic { key: h.finish(), src: Src::Away(Arc::new(AwayFile { whole: true, ..(**a).clone() })) });
+    }
     let Src::Thumb(path) = &p.src else { return None };
     kind(path, true).filter(|k| own_picture(k.0))?;
     let mut h = std::collections::hash_map::DefaultHasher::new();

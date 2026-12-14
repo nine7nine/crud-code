@@ -127,6 +127,16 @@ pub fn open(account: &config::Account) -> std::io::Result<PathBuf> {
     Err(std::io::Error::other("couldn't pick a fresh folder"))
 }
 
+/// `folder`'s chat is this Crud-Code's now (a host took the tab over): it's deleted when it's
+/// closed here, and not while this one runs.
+pub fn adopt(folder: &Path) {
+    update(|v| {
+        if let Some(c) = v.iter_mut().find(|c| c.folder == folder) {
+            c.pid = std::process::id();
+        }
+    });
+}
+
 /// The engine named a session in `folder`'s chat.
 pub fn add_session(folder: &Path, session: &str) {
     if !is_uuid(session) {

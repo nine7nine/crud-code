@@ -41,6 +41,8 @@ pub struct Browse {
     /// down, a cell's width, the scale (measured once for those).
     pub ends: Vec<f32>,
     pub ends_for: (usize, u32, u32),
+    /// Another computer's files (a tab running there): its host lists them.
+    pub away: Option<Arc<crate::pics::Away>>,
 }
 
 impl Browse {
@@ -68,6 +70,11 @@ pub fn open(input: &Value) -> (Browse, Vec<Pic>) {
 
 /// Block `b`'s files go to all of folder `dir`, from its start.
 pub fn go(b: &mut Block, dir: &Path) {
+    // Another computer's: asked there, shown when it comes.
+    if let Some(a) = b.browse.as_ref().and_then(|x| x.away.clone()) {
+        a.list(dir);
+        return;
+    }
     let (folders, files) = list(dir);
     b.pics = files;
     b.browse = Some(Box::new(Browse { dir: Some(Arc::from(dir)), whole: true, folders, ..Browse::default() }));
@@ -197,6 +204,7 @@ fn label(pics: &mut Pics, br: &Browse, files: &[Pic], k: usize) -> (String, Stri
                 let (what, size) = pics.cards.entry(key).or_insert_with(|| crate::thumbs::card(path)).clone();
                 (crate::markup::sanitize(&name(path)), format!("{what} · {size}"))
             }
+            Some((_, crate::pics::Src::Away(a))) => (crate::markup::sanitize(&name(&a.path)), format!("{} · {}", a.what, a.size)),
             _ => Default::default(),
         },
     }
@@ -354,6 +362,14 @@ pub fn draw(r: &mut Renderer, d: &mut Desk, pics: &mut Pics, bands: &[Band], blo
     let l = d.look;
     let (mut hits, mut strips) = (Vec::new(), Vec::new());
     for band in bands.iter().filter(|b| b.browse) {
+        // Another computer's folder that's come: shown from its start.
+        if let Some(b) = blocks.get_mut(band.block)
+            && let Some(away) = b.browse.as_ref().and_then(|x| x.away.clone())
+            && let Some((dir, folders, files)) = away.take()
+        {
+            b.pics = files;
+            b.browse = Some(Box::new(Browse { dir: Some(Arc::from(dir.as_path())), whole: true, folders, away: Some(away), ..Browse::default() }));
+        }
         let down = ((band.rows - BAR_ROWS as i32) / ENTRY_ROWS as i32).max(1) as usize;
         // Its columns' widths: measured once for the folder, how many down, the cells and scale.
         if let Some(Block { pics: files, browse: Some(br), .. }) = blocks.get_mut(band.block) {
@@ -471,7 +487,11 @@ pub fn draw(r: &mut Renderer, d: &mut Desk, pics: &mut Pics, bands: &[Band], blo
                     None => folder_icon(d, icon),
                     Some(i) => {
                         let p = &block.pics[i];
-                        let crate::pics::Src::Thumb(path) = &p.src else { continue };
+                        let path: &Path = match &p.src {
+                            crate::pics::Src::Thumb(path) => path,
+                            crate::pics::Src::Away(a) => &a.path,
+                            _ => continue,
+                        };
                         let max = (icon.w as u32, icon.h as u32);
                         match crate::pics::ready(r, pics, p, max) {
                             Ok((pw, ph)) => {

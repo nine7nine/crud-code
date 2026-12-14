@@ -1226,6 +1226,8 @@ enum HostDone {
     Started {
         host: Option<String>,
         tab: u64,
+        /// What the host said of it (its account, folder, a scratch chat…).
+        info: serde_json::Value,
     },
     History {
         host: Option<String>,
@@ -1901,6 +1903,8 @@ impl App {
                         let path = path.to_path_buf();
                         self.view_file(tab, &path, None, true);
                     }
+                    // (Another computer's file that isn't a picture: nothing here opens it.)
+                    Some(pics::Pic { src: pics::Src::Away(_), .. }) => {}
                     _ => self.show_picture(tab, h.block, k - folders, false),
                 }
             }
@@ -1946,7 +1950,15 @@ impl App {
             return;
         }
         let Some(p) = self.panes.get(tab) else { return };
-        let git = gitview::Git { dir: dir.unwrap_or_else(|| p.s.cwd.clone()), sandbox: p.s.opts.sandbox.clone() };
+        // Another computer's tab: git runs there, on its files.
+        let away = p.s.link().filter(|l| !l.remote.local()).map(|l| {
+            let (r, tab) = (Arc::downgrade(&l.remote), l.tab);
+            gitview::Away(Arc::new(move |mut v: serde_json::Value| {
+                v["tab"] = tab.into();
+                r.upgrade().ok_or_else(|| "it's gone".to_string())?.ask_now(v)
+            }))
+        });
+        let git = gitview::Git { dir: dir.unwrap_or_else(|| p.s.cwd.clone()), sandbox: p.s.opts.sandbox.clone(), away };
         self.page = Some(Page::Git(Box::new(gitview::GitPage::open(git, changes, self.waker.clone()))));
         self.keys = None;
         self.set_pointer(ui::Pointer::Arrow);
@@ -2006,6 +2018,12 @@ impl App {
         let Some(p) = self.panes.get(tab) else { return };
         // A file's preview: a picture Crud-Code shows itself here, others in their usual apps
         // ("+N" over files: their folder).
+        if let Some(q) = p.s.blocks.get(block).and_then(|b| b.pics.get(n))
+            && matches!(q.src, pics::Src::Away(_))
+            && crate::thumbs::whole(q).is_none()
+        {
+            return;
+        }
         if let Some(q) = p.s.blocks.get(block).and_then(|b| b.pics.get(n))
             && let pics::Src::Thumb(path) = &q.src
             && (more || crate::thumbs::whole(q).is_none())
@@ -2471,9 +2489,9 @@ impl App {
             return;
         }
         let (tx, wake, ssh) = (self.host_tx.clone(), self.waker.clone(), r.ssh.clone());
-        r.ask(serde_json::json!({"op": "new", "account": s.account, "cwd": s.cwd, "resume": s.resume, "fork": s.fork}), move |a| {
+        r.ask(serde_json::json!({"op": "new", "account": s.account, "cwd": s.cwd, "resume": s.resume, "fork": s.fork, "scratch": s.scratch}), move |a| {
             let _ = tx.send(match a {
-                Ok(v) => HostDone::Started { host: ssh, tab: v["tab"].as_u64().unwrap_or(0) },
+                Ok(v) => HostDone::Started { host: ssh, tab: v["tab"].as_u64().unwrap_or(0), info: v["info"].clone() },
                 Err(e) => HostDone::Failed(e),
             });
             wake();
@@ -2626,9 +2644,9 @@ impl App {
         }
         while let Ok(d) = self.host_rx.try_recv() {
             match d {
-                HostDone::Started { host, tab } => {
+                HostDone::Started { host, tab, info } => {
                     if let Some(r) = self.remote(&host) {
-                        let info = r.tabs().into_iter().find(|t| t["tab"].as_u64() == Some(tab)).unwrap_or_else(|| serde_json::json!({"tab": tab}));
+                        let info = if info.is_object() { info } else { r.tabs().into_iter().find(|t| t["tab"].as_u64() == Some(tab)).unwrap_or_else(|| serde_json::json!({"tab": tab})) };
                         self.open_host_tab(&r, tab, &info);
                     }
                 }
@@ -2672,7 +2690,15 @@ impl App {
         };
         s.handoff_tool = false;
         s.attach(r.link(tab));
-        self.panes.push(Pane::new(s, self.waker.clone()));
+        // A scratch chat there: kept or deleted there.
+        s.scratch = info["scratch"] == true;
+        s.kept = info["kept"] == true;
+        s.scratch_name = info["name"].as_str().map(String::from);
+        let mut p = Pane::new(s, self.waker.clone());
+        if p.s.scratch && !p.s.kept {
+            p.s.note(session::Kind::Sys, SCRATCH_NOTE);
+        }
+        self.panes.push(p);
         self.page = None;
         self.switch(self.panes.len() - 1);
         if info["resumed"].as_bool() == Some(true) {
@@ -3127,7 +3153,7 @@ impl App {
                 platform::open(std::ffi::OsStr::new(&u));
             }
             // A scratch tab's sessions are written down as soon as they have ids (to delete later).
-            if p.s.scratch && !p.s.kept && !p.s.session_id.is_empty() && !p.s.scratch_ids.contains(&p.s.session_id) {
+            if p.s.scratch && !p.s.kept && p.s.link().is_none() && !p.s.session_id.is_empty() && !p.s.scratch_ids.contains(&p.s.session_id) {
                 p.s.scratch_ids.push(p.s.session_id.clone());
                 scratch::add_session(&p.s.cwd, &p.s.session_id);
             }
@@ -3337,7 +3363,7 @@ impl App {
     /// Quitting: scratch tabs not kept go with the app (here, not on a thread: the process ends).
     fn quit_scratch(&mut self) {
         for p in std::mem::take(&mut self.panes) {
-            if p.s.scratch && !p.s.kept {
+            if p.s.scratch && !p.s.kept && p.s.link().is_none() {
                 let folder = p.s.cwd.clone();
                 drop(p);
                 scratch::discard(&folder);
@@ -4076,7 +4102,8 @@ const SCRATCH_NOTE: &str = "✎ A scratch chat: it isn't kept. Closing the tab d
 /// A closed scratch tab: stop its engine, then delete its sessions (on another thread), unless
 /// it was kept.
 fn forget_scratch(p: Pane) {
-    if !p.s.scratch || p.s.kept {
+    // (A host's tab: its host deletes it, when it's closed there.)
+    if !p.s.scratch || p.s.kept || p.s.link().is_some() {
         return;
     }
     let folder = p.s.cwd.clone();

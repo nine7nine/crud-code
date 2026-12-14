@@ -35,7 +35,7 @@ const MOST_LINES: usize = 40_000;
 const MOST_NEW: usize = 200;
 const MOST_NEW_SIZE: u64 = 256 << 10;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Commit {
     pub hash: String,
     pub author: String,
@@ -46,7 +46,7 @@ pub struct Commit {
     pub subject: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum LineKind {
     Hunk,
     Ctx,
@@ -58,7 +58,7 @@ pub enum LineKind {
 
 /// A line of a file's changes: its numbers before and after (0: none), its text (tabs expanded),
 /// and its code's colours (byte ranges of `text`).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DLine {
     pub kind: LineKind,
     pub old: u32,
@@ -67,7 +67,7 @@ pub struct DLine {
     pub cols: Vec<(usize, usize, u32)>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FileDiff {
     pub path: String,
     /// What it was called before (renamed).
@@ -83,7 +83,7 @@ pub struct FileDiff {
 }
 
 /// What the right side shows: a commit, or (no hash) the changes not committed.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Shown {
     pub hash: Option<String>,
     pub author: String,
@@ -109,14 +109,54 @@ enum Msg {
 
 // ------------------------------------------------------------------------------ git ---
 
-/// How git is run for the page: in `dir`, inside the tab's sandbox (bwrap's arguments) if any.
+/// How git is run for the page: in `dir`, inside the tab's sandbox (bwrap's arguments) if any;
+/// for another computer's tab, there (`away` asks its host).
 #[derive(Clone, Debug)]
 pub struct Git {
     pub dir: PathBuf,
     pub sandbox: Option<Vec<String>>,
+    pub away: Option<Away>,
+}
+
+/// A question to the computer a tab runs on, and its answer (or why there's none).
+#[derive(Clone)]
+pub struct Away(pub std::sync::Arc<dyn Fn(serde_json::Value) -> Result<serde_json::Value, String> + Send + Sync>);
+
+impl std::fmt::Debug for Away {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("Away")
+    }
 }
 
 impl Git {
+    /// What a window on another computer asked this one for (op `git`).
+    pub fn answer(&self, v: &serde_json::Value) -> serde_json::Value {
+        fn to<T: serde::Serialize>(r: Result<T, String>) -> Result<serde_json::Value, String> {
+            r.and_then(|x| serde_json::to_value(x).map_err(|e| e.to_string()))
+        }
+        let got = match v["do"].as_str() {
+            Some("head") => to(self.head()),
+            Some("changes") => to(Ok(self.changes())),
+            Some("log") => to(self.log(v["skip"].as_u64().unwrap_or(0) as usize)),
+            Some("show") => to(self.show(v["hash"].as_str())),
+            _ => Err("git: nothing asked".into()),
+        };
+        match got {
+            Ok(g) => serde_json::json!({"ev": "git", "got": g}),
+            Err(e) => serde_json::json!({"ev": "error", "error": e}),
+        }
+    }
+
+    /// Asked of the computer the tab runs on (None: it runs here).
+    fn there<T: serde::de::DeserializeOwned>(&self, what: &str, more: serde_json::Value) -> Option<Result<T, String>> {
+        let a = self.away.as_ref()?;
+        let mut q = serde_json::json!({"op": "git", "do": what, "dir": self.dir});
+        if let (Some(q), Some(m)) = (q.as_object_mut(), more.as_object()) {
+            q.extend(m.clone());
+        }
+        Some((a.0)(q).and_then(|r| serde_json::from_value(r["got"].clone()).map_err(|e| e.to_string())))
+    }
+
     fn command(&self, args: &[&str]) -> Command {
         let mut c = match &self.sandbox {
             Some(b) => {
@@ -172,6 +212,9 @@ impl Git {
     }
 
     fn head(&self) -> Result<(PathBuf, String), String> {
+        if let Some(r) = self.there("head", serde_json::Value::Null) {
+            return r;
+        }
         let top = self.run(&["rev-parse", "--show-toplevel"])?;
         let branch = self.run(&["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_default();
         let branch = match branch.trim() {
@@ -182,10 +225,16 @@ impl Git {
     }
 
     fn changes(&self) -> usize {
+        if let Some(r) = self.there("changes", serde_json::Value::Null) {
+            return r.unwrap_or(0);
+        }
         self.run(&["status", "--porcelain", "--untracked-files=normal"]).map_or(0, |s| s.lines().filter(|l| !l.is_empty()).count())
     }
 
     fn log(&self, skip: usize) -> Result<(Vec<Commit>, bool), String> {
+        if let Some(r) = self.there("log", serde_json::json!({"skip": skip})) {
+            return r;
+        }
         let skip_arg = format!("--skip={skip}");
         let n = format!("--max-count={}", PAGE + 1);
         match self.run(&["log", "--no-show-signature", "--no-color", "--format=%H%x1f%an%x1f%at%x1f%D%x1f%P%x1f%s%x1e", &n, &skip_arg, "HEAD", "--"]) {
@@ -202,6 +251,9 @@ impl Git {
     }
 
     fn show(&self, hash: Option<&str>) -> Result<Shown, String> {
+        if let Some(r) = self.there("show", serde_json::json!({"hash": hash})) {
+            return r;
+        }
         let diff = ["--no-ext-diff", "--no-textconv", "--no-color", "-M", "--patch", "--unified=3"];
         let Some(h) = hash else { return self.uncommitted(&diff) };
         let meta = self.run(&["show", "--no-patch", "--no-show-signature", "--no-color", "--format=%H%x1f%an%x1f%ae%x1f%at%x1f%P%x1f%B", h])?;
@@ -1487,7 +1539,7 @@ Binary files /dev/null and b/logo.png differ",
         // A repository's own diff program never runs.
         let marker = d.join("ran");
         git_in(&d, &["config", "diff.external", &format!("touch {}", marker.display())]);
-        let g = Git { dir: d.clone(), sandbox: None };
+        let g = Git { dir: d.clone(), sandbox: None, away: None };
         let (top, branch) = g.head().unwrap();
         assert_eq!((top.canonicalize().unwrap(), branch.as_str()), (d.canonicalize().unwrap(), "main"));
         assert_eq!(g.changes(), 2);
@@ -1504,14 +1556,14 @@ Binary files /dev/null and b/logo.png differ",
         assert_eq!(got, [("a.rs", 'M', 0, 1), ("new.txt", '?', 1, 0)]);
         assert!(!marker.exists(), "the repository's diff.external ran");
         // Not a repository.
-        let e = Git { dir: std::env::temp_dir(), sandbox: None }.head();
+        let e = Git { dir: std::env::temp_dir(), sandbox: None, away: None }.head();
         assert!(e.is_err() || e.is_ok_and(|(t, _)| t != std::env::temp_dir()));
         // In a work tab's sandbox: git sees the repository (it's the tab's folder) and runs there.
         if crate::sandbox::available() {
             let home = d.join("home");
             std::fs::create_dir_all(&home).unwrap();
             let p = crate::sandbox::Policy { kind: crate::sandbox::Kind::Allow, rw: vec![d.clone()], ro: Vec::new(), hide: Vec::new(), gpg: None };
-            let boxed = Git { dir: d.clone(), sandbox: Some(crate::sandbox::bwrap_args(&p, &home, crate::sandbox::uid())) };
+            let boxed = Git { dir: d.clone(), sandbox: Some(crate::sandbox::bwrap_args(&p, &home, crate::sandbox::uid())), away: None };
             let (log, _) = boxed.log(0).unwrap();
             assert_eq!(log.len(), 2);
             assert_eq!(boxed.show(None).unwrap().files.len(), 2);

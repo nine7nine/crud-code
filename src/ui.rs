@@ -885,7 +885,6 @@ fn input_cells(text: &str, lm: i32, cw: i32) -> Vec<(usize, i32, i32)> {
     out
 }
 
-#[cfg(test)]
 pub fn base64_of(data: &[u8]) -> String {
     base64(data)
 }
@@ -1820,6 +1819,11 @@ impl Pane {
                     crate::pics::Src::Thumb(path) => {
                         if let Some(whole) = crate::thumbs::whole(p) {
                             out.push((whole, crate::config::tilde(path), bi, n));
+                        }
+                    }
+                    crate::pics::Src::Away(a) => {
+                        if let Some(whole) = crate::thumbs::whole(p) {
+                            out.push((whole, a.path.display().to_string(), bi, n));
                         }
                     }
                     _ => out.push((p.clone(), what.clone(), bi, n)),
@@ -4824,9 +4828,15 @@ impl Pane {
                     if !arg.is_empty() {
                         self.s.name = Some(name.clone());
                     }
-                    crate::scratch::keep(&self.s.cwd, &name);
-                    if !self.s.session_id.is_empty() {
-                        let _ = history::set_name(&self.s.account, &self.s.cwd, &self.s.session_id.clone(), &name);
+                    match self.s.link() {
+                        // A host's tab: kept where it runs.
+                        Some(l) => l.keep(&name, !arg.is_empty()),
+                        None => {
+                            crate::scratch::keep(&self.s.cwd, &name);
+                            if !self.s.session_id.is_empty() {
+                                let _ = history::set_name(&self.s.account, &self.s.cwd, &self.s.session_id.clone(), &name);
+                            }
+                        }
                     }
                     self.note(Kind::Sys, if was { format!("✓ Renamed it “{name}”.") } else { format!("✓ Kept as “{name}”. It's in the launcher's list to come back to.") });
                 }
