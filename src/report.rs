@@ -1,6 +1,6 @@
-//! show_report: a card Claude fills in (a status, a summary, key figures, and sections of
-//! bullets, tables and progress bars), drawn in the conversation as a panel: a header card, the
-//! figures as tiles, each section a titled card. It's drawn from the call's input, so a resumed
+//! show_report: a card Claude fills in (a status, a summary, and sections of bullets, tables and
+//! progress bars), drawn in the conversation as a panel: a header card, then each section a
+//! titled card. It's drawn from the call's input, so a resumed
 //! conversation shows it again.
 
 use std::sync::Mutex;
@@ -36,18 +36,13 @@ pub fn definition() -> Value {
     });
     serde_json::json!({
         "name": "show_report",
-        "description": "Show the user a report in Crud-Code, the app this conversation runs in: a title, a status, a short summary, key figures as tiles, and sections of bullets, tables and progress bars, drawn as a neat panel in the conversation. Use it to sum up work done (a long or overnight run, builds, tests, benchmarks, profiling or fixes), progress on a task, or results the user asked for, instead of long Markdown lists or tables. Keep it concise. Table cells and bullets can carry a status (a coloured mark), a bar or a sparkline. Text takes **bold** and `code`. The user reads it there, so don't repeat or sum it up afterwards.",
+        "description": "Show the user a report in Crud-Code, the app this conversation runs in: a title, a status, a short summary, and sections of bullets, tables and progress bars, drawn as a neat panel in the conversation. Use it to sum up work done (a long or overnight run, builds, tests, benchmarks, profiling or fixes), progress on a task, or results the user asked for, instead of long Markdown lists or tables. Keep it concise. Table cells and bullets can carry a status (a coloured mark), a bar or a sparkline. Text takes **bold** and `code`. The user reads it there, so don't repeat or sum it up afterwards.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "title": {"type": "string"},
                 "status": status(),
                 "summary": {"type": "string", "description": "One or two sentences: the outcome."},
-                "stats": {"type": "array", "description": "Key figures, as tiles.", "items": {"type": "object", "properties": {
-                    "label": {"type": "string"},
-                    "value": {"type": ["string", "number"]},
-                    "status": status()
-                }, "required": ["label", "value"]}},
                 "sections": {"type": "array", "items": {"type": "object", "properties": {
                     "title": {"type": "string"},
                     "text": {"type": "string"},
@@ -71,8 +66,8 @@ pub fn definition() -> Value {
 pub fn reply(input: &Value) -> (String, bool) {
     let title = input.get("title").and_then(Value::as_str).unwrap_or("").trim();
     let has = |k: &str| input.get(k).is_some_and(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()) || v.as_array().is_some_and(|a| !a.is_empty()));
-    if title.is_empty() && !has("summary") && !has("stats") && !has("sections") {
-        return ("Nothing to show: give a title and a summary, figures or sections.".into(), true);
+    if title.is_empty() && !has("summary") && !has("sections") {
+        return ("Nothing to show: give a title and a summary or sections.".into(), true);
     }
     (format!("Shown to the user: the report \"{title}\". They read it in the conversation, so there's no need to repeat or sum it up."), false)
 }
@@ -194,12 +189,6 @@ impl Val {
 }
 
 #[derive(Debug)]
-struct Stat {
-    label: String,
-    value: Val,
-}
-
-#[derive(Debug)]
 struct Bullet {
     status: Option<Status>,
     text: String,
@@ -238,7 +227,6 @@ pub struct Report {
     title: String,
     status: Option<Status>,
     summary: String,
-    stats: Vec<Stat>,
     sections: Vec<Section>,
     pub fit: crate::panel::Fit,
     /// Copied (formatted: 0, Markdown: 1), when: its button says so a moment.
@@ -274,18 +262,6 @@ impl Report {
     pub fn new(input: &Value) -> Report {
         let s = |v: Option<&Value>| v.and_then(Value::as_str).map(str::trim).unwrap_or("").to_string();
         let mut left = MOST_ROWS;
-        let stats = input
-            .get("stats")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|t| {
-                let mut value = Val::of(t.get("value")?);
-                value.status = value.status.or(Status::of(t.get("status")));
-                Some(Stat { label: s(t.get("label")), value })
-            })
-            .take(24)
-            .collect();
         let mut sections = Vec::new();
         for v in input.get("sections").and_then(Value::as_array).into_iter().flatten() {
             if left == 0 {
@@ -329,7 +305,7 @@ impl Report {
             }
             sections.push(sec);
         }
-        Report { title: s(input.get("title")), status: Status::of(input.get("status")), summary: s(input.get("summary")), stats, sections, fit: crate::panel::Fit::default(), copied: Mutex::new(None) }
+        Report { title: s(input.get("title")), status: Status::of(input.get("status")), summary: s(input.get("summary")), sections, fit: crate::panel::Fit::default(), copied: Mutex::new(None) }
     }
 
     /// Rows it might take `cols` cells wide, before it's drawn and known.
@@ -340,10 +316,6 @@ impl Report {
         let mut r = 2.4;
         if !self.title.is_empty() || !self.summary.is_empty() {
             r += 2.3 + if self.summary.is_empty() { 0.0 } else { lines(&self.summary, 0.85) * 0.95 };
-        }
-        if !self.stats.is_empty() {
-            let per = (cols / 16.0).floor().max(1.0);
-            r += (self.stats.len() as f32 / per).ceil() * 3.4;
         }
         for s in &self.sections {
             r += if s.title.is_empty() { 0.0 } else { 1.6 };
@@ -652,16 +624,6 @@ fn copy_progress(s: &Section) -> Vec<copy::Row> {
     s.progress.iter().map(|p| (false, vec![(plain(&p.label), None), (p.said.clone(), p.status)])).collect()
 }
 
-/// A stat's value as words: its mark (✓ ✗ !) and text.
-fn stat_words(st: &Stat) -> String {
-    let (t, status) = copy_cell(&st.value);
-    match status.filter(|s| *s != Status::Info) {
-        Some(s) if t.is_empty() => s.word().to_string(),
-        Some(s) => format!("{} {t}", s.mark()),
-        None => t,
-    }
-}
-
 /// As HTML with its styles inline, for mail, Teams, ITGlue and documents.
 pub fn html(r: &Report) -> String {
     let font = copy::FONT;
@@ -672,24 +634,6 @@ pub fn html(r: &Report) -> String {
     }
     if !r.summary.is_empty() {
         h.push_str(&format!("<p style=\"{font};margin:0 0 12px 0\">{}</p>", marks_html(&r.summary)));
-    }
-    // Its figures as boxes, four to a row.
-    if !r.stats.is_empty() {
-        h.push_str(&format!("<table style=\"border-collapse:collapse;{font};margin:0 0 12px 0\">"));
-        for row in r.stats.chunks(4) {
-            h.push_str("<tr>");
-            for st in row {
-                let colour = st.value.status.map_or("#1f2328", |s| copy::colours(s).0);
-                h.push_str(&format!(
-                    "<td style=\"padding:8px 18px 8px 12px;border:1px solid #d0d7de;vertical-align:top\"><div style=\"font-size:20px;font-weight:600;color:{colour}\">{}</div><div style=\"font-size:12px;color:{}\">{}</div></td>",
-                    copy::escape(&stat_words(st)),
-                    copy::DIM,
-                    marks_html(&st.label)
-                ));
-            }
-            h.push_str("</tr>");
-        }
-        h.push_str("</table>");
     }
     for s in &r.sections {
         if !s.title.is_empty() {
@@ -733,10 +677,6 @@ pub fn text(r: &Report) -> String {
     if !r.summary.is_empty() {
         out.push(plain(&r.summary));
     }
-    if !r.stats.is_empty() {
-        out.push(String::new());
-        out.extend(r.stats.iter().map(|st| format!("{}: {}", plain(&st.label), stat_words(st))));
-    }
     for s in &r.sections {
         out.push(String::new());
         if !s.title.is_empty() {
@@ -769,11 +709,6 @@ pub fn markdown(r: &Report) -> String {
     if !r.summary.is_empty() {
         out.push(String::new());
         out.push(md(&r.summary));
-    }
-    if !r.stats.is_empty() {
-        out.push(String::new());
-        let cols: Vec<(String, bool)> = r.stats.iter().map(|st| (plain(&st.label), false)).collect();
-        out.extend(copy::md_table(&cols, &[(true, r.stats.iter().map(|st| (stat_words(st), None)).collect())]));
     }
     for s in &r.sections {
         out.push(String::new());
@@ -882,47 +817,6 @@ fn lay(d: &mut Desk, rep: &Report, x: f32, top: f32, w: f32, mouse: Option<(f32,
             ty += bp;
         }
         y += h + gap;
-    }
-
-    // Key figures: tiles, as many to a row as fit, all as wide.
-    if !rep.stats.is_empty() {
-        let tp = d.u(14.0);
-        let vh = pitch(d, desk::TITLE);
-        let lh = pitch(d, desk::SMALL);
-        let mut most = 0.0f32;
-        for s in &rep.stats {
-            let mark = s.value.status.filter(|s| *s != Status::Info).map_or(0.0, |st| d.width(st.mark(), desk::BIG, true) + d.u(6.0));
-            let v = d.width(&plain(&s.value.text), desk::TITLE, true) + mark + if s.value.spark.is_empty() { 0.0 } else { spark_w(d, s.value.spark.len()) + d.u(10.0) };
-            most = most.max(v.max(d.width(&plain(&s.label), desk::SMALL, false)) + 2.0 * tp);
-        }
-        let n = rep.stats.len();
-        let mut per = n;
-        while per > 1 && (w - gap * (per - 1) as f32) / (per as f32) < most {
-            per -= 1;
-        }
-        let tw = ((w - gap * (per - 1) as f32) / per as f32).floor();
-        let th = tp + vh + lh + d.u(10.0);
-        for (k, s) in rep.stats.iter().enumerate() {
-            let r = Rect::new(x + (k % per) as f32 * (tw + gap), y + (k / per) as f32 * (th + gap), tw, th);
-            d.card(r);
-            let c = s.value.status.map_or(l.fg, |st| st.colour(&l));
-            let vcy = r.y + tp + vh / 2.0;
-            let mut vx = r.x + tp;
-            if let Some(st) = s.value.status.filter(|s| *s != Status::Info) {
-                vx += d.text(vx, vcy, st.mark(), desk::BIG, true, c) + d.u(6.0);
-            }
-            let room = r.r() - tp - vx - if s.value.spark.is_empty() { 0.0 } else { spark_w(d, s.value.spark.len()) + d.u(10.0) };
-            let v = d.fit(&plain(&s.value.text), desk::TITLE, true, room.max(d.u(20.0)));
-            vx += d.text(vx, vcy, &v, desk::TITLE, true, c);
-            if !s.value.spark.is_empty() {
-                let sw = spark_w(d, s.value.spark.len());
-                spark(d, (r.r() - tp - sw).max(vx + d.u(10.0)), vcy, d.u(20.0), &s.value.spark, desk::mix(s.value.status.map_or(l.accent, |st| st.colour(&l)), l.card, 0.15));
-            }
-            let label = d.fit(&plain(&s.label), desk::SMALL, false, tw - 2.0 * tp);
-            d.text(r.x + tp, vcy + vh / 2.0 + lh / 2.0, &label, desk::SMALL, false, l.dim);
-        }
-        let rows = n.div_ceil(per);
-        y += rows as f32 * th + (rows - 1) as f32 * gap + gap;
     }
 
     // Sections: a title, then a card of its text, bullets, table and progress bars.
@@ -1104,8 +998,7 @@ mod tests {
     #[test]
     fn a_report_is_read_into_its_parts() {
         let r = Report::new(&sample());
-        assert_eq!((r.title.as_str(), r.status, r.stats.len(), r.sections.len()), ("Overnight", Some(Status::Ok), 2, 3));
-        assert_eq!(r.stats[0].value.text, "254");
+        assert_eq!((r.title.as_str(), r.status, r.sections.len()), ("Overnight", Some(Status::Ok), 3));
         let runs = &r.sections[1];
         assert_eq!(runs.right, [false, true, false], "a column of figures (\"2h 10m\", 182) is set right");
         assert_eq!((runs.rows[1][2].status, runs.rows[1][2].spark.len()), (Some(Status::Fail), 3));
@@ -1125,20 +1018,15 @@ mod tests {
         assert!(h.starts_with("<meta charset=\"utf-8\"><p style="), "{h}");
         assert!(h.contains(">Overnight <span style=\"color:#1a7f37;background:#dafbe1"), "the status as a pill: {h}");
         assert!(h.contains("Three runs; <b>one</b> crash found and fixed in <code style="), "marks kept: {h}");
-        assert!(h.contains("color:#1a7f37\">✓ 254</div>") && h.contains(">Run time</div>"), "figures as boxes: {h}");
+        assert!(!h.contains("254") && !h.contains("Run time"), "no figures as boxes (a call giving them, from before, shows none): {h}");
         assert!(h.contains("<li style=\"margin:2px 0\"><span style=\"color:#1a7f37;font-weight:600\">✓</span> Crash in lexer.rs</li>"), "{h}");
         assert!(h.contains(">1 crash</span></td>") && h.contains(">8 / 10</td>"), "{h}");
         let t = text(&r);
-        assert!(
-            t.starts_with(
-                "Overnight (Done)\nThree runs; one crash found and fixed in lexer.rs.\n\nTests: ✓ 254\nRun time: 3 h 12 m\n\nWhat changed\n------------\n• Parser handles {}\n✓ Crash in lexer.rs\n"
-            ),
-            "{t}"
-        );
+        assert!(t.starts_with("Overnight (Done)\nThree runs; one crash found and fixed in lexer.rs.\n\nWhat changed\n------------\n• Parser handles {}\n✓ Crash in lexer.rs\n"), "{t}");
         assert!(t.contains("Run       Time  Result\n------  ------  ---------\nfuzz-1  2h 10m  0 crashes\nfuzz-2     182  1 crash\n"), "{t}");
         assert!(t.ends_with("Progress\n--------\nParser  8 / 10\nDocs      100%\n"), "{t}");
         let m = markdown(&r);
-        assert!(m.starts_with("## Overnight · ✓ Done\n\nThree runs; **one** crash found and fixed in `lexer.rs`.\n\n| Tests | Run time |\n| --- | --- |\n| **✓ 254** | **3 h 12 m** |\n\n### What changed\n\n- Parser handles `{}`\n- ✓ Crash in lexer.rs\n"), "{m}");
+        assert!(m.starts_with("## Overnight · ✓ Done\n\nThree runs; **one** crash found and fixed in `lexer.rs`.\n\n### What changed\n\n- Parser handles `{}`\n- ✓ Crash in lexer.rs\n"), "{m}");
         assert!(m.contains("| Run | Time | Result |\n| --- | ---: | --- |\n| fuzz-1 | 2h 10m | 0 crashes |") && m.ends_with("- Parser: 8 / 10\n- Docs: 100% ✓\n"), "{m}");
         // Its buttons, under it all.
         let mut f = desk::test_fonts();
@@ -1166,7 +1054,8 @@ mod tests {
         let mut d = Desk::new(&mut f, look, 1.0);
         let wide = lay(&mut d, &r, 0.0, 0.0, 900.0, None, &mut |_, _| {});
         let t = texts(&d);
-        for want in ["Overnight", "Done", "254", "Tests", "What changed", "lexer.rs", "Parser handles", "Run", "fuzz-2", "1 crash", "8 / 10", "100%"] {
+        assert!(!t.iter().any(|s| s.contains("254") || s.contains("Run time")), "no tiles: {t:?}");
+        for want in ["Overnight", "Done", "What changed", "lexer.rs", "Parser handles", "Run", "fuzz-2", "1 crash", "8 / 10", "100%"] {
             assert!(t.iter().any(|s| s.contains(want)), "{want} in {t:?}");
         }
         assert!(!t.iter().any(|s| s.contains("**") || s.contains('`')), "marks aren't shown: {t:?}");
