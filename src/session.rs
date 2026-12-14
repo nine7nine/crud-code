@@ -163,7 +163,7 @@ fn keeps_input(tool: Option<&str>) -> bool {
 }
 
 /// What Claude is told about Crud-Code (its MCP server's instructions, in Claude's system prompt).
-const INSTRUCTIONS: &str = "Commands for the user to run themselves go alone in a ```sh block: Crud-Code gives it a button that puts the command in a terminal tab, where sudo and anything else that asks for a password or needs a terminal works. Don't tell them to type a command with a leading ! instead: that runs without a terminal.";
+const INSTRUCTIONS: &str = "Crud-Code is the app this conversation runs in. Its show_ tools draw a panel for the user and give you back a short summary: answer from that, and don't repeat or describe what the panel shows. Paths take ~/ and any case. Commands for the user to run themselves go alone in a ```sh block: Crud-Code gives it a button that puts the command in a terminal tab, where sudo and anything else that asks for a password or needs a terminal works. Don't tell them to type a command with a leading ! instead: that runs without a terminal.";
 
 /// Crud-Code's tools that only show the user something, asking nothing of them.
 pub fn only_shows(tool: &str) -> bool {
@@ -188,11 +188,11 @@ pub fn only_shows(tool: &str) -> bool {
 fn show_files_tool() -> Value {
     serde_json::json!({
         "name": "show_files",
-        "description": "Show files or folders to the user. Crud-Code, the app this conversation runs in, shows them in the conversation as a small file browser: a thumbnail for pictures, PDFs, office documents, videos, fonts and SVGs, an icon with the name and size for anything else, and a path bar and the folders so the user can browse from there. Use it whenever the user wants to see files, a folder, or thumbnails of them, instead of making thumbnails or images yourself. Their contents are not sent to you, so it costs almost nothing. To show what's in a folder, give the folder's path. Call it straight away: paths can be absolute or ~/…, and names in any case (~/github/codename finds ~/Github/CodeName), so there's no need to check or look for a path with ls or find first. The user sees what it shows, so don't list, describe or explain it afterwards unless they ask.",
+        "description": "Show files or folders in a small file browser: thumbnails for pictures, PDFs, office documents, videos, fonts and SVGs, icons for the rest, a path bar to browse. Use it when the user wants to see files or a folder, instead of making thumbnails. Their contents aren't sent to you. Call it straight away: names match in any case (~/github/codename finds ~/Github/CodeName), no need to look first with ls or find.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "paths": {"type": "array", "items": {"type": "string"}, "description": "Paths of the files or folders to show (absolute or ~/…, any case), in the order to show them (up to 200). One folder: what's in it."}
+                "paths": {"type": "array", "items": {"type": "string"}, "description": "Files or folders, in order (up to 200). One folder: what's in it."}
             },
             "required": ["paths"]
         }
@@ -202,12 +202,12 @@ fn show_files_tool() -> Value {
 fn show_git_tool() -> Value {
     serde_json::json!({
         "name": "show_git",
-        "description": "Show the user a git repository's history in Crud-Code, the app this conversation runs in: a page like GitHub's, with the commits newest first by day, and each commit's message, files and changes (old and new line numbers, syntax highlighting). With `changes`, it opens on what isn't committed yet. Use it whenever the user wants to see a repository's history, commits, log or diff, instead of running git log or git diff yourself. Call it straight away, without checking the path first. Nothing of it is sent to you, so it costs almost nothing; don't describe it afterwards unless asked.",
+        "description": "Show a git repository's history like GitHub's: commits newest first by day, each with its message, files and changes. changes opens on what isn't committed. Use it when the user wants a history, log or diff, instead of git log or git diff. Call it straight away; nothing of it is sent to you.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "Path of the repository, or of any folder in it: absolute or ~/…, names in any case."},
-                "changes": {"type": "boolean", "description": "Open on the changes not committed yet (like git diff), rather than the history."}
+                "path": {"type": "string", "description": "The repository, or any folder in it."},
+                "changes": {"type": "boolean", "description": "Open on the uncommitted changes."}
             },
             "required": ["path"]
         }
@@ -217,12 +217,12 @@ fn show_git_tool() -> Value {
 fn ask_work_tool() -> Value {
     serde_json::json!({
         "name": "ask_work",
-        "description": "Hand a task to the user's WORK Claude Code session (a separate account, with access to the user's work repositories; it runs as a normal turn in a work tab of Crud-Code) and get its final answer back. The user approves the task before it is sent, and approves (or trims, or withholds) the answer before you see it. The work session cannot see this conversation: put everything it needs in `task`. Use it for things only the work side can do or see; don't send personal data that the work side doesn't need.",
+        "description": "Hand a task to the user's WORK Claude Code session (a separate account with the work repositories, run in a work tab) and get its final answer back. The user approves the task before it's sent, and the answer before you see it. It can't see this conversation: put everything it needs in task. Use it only for what the work side can do or see; send no personal data it doesn't need.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "task": {"type": "string", "description": "The complete, self-contained request for the work session."},
-                "folder": {"type": "string", "description": "Optional: the work folder to run it in (absolute or ~/…). Default: the open work tab, else the folder mapped to the work account."}
+                "folder": {"type": "string", "description": "The work folder to run it in (default: the open work tab, else the work account's folder)."}
             },
             "required": ["task"]
         }

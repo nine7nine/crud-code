@@ -1031,20 +1031,20 @@ pub fn age(s: f64) -> String {
 pub fn definition() -> Value {
     serde_json::json!({
         "name": "show_processes",
-        "description": "Show the user running processes (or threads) in Crud-Code, the app this conversation runs in: a live panel in the conversation with each one's CPU (now), memory (its share, PSS, where it can be read), threads, scheduling (FIFO or RR priority, nice), user and age, and the CPU over the last minute. It updates every second while it's on screen. Use it whenever the user asks what's running or what's using CPU or memory (a program, a build, kernel threads, real-time audio threads, Crud-Code itself), instead of ps, top or reading /proc. It reads every user's processes and the kernel's threads itself: don't rank them with ps first and pass their ids. Name processes (matched in their name or program, any case) or give ids to show them under their parents, with their children; or name none for a ranked list (the busiest, unless sort says otherwise), picked when shown. Narrow either with kernel, realtime, user and state. Give limit as the number the user asks for (\"top 30\" is 30). threads lists threads instead of processes (real-time audio threads usually live inside ordinary processes). You get back the figures, short; the user sees them, so don't repeat them unless asked.",
+        "description": "Show running processes (or threads) in a live panel, instead of ps, top or /proc: CPU now and over the last minute, memory (PSS), threads, scheduling (FIFO/RR priority, nice), user, age; updated every second. It reads every process itself: don't rank them with ps first. Name processes or give pids to show them in their tree, or none for a ranked list. limit is the number the user asked for (\"top 30\" is 30). threads lists threads (real-time audio threads live inside ordinary processes).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "names": {"type": "array", "items": {"type": "string"}, "description": "Process names, or part of them (\"crud-code\", \"pipewire\", \"cargo\")."},
+                "names": {"type": "array", "items": {"type": "string"}, "description": "Process names, or part of them."},
                 "pids": {"type": "array", "items": {"type": "integer"}},
                 "children": {"type": "boolean", "description": "Named ones' children too (the default)."},
-                "threads": {"type": "boolean", "description": "List threads rather than processes (with names or pids: those processes' threads)."},
+                "threads": {"type": "boolean", "description": "Threads rather than processes."},
                 "kernel": {"type": "boolean", "description": "true: only kernel threads; false: leave them out."},
-                "realtime": {"type": "boolean", "description": "Only real-time ones: SCHED_FIFO, SCHED_RR or SCHED_DEADLINE (a process counts if any of its threads is). Ranked by priority unless sort says otherwise."},
-                "user": {"type": "string", "description": "Only this user's: a user name, a uid, or \"me\"."},
-                "state": {"type": "string", "enum": ["running", "blocked", "sleeping", "stopped", "zombie"], "description": "Only those in this state (blocked: waiting in the kernel, uninterruptible)."},
-                "sort": {"type": "string", "enum": ["cpu", "memory", "threads", "priority", "newest", "oldest", "name"], "description": "What a ranked list is ranked by (cpu if left out)."},
-                "limit": {"type": "integer", "description": "How many to show, up to 100: the number the user asked for. Left out: 10 ranked, 30 named."}
+                "realtime": {"type": "boolean", "description": "Only SCHED_FIFO, SCHED_RR or SCHED_DEADLINE ones (by priority)."},
+                "user": {"type": "string", "description": "Only this user's: a name, a uid or \"me\"."},
+                "state": {"type": "string", "enum": ["running", "blocked", "sleeping", "stopped", "zombie"], "description": "Only this state (blocked: uninterruptible)."},
+                "sort": {"type": "string", "enum": ["cpu", "memory", "threads", "priority", "newest", "oldest", "name"], "description": "Ranked by (cpu if left out)."},
+                "limit": {"type": "integer", "description": "How many, up to 100 (10 ranked, 30 named)."}
             }
         }
     })

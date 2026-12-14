@@ -749,11 +749,11 @@ pub fn parse(text: &str) -> Log {
 pub fn definition() -> Value {
     serde_json::json!({
         "name": "show_sanitizer",
-        "description": "Show the user what a sanitizer or Valgrind found, in Crud-Code, the app this conversation runs in: AddressSanitizer, LeakSanitizer, ThreadSanitizer, MemorySanitizer, UndefinedBehaviorSanitizer, and Valgrind's Memcheck. The same problem reported many times is shown once with a count, each with its stacks (the program's own frames picked out from the runtime's), and file:line links the user can click. Use it whenever a run under a sanitizer or Valgrind leaves output: send it to a file (2> asan.log, ASAN_OPTIONS=log_path=…, valgrind --log-file=…) and give its path, instead of reading or pasting the log. You get back a short list of the distinct problems and where they are, not the log; the user sees the rest, so don't repeat the list.",
+        "description": "Show what AddressSanitizer, LeakSanitizer, ThreadSanitizer, MemorySanitizer, UBSan or Valgrind's Memcheck found, instead of reading the log: send it to a file (2> asan.log, ASAN_OPTIONS=log_path=…, valgrind --log-file=…) and give its path. Each problem once with a count and its stacks, the program's own frames picked out, file:line clickable. You get the distinct problems and where they are.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "The log: absolute or ~/…. A log_path prefix (…/asan, for asan.1234 files) takes them all."}
+                "path": {"type": "string", "description": "The log; a log_path prefix (…/asan) takes all its files."}
             },
             "required": ["path"]
         }

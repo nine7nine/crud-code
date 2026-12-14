@@ -436,11 +436,11 @@ impl Profile {
 pub fn definition() -> Value {
     serde_json::json!({
         "name": "show_profile",
-        "description": "Show the user a CPU profile in Crud-Code, the app this conversation runs in: a flame graph (they can click a frame to zoom in) and a list of the hottest functions, in the conversation. Use it whenever you've profiled something with perf (or have folded stacks from another profiler), instead of reading perf report's or perf script's output yourself. Give the perf.data file (Crud-Code runs perf script on it), a file of folded stacks (\"main;parse;lex 42\" lines), or perf script's saved output. Record with call stacks: perf record -g (or --call-graph dwarf for programs built without frame pointers, as Rust's are by default); where perf refuses (perf_event_paranoid 2), perf record -e cycles:u -g --user-callchains. You get back the hottest functions, short; the user sees the rest, so don't repeat them.",
+        "description": "Show a CPU profile as a flame graph and its hottest functions, instead of reading perf report or perf script: give perf.data, folded stacks (\"main;parse;lex 42\") or perf script's output. Record with perf record -g (--call-graph dwarf without frame pointers, as Rust builds by default; with perf_event_paranoid 2: -e cycles:u -g --user-callchains).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "The profile: perf.data, folded stacks or perf script's output (absolute or ~/…)."}
+                "path": {"type": "string", "description": "perf.data, folded stacks or perf script's output."}
             },
             "required": ["path"]
         }

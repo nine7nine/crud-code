@@ -13,14 +13,14 @@ const MOST_BYTES: u64 = 256 << 20;
 pub fn definition() -> Value {
     json!({
         "name": "show_json",
-        "description": "Show the user a JSON file's (or JSON's) shape in Crud-Code, the app this conversation runs in, instead of reading it yourself or running jq: one call reads it here and shows its keys as a tree with their types, sizes and values, and for lists of objects which keys they have and how often; you get its shape back in short, not the file. at picks a part (.items[0].name); depth sets how deep the tree goes (3 if left out). The user sees the panel, so don't repeat it.",
+        "description": "Show a JSON file's (or JSON's) shape in a panel, instead of reading it or running jq: its keys as a tree with types, sizes and values, and for lists of objects which keys they have and how often. You get the shape back, not the file.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "The file: absolute or ~/... (or relative to this conversation's folder). A .jsonl file is read as a list."},
+                "path": {"type": "string", "description": "The file (.jsonl reads as a list)."},
                 "json": {"description": "Or the JSON itself."},
-                "at": {"type": "string", "description": "A part of it: .key.other[0]."},
-                "depth": {"type": "integer", "description": "How deep the tree goes (3 if left out, at most 8)."}
+                "at": {"type": "string", "description": "A part: .key.other[0]."},
+                "depth": {"type": "integer", "description": "Tree depth (3; at most 8)."}
             }
         }
     })

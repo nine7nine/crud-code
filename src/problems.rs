@@ -2206,13 +2206,13 @@ pub fn parse(text: &str, base: &Path) -> Found {
 pub fn definition() -> Value {
     serde_json::json!({
         "name": "show_problems",
-        "description": "Show the user what a build, a check or a test run reported as wrong, in Crud-Code, the app this conversation runs in: compiler errors and warnings (gcc, clang, rustc and clippy, Go, TypeScript, .NET, mypy), linker errors (ld, gold, lld, mold), make, ninja, Meson, CMake and Autotools failures, failed tests (cargo test, go test, pytest, Pester), Python tracebacks and PowerShell errors. Give a PowerShell script, module or manifest (.ps1, .psm1, .psd1) instead of a log to have it checked without running it: PowerShell's parser, PSScriptAnalyzer, commands and parameters the modules installed here don't have, and for Microsoft Graph commands the least-privileged permissions they need (Find-MgGraphCommand's) against what Connect-MgGraph asks for; one call instead of running those yourself. The same problem said many times (a header's warning in every file) is shown once with a count; each with the code and notes the tool printed, grouped by file, with file:line links the user can click to open the file there. Use it whenever you build, compile, check, lint or test something whose output could be long: send the output to a file (`make -j16 > /tmp/build.log 2>&1; echo $?`, `cargo build 2> /tmp/build.log`, `cargo clippy --message-format=json > /tmp/clippy.json`, `pytest > /tmp/test.log 2>&1`) and give its path, instead of reading the output yourself. You get back every error with its notes, the warnings in short, and what failed, not the log; if nothing in it is recognised, its last lines. The user sees the rest, so don't repeat the list.",
+        "description": "Show what a build, check or test run reported as wrong, instead of reading its output: compiler, linker and build-system errors and warnings (gcc, clang, rustc, clippy, Go, TypeScript, .NET, mypy, make, ninja, Meson, CMake), failed tests (cargo, go, pytest, Pester), Python tracebacks, PowerShell errors. Send long output to a file (`cargo build 2> /tmp/build.log`, `make > /tmp/b.log 2>&1; echo $?`, clippy's --message-format=json) and give its path. Repeats show once with a count, by file, file:line clickable. A .ps1, .psm1 or .psd1 is checked without running it (parser, PSScriptAnalyzer, unknown commands and parameters, Microsoft Graph permissions against Connect-MgGraph's). You get every error with its notes, warnings in short and what failed; if nothing is recognised, the last lines.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "The log, or a PowerShell script to check: absolute or ~/…."},
-                "title": {"type": "string", "description": "What was run, shown as its title: \"make -j16\", \"cargo test\"."},
-                "dir": {"type": "string", "description": "The folder it ran in, if not this conversation's (where relative paths in the log start)."},
+                "path": {"type": "string", "description": "The log, or a PowerShell script."},
+                "title": {"type": "string", "description": "What was run, as its title (\"cargo test\")."},
+                "dir": {"type": "string", "description": "Its folder, if not this conversation's."},
                 "exit_code": {"type": "integer", "description": "The command's exit status, if known."}
             },
             "required": ["path"]

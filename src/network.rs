@@ -10,13 +10,13 @@ const LIMIT: usize = 40;
 pub fn definition() -> Value {
     json!({
         "name": "show_network",
-        "description": "Answer questions about this computer's network, or a domain's, in Crud-Code, the app this conversation runs in, instead of running ip, ss, dig, host or openssl yourself: one call reads them here and shows the answer to the user as a panel, and you get the facts back in short. Views: overview (interfaces and addresses, the route out, DNS servers, how much is listening and connected); ports (what's listening: open to the network or this computer only, by which program); connections (established ones, by program); domain (a domain's A, AAAA, MX, NS, TXT and CAA records, its mail's SPF and DMARC, and its certificate's issuer, names and expiry). The user sees the panel, so don't repeat it; answer from what you get back.",
+        "description": "This computer's network or a domain's, in a panel, instead of running ip, ss, dig or openssl. Views: overview (interfaces, route, DNS, listening and connected counts); ports (listening: open to the network or local only, by program); connections (established, by program); domain (A, AAAA, MX, NS, TXT, CAA, SPF, DMARC, certificate issuer and expiry).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "view": {"type": "string", "enum": ["overview", "ports", "connections", "domain"]},
-                "domain": {"type": "string", "description": "domain: the domain (example.com)."},
-                "limit": {"type": "integer", "description": "How many rows you get back at most (40 if left out)."}
+                "domain": {"type": "string", "description": "domain: example.com."},
+                "limit": {"type": "integer", "description": "Rows you get back at most (40)."}
             }
         }
     })

@@ -30,18 +30,18 @@ pub fn available() -> bool {
 pub fn definition() -> Value {
     json!({
         "name": "show_packages",
-        "description": "Answer questions about this Arch Linux system's packages in Crud-Code, the app this conversation runs in, instead of running pacman, pactree, checkupdates, readelf, grep or ls yourself: one call reads pacman's database, log and tools here and shows the answer to the user as a panel (bars that open), and you get the facts back in short. Views: overview (counts and sizes, updates waiting, orphans, packages not from the repositories, the biggest, recent changes, the kernel and whether a restart is due, the package cache, .pacnew files); package (names, installed or in the repositories: version, why it's installed, what it needs and what needs it, optional ones, its linked libraries against its depends, its files, its history); search (query, in names and descriptions, in the repositories and installed); list (installed ones, by filter and sort); owns (names: paths or commands: the package that owns each, or would); history (pacman's log: its transactions, or these names' changes, since a date); check (names: a built package, a PKGBUILD, or a folder with one: its dependencies here, linked libraries against its depends, and the installed version against it). With no view: names make it package, a query search, else overview. The user sees the panel, so don't repeat it; answer from what you get back.",
+        "description": "This Arch system's packages in a panel, instead of running pacman, pactree, checkupdates or readelf. Views: overview (counts, sizes, updates, orphans, foreign, biggest, recent changes, kernel restart due, cache, .pacnew); package (names: version, why installed, depends both ways, optional, linked libraries against depends, files, history); search (query: repositories and installed); list (filter, sort); owns (names: paths or commands); history (pacman's log, or names' changes, since); check (names: a built package, PKGBUILD or its folder: dependencies, libraries, installed version). No view: names make it package, a query search, else overview.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "view": {"type": "string", "enum": ["overview", "package", "search", "list", "owns", "history", "check"]},
-                "names": {"type": "array", "items": {"type": "string"}, "description": "Packages (package, history), paths or commands (owns), or a file or folder (check)."},
-                "query": {"type": "string", "description": "search: words to find in names and descriptions, installed or not (all of them; pacman's regular expressions). list: only installed ones whose names or descriptions have these words."},
-                "filter": {"type": "string", "description": "list: explicit, dependencies, foreign (not from the repositories), orphans, upgradable, or a repository's or group's name. Left out: all."},
-                "sort": {"type": "string", "enum": ["name", "size", "installed"], "description": "list: by name (the default), size (biggest first) or when installed or upgraded (latest first)."},
-                "since": {"type": "string", "description": "history: changes since; list: installed or upgraded since. A date (2026-12-01), or how long ago (7d, 12h, 2w)."},
-                "refresh": {"type": "boolean", "description": "Updates checked against the mirrors now (checkupdates), not as of the last sync."},
-                "limit": {"type": "integer", "description": "How many rows you get back at most (40 if left out)."}
+                "names": {"type": "array", "items": {"type": "string"}, "description": "package, history: packages; owns: paths or commands; check: a file or folder."},
+                "query": {"type": "string", "description": "search: words in names and descriptions (pacman's regular expressions). list: installed ones matching."},
+                "filter": {"type": "string", "description": "list: explicit, dependencies, foreign, orphans, upgradable, or a repository or group. Left out: all."},
+                "sort": {"type": "string", "enum": ["name", "size", "installed"], "description": "list: name (default), size, or installed (latest first)."},
+                "since": {"type": "string", "description": "history, list: since a date (2026-12-01) or how long ago (7d, 12h, 2w)."},
+                "refresh": {"type": "boolean", "description": "Check updates against the mirrors now (checkupdates)."},
+                "limit": {"type": "integer", "description": "Rows you get back at most (40)."}
             }
         }
     })

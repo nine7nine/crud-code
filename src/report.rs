@@ -39,13 +39,13 @@ pub fn definition() -> Value {
                 "text": {"type": "string"},
                 "status": status(),
                 "bar": {"type": "number", "description": "A bar, 0 to 1."},
-                "spark": {"type": "array", "items": {"type": "number"}, "description": "A sparkline of these values."}
+                "spark": {"type": "array", "items": {"type": "number"}, "description": "Sparkline values."}
             }}
         ]
     });
     serde_json::json!({
         "name": "show_report",
-        "description": "Show the user a report in Crud-Code, the app this conversation runs in: a status, a short summary, and sections of bullets, tables, progress bars, trees and charts, drawn as bars that open. Use it only to sum up a long piece of work with several parts (an overnight run, a round of builds and tests, a series of benchmarks or fixes); a short answer reads better as text. Give each section a short title. Table cells and bullets can carry a status (a coloured mark), a bar or a sparkline. Text takes **bold** and `code`. The user reads it there, so don't repeat or sum it up afterwards.",
+        "description": "Show a report: a status, a summary, and sections (bullets, tables, progress, trees, charts) as bars that open. Only to sum up long work with several parts (an overnight run, rounds of builds and tests, benchmarks); a short answer reads better as text. Cells and bullets can carry a status, bar or sparkline; text takes **bold** and `code`.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -64,14 +64,14 @@ pub fn definition() -> Value {
                         "total": {"type": "number", "description": "Left out: `done` is a percentage."},
                         "status": status()
                     }, "required": ["label", "done"]}},
-                    "tree": {"type": "array", "description": "Things within things (folders, a hierarchy): strings, or {text, value, status, bar (0 to 1), children}.", "items": {"anyOf": [{"type": "string"}, {"type": "object"}]}},
-                    "chart": {"type": "object", "description": "Figures drawn: kind line (over time) or bars (side by side; left out: bars up to 12 points, else a line), labels, series [{name, values}], unit.", "properties": {
+                    "tree": {"type": "array", "description": "A hierarchy: strings, or {text, value, status, bar, children}.", "items": {"anyOf": [{"type": "string"}, {"type": "object"}]}},
+                    "chart": {"type": "object", "description": "kind line or bars (left out: bars up to 12 points), labels, series [{name, values}], unit.", "properties": {
                         "kind": {"type": "string", "enum": ["line", "bars"]},
                         "labels": {"type": "array", "items": {"type": ["string", "number"]}},
                         "series": {"type": "array", "items": {"type": "object", "properties": {"name": {"type": "string"}, "values": {"type": "array", "items": {"type": ["number", "null"]}}}}},
                         "unit": {"type": "string"}
                     }},
-                    "open": {"type": "boolean", "description": "Shown open at first. Left out on every section: the short ones start open, the long ones closed."}
+                    "open": {"type": "boolean", "description": "Open at first (left out everywhere: the short ones open)."}
                 }}}
             },
             "required": ["title"]

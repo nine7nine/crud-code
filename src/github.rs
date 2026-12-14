@@ -425,13 +425,13 @@ fn count(k: u64, one: &str) -> String {
 pub fn definition() -> Value {
     serde_json::json!({
         "name": "show_github",
-        "description": "Show the user GitHub repositories in Crud-Code, the app this conversation runs in, as a neat panel: someone's (by default the user's own) profile, with the last year's contributions calendar and what they were, then their repositories with their descriptions, languages, stars, forks and when they last changed; or one repository's figures (stars, forks, watchers, open issues and pull requests, latest release), languages, recent commits and workflow runs. Use it whenever the user asks about their GitHub, their repositories or a repository's stats, instead of running gh or git yourself. Crud-Code runs the GitHub CLI for it, logged in as this tab's account. You get back a short summary; the user sees the rest, so don't repeat it.",
+        "description": "Show GitHub in a panel, instead of running gh: a user's profile (the user's own by default) with contributions and repositories, or one repository's figures, languages, recent commits and workflow runs. Runs gh as this tab's account.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "repo": {"type": "string", "description": "One repository to show: owner/name (or a name of the user's own)."},
-                "owner": {"type": "string", "description": "Whose repositories to list (a user or an organisation); left out: the user's own."},
-                "limit": {"type": "number", "description": "Repositories listed at most (30 if left out, up to 100)."}
+                "repo": {"type": "string", "description": "One repository: owner/name, or a name of the user's own."},
+                "owner": {"type": "string", "description": "Whose repositories (a user or organisation); left out: the user's."},
+                "limit": {"type": "number", "description": "At most this many repositories (30; up to 100)."}
             }
         }
     })

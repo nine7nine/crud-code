@@ -12,16 +12,16 @@ const LIMIT: usize = 40;
 pub fn definition() -> Value {
     json!({
         "name": "show_system",
-        "description": "Answer questions about this Linux computer's state in Crud-Code, the app this conversation runs in, instead of running uptime, free, df, du, journalctl or systemctl yourself: one call reads them here and shows the answer to the user as a panel, and you get the facts back in short. Views: overview (uptime, load, memory, disks, failed services, this boot's errors); disk (filesystems, what could go under path (home if left out): caches, build folders, trash, the journal, and the biggest folders); journal (errors and warnings since a time, by service, with the latest; units narrows it, priority sets how bad); services (failed ones, system and user, or these units' state and latest log). The user sees the panel, so don't repeat it; answer from what you get back.",
+        "description": "This Linux computer's state in a panel, instead of running uptime, free, df, du, journalctl or systemctl. Views: overview (uptime, load, memory, disks, failed services, this boot's errors); disk (filesystems, what could go under path: caches, build folders, trash, the journal; the biggest folders); journal (errors and warnings since, by service, with the latest); services (failed ones, or these units' state and latest log).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "view": {"type": "string", "enum": ["overview", "disk", "journal", "services"]},
-                "path": {"type": "string", "description": "disk: the folder to look through (home if left out)."},
-                "units": {"type": "array", "items": {"type": "string"}, "description": "journal, services: these units only (nginx.service, …)."},
-                "since": {"type": "string", "description": "journal: since a date (2026-12-01) or how long ago (7d, 12h, 30min); left out: this boot."},
+                "path": {"type": "string", "description": "disk: the folder (home if left out)."},
+                "units": {"type": "array", "items": {"type": "string"}, "description": "journal, services: these units only."},
+                "since": {"type": "string", "description": "journal: a date or how long ago (7d, 12h); left out: this boot."},
                 "priority": {"type": "string", "enum": ["err", "warning", "notice", "info"], "description": "journal: this bad and worse (warning if left out)."},
-                "limit": {"type": "integer", "description": "How many rows you get back at most (40 if left out)."}
+                "limit": {"type": "integer", "description": "Rows you get back at most (40)."}
             }
         }
     })

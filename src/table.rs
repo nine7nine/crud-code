@@ -82,17 +82,17 @@ pub struct Table {
 pub fn definition() -> Value {
     serde_json::json!({
         "name": "show_table",
-        "description": "Show the user a table in Crud-Code, the app this conversation runs in, drawn neatly as a panel: figures set right, statuses (ok, failed, warning, running…) as coloured pills, percentages as bars, an optional totals row, and sortable by a click on a column's name. The user can copy it formatted (as HTML, which keeps its look pasted into an email, Teams, ITGlue, a document or a spreadsheet) or as Markdown. Use it instead of writing a Markdown table whenever a reply holds a table of more than a few rows, or the user asks for a table, a comparison, a list of hosts, users, licences, versions or results, figures, or a CSV or TSV file shown. Give the rows as arrays (in the columns' order) or as objects (by column name), numbers as numbers; a cell can be {\"value\": …, \"status\": \"ok\"} to show a status beside it. Or give a CSV or TSV file's path instead of rows. You get back a short note; the user sees the table, so don't repeat it or write it out again.",
+        "description": "Show a table in a panel instead of a Markdown table, when a reply has more than a few rows or the user asks for a table, comparison, list or figures, or a CSV or TSV file shown: figures right-aligned, statuses as pills, percentages as bars, optional totals, sortable; copies formatted (HTML for mail, Teams, documents) or as Markdown. Rows as arrays or objects, numbers as numbers; a cell can be {\"value\": …, \"status\": \"ok\"}. Or a CSV or TSV path instead of rows.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "title": {"type": "string"},
-                "note": {"type": "string", "description": "A line under the title: where the figures are from, when, what they mean."},
-                "columns": {"type": "array", "items": {"anyOf": [{"type": "string"}, {"type": "object", "properties": {"name": {"type": "string"}, "align": {"type": "string", "enum": ["left", "right"]}, "format": {"type": "string", "enum": ["text", "number", "percent", "status"]}}, "required": ["name"]}]}, "description": "The columns' names (or objects with name, align, format). Left out with object rows: their keys."},
+                "note": {"type": "string", "description": "A line under the title: the figures' source or meaning."},
+                "columns": {"type": "array", "items": {"anyOf": [{"type": "string"}, {"type": "object", "properties": {"name": {"type": "string"}, "align": {"type": "string", "enum": ["left", "right"]}, "format": {"type": "string", "enum": ["text", "number", "percent", "status"]}}, "required": ["name"]}]}, "description": "Names (or {name, align, format}). Left out with object rows: their keys."},
                 "rows": {"type": "array", "items": {"anyOf": [{"type": "array"}, {"type": "object"}]}},
-                "totals": {"description": "true: a totals row summing the number columns; or the totals row itself, as a row.", "anyOf": [{"type": "boolean"}, {"type": "array"}, {"type": "object"}]},
-                "path": {"type": "string", "description": "A CSV or TSV file to show instead of rows (its first line the columns' names)."},
-                "header": {"type": "boolean", "description": "With path: whether its first line is the columns' names (the default)."}
+                "totals": {"description": "true: sum the number columns; or the totals row itself.", "anyOf": [{"type": "boolean"}, {"type": "array"}, {"type": "object"}]},
+                "path": {"type": "string", "description": "A CSV or TSV file instead of rows."},
+                "header": {"type": "boolean", "description": "With path: its first line is the names (the default)."}
             }
         }
     })
