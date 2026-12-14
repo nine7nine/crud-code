@@ -498,6 +498,10 @@ def main():
                 parts += ["", "That's the whole Cache story."]
                 assistant([{"type": "text", "text": "\n".join(parts)}])
                 result("done")
+            elif word == "say":
+                # "say <text>": that as Claude's reply (\\n for a new line).
+                assistant([{"type": "text", "text": (text.split(None, 1) + [""])[1].replace("\\n", "\n")}])
+                result("done")
             elif word == "fill":
                 tokens = int((text.split() + ["150000"])[1])
                 out({"type": "stream_event", "session_id": SESSION, "parent_tool_use_id": None,

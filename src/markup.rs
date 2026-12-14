@@ -1653,8 +1653,54 @@ fn table_cells(o: &mut Out, rendered: &[Vec<Vec<Cell>>], align: &[Align], header
     }
 }
 
+/// A command given on a line of its own in `code` (after a label, perhaps: "**Install:**
+/// `sudo pacman -U …`") as a code block of its own, so it can be run in the terminal as a block's
+/// can. A command only mentioned in a sentence stays as it is.
+fn lift_commands(text: &str) -> std::borrow::Cow<'_, str> {
+    let mut out: Vec<String> = Vec::new();
+    let mut lifted = false;
+    let mut fence: Option<Fence> = None;
+    for line in text.split('\n') {
+        match &fence {
+            Some(f) if fence_closes(line, f) => fence = None,
+            Some(_) => {}
+            None => fence = fence_open(line),
+        }
+        if fence.is_none()
+            && let Some((label, cmd)) = lone_command(line)
+        {
+            if !label.is_empty() {
+                out.push(label.to_string());
+            }
+            out.extend(["```sh".to_string(), cmd.to_string(), "```".to_string()]);
+            lifted = true;
+            continue;
+        }
+        out.push(line.to_string());
+    }
+    if lifted { std::borrow::Cow::Owned(out.join("\n")) } else { std::borrow::Cow::Borrowed(text) }
+}
+
+/// A line that's a command in `code`, alone or after a short label ending in ":": the label and
+/// the command (a program with something to do: two words at least).
+fn lone_command(line: &str) -> Option<(&str, &str)> {
+    let t = line.trim();
+    let t = t.strip_suffix('.').unwrap_or(t);
+    if !t.ends_with('`') || t.matches('`').count() != 2 {
+        return None;
+    }
+    let open = t.find('`')?;
+    let (label, cmd) = (t[..open].trim(), t[open + 1..t.len() - 1].trim());
+    let bare = label.trim_matches(|c| c == '*' || c == '_').trim();
+    if !(label.is_empty() || bare.ends_with(':') && bare.chars().count() <= 40) || label.starts_with(['-', '>', '|']) {
+        return None;
+    }
+    (cmd.split_whitespace().count() >= 2 && commands(&[cmd])).then_some((label, cmd))
+}
+
 /// A markdown text (assistant, thinking, Crud-Code's notes) in `base` style.
 fn markdown(o: &mut Out, text: &str, base: Sty) {
+    let text = &*lift_commands(text);
     // The text as written, line for line with the cleaned one (cleaning keeps the newlines): what
     // a code block's copy button copies.
     let raw: Vec<String> = text.split('\n').map(|l| l.chars().filter(|&c| c == '\t' || !c.is_control()).collect()).collect();
@@ -3827,6 +3873,17 @@ mod tests {
         assert_eq!(codes[0], (2, script.trim_end_matches('\n').to_string()));
         assert_eq!(codes[1].1, "second");
         assert!(lines[codes[1].0].text().contains("second"));
+        // A command on a line of its own in `code`, after a label or not: a block that runs.
+        for text in ["**Install:** `sudo pacman -U /tmp/x/crud-code-1-x86_64.pkg.tar.zst`", "Then:\n\n`cd /tmp && ls -la`."] {
+            let lines = block_lines(&block(Kind::Assistant, text), 60, false);
+            let run: Vec<&Line> = lines.iter().filter(|l| l.run).collect();
+            assert!(!run.is_empty() && run[0].code.as_deref().is_some_and(|c| c.starts_with("sudo pacman") || c.starts_with("cd /tmp")), "{text}");
+        }
+        assert!(block_lines(&block(Kind::Assistant, "**Install:** `sudo pacman -U x.pkg.tar.zst`"), 60, false).iter().any(|l| l.text().contains("Install:")));
+        // Only mentioned, a word alone, in a list, or no command at all: as it was.
+        for text in ["instead of running `pacman -Qi` yourself", "Run `ls`", "`cargo`", "- `sudo pacman -Syu`", "**Note:** `Hello there`", "Tool: `show_packages`"] {
+            assert!(block_lines(&block(Kind::Assistant, text), 60, false).iter().all(|l| !l.run), "{text}");
+        }
         // Still being written (no closing fence yet): copyable already.
         let lines = block_lines(&block(Kind::Assistant, "```sh\nls -la\necho hi"), 40, false);
         assert_eq!(lines[0].code.as_deref(), Some("ls -la\necho hi"));
