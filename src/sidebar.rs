@@ -40,6 +40,29 @@ pub struct TabInfo {
     pub hue: Option<u32>,
     /// A terminal is open for its account and folder (its terminal button lit).
     pub terminal: bool,
+    /// Another computer's tab: that host (its index in `HostInfo`s, as main keeps them) and
+    /// its tab there. It's listed under that computer, not with the tabs.
+    pub remote: Option<(usize, u64)>,
+}
+
+/// Another computer's host, as the sidebar lists it.
+pub struct HostInfo {
+    /// Its index among main's hosts (what Act::HostTab names).
+    pub index: usize,
+    pub name: String,
+    /// How it stands, when it isn't connected (else empty).
+    pub note: String,
+    pub tabs: Vec<HostTab>,
+}
+
+/// A host's tab, as the host lists it.
+pub struct HostTab {
+    pub id: u64,
+    pub title: String,
+    pub sub: String,
+    pub badge: String,
+    pub work: bool,
+    pub busy: bool,
 }
 
 /// Where the width it was last left at is kept.
@@ -99,6 +122,8 @@ pub enum Act {
     New,
     /// A session running on this computer (its `running::key`): a copy in a new tab.
     Here(u64),
+    /// A host's tab not open here (its host's index, its id there): opened in a new tab.
+    HostTab(usize, u64),
 }
 
 enum Mark {
@@ -158,7 +183,10 @@ impl Sidebar {
 
     /// The tabs' rows as last drawn, in order: their top and bottom in the window.
     pub fn tab_slots(&self) -> Vec<(f32, f32)> {
-        self.rows.iter().filter(|r| matches!(r.0, Act::Tab(_))).map(|r| (self.origin + r.1, self.origin + r.1 + r.2)).collect()
+        // (In the tabs' order: another computer's are further down, under it.)
+        let mut v: Vec<(usize, f32, f32)> = self.rows.iter().filter_map(|r| if let Act::Tab(i) = r.0 { Some((i, self.origin + r.1, self.origin + r.1 + r.2)) } else { None }).collect();
+        v.sort_by_key(|r| r.0);
+        v.into_iter().map(|r| (r.1, r.2)).collect()
     }
 
     /// The keyboard goes to it, on tab `current`.
@@ -243,7 +271,8 @@ impl Sidebar {
 
     /// Draw in `area` (below the title bar; its glass is already tinted). `current`: the tab shown
     /// (usize::MAX when a page is).
-    pub fn draw(&mut self, d: &mut Desk, area: Rect, cfg: &Config, run: &Running, tabs: &[TabInfo], current: usize) {
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw(&mut self, d: &mut Desk, area: Rect, cfg: &Config, run: &Running, tabs: &[TabInfo], hosts: &[HostInfo], current: usize) {
         self.hits.clear();
         let l = d.look;
         let line = d.u(1.0).round().max(1.0);
@@ -251,7 +280,7 @@ impl Sidebar {
 
         let (pad, row_h, title_h, note_h) = (d.u(8.0), d.u(46.0), d.u(30.0), d.u(20.0));
         self.step = row_h;
-        let entries = self.entries(d, cfg, run, tabs, current, area.w);
+        let entries = self.entries(d, cfg, run, tabs, hosts, current, area.w);
         let view = Rect::new(area.x, area.y, area.w - line, area.h);
         let height = |e: &Entry| match e {
             Entry::Title(_) => title_h,
@@ -407,11 +436,15 @@ impl Sidebar {
     }
 
     /// The list, top to bottom: the tabs, then what's running here.
-    fn entries(&self, d: &mut Desk, cfg: &Config, run: &Running, tabs: &[TabInfo], current: usize, w: f32) -> Vec<Entry> {
+    #[allow(clippy::too_many_arguments)]
+    fn entries(&self, d: &mut Desk, cfg: &Config, run: &Running, tabs: &[TabInfo], hosts: &[HostInfo], current: usize, w: f32) -> Vec<Entry> {
         let l = d.look;
         let colour = |work: bool| if work { l.work } else { l.accent };
-        let mut v = vec![Entry::Title(format!("Tabs · {}", tabs.len()))];
+        let mut v = vec![Entry::Title(format!("Tabs · {}", tabs.iter().filter(|t| t.remote.is_none()).count()))];
         for (i, t) in tabs.iter().enumerate() {
+            if t.remote.is_some() {
+                continue;
+            }
             let c = colour(t.work);
             let sub = if t.scratch { format!("{} · scratch chat", t.account) } else { format!("{} · {}", t.account, tilde(&t.cwd)) };
             // (What it's doing is its dot's to show.)
@@ -470,6 +503,51 @@ impl Sidebar {
         for e in &run.live_errors {
             for line in d.wrap(e, SMALL, false, w - d.u(40.0)).into_iter().take(3) {
                 v.push(Entry::Note(line));
+            }
+        }
+        // Each other computer: its tabs open here, then the rest of what runs there.
+        for h in hosts {
+            v.push(Entry::Title(h.name.clone()));
+            let mut shown = 0;
+            for (i, t) in tabs.iter().enumerate() {
+                if t.remote.is_none_or(|r| r.0 != h.index) {
+                    continue;
+                }
+                shown += 1;
+                v.push(Entry::Row {
+                    act: Act::Tab(i),
+                    mark: Mark::Dot(colour(t.work)),
+                    name: t.title.clone(),
+                    sub: format!("{} · {}", t.account, t.cwd.display()),
+                    badge: String::new(),
+                    current: i == current,
+                    path: true,
+                    activity: t.activity,
+                    hue: t.hue,
+                    terminal: None,
+                });
+            }
+            for t in &h.tabs {
+                if tabs.iter().any(|x| x.remote == Some((h.index, t.id))) {
+                    continue;
+                }
+                shown += 1;
+                let activity = if t.busy { crate::chrome::Activity::Working } else { crate::chrome::Activity::Still };
+                v.push(Entry::Row {
+                    act: Act::HostTab(h.index, t.id),
+                    mark: Mark::Ring(colour(t.work)),
+                    name: t.title.clone(),
+                    sub: t.sub.clone(),
+                    badge: t.badge.clone(),
+                    current: false,
+                    path: true,
+                    activity,
+                    hue: None,
+                    terminal: None,
+                });
+            }
+            if shown == 0 {
+                v.push(Entry::Note(if h.note.is_empty() { "Nothing is running there.".into() } else { h.note.clone() }));
             }
         }
         v
@@ -548,12 +626,13 @@ mod tests {
             session: String::new(),
             hue: Some(0x123456),
             terminal,
+            remote: None,
         };
         let tabs = [tab("one", true), tab("two", false), tab("three", false)];
         let mut sb = Sidebar::new(280.0);
         let draw = |sb: &mut Sidebar, f: &mut _| {
             let mut d = Desk::new(f, look, 1.0);
-            sb.draw(&mut d, Rect::new(0.0, 40.0, 280.0, 700.0), &cfg, &Running::default(), &tabs, 1);
+            sb.draw(&mut d, Rect::new(0.0, 40.0, 280.0, 700.0), &cfg, &Running::default(), &tabs, &[], 1);
         };
         draw(&mut sb, &mut f);
         let hit = |sb: &Sidebar, a: Act| sb.hits.iter().find(|h| h.1 == a).map(|h| h.0);
@@ -629,12 +708,13 @@ mod tests {
             session: String::new(),
             hue: None,
             terminal: false,
+            remote: None,
         };
         let tabs = [tab("one"), tab("two"), tab("three")];
         let mut sb = Sidebar::new(280.0);
         let draw = |sb: &mut Sidebar, f: &mut _| {
             let mut d = Desk::new(f, look, 1.0);
-            sb.draw(&mut d, Rect::new(0.0, 40.0, 280.0, 700.0), &cfg, &Running::default(), &tabs, 0);
+            sb.draw(&mut d, Rect::new(0.0, 40.0, 280.0, 700.0), &cfg, &Running::default(), &tabs, &[], 0);
         };
         draw(&mut sb, &mut f);
         let hit = |sb: &Sidebar, a: Act| sb.hits.iter().find(|h| h.1 == a).map(|h| h.0);

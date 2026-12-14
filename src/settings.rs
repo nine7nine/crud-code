@@ -69,17 +69,42 @@ pub struct SetFx {
 /// What the Hosts page asks of the host.
 #[derive(Clone, Debug)]
 pub enum HostAct {
+    /// This computer's host.
     Start,
-    New { account: String, cwd: String },
-    Open(u64),
-    Stop(u64),
+    /// On `host` (an index in HostView.hosts).
+    New {
+        host: usize,
+        account: String,
+        cwd: String,
+    },
+    Open {
+        host: usize,
+        tab: u64,
+    },
+    Stop {
+        host: usize,
+        tab: u64,
+    },
+    /// Crud-Code's key put on that computer (in the terminal).
+    Setup(usize),
+    Retry(usize),
 }
 
-/// This computer's host, as the Hosts page shows it: its name and its tabs (the host's list).
+/// The hosts as the Hosts page shows them: this computer's first, then the other computers'.
 #[derive(Clone, Debug, Default)]
 pub struct HostView {
+    pub hosts: Vec<HostEntry>,
+}
+
+#[derive(Clone, Debug)]
+pub struct HostEntry {
+    /// None: this computer.
+    pub ssh: Option<String>,
     pub name: String,
+    pub standing: crate::host::Standing,
+    /// The host's list of its tabs.
     pub tabs: Vec<Value>,
+    pub accounts: Vec<String>,
 }
 
 impl SetFx {
@@ -385,11 +410,17 @@ enum Act {
     NewRole,
     AddAccount,
     HostStart,
-    HostOpen(u64),
-    HostStop(u64),
+    HostOpen(usize, u64),
+    HostStop(usize, u64),
+    HostWhere,
     HostAccount,
     HostDir,
     HostNew,
+    HostAddr,
+    HostAdd,
+    HostRemove(usize),
+    HostSetup(usize),
+    HostRetry(usize),
     DefaultAccount,
     FolderPath(usize),
     FolderAccount(usize),
@@ -679,8 +710,10 @@ enum UserFile {
 struct Draft {
     name: String,
     dir: String,
+    host_where: usize,
     host_account: usize,
     host_dir: String,
+    host_addr: String,
     work: bool,
     folder: String,
     folder_account: usize,
@@ -1472,37 +1505,73 @@ impl Settings {
     }
 
     fn rows_hosts(&self) -> Vec<Row> {
+        use crate::host::Standing;
         let mut v = Vec::new();
-        let Some(h) = &self.host else {
-            v.push(Row::heading("This computer"));
-            v.push(Row::control("Host", "crud-code --host isn't running.", vec![Widget::Button { label: "Start".into(), act: Act::HostStart, tone: Tone::Primary }]));
-            return v;
-        };
-        v.push(Row::heading(format!("{} · {} tab{}", h.name, h.tabs.len(), if h.tabs.len() == 1 { "" } else { "s" })));
-        for t in &h.tabs {
-            let tab = t["tab"].as_u64().unwrap_or(0);
-            let s = |k: &str| t[k].as_str().unwrap_or("").to_string();
-            let state = if t["asks"].as_bool() == Some(true) {
-                "waiting for you".to_string()
-            } else if t["alive"].as_bool() == Some(false) {
-                "stopped".to_string()
-            } else {
-                s("status")
-            };
-            let about = format!("{} · {} · {state}", s("account"), self.tilde(std::path::Path::new(&s("cwd"))));
-            let col = if t["asks"].as_bool() == Some(true) { COL_WARN } else { COL_DIM };
-            v.push(
-                Row::control(s("title"), "", vec![Widget::button("Open", Act::HostOpen(tab)), Widget::Button { label: "Stop".into(), act: Act::HostStop(tab), tone: Tone::Danger }])
-                    .note(about, col)
-                    .after(),
-            );
+        let hosts = self.host.as_ref().map(|h| h.hosts.as_slice()).unwrap_or(&[]);
+        for (hi, h) in hosts.iter().enumerate() {
+            v.push(Row::heading(match &h.ssh {
+                None => format!("This computer · {}", h.name),
+                Some(a) if *a != h.name => format!("{} · {a}", h.name),
+                Some(a) => a.clone(),
+            }));
+            let retry = || Widget::button("Try again", Act::HostRetry(hi));
+            let remove = || Widget::Button { label: "Remove".into(), act: Act::HostRemove(hi), tone: Tone::Danger };
+            match (&h.standing, h.ssh.is_some()) {
+                (Standing::Off, _) => v.push(Row::control("Host", "", vec![Widget::Button { label: "Start".into(), act: Act::HostStart, tone: Tone::Primary }]).note("not running", COL_DIM).after()),
+                (Standing::Connecting, true) => v.push(Row::control("Connecting…", "", vec![remove()])),
+                (Standing::NeedsSetup(e), _) => v.push(
+                    Row::control("Not set up", "", vec![Widget::Button { label: "Set up".into(), act: Act::HostSetup(hi), tone: Tone::Primary }, retry(), remove()]).note(e.clone(), COL_WARN).after(),
+                ),
+                (Standing::Failed(e), true) => v.push(Row::control("Can't connect", "", vec![retry(), remove()]).note(e.clone(), COL_ERR).after()),
+                (Standing::Up, true) => v.push(Row::control("Connected", "", vec![remove()])),
+                _ => {}
+            }
+            if h.standing == Standing::Up && h.tabs.is_empty() {
+                v.push(Row::info("Tabs", "none running"));
+            }
+            for t in &h.tabs {
+                let tab = t["tab"].as_u64().unwrap_or(0);
+                let s = |k: &str| t[k].as_str().unwrap_or("").to_string();
+                let state = if t["asks"].as_bool() == Some(true) {
+                    "waiting for you".to_string()
+                } else if t["alive"].as_bool() == Some(false) {
+                    "stopped".to_string()
+                } else {
+                    s("status")
+                };
+                let at = if h.ssh.is_none() { self.tilde(std::path::Path::new(&s("cwd"))) } else { s("cwd") };
+                let about = format!("{} · {at} · {state}", s("account"));
+                let col = if t["asks"].as_bool() == Some(true) { COL_WARN } else { COL_DIM };
+                v.push(
+                    Row::control(s("title"), "", vec![Widget::button("Open", Act::HostOpen(hi, tab)), Widget::Button { label: "Stop".into(), act: Act::HostStop(hi, tab), tone: Tone::Danger }])
+                        .note(about, col)
+                        .after(),
+                );
+            }
+            v.push(Row::gap());
         }
-        v.push(Row::gap());
-        v.push(Row::heading("New tab on the host"));
-        let names = self.names();
-        v.push(Row::control("Account", "", vec![Widget::Pills { opts: names.clone(), sel: Some(self.draft.host_account.min(names.len().saturating_sub(1))), act: Act::HostAccount }]));
+        v.push(Row::heading("New tab on a host"));
+        let wi = self.draft.host_where.min(hosts.len().saturating_sub(1));
+        if hosts.len() > 1 {
+            let opts: Vec<String> = hosts.iter().map(|h| if h.ssh.is_none() { "This computer".to_string() } else { h.name.clone() }).collect();
+            v.push(Row::control("Where", "", vec![Widget::Pills { opts, sel: Some(wi), act: Act::HostWhere }]));
+        }
+        let names = match hosts.get(wi) {
+            Some(h) if h.ssh.is_some() => h.accounts.clone(),
+            _ => self.names(),
+        };
+        if !names.is_empty() {
+            v.push(Row::control("Account", "", vec![Widget::Pills { opts: names.clone(), sel: Some(self.draft.host_account.min(names.len() - 1)), act: Act::HostAccount }]));
+        }
         v.push(Row::control("Folder", "", vec![Widget::field(&self.draft.host_dir, "~/…", 0, Act::HostDir)]));
         v.push(Row::control("", "", vec![Widget::Button { label: "Start tab".into(), act: Act::HostNew, tone: Tone::Primary }]).after());
+        v.push(Row::gap());
+        v.push(Row::heading("Add a computer"));
+        v.push(Row::control(
+            "Address",
+            "",
+            vec![Widget::field(&self.draft.host_addr, "user@computer", 0, Act::HostAddr), Widget::Button { label: "Add".into(), act: Act::HostAdd, tone: Tone::Primary }],
+        ));
         v
     }
 
@@ -2624,7 +2693,7 @@ impl Settings {
     /// written to a file behind the user's back).
     fn commit_quietly(&mut self) {
         if let Some(e) = &self.editing
-            && matches!(e.act, Act::NewName | Act::NewDir | Act::NewFolder | Act::TryFolder | Act::NewSbPath { .. } | Act::HostDir)
+            && matches!(e.act, Act::NewName | Act::NewDir | Act::NewFolder | Act::TryFolder | Act::NewSbPath { .. } | Act::HostDir | Act::HostAddr)
         {
             let _ = self.commit_edit();
         }
@@ -3087,8 +3156,17 @@ impl Settings {
             }
             Act::AddAccount => self.add_account(),
             Act::HostStart => SetFx { host: Some(HostAct::Start), ..SetFx::default() },
-            Act::HostOpen(t) => SetFx { host: Some(HostAct::Open(t)), ..SetFx::default() },
-            Act::HostStop(t) => SetFx { host: Some(HostAct::Stop(t)), ..SetFx::default() },
+            Act::HostOpen(host, tab) => SetFx { host: Some(HostAct::Open { host, tab }), ..SetFx::default() },
+            Act::HostStop(host, tab) => SetFx { host: Some(HostAct::Stop { host, tab }), ..SetFx::default() },
+            Act::HostSetup(i) => SetFx { host: Some(HostAct::Setup(i)), ..SetFx::default() },
+            Act::HostRetry(i) => SetFx { host: Some(HostAct::Retry(i)), ..SetFx::default() },
+            Act::HostWhere => {
+                if let Some(i) = pick(&how) {
+                    self.draft.host_where = i;
+                    self.draft.host_account = 0;
+                }
+                SetFx::default()
+            }
             Act::HostAccount => {
                 if let Some(i) = pick(&how) {
                     self.draft.host_account = i;
@@ -3101,10 +3179,47 @@ impl Settings {
                 }
                 SetFx::default()
             }
+            Act::HostAddr => {
+                if let Some(t) = text(&how) {
+                    self.draft.host_addr = t;
+                }
+                SetFx::default()
+            }
             Act::HostNew => {
-                let account = self.names().get(self.draft.host_account).cloned().unwrap_or_default();
+                let hosts = self.host.as_ref().map(|h| h.hosts.clone()).unwrap_or_default();
+                let host = self.draft.host_where.min(hosts.len().saturating_sub(1));
+                let names = match hosts.get(host) {
+                    Some(h) if h.ssh.is_some() => h.accounts.clone(),
+                    _ => self.names(),
+                };
+                let account = names.get(self.draft.host_account).cloned().unwrap_or_default();
                 let cwd = if self.draft.host_dir.trim().is_empty() { "~".to_string() } else { self.draft.host_dir.trim().to_string() };
-                SetFx { host: Some(HostAct::New { account, cwd }), ..SetFx::default() }
+                SetFx { host: Some(HostAct::New { host, account, cwd }), ..SetFx::default() }
+            }
+            Act::HostAdd => {
+                let addr = self.draft.host_addr.trim().to_string();
+                if !crate::host::valid_address(&addr) {
+                    return self.fail("That isn't an address ssh takes: user@computer, an alias from ~/.ssh/config, or ssh://user@computer:port.");
+                }
+                let fx = self.edit_config(&format!("{addr} added"), |m, _| {
+                    let list = m.entry("remotes").or_insert_with(|| json!([]));
+                    let Some(list) = list.as_array_mut() else { return Err("remotes isn't a list".into()) };
+                    if !list.iter().any(|v| v.as_str() == Some(addr.as_str())) {
+                        list.push(json!(addr));
+                    }
+                    Ok(())
+                });
+                self.draft.host_addr.clear();
+                fx
+            }
+            Act::HostRemove(i) => {
+                let Some(addr) = self.host.as_ref().and_then(|h| h.hosts.get(i)).and_then(|h| h.ssh.clone()) else { return SetFx::default() };
+                self.edit_config(&format!("{addr} removed"), |m, _| {
+                    if let Some(list) = m.get_mut("remotes").and_then(Value::as_array_mut) {
+                        list.retain(|v| v.as_str() != Some(addr.as_str()));
+                    }
+                    Ok(())
+                })
             }
             Act::DefaultAccount => pick(&how).map(|i| self.set_default(i)).unwrap_or_default(),
             Act::FolderPath(i) => text(&how).map(|t| self.rename_folder(i, &t)).unwrap_or_default(),
@@ -5240,6 +5355,7 @@ mod tests {
             background_compacting: false,
             background_memory: false,
             keep_running: true,
+            remotes: Vec::new(),
             tools_off: Vec::new(),
             custom_theme: None,
             text_custom_dark: Vec::new(),
@@ -5893,6 +6009,7 @@ mod tests {
             background_compacting: false,
             background_memory: false,
             keep_running: true,
+            remotes: Vec::new(),
             tools_off: Vec::new(),
             custom_theme: None,
             text_custom_dark: Vec::new(),

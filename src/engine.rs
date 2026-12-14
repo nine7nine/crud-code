@@ -144,6 +144,8 @@ pub enum Ev {
     Sent(Value),
     /// A host tab's engine started again.
     Restart,
+    /// The connection to a host tab's host went (false) or came back (true).
+    Link(bool),
     /// A line that wasn't JSON (skipped).
     Junk,
     /// stdout closed: the engine exited (or is about to).

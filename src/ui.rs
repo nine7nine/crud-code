@@ -69,6 +69,7 @@ const CLIENT_COMMANDS: &[(&str, &str)] = &[
     ("open", "Look at a file here (its name is enough; name:line for a line): no Claude, nothing of the plan"),
     ("add-dir", "Let Claude work in another folder too, for this tab"),
     ("remote-control", "Use this tab from the Claude app or claude.ai, and let Claude reach your other devices (on/off)"),
+    ("crud-remote", "Run this tab on this computer's host, for your other computers to open (off: back here)"),
     ("tasks", "Background tasks: see their output or stop them"),
     ("context", "Show current context usage"),
     ("usage", "Show plan usage and limits"),
@@ -227,6 +228,8 @@ struct Geo {
 /// What a pane asks of the window.
 #[derive(Default)]
 pub struct Fx {
+    /// /crud-remote: this tab onto this computer's host (true), or back (false).
+    pub crud_remote: Option<bool>,
     pub copy: Option<String>,
     /// A shell block's code, for the tab's terminal (put at its prompt, not run).
     pub to_terminal: Option<String>,
@@ -1110,7 +1113,7 @@ impl Pane {
         }
     }
 
-    fn note(&mut self, kind: Kind, text: impl Into<String>) {
+    pub fn note(&mut self, kind: Kind, text: impl Into<String>) {
         self.s.note(kind, text);
         self.scroll = 0;
     }
@@ -1466,6 +1469,7 @@ impl Pane {
             session: self.s.session_id.clone(),
             hue: None,
             terminal: false,
+            remote: None,
         }
     }
 
@@ -4382,6 +4386,12 @@ impl Pane {
             self.send_to(m.only, &m.dest, text.trim(), fx);
             return;
         }
+        // Another computer's tab: what runs or writes here would do it on this one.
+        if self.s.remote_name.is_some() && (text.starts_with('!') || text.starts_with('#')) {
+            let host = self.s.remote_name.clone().unwrap_or_default();
+            self.note(Kind::Sys, format!("This tab runs on {host}: ! and # would act on this computer. Ask Claude to do it there."));
+            return;
+        }
         if let Some(cmd) = text.strip_prefix('!').filter(|c| !c.trim().is_empty()) {
             // One that asks for a password or takes the screen goes to the tab's terminal, at its
             // prompt; the rest run here, their output going with your next message.
@@ -4840,6 +4850,11 @@ impl Pane {
                     _ => self.note(Kind::Sys, "/remote-control turns Remote Control on (or off: /remote-control off). With it on, this tab is in the Claude app and on claude.ai/code, and Claude here can message your sessions on other devices."),
                 }
             }
+            "/crud-remote" => match arg {
+                "" | "on" => fx.crud_remote = Some(true),
+                "off" => fx.crud_remote = Some(false),
+                _ => self.note(Kind::Sys, "/crud-remote runs this tab on this computer's host (/crud-remote off: back here)."),
+            },
             "/btw" => {
                 if arg.is_empty() {
                     self.note(Kind::Sys, "/btw <question>: a quick question about the conversation so far. Claude answers here, and neither the question nor the answer joins the conversation.");

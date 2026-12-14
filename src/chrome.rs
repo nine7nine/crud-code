@@ -78,6 +78,9 @@ pub struct Tab {
     pub hue: Option<u32>,
     /// A terminal is open for its account and folder (its terminal button lit).
     pub terminal: bool,
+    /// A host's tab: Some(true) another computer's, Some(false) this computer's host's (an
+    /// outline says so, fainter for this computer's).
+    pub hosted: Option<bool>,
 }
 
 /// What a tab's dot shows (the tab bar's and the sidebar's alike).
@@ -687,6 +690,12 @@ impl Chrome {
             r.rounded(rect.x0, rect.y0, rect.x1, rect.y1, pill_h / 2.0, rgba(p.bars_fg, 0.05 * fade));
         }
         let tint = if t.work { WORK_COLOUR } else { p.accent };
+        if let Some(other) = t.hosted
+            && !lifted
+        {
+            let a = if other { 0.55 } else { 0.28 };
+            r.outline(rect.x0, rect.y0, rect.x1, rect.y1, pill_h / 2.0, scale.max(1.0), rgba(tint, a * fade));
+        }
         let tx = x + TAB_PAD * scale;
         let dcx = tx + dot / 2.0;
         // Its hits go ahead of the tab's own rect, so they win (when all of each shows).

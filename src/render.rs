@@ -598,6 +598,12 @@ impl Renderer {
         self.rounded(cx - r, cy - r, cx + r, cy + r, r, c);
     }
 
+    /// A rounded box's outline, `width` pixels wide.
+    #[allow(clippy::too_many_arguments)]
+    pub fn outline(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, radius: f32, width: f32, c: [f32; 4]) {
+        self.rounded_kind(x0, y0, x1, y1, radius, c, 4.0 + width.max(0.5));
+    }
+
     /// A circle's outline, `width` pixels wide.
     pub fn ring(&mut self, cx: f32, cy: f32, r: f32, width: f32, c: [f32; 4]) {
         self.rounded_kind(cx - r, cy - r, cx + r, cy + r, r, c, 4.0 + width.max(0.5));

@@ -315,7 +315,7 @@ fn main() {
     let cfg = Config::load();
     if a.host || a.attach_stdio {
         let bin = a.claude_bin.clone().or_else(|| std::env::var("CRUD_CLAUDE_BIN").ok()).or_else(|| cfg.claude_bin.clone()).unwrap_or_else(|| "claude".into());
-        std::process::exit(if a.host { host::run(bin) } else { host::attach_stdio() });
+        std::process::exit(if a.host { host::run(bin) } else { host::attach_stdio(&bin) });
     }
     // The command line wins; else config.json (the settings page); else Crud-Code's own.
     if a.theme.is_empty() {
@@ -464,6 +464,7 @@ fn main() {
     };
 
     // Later starts hand over to this one.
+    let (host_tx, host_rx) = std::sync::mpsc::channel();
     let (instance_rx, _listening) = match solo.then(|| instance::listen(waker.clone())).flatten() {
         Some((rx, l)) => (Some(rx), Some(l)),
         None => (None, None),
@@ -516,7 +517,10 @@ fn main() {
     let pic_waker = waker.clone();
     let mut app = App {
         quit: false,
-        host: None,
+        hosts: Vec::new(),
+        host_tx,
+        host_rx,
+        moving: Vec::new(),
         hidden: false,
         reshadow: false,
         dirty: true,
@@ -576,6 +580,8 @@ fn main() {
     if let Some(p) = app.panes.first() {
         app.mru.push(p.id);
     }
+    // The other computers in the config, connected from the start (the sidebar lists them).
+    app.sync_hosts();
     // Snapshots: CRUD_TABS=<n> more tabs on the first one's folder ("tab 2", "tab 3"…),
     // CRUD_TAB=<k> the one shown (from 1), CRUD_ATTENTION=<k> one that wants you.
     if !app.record
@@ -953,6 +959,7 @@ fn main() {
                 activity: p.activity(i == app.current),
                 hue: hues[i],
                 terminal: live[i],
+                hosted: p.s.hosted.map(|local| !local),
             })
             .collect();
         // The window's title follows the tab (task switchers, docks).
@@ -971,8 +978,25 @@ fn main() {
         app.chrome.tick(now, app.scale);
         let (cx, cw, side_w) = app.content_span(pw as f32);
         app.side_w = side_w;
-        let side_tabs: Vec<sidebar::TabInfo> =
-            if side_w > 0.0 { app.panes.iter().enumerate().map(|(i, p)| sidebar::TabInfo { hue: hues[i], terminal: live[i], ..p.sidebar_info(i == app.current) }).collect() } else { Vec::new() };
+        let side_tabs: Vec<sidebar::TabInfo> = if side_w > 0.0 {
+            app.panes
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    // Another computer's tab: under that computer.
+                    let remote = p.s.link().filter(|l| !l.local()).and_then(|l| app.hosts.iter().position(|h| Arc::ptr_eq(h, &l.remote)).map(|h| (h, l.tab)));
+                    let mut info = sidebar::TabInfo { hue: hues[i], terminal: live[i], remote, ..p.sidebar_info(i == app.current) };
+                    if remote.is_some() {
+                        // (Under its computer's name already.)
+                        info.title = p.s.own_title();
+                    }
+                    info
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let side_hosts = if side_w > 0.0 { app.side_hosts() } else { Vec::new() };
         loop {
             r.begin(pw, ph);
             app.chrome.draw(&mut r, &mut app.fonts, &palette, pw as f32, ph as f32, app.scale, app.maximized, &tabs, app.current, side_w);
@@ -1050,7 +1074,7 @@ fn main() {
             if side_w > 0.0 {
                 let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), app.scale);
                 let current = if app.page.is_none() && app.keys.is_none() && app.viewer.is_none() { app.current } else { usize::MAX };
-                app.sidebar.draw(&mut d, desk::Rect::new(0.0, bar_h, side_w, ph as f32 - bar_h), &app.cfg, &app.running.borrow(), &side_tabs, current);
+                app.sidebar.draw(&mut d, desk::Rect::new(0.0, bar_h, side_w, ph as f32 - bar_h), &app.cfg, &app.running.borrow(), &side_tabs, &side_hosts, current);
                 ops.extend(d.ops);
             }
             // The terminals' standard colours are drawn as they are.
@@ -1193,10 +1217,31 @@ fn prepare(s: &mut Session, cfg: &config::Config) {
     });
 }
 
+/// A host's answer to a request made on a thread.
+enum HostDone {
+    /// A tab started on host `host` (its address; None: this computer's): opened here.
+    Started {
+        host: Option<String>,
+        tab: u64,
+    },
+    History {
+        host: Option<String>,
+        tab: u64,
+        text: String,
+    },
+    Failed(String),
+}
+
 struct App {
     quit: bool,
-    /// This computer's host (crate::host), once asked for.
-    host: Option<std::sync::Arc<host::Client>>,
+    /// The hosts this window knows (crate::host): this computer's first, then the config's
+    /// other computers.
+    hosts: Vec<Arc<host::Remote>>,
+    /// What host requests made on threads came back with.
+    host_tx: std::sync::mpsc::Sender<HostDone>,
+    host_rx: std::sync::mpsc::Receiver<HostDone>,
+    /// Tabs to move onto this computer's host (true) or back (false) once their turn ends.
+    moving: Vec<(u64, bool)>,
     /// The window closed with tabs still working (`keep_running`): it's hidden, they carry on, and
     /// Crud-Code started again shows it.
     hidden: bool,
@@ -2421,7 +2466,11 @@ impl App {
         }
         let mut st = settings::Settings::new(&self.cfg, self.live(), self.waker.clone());
         st.claude_bin = self.bin.clone();
-        st.host = self.host_view();
+        self.sync_hosts();
+        for r in &self.hosts {
+            r.want();
+        }
+        st.host = Some(self.host_view());
         self.page = Some(Page::Settings(Box::new(st)));
     }
 
@@ -2435,43 +2484,186 @@ impl App {
         }
     }
 
-    /// This computer's host, if one is running (connected once, again if it went).
-    fn host_client(&mut self) -> Option<std::sync::Arc<host::Client>> {
-        if let Some(c) = &self.host
-            && c.alive()
-        {
-            return Some(c.clone());
+    /// The hosts as the config has them: this computer's, then each address in `remotes` (the
+    /// same connection kept for one that stays).
+    fn sync_hosts(&mut self) {
+        let mut keep = std::mem::take(&mut self.hosts);
+        let mut want = vec![None];
+        want.extend(self.cfg.remotes.iter().cloned().map(Some));
+        for ssh in want {
+            let r = match keep.iter().position(|r| r.ssh == ssh) {
+                Some(i) => keep.remove(i),
+                None => {
+                    let r = host::Remote::new(ssh.clone(), self.waker.clone());
+                    if ssh.is_some() {
+                        r.want();
+                    }
+                    r
+                }
+            };
+            self.hosts.push(r);
         }
-        self.host = host::Client::local(self.waker.clone());
-        self.host.clone()
     }
 
-    /// The host and its tabs, for Settings.
-    fn host_view(&mut self) -> Option<settings::HostView> {
-        let c = self.host_client()?;
-        let r = c.ask(serde_json::json!({"op": "list"}))?;
-        Some(settings::HostView { name: c.name.clone(), tabs: r["tabs"].as_array().cloned().unwrap_or_default() })
+    /// The other computers (and this one's host, when it has tabs not open here), for the
+    /// sidebar.
+    fn side_hosts(&self) -> Vec<sidebar::HostInfo> {
+        let open = |r: &Arc<host::Remote>, tab: u64| self.panes.iter().any(|p| p.s.link().is_some_and(|l| Arc::ptr_eq(&l.remote, r) && l.tab == tab));
+        self.hosts
+            .iter()
+            .enumerate()
+            .filter_map(|(index, r)| {
+                let tabs: Vec<sidebar::HostTab> = r
+                    .tabs()
+                    .iter()
+                    .map(|t| {
+                        let s = |k: &str| t[k].as_str().unwrap_or("").to_string();
+                        let badge = if t["asks"].as_bool() == Some(true) {
+                            "waiting for you"
+                        } else if t["alive"].as_bool() == Some(false) {
+                            "stopped"
+                        } else {
+                            ""
+                        };
+                        let at = if r.local() { config::tilde(Path::new(&s("cwd"))) } else { s("cwd") };
+                        sidebar::HostTab {
+                            id: t["tab"].as_u64().unwrap_or(0),
+                            title: s("title"),
+                            sub: format!("{} · {at}", s("account")),
+                            badge: badge.into(),
+                            work: t["work"].as_bool() == Some(true),
+                            busy: t["busy"].as_bool() == Some(true),
+                        }
+                    })
+                    .collect();
+                if r.local() {
+                    // This computer's host: only for what isn't open here.
+                    let tabs: Vec<sidebar::HostTab> = tabs.into_iter().filter(|t| !open(r, t.id)).collect();
+                    return (!tabs.is_empty()).then(|| sidebar::HostInfo { index, name: "This computer's host".into(), note: String::new(), tabs });
+                }
+                let note = match r.standing() {
+                    host::Standing::Up | host::Standing::Off => String::new(),
+                    host::Standing::Connecting => "Connecting…".into(),
+                    host::Standing::NeedsSetup(_) => "Not set up yet: Settings › Hosts".into(),
+                    host::Standing::Failed(e) => format!("Can't connect: {e}"),
+                };
+                Some(sidebar::HostInfo { index, name: r.name(), note, tabs })
+            })
+            .collect()
+    }
+
+    fn remote(&self, ssh: &Option<String>) -> Option<Arc<host::Remote>> {
+        self.hosts.iter().find(|r| r.ssh == *ssh).cloned()
+    }
+
+    /// The hosts and their tabs, for Settings.
+    fn host_view(&self) -> settings::HostView {
+        let local_accounts: Vec<String> = self.cfg.accounts.iter().map(|a| a.name.clone()).collect();
+        settings::HostView {
+            hosts: self
+                .hosts
+                .iter()
+                .map(|r| settings::HostEntry { ssh: r.ssh.clone(), name: r.name(), standing: r.standing(), tabs: r.tabs(), accounts: if r.local() { local_accounts.clone() } else { r.accounts() } })
+                .collect(),
+        }
+    }
+
+    /// Every frame: connections that dropped come back, Settings follows the hosts, answers
+    /// arrive, tabs whose turn ended move.
+    fn host_tick(&mut self) {
+        let mut changed = false;
+        for r in &self.hosts {
+            r.tick();
+            changed |= r.take_changed();
+        }
+        if changed {
+            let v = self.host_view();
+            if let Some(Page::Settings(st)) = &mut self.page {
+                st.host = Some(v);
+            }
+            self.dirty = true;
+        }
+        while let Ok(d) = self.host_rx.try_recv() {
+            match d {
+                HostDone::Started { host, tab } => {
+                    if let Some(r) = self.remote(&host) {
+                        let info = r.tabs().into_iter().find(|t| t["tab"].as_u64() == Some(tab)).unwrap_or_else(|| serde_json::json!({"tab": tab}));
+                        self.open_host_tab(&r, tab, &info);
+                    }
+                }
+                HostDone::History { host, tab, text } => self.history_arrived(&host, tab, &text),
+                HostDone::Failed(e) => self.settings_error(&e),
+            }
+            self.dirty = true;
+        }
+        let ready: Vec<(u64, bool)> = self.moving.iter().copied().filter(|(id, _)| self.panes.iter().find(|p| p.id == *id).is_none_or(|p| !p.s.busy)).collect();
+        self.moving.retain(|m| !ready.contains(m));
+        for (id, on) in ready {
+            self.move_to_host(id, on);
+        }
     }
 
     /// A host's tab, opened here (or the one already open on it).
-    fn open_host_tab(&mut self, c: &std::sync::Arc<host::Client>, tab: u64, account: &str, cwd: &std::path::Path) {
-        if let Some(i) = self.panes.iter().position(|p| p.s.host_tab() == Some(tab)) {
+    fn open_host_tab(&mut self, r: &Arc<host::Remote>, tab: u64, info: &serde_json::Value) {
+        if let Some(i) = self.panes.iter().position(|p| p.s.link().is_some_and(|l| Arc::ptr_eq(&l.remote, r) && l.tab == tab)) {
             self.page = None;
             self.switch(i);
             return;
         }
-        // (Its account by name: a work tab's ! commands run in its sandbox here too.)
-        let Some(a) = self.cfg.account(account).cloned() else {
-            self.settings_error(&format!("There's no account {account} here."));
-            return;
+        let name = info["account"].as_str().unwrap_or("");
+        let cwd = PathBuf::from(info["cwd"].as_str().unwrap_or("~"));
+        let mut s = if r.local() {
+            // (Its account by name: a work tab's ! commands run in its sandbox here too.)
+            let Some(a) = self.cfg.account(name).cloned() else {
+                self.settings_error(&format!("There's no account {name} here."));
+                return;
+            };
+            let mut s = Session::new(a, cwd, self.bin.clone(), self.waker.clone());
+            prepare(&mut s, &self.cfg);
+            s
+        } else {
+            // Another computer's: shown with an account of the same name (nothing of it is used
+            // here), as work or not as it is there.
+            let Some(mut a) = self.cfg.account(name).or_else(|| self.cfg.account(&self.cfg.default_account)).cloned() else { return };
+            a.name = name.to_string();
+            a.work = info["work"].as_bool().unwrap_or(false);
+            Session::new(a, cwd, self.bin.clone(), self.waker.clone())
         };
-        let mut s = Session::new(a, cwd.to_path_buf(), self.bin.clone(), self.waker.clone());
-        prepare(&mut s, &self.cfg);
         s.handoff_tool = false;
-        s.attach(c.link(tab));
+        s.attach(r.link(tab));
         self.panes.push(Pane::new(s, self.waker.clone()));
         self.page = None;
         self.switch(self.panes.len() - 1);
+        if info["resumed"].as_bool() == Some(true) {
+            let (tx, wake, host) = (self.host_tx.clone(), self.waker.clone(), r.ssh.clone());
+            r.ask(serde_json::json!({"op": "history", "tab": tab}), move |a| {
+                if let Ok(v) = a {
+                    let _ = tx.send(HostDone::History { host, tab, text: v["text"].as_str().unwrap_or("").to_string() });
+                    wake();
+                }
+            });
+        }
+    }
+
+    /// A resumed host tab's conversation before it: in front of what it has.
+    fn history_arrived(&mut self, host: &Option<String>, tab: u64, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let Some(r) = self.remote(host) else { return };
+        let Some(i) = self.panes.iter().position(|p| p.s.link().is_some_and(|l| Arc::ptr_eq(&l.remote, &r) && l.tab == tab)) else { return };
+        // A file of its own (pictures in it are read from there when shown).
+        let dir = config::cache_dir().join("remote");
+        let _ = std::fs::create_dir_all(&dir);
+        let name: String = r.name().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+        let path = dir.join(format!("{name}-{tab}-{}.jsonl", std::process::id()));
+        if std::fs::write(&path, text).is_err() {
+            return;
+        }
+        let blocks = crate::history::load(&path);
+        let p = &mut self.panes[i];
+        p.s.splice_front(0, blocks);
+        p.s.version += 1;
     }
 
     fn settings_error(&mut self, e: &str) {
@@ -2481,40 +2673,144 @@ impl App {
     }
 
     fn host_act(&mut self, h: settings::HostAct) {
-        if let settings::HostAct::Start = h {
-            if !host::start_host() {
-                self.settings_error("The host didn't start: see host.log in Crud-Code's state folder.");
+        let hosts = self.hosts.clone();
+        let at = |i: usize| hosts.get(i).cloned();
+        match h {
+            settings::HostAct::Start => {
+                if !host::start_host(&self.bin) {
+                    self.settings_error("The host didn't start: see host.log in Crud-Code's state folder.");
+                }
+                if let Some(r) = at(0) {
+                    r.want();
+                }
             }
-        } else if let Some(c) = self.host_client() {
-            let tabs = c.ask(serde_json::json!({"op": "list"})).and_then(|r| r["tabs"].as_array().cloned()).unwrap_or_default();
-            let find = |tab: u64| tabs.iter().find(|t| t["tab"].as_u64() == Some(tab)).cloned();
-            match h {
-                settings::HostAct::New { account, cwd } => match c.ask(serde_json::json!({"op": "new", "account": account, "cwd": cwd})) {
-                    Some(r) if r["tab"].is_u64() => {
-                        let at = config::expand(&cwd);
-                        self.open_host_tab(&c, r["tab"].as_u64().unwrap_or(0), &account, &at);
+            settings::HostAct::Retry(i) => {
+                if let Some(r) = at(i) {
+                    r.want();
+                }
+            }
+            settings::HostAct::Setup(i) => {
+                let Some(addr) = at(i).and_then(|r| r.ssh.clone()) else { return };
+                match host::setup_command(&addr) {
+                    Ok(cmd) => self.run_in_terminal(&cmd),
+                    Err(e) => self.settings_error(&e),
+                }
+            }
+            settings::HostAct::New { host, account, cwd } => {
+                let Some(r) = at(host) else { return };
+                if r.local() && r.standing() != host::Standing::Up {
+                    if !host::start_host(&self.bin) {
+                        self.settings_error("The host didn't start: see host.log in Crud-Code's state folder.");
                         return;
                     }
-                    Some(r) => self.settings_error(r["error"].as_str().unwrap_or("The host couldn't start it.")),
-                    None => self.settings_error("The host didn't answer."),
-                },
-                settings::HostAct::Open(tab) => {
-                    if let Some(t) = find(tab) {
-                        let cwd = PathBuf::from(t["cwd"].as_str().unwrap_or("~"));
-                        self.open_host_tab(&c, tab, t["account"].as_str().unwrap_or(""), &cwd);
+                    if let Err(e) = r.connect_now() {
+                        self.settings_error(&e);
                         return;
                     }
                 }
-                settings::HostAct::Stop(tab) => {
-                    c.ask(serde_json::json!({"op": "close", "tab": tab}));
-                }
-                settings::HostAct::Start => {}
+                let (tx, wake, ssh) = (self.host_tx.clone(), self.waker.clone(), r.ssh.clone());
+                r.ask(serde_json::json!({"op": "new", "account": account, "cwd": cwd}), move |a| {
+                    let _ = tx.send(match a {
+                        Ok(v) => HostDone::Started { host: ssh, tab: v["tab"].as_u64().unwrap_or(0) },
+                        Err(e) => HostDone::Failed(e),
+                    });
+                    wake();
+                });
+            }
+            settings::HostAct::Open { host, tab } => {
+                let Some(r) = at(host) else { return };
+                let info = r.tabs().into_iter().find(|t| t["tab"].as_u64() == Some(tab)).unwrap_or_else(|| serde_json::json!({"tab": tab}));
+                self.open_host_tab(&r, tab, &info);
+            }
+            settings::HostAct::Stop { host, tab } => {
+                let Some(r) = at(host) else { return };
+                let (tx, wake) = (self.host_tx.clone(), self.waker.clone());
+                r.ask(serde_json::json!({"op": "close", "tab": tab}), move |a| {
+                    if let Err(e) = a {
+                        let _ = tx.send(HostDone::Failed(e));
+                        wake();
+                    }
+                });
             }
         }
-        let v = self.host_view();
-        if let Some(Page::Settings(st)) = &mut self.page {
-            st.host = v;
+        self.dirty = true;
+    }
+
+    /// A command in your own terminal (at its prompt, for you to run).
+    fn run_in_terminal(&mut self, cmd: &str) {
+        let Some(a) = self.personal_account() else { return };
+        if self.terms.put(None, cmd) || (self.open_terminal(&a, &config::home(), None) && self.terms.put(None, cmd)) {
+            self.show_terminals();
         }
+    }
+
+    /// /crud-remote in tab `tab`.
+    fn crud_remote(&mut self, tab: usize, on: bool) {
+        let Some(p) = self.panes.get_mut(tab) else { return };
+        let say = match (on, p.s.hosted) {
+            (true, Some(true)) => Some("⇄ This tab already runs on this computer's host. /crud-remote off brings it back.".to_string()),
+            (_, Some(false)) => Some(format!("⇄ This tab runs on {}.", p.s.remote_name.clone().unwrap_or_default())),
+            (false, None) => Some("⇄ This tab runs here already.".to_string()),
+            _ => None,
+        };
+        if let Some(m) = say {
+            p.note(session::Kind::Sys, m);
+            return;
+        }
+        if p.s.busy {
+            p.note(session::Kind::Sys, "⇄ When this turn ends.");
+            self.moving.push((p.id, on));
+            return;
+        }
+        let id = p.id;
+        self.move_to_host(id, on);
+    }
+
+    /// Tab `id` onto this computer's host (its conversation resumed there, the tab here following
+    /// it), or back to an engine of its own.
+    fn move_to_host(&mut self, id: u64, on: bool) {
+        let Some(i) = self.panes.iter().position(|p| p.id == id) else { return };
+        self.sync_hosts();
+        let r = self.hosts[0].clone();
+        let p = &mut self.panes[i];
+        let sid = (!p.s.session_id.is_empty()).then(|| p.s.session_id.clone());
+        if on {
+            // This computer's host, started if there's none.
+            let reached = match r.connect_now() {
+                Ok(()) => Ok(()),
+                Err(_) if host::start_host(&self.bin) => r.connect_now(),
+                Err(_) => Err("it didn't start: see host.log in Crud-Code's state folder".to_string()),
+            };
+            if let Err(e) = reached {
+                p.note(session::Kind::Error, format!("⇄ The host couldn't be reached: {e}"));
+                return;
+            }
+            p.s.stop_engine();
+            let asked = serde_json::json!({"op": "new", "account": p.s.account.name, "cwd": p.s.cwd, "resume": sid});
+            match r.ask_now(asked) {
+                Ok(v) => {
+                    p.s.attach(r.link(v["tab"].as_u64().unwrap_or(0)));
+                    p.note(
+                        session::Kind::Sys,
+                        "⇄ This tab runs on this computer's host now: closing the window doesn't stop it, and your other computers can open it (Settings › Hosts). /crud-remote off brings it back.",
+                    );
+                }
+                Err(e) => {
+                    p.note(session::Kind::Error, format!("⇄ The host couldn't take it: {e}"));
+                    p.s.start(sid, false);
+                }
+            }
+        } else {
+            let tab = p.s.host_tab();
+            p.s.unhost();
+            if let Some(tab) = tab {
+                let _ = r.ask_now(serde_json::json!({"op": "close", "tab": tab}));
+            }
+            prepare(&mut p.s, &self.cfg);
+            p.s.start(sid, false);
+            p.note(session::Kind::Sys, "⇄ This tab runs here again.");
+        }
+        p.s.version += 1;
         self.dirty = true;
     }
 
@@ -2544,6 +2840,7 @@ impl App {
                 std::mem::take(&mut self.cfg.text_custom_light),
             );
             self.cfg = Config::load();
+            self.sync_hosts();
             let text_is = (
                 self.cfg.text_colours_dark.clone(),
                 self.cfg.text_colours_light.clone(),
@@ -2614,6 +2911,9 @@ impl App {
 
     /// Do what a tab asked of the window.
     fn effects(&mut self, fx: Fx, tab: usize) {
+        if let Some(on) = fx.crud_remote {
+            self.crud_remote(tab, on);
+        }
         if let Some(t) = fx.copy {
             let _ = self.clipboard.set_clipboard_text(&t);
             let _ = self.clipboard.set_primary_selection_text(&t);
@@ -2848,6 +3148,7 @@ impl App {
                 window.raise();
             }
         }
+        self.host_tick();
         // Crud-Code started again: open what it asked for, here.
         let asked: Vec<instance::Request> = self.instance_rx.as_ref().map(|rx| rx.try_iter().collect()).unwrap_or_default();
         for r in asked {
@@ -3154,6 +3455,14 @@ impl App {
                 self.switch(i);
             }
             sidebar::Act::New => self.open_launcher(),
+            sidebar::Act::HostTab(hi, tab) => {
+                if self.page_kept() {
+                    return;
+                }
+                let Some(r) = self.hosts.get(hi).cloned() else { return };
+                let info = r.tabs().into_iter().find(|t| t["tab"].as_u64() == Some(tab)).unwrap_or_else(|| serde_json::json!({"tab": tab}));
+                self.open_host_tab(&r, tab, &info);
+            }
             sidebar::Act::Here(k) => {
                 let live = self.running.borrow().find(k).map(|s| (s.account, s.cwd.clone(), s.session.clone()));
                 if let Some((a, cwd, id)) = live

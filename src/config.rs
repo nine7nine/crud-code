@@ -133,6 +133,9 @@ pub struct Config {
     /// Closing the window leaves Crud-Code and its working tabs running, the window hidden until
     /// Crud-Code is started again (`keep_running`). On unless turned off.
     pub keep_running: bool,
+    /// Other computers whose hosts Settings › Hosts lists: addresses as ssh takes them
+    /// (`remotes`).
+    pub remotes: Vec<String>,
     /// Crud-Code's own tools for Claude that are switched off (`"tools": {"show_github": false}`):
     /// left out of what its tabs are offered. Every one is on unless switched off.
     pub tools_off: Vec<String>,
@@ -430,6 +433,7 @@ struct Raw {
     background_compacting: Option<bool>,
     background_memory: Option<bool>,
     keep_running: Option<bool>,
+    remotes: Option<Vec<String>>,
     tools: Option<BTreeMap<String, bool>>,
     window_size: Option<Vec<u32>>,
     graphics: Option<String>,
@@ -465,6 +469,7 @@ pub fn known_keys(path: &[&str]) -> Option<&'static [&'static str]> {
             "background_compacting",
             "background_memory",
             "keep_running",
+            "remotes",
             "tools",
             "window_size",
             "graphics",
@@ -668,6 +673,7 @@ impl Config {
             background_compacting: raw.background_compacting.unwrap_or(false),
             background_memory: raw.background_memory.unwrap_or(false),
             keep_running: raw.keep_running.unwrap_or(true),
+            remotes: raw.remotes.unwrap_or_default(),
             tools_off: raw.tools.unwrap_or_default().into_iter().filter(|(name, on)| !on && TOOLS.contains(&name.as_str())).map(|(name, _)| name).collect(),
             window_size: raw.window_size.filter(|v| v.len() == 2 && window_size_ok(v[0], v[1])).map(|v| (v[0], v[1])),
             graphics: raw.graphics.as_deref().and_then(Graphics::parse).unwrap_or_default(),
@@ -745,6 +751,7 @@ mod tests {
             background_compacting: false,
             background_memory: false,
             keep_running: true,
+            remotes: Vec::new(),
             tools_off: Vec::new(),
             custom_theme: None,
             text_custom_dark: Vec::new(),

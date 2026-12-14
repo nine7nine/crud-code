@@ -358,6 +358,8 @@ pub struct Session {
     /// A host's tab (crate::host), opened here: whether the host is this computer. It answers
     /// Claude's requests of Crud-Code itself; this one only sends what the user does.
     pub hosted: Option<bool>,
+    /// A tab of another computer's host: that computer's name.
+    pub remote_name: Option<String>,
     /// The host's own: every line the engine said ({"o"}) and was sent ({"i"}), restarts and
     /// its end, for the windows following it.
     pub log: Option<Vec<Value>>,
@@ -529,6 +531,7 @@ impl Session {
             opts,
             engine: None,
             hosted: None,
+            remote_name: None,
             log: None,
             id_tag: String::new(),
             wake,
@@ -648,7 +651,10 @@ impl Session {
     /// builds the tab as it was.
     pub fn attach(&mut self, link: crate::host::Link) {
         self.hosted = Some(link.local());
-        self.id_tag = format!("w{}-", link.me());
+        self.id_tag = link.tag();
+        if !link.local() {
+            self.remote_name = Some(link.remote.name());
+        }
         self.engine = Some(Engine::hosted(link));
         self.alive = true;
         self.status = "starting".into();
@@ -656,6 +662,26 @@ impl Session {
         self.request(Req::Context { show: false, memory: false });
         self.request(Req::Settings);
         self.version += 1;
+    }
+
+    /// The host link this tab's engine is, if it's a host's tab.
+    pub fn link(&self) -> Option<&crate::host::Link> {
+        self.engine.as_ref().and_then(Engine::link)
+    }
+
+    /// Off its host (the link let go): a tab of its own again, its engine not started yet.
+    pub fn unhost(&mut self) {
+        self.engine = None;
+        self.hosted = None;
+        self.remote_name = None;
+        self.id_tag.clear();
+        self.alive = false;
+    }
+
+    /// Its own engine stopped (before a host takes the conversation on).
+    pub fn stop_engine(&mut self) {
+        self.engine = None;
+        self.alive = false;
     }
 
     /// The host's tab this is, if it's one.
@@ -1326,6 +1352,16 @@ impl Session {
                     self.apply(protocol::parse(v));
                 }
                 Ev::Sent(v) => self.took_sent(&v),
+                Ev::Link(up) => {
+                    self.status = if !up {
+                        "reconnecting"
+                    } else if self.busy {
+                        "responding"
+                    } else {
+                        "idle"
+                    }
+                    .into();
+                }
                 Ev::Restart => {
                     self.pending.clear();
                     self.reset_turns();
@@ -2408,6 +2444,14 @@ impl Session {
 
     /// A short title for the tab: the folder's name.
     pub fn title(&self) -> String {
+        match &self.remote_name {
+            Some(host) => format!("{}@{host}", self.own_title()),
+            None => self.own_title(),
+        }
+    }
+
+    /// Its title without the computer it runs on.
+    pub fn own_title(&self) -> String {
         if let Some(n) = &self.name {
             return n.clone();
         }

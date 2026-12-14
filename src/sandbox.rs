@@ -373,6 +373,7 @@ mod tests {
             background_compacting: false,
             background_memory: false,
             keep_running: true,
+            remotes: Vec::new(),
             tools_off: Vec::new(),
             custom_theme: None,
             text_custom_dark: Vec::new(),

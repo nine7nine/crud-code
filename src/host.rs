@@ -4,15 +4,20 @@
 //! (what Claude said, and what was sent to it) and then following it live; what the window sends
 //! goes through the host. The host answers Crud-Code's own tools itself; questions and
 //! permissions wait for a window to answer them.
+//!
+//! A window keeps one `Remote` per host it knows (this computer's, and each SSH address): its
+//! connection comes back by itself when it drops, and the tabs open from it carry on from the
+//! last entry they had.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -23,15 +28,34 @@ use crate::session::Session;
 /// The protocol's version: a window and a host that say different ones don't talk.
 pub const VERSION: u64 = 1;
 
-/// The host's socket, beside the window's own (one per config).
+/// How much of a resumed conversation a window is sent to show (its end).
+const HISTORY_MAX: u64 = 8 << 20;
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// The host's socket, beside the window's own (one per config). Over SSH there may be no
+/// XDG_RUNTIME_DIR: the login's runtime folder is still where the host is.
 pub fn socket_path() -> PathBuf {
-    crate::instance::socket_path().with_extension("host.sock")
+    let own = crate::instance::socket_path().with_extension("host.sock");
+    if std::env::var_os("XDG_RUNTIME_DIR").is_none() {
+        let run = PathBuf::from(format!("/run/user/{}", rustix::process::getuid().as_raw()));
+        if run.is_dir()
+            && let Some(n) = own.file_name()
+        {
+            return run.join("crud-code").join(n);
+        }
+    }
+    own
 }
 
 /// This computer's name, as hosts are known by.
 pub fn hostname() -> String {
     std::fs::read_to_string("/proc/sys/kernel/hostname").map(|s| s.trim().to_string()).unwrap_or_else(|_| "this computer".into())
 }
+
+// ------------------------------------------------------------------------------- the host ---
 
 enum In {
     Open(u64, UnixStream),
@@ -49,6 +73,9 @@ struct Tab {
     seq: u64,
     /// The windows following it.
     subs: Vec<u64>,
+    /// A resumed conversation's transcript, and how long it was when the tab started (what came
+    /// before is its history; what came after is in the log).
+    hist: Option<(PathBuf, u64)>,
 }
 
 struct Host {
@@ -58,6 +85,14 @@ struct Host {
     tabs: Vec<Tab>,
     next: u64,
     conns: HashMap<u64, UnixStream>,
+    /// This run of the host (a window that comes back to a different one starts over).
+    boot: String,
+    /// Connections from another computer (through `--attach-stdio`).
+    relayed: HashSet<u64>,
+    /// Connections that said hello (the ones told about the tabs).
+    greeted: HashSet<u64>,
+    /// The tab list as the windows last had it.
+    shown: Value,
 }
 
 /// `crud-code --host`: serve until stopped. The exit status.
@@ -84,20 +119,20 @@ pub fn run(bin: String) -> i32 {
     let wake: Waker = {
         let tx = Mutex::new(tx.clone());
         Arc::new(move || {
-            if let Ok(t) = tx.lock() {
-                let _ = t.send(In::Wake);
-            }
+            let _ = lock(&tx).send(In::Wake);
         })
     };
     std::thread::spawn(move || accept(listener, tx));
     eprintln!("crud-code: host listening at {}", path.display());
-    let mut h = Host { cfg: crate::config::Config::load(), bin, wake, tabs: Vec::new(), next: 1, conns: HashMap::new() };
+    let boot = format!("{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+    let mut h = Host { cfg: crate::config::Config::load(), bin, wake, tabs: Vec::new(), next: 1, conns: HashMap::new(), boot, relayed: HashSet::new(), greeted: HashSet::new(), shown: Value::Null };
     while let Ok(first) = rx.recv() {
         h.take(first);
         while let Ok(m) = rx.try_recv() {
             h.take(m);
         }
         h.pump();
+        h.show_tabs();
     }
     0
 }
@@ -142,12 +177,19 @@ impl Host {
                     }
                     self.say(c, &r);
                 }
+                if v["op"] == "hello" {
+                    self.greeted.insert(c);
+                    let t = json!({"ev": "tabs", "tabs": self.list()});
+                    self.say(c, &t);
+                }
             }
         }
     }
 
     fn drop_conn(&mut self, id: u64) {
         self.conns.remove(&id);
+        self.relayed.remove(&id);
+        self.greeted.remove(&id);
         for t in &mut self.tabs {
             t.subs.retain(|&c| c != id);
         }
@@ -162,12 +204,33 @@ impl Host {
         }
     }
 
+    /// The tab list to every window, when it changed.
+    fn show_tabs(&mut self) {
+        let now = json!(self.list());
+        if now == self.shown {
+            return;
+        }
+        let msg = json!({"ev": "tabs", "tabs": now});
+        self.shown = now;
+        for c in self.greeted.iter().copied().collect::<Vec<_>>() {
+            self.say(c, &msg);
+        }
+    }
+
     /// A window's request: the reply, if it gets one.
     fn op(&mut self, c: u64, v: &Value) -> Option<Value> {
         let tab = v["tab"].as_u64().unwrap_or(0);
         let t = self.tabs.iter_mut().find(|t| t.id == tab);
         match v["op"].as_str().unwrap_or("") {
-            "hello" => Some(json!({"ev": "hello", "version": VERSION, "conn": c, "name": hostname()})),
+            "hello" => {
+                let accounts: Vec<&str> = self.cfg.accounts.iter().map(|a| a.name.as_str()).collect();
+                Some(json!({"ev": "hello", "version": VERSION, "conn": c, "name": hostname(), "boot": self.boot, "accounts": accounts}))
+            }
+            // Said by `--attach-stdio` itself, before what it relays.
+            "relay" => {
+                self.relayed.insert(c);
+                None
+            }
             "list" => Some(json!({"ev": "tabs", "tabs": self.list()})),
             "new" => Some(match self.new_tab(v) {
                 Ok(id) => json!({"ev": "new", "tab": id}),
@@ -181,6 +244,11 @@ impl Host {
                 }
                 let lines: Vec<Value> = t.log.iter().filter(|e| e["n"].as_u64().unwrap_or(0) >= from).cloned().collect();
                 Some(json!({"ev": "log", "tab": tab, "lines": lines}))
+            }
+            "history" => {
+                let Some(t) = t else { return Some(json!({"ev": "error", "error": "that tab is gone"})) };
+                let text = t.hist.as_ref().map(|(p, len)| history_text(p, *len)).unwrap_or_default();
+                Some(json!({"ev": "history", "tab": tab, "text": text}))
             }
             "detach" => {
                 if let Some(t) = t {
@@ -201,13 +269,14 @@ impl Host {
                 None
             }
             "close" => {
-                let i = self.tabs.iter().position(|t| t.id == tab)?;
+                let Some(i) = self.tabs.iter().position(|t| t.id == tab) else { return Some(json!({"ev": "closed", "tab": tab})) };
                 let t = self.tabs.remove(i);
                 for s in t.subs {
                     self.say(s, &json!({"ev": "gone", "tab": tab}));
                 }
                 Some(json!({"ev": "closed", "tab": tab}))
             }
+            "stop" if self.relayed.contains(&c) => Some(json!({"ev": "error", "error": "the host is stopped from its own computer"})),
             "stop" => {
                 let _ = std::fs::remove_file(socket_path());
                 // (exit runs no destructors: the engines go first.)
@@ -221,7 +290,10 @@ impl Host {
     fn list(&self) -> Vec<Value> {
         self.tabs
             .iter()
-            .map(|t| json!({"tab": t.id, "account": t.s.account.name, "cwd": t.s.cwd, "title": t.s.title(), "busy": t.s.busy, "status": t.s.status, "asks": t.s.perm.is_some(), "alive": t.s.alive}))
+            .map(|t| {
+                json!({"tab": t.id, "account": t.s.account.name, "work": t.s.account.is_work(), "cwd": t.s.cwd, "title": t.s.title(), "busy": t.s.busy,
+                    "status": t.s.status, "asks": t.s.perm.is_some(), "alive": t.s.alive, "resumed": t.hist.is_some()})
+            })
             .collect()
     }
 
@@ -235,15 +307,17 @@ impl Host {
         if !cwd.is_dir() {
             return Err(format!("{} isn't a folder here", crate::config::tilde(&cwd)));
         }
+        let resume = v["resume"].as_str().filter(|r| !r.is_empty()).map(String::from);
+        let hist = resume.as_deref().and_then(|id| crate::history::session(&account, &cwd, id)).and_then(|st| Some((st.path.clone(), std::fs::metadata(&st.path).ok()?.len())));
         let mut s = Session::new(account, cwd, self.bin.clone(), self.wake.clone());
         crate::prepare(&mut s, &self.cfg);
         // Handoffs are a window's business.
         s.handoff_tool = false;
         s.log = Some(Vec::new());
-        s.start(v["resume"].as_str().filter(|r| !r.is_empty()).map(String::from), false);
+        s.start(resume, false);
         let id = self.next;
         self.next += 1;
-        self.tabs.push(Tab { id, s, log: Vec::new(), seq: 0, subs: Vec::new() });
+        self.tabs.push(Tab { id, s, log: Vec::new(), seq: 0, subs: Vec::new(), hist });
         Ok(id)
     }
 
@@ -281,135 +355,67 @@ impl Host {
     }
 }
 
+/// A transcript's first `len` bytes (at most its last HISTORY_MAX of them, from a line's start).
+fn history_text(path: &Path, len: u64) -> String {
+    use std::io::{Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(path) else { return String::new() };
+    let from = len.saturating_sub(HISTORY_MAX);
+    if f.seek(SeekFrom::Start(from)).is_err() {
+        return String::new();
+    }
+    let mut buf = Vec::new();
+    if f.take(len - from).read_to_end(&mut buf).is_err() {
+        return String::new();
+    }
+    let start = if from > 0 { buf.iter().position(|&b| b == b'\n').map_or(buf.len(), |i| i + 1) } else { 0 };
+    String::from_utf8_lossy(&buf[start..]).into_owned()
+}
+
+// ----------------------------------------------------------------------------- a window's ---
+
 /// How a host tab's engine ended, as the host said (exit status, stderr's last lines).
 type Ended = Arc<Mutex<Option<(i32, Vec<String>)>>>;
 
-/// Where each attached tab's log goes (by tab), and how its engine ended.
-type Routes = Arc<Mutex<HashMap<u64, (Sender<Ev>, Ended)>>>;
+/// A tab open from a host: where its entries go, and the last one it had.
+struct Route {
+    tx: Sender<Ev>,
+    ended: Ended,
+    last: u64,
+}
 
-/// A window's connection to a host: this computer's (its socket), or another's (SSH).
-pub struct Client {
-    pub name: String,
-    /// Which connection this is, to the host (its log says who sent what).
-    pub me: u64,
-    pub local: bool,
+type Routes = Arc<Mutex<HashMap<u64, Route>>>;
+
+type Pipes = (Box<dyn Read + Send>, Box<dyn Write + Send>, Option<Arc<Mutex<String>>>, Option<UnixStream>);
+
+/// One connection to a host.
+struct Client {
+    me: u64,
     w: Mutex<Box<dyn Write + Send>>,
-    routes: Routes,
+    alive: AtomicBool,
     replies: Mutex<Receiver<Value>>,
-    alive: Arc<AtomicBool>,
-    asked: std::sync::atomic::AtomicU64,
+    asked: AtomicU64,
+    /// ssh, for a host on another computer.
+    child: Arc<Mutex<Option<Child>>>,
 }
 
 impl Client {
-    /// The host on this computer, if one is running.
-    pub fn local(wake: Waker) -> Option<Arc<Client>> {
-        let s = UnixStream::connect(socket_path()).ok()?;
-        // A limit for the hello only.
-        s.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
-        let (r, t) = (s.try_clone().ok()?, s.try_clone().ok()?);
-        let c = Client::over(Box::new(r), Box::new(s), true, wake)?;
-        t.set_read_timeout(None).ok()?;
-        Some(c)
-    }
-
-    fn over(r: Box<dyn Read + Send>, mut w: Box<dyn Write + Send>, local: bool, wake: Waker) -> Option<Arc<Client>> {
-        let mut br = BufReader::new(r);
-        w.write_all(b"{\"op\":\"hello\"}\n").ok()?;
-        w.flush().ok()?;
-        let mut line = String::new();
-        br.read_line(&mut line).ok()?;
-        let hello: Value = serde_json::from_str(&line).ok()?;
-        if hello["version"].as_u64() != Some(VERSION) {
-            return None;
-        }
-        let me = hello["conn"].as_u64()?;
-        let routes: Routes = Arc::default();
-        let (rtx, rrx) = channel();
-        let alive = Arc::new(AtomicBool::new(true));
-        {
-            let (routes, alive) = (routes.clone(), alive.clone());
-            std::thread::spawn(move || {
-                // Back to waiting as long as it takes (the hello had a limit).
-                let mut lines = br.lines();
-                loop {
-                    let line = match lines.next() {
-                        Some(Ok(l)) => l,
-                        Some(Err(e)) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => continue,
-                        _ => break,
-                    };
-                    let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
-                    match v["ev"].as_str() {
-                        Some("log") => {
-                            let tab = v["tab"].as_u64().unwrap_or(0);
-                            let routes = routes.lock().unwrap_or_else(|p| p.into_inner());
-                            let Some((tx, ended)) = routes.get(&tab) else { continue };
-                            for e in v["lines"].as_array().into_iter().flatten() {
-                                let ev = if let Some(o) = e.get("o") {
-                                    Ev::Line(o.clone())
-                                } else if let Some(i) = e.get("i") {
-                                    if e["by"].as_u64() == Some(me) {
-                                        continue;
-                                    }
-                                    Ev::Sent(i.clone())
-                                } else if e.get("restart").is_some() {
-                                    Ev::Restart
-                                } else if let Some(c) = e.get("closed") {
-                                    let tail = e["stderr"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
-                                    *ended.lock().unwrap_or_else(|p| p.into_inner()) = Some((c.as_i64().unwrap_or(-1) as i32, tail));
-                                    Ev::Closed
-                                } else {
-                                    continue;
-                                };
-                                let _ = tx.send(ev);
-                            }
-                            wake();
-                        }
-                        Some("gone") => {
-                            let tab = v["tab"].as_u64().unwrap_or(0);
-                            if let Some((tx, ended)) = routes.lock().unwrap_or_else(|p| p.into_inner()).get(&tab) {
-                                *ended.lock().unwrap_or_else(|p| p.into_inner()) = Some((0, vec!["it was stopped on the host".into()]));
-                                let _ = tx.send(Ev::Closed);
-                            }
-                            wake();
-                        }
-                        _ => {
-                            let _ = rtx.send(v);
-                        }
-                    }
-                }
-                alive.store(false, Ordering::Release);
-                for (tx, ended) in routes.lock().unwrap_or_else(|p| p.into_inner()).values() {
-                    *ended.lock().unwrap_or_else(|p| p.into_inner()) = Some((-1, vec!["the connection to the host closed".into()]));
-                    let _ = tx.send(Ev::Closed);
-                }
-                wake();
-            });
-        }
-        let name = hello["name"].as_str().unwrap_or("host").to_string();
-        Some(Arc::new(Client { name, me, local, w: Mutex::new(w), routes, replies: Mutex::new(rrx), alive, asked: 0.into() }))
-    }
-
-    pub fn alive(&self) -> bool {
-        self.alive.load(Ordering::Acquire)
-    }
-
     fn send(&self, v: &Value) -> bool {
         let mut line = v.to_string();
         line.push('\n');
-        let mut w = self.w.lock().unwrap_or_else(|p| p.into_inner());
+        let mut w = lock(&self.w);
         w.write_all(line.as_bytes()).and_then(|_| w.flush()).is_ok()
     }
 
-    /// Ask the host something and wait for its answer (a few seconds at most).
-    pub fn ask(&self, mut v: Value) -> Option<Value> {
+    /// Ask the host something and wait for its answer (`secs` at most).
+    fn ask(&self, mut v: Value, secs: u64) -> Option<Value> {
         let id = self.asked.fetch_add(1, Ordering::Relaxed) + 1;
         v["id"] = json!(id);
-        let rx = self.replies.lock().unwrap_or_else(|p| p.into_inner());
+        let rx = lock(&self.replies);
         while rx.try_recv().is_ok() {}
         if !self.send(&v) {
             return None;
         }
-        let until = Instant::now() + Duration::from_secs(8);
+        let until = Instant::now() + Duration::from_secs(secs);
         loop {
             let left = until.checked_duration_since(Instant::now())?;
             match rx.recv_timeout(left) {
@@ -419,28 +425,457 @@ impl Client {
             }
         }
     }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        if let Some(mut c) = lock(&self.child).take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+/// How a host stands, for Settings.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Standing {
+    /// This computer's: no host running.
+    Off,
+    Connecting,
+    Up,
+    /// Crud-Code's key isn't on that computer yet (or that computer isn't trusted here yet).
+    NeedsSetup(String),
+    Failed(String),
+}
+
+#[derive(Default)]
+struct St {
+    client: Option<Arc<Client>>,
+    name: String,
+    boot: String,
+    accounts: Vec<String>,
+    tabs: Vec<Value>,
+    error: Option<String>,
+    setup: bool,
+    connecting: bool,
+    tries: u32,
+    next_try: Option<Instant>,
+    /// Every connection this window has had to it: its own sends aren't news to it.
+    mine: Vec<u64>,
+    /// What tabs sent while it was away.
+    queued: Vec<Value>,
+    wanted: bool,
+}
+
+/// A host a window knows: this computer's (`ssh` None), or one reached with `ssh <address>`.
+pub struct Remote {
+    pub ssh: Option<String>,
+    wake: Waker,
+    routes: Routes,
+    st: Mutex<St>,
+    changed: AtomicBool,
+}
+
+impl Remote {
+    pub fn new(ssh: Option<String>, wake: Waker) -> Arc<Remote> {
+        Arc::new(Remote { ssh, wake, routes: Arc::default(), st: Mutex::default(), changed: AtomicBool::new(true) })
+    }
+
+    pub fn local(&self) -> bool {
+        self.ssh.is_none()
+    }
+
+    /// What it's called: its own name once it said it (unless this computer has the same one:
+    /// then its address), else its address.
+    pub fn name(&self) -> String {
+        let st = lock(&self.st);
+        if !st.name.is_empty() && (self.local() || st.name != hostname()) {
+            return st.name.clone();
+        }
+        self.ssh.clone().unwrap_or_else(hostname)
+    }
+
+    pub fn standing(&self) -> Standing {
+        let st = lock(&self.st);
+        if st.client.is_some() {
+            Standing::Up
+        } else if st.connecting {
+            Standing::Connecting
+        } else if let Some(e) = &st.error {
+            if self.local() {
+                Standing::Off
+            } else if st.setup {
+                Standing::NeedsSetup(e.clone())
+            } else {
+                Standing::Failed(e.clone())
+            }
+        } else if self.local() {
+            Standing::Off
+        } else {
+            Standing::Connecting
+        }
+    }
+
+    pub fn tabs(&self) -> Vec<Value> {
+        let st = lock(&self.st);
+        if st.client.is_some() { st.tabs.clone() } else { Vec::new() }
+    }
+
+    pub fn accounts(&self) -> Vec<String> {
+        lock(&self.st).accounts.clone()
+    }
+
+    /// Something Settings shows changed since this was last asked.
+    pub fn take_changed(&self) -> bool {
+        self.changed.swap(false, Ordering::AcqRel)
+    }
+
+    fn changed(&self) {
+        self.changed.store(true, Ordering::Release);
+        (self.wake)();
+    }
+
+    /// Be connected (now, if it isn't, and again whenever it drops).
+    pub fn want(self: &Arc<Self>) {
+        {
+            let mut st = lock(&self.st);
+            st.wanted = true;
+            st.next_try = None;
+            st.tries = 0;
+        }
+        self.tick();
+    }
+
+    /// Connect again if it dropped and something wants it (called every frame: cheap).
+    pub fn tick(self: &Arc<Self>) {
+        let mut st = lock(&self.st);
+        if st.client.is_some() || st.connecting || st.next_try.is_some_and(|t| Instant::now() < t) {
+            return;
+        }
+        let routed = !lock(&self.routes).is_empty();
+        if !st.wanted && !routed {
+            return;
+        }
+        if self.local() && !socket_path().exists() {
+            st.error = Some("no host running".into());
+            st.next_try = Some(Instant::now() + Duration::from_secs(2));
+            drop(st);
+            // This computer's host is gone, and its tabs with it.
+            if routed {
+                self.close_all("the host stopped");
+            }
+            return;
+        }
+        st.connecting = true;
+        drop(st);
+        self.changed();
+        let me = self.clone();
+        std::thread::spawn(move || me.connect());
+    }
+
+    /// For this computer's host: connected now (it's quick), or why not.
+    pub fn connect_now(self: &Arc<Self>) -> Result<(), String> {
+        {
+            let mut st = lock(&self.st);
+            st.wanted = true;
+            if st.client.as_ref().is_some_and(|c| c.alive.load(Ordering::Acquire)) {
+                return Ok(());
+            }
+            if st.connecting {
+                return Err("connecting".into());
+            }
+            st.connecting = true;
+        }
+        self.connect();
+        let st = lock(&self.st);
+        if st.client.is_some() { Ok(()) } else { Err(st.error.clone().unwrap_or_else(|| "the host didn't answer".into())) }
+    }
+
+    fn close_all(&self, why: &str) {
+        for (_, r) in lock(&self.routes).drain() {
+            *lock(&r.ended) = Some((-1, vec![why.to_string()]));
+            let _ = r.tx.send(Ev::Closed);
+        }
+        lock(&self.st).queued.clear();
+        (self.wake)();
+    }
+
+    fn connect(self: &Arc<Self>) {
+        let r = self.open();
+        let mut st = lock(&self.st);
+        st.connecting = false;
+        match r {
+            Ok((client, hello)) => {
+                let boot = hello["boot"].as_str().unwrap_or("").to_string();
+                let again = !st.boot.is_empty() && st.boot != boot;
+                st.name = hello["name"].as_str().unwrap_or("").to_string();
+                st.accounts = hello["accounts"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
+                st.boot = boot;
+                st.error = None;
+                st.setup = false;
+                st.tries = 0;
+                st.next_try = None;
+                st.mine.push(client.me);
+                let queued = std::mem::take(&mut st.queued);
+                st.client = Some(client.clone());
+                drop(st);
+                self.changed();
+                if again {
+                    let name = self.name();
+                    self.close_all(&format!("the host on {name} started again"));
+                } else {
+                    for (tab, r) in lock(&self.routes).iter() {
+                        client.send(&json!({"op": "attach", "tab": tab, "from": r.last + 1}));
+                        let _ = r.tx.send(Ev::Link(true));
+                    }
+                    for v in queued {
+                        client.send(&v);
+                    }
+                }
+            }
+            Err((e, setup)) => {
+                st.error = Some(e);
+                st.setup = setup;
+                st.tries += 1;
+                let secs = [1, 2, 4, 8, 15, 30][(st.tries as usize - 1).min(5)];
+                st.next_try = Some(Instant::now() + Duration::from_secs(secs));
+                // Waiting to be set up: not tried again by itself.
+                if setup {
+                    st.wanted = false;
+                }
+                drop(st);
+                // This computer's host doesn't answer: it's gone, and its tabs with it.
+                if self.local() && !lock(&self.routes).is_empty() {
+                    self.close_all("the host stopped");
+                }
+                self.changed();
+            }
+        }
+    }
+
+    fn pipes(&self, child: &Arc<Mutex<Option<Child>>>) -> Result<Pipes, (String, bool)> {
+        match &self.ssh {
+            None => {
+                let s = UnixStream::connect(socket_path()).map_err(|e| (format!("no host running ({e})"), false))?;
+                // A limit for the hello only (taken off through the third handle).
+                let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                let r = s.try_clone().map_err(|e| (e.to_string(), false))?;
+                let t = s.try_clone().map_err(|e| (e.to_string(), false))?;
+                Ok((Box::new(r), Box::new(s), None, Some(t)))
+            }
+            Some(addr) => {
+                if !valid_address(addr) {
+                    return Err(("that address has characters ssh wouldn't take".into(), false));
+                }
+                let key = ensure_key().map_err(|e| (e, false))?;
+                let mut c = Command::new("ssh");
+                c.args(ssh_args(&key)).arg("--").arg(addr).args(["crud-code", "--attach-stdio"]);
+                let mut ch = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| (format!("can't run ssh: {e}"), false))?;
+                let (Some(i), Some(o), Some(e)) = (ch.stdin.take(), ch.stdout.take(), ch.stderr.take()) else { return Err(("ssh gave no pipes".into(), false)) };
+                let err: Arc<Mutex<String>> = Arc::default();
+                {
+                    let err = err.clone();
+                    std::thread::spawn(move || {
+                        for l in BufReader::new(e).lines().map_while(Result::ok) {
+                            let mut s = lock(&err);
+                            s.push_str(&l);
+                            s.push('\n');
+                            if s.len() > 4000 {
+                                let cut = (s.len() - 2000..s.len()).find(|&i| s.is_char_boundary(i)).unwrap_or(0);
+                                s.drain(..cut);
+                            }
+                        }
+                    });
+                }
+                *lock(child) = Some(ch);
+                Ok((Box::new(o), Box::new(i), Some(err), None))
+            }
+        }
+    }
+
+    /// A connection and its hello; else why not (true: it needs setting up).
+    fn open(self: &Arc<Self>) -> Result<(Arc<Client>, Value), (String, bool)> {
+        let child: Arc<Mutex<Option<Child>>> = Arc::default();
+        let (r, mut w, err, socket) = self.pipes(&child)?;
+        // Over SSH, the hello has a limit too: ssh goes if it hasn't come.
+        let greeted = Arc::new(AtomicBool::new(false));
+        if self.ssh.is_some() {
+            let (child, greeted) = (child.clone(), greeted.clone());
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(25));
+                if !greeted.load(Ordering::Acquire)
+                    && let Some(c) = lock(&child).as_mut()
+                {
+                    let _ = c.kill();
+                }
+            });
+        }
+        let mut br = BufReader::new(r);
+        let _ = w.write_all(b"{\"op\":\"hello\"}\n").and_then(|_| w.flush());
+        // (Anything before the hello isn't for this window yet.)
+        let mut hello = None;
+        for _ in 0..64 {
+            let mut line = String::new();
+            match br.read_line(&mut line) {
+                Ok(n) if n > 0 => {}
+                _ => break,
+            }
+            if let Ok(v) = serde_json::from_str::<Value>(&line)
+                && v["ev"] == "hello"
+            {
+                hello = Some(v);
+                break;
+            }
+        }
+        greeted.store(true, Ordering::Release);
+        let Some(hello) = hello else {
+            if let Some(mut c) = lock(&child).take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            // (Its stderr's last words, once it's had time to say them.)
+            std::thread::sleep(Duration::from_millis(150));
+            let said = err.map(|e| lock(&e).clone()).unwrap_or_default();
+            return Err(explain(&said));
+        };
+        if hello["version"].as_u64() != Some(VERSION) {
+            return Err(("its Crud-Code is a different version: update both".into(), false));
+        }
+        let me = hello["conn"].as_u64().ok_or(("no hello".to_string(), false))?;
+        if let Some(t) = socket {
+            let _ = t.set_read_timeout(None);
+        }
+        let (rtx, rrx) = channel();
+        let client = Arc::new(Client { me, w: Mutex::new(w), alive: AtomicBool::new(true), replies: Mutex::new(rrx), asked: 0.into(), child });
+        let (me2, weak) = (self.clone(), Arc::downgrade(&client));
+        std::thread::spawn(move || me2.read(br, rtx, weak));
+        Ok((client, hello))
+    }
+
+    /// The connection's reader: entries to their tabs, the tab list, replies.
+    fn read(self: Arc<Self>, br: BufReader<Box<dyn Read + Send>>, rtx: Sender<Value>, client: std::sync::Weak<Client>) {
+        let mut lines = br.lines();
+        while let Some(Ok(line)) = lines.next() {
+            let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+            match v["ev"].as_str() {
+                Some("log") => self.log(&v),
+                Some("gone") => {
+                    let tab = v["tab"].as_u64().unwrap_or(0);
+                    if let Some(r) = lock(&self.routes).remove(&tab) {
+                        *lock(&r.ended) = Some((0, vec!["it was stopped on the host".into()]));
+                        let _ = r.tx.send(Ev::Closed);
+                    }
+                    (self.wake)();
+                }
+                Some("tabs") => {
+                    lock(&self.st).tabs = v["tabs"].as_array().cloned().unwrap_or_default();
+                    self.changed();
+                    if v.get("re").is_some() {
+                        let _ = rtx.send(v);
+                    }
+                }
+                _ => {
+                    let _ = rtx.send(v);
+                }
+            }
+        }
+        if let Some(c) = client.upgrade() {
+            c.alive.store(false, Ordering::Release);
+            let mut st = lock(&self.st);
+            if st.client.as_ref().is_some_and(|x| Arc::ptr_eq(x, &c)) {
+                st.client = None;
+            }
+        }
+        for r in lock(&self.routes).values() {
+            let _ = r.tx.send(Ev::Link(false));
+        }
+        self.changed();
+    }
+
+    fn log(&self, v: &Value) {
+        let tab = v["tab"].as_u64().unwrap_or(0);
+        let mine = lock(&self.st).mine.clone();
+        let mut routes = lock(&self.routes);
+        let Some(r) = routes.get_mut(&tab) else { return };
+        for e in v["lines"].as_array().into_iter().flatten() {
+            let n = e["n"].as_u64().unwrap_or(0);
+            if n <= r.last {
+                continue;
+            }
+            r.last = n;
+            let ev = if let Some(o) = e.get("o") {
+                Ev::Line(o.clone())
+            } else if let Some(i) = e.get("i") {
+                if e["by"].as_u64().is_some_and(|b| mine.contains(&b)) {
+                    continue;
+                }
+                Ev::Sent(i.clone())
+            } else if e.get("restart").is_some() {
+                Ev::Restart
+            } else if let Some(c) = e.get("closed") {
+                let tail = e["stderr"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
+                *lock(&r.ended) = Some((c.as_i64().unwrap_or(-1) as i32, tail));
+                Ev::Closed
+            } else {
+                continue;
+            };
+            let _ = r.tx.send(ev);
+        }
+        drop(routes);
+        (self.wake)();
+    }
+
+    fn client(&self) -> Option<Arc<Client>> {
+        lock(&self.st).client.clone().filter(|c| c.alive.load(Ordering::Acquire))
+    }
+
+    /// To the host; `keep`: kept until it's back, if it's away.
+    fn send(&self, v: Value, keep: bool) {
+        match self.client() {
+            Some(c) if c.send(&v) => {}
+            _ if keep => lock(&self.st).queued.push(v),
+            _ => {}
+        }
+    }
+
+    /// Ask the host something on a thread of its own; `done` gets the answer (or why not).
+    pub fn ask(self: &Arc<Self>, v: Value, done: impl FnOnce(Result<Value, String>) + Send + 'static) {
+        let me = self.clone();
+        std::thread::spawn(move || done(me.ask_now(v)));
+    }
+
+    /// Ask and wait.
+    pub fn ask_now(&self, v: Value) -> Result<Value, String> {
+        let c = self.client().ok_or_else(|| format!("{} isn't connected", self.name()))?;
+        match c.ask(v, 20) {
+            Some(r) if r["ev"] == "error" => Err(r["error"].as_str().unwrap_or("it failed").to_string()),
+            Some(r) => Ok(r),
+            None => Err(format!("{} didn't answer", self.name())),
+        }
+    }
 
     /// Follow tab `tab`: its log from the start, then live.
     pub fn link(self: &Arc<Self>, tab: u64) -> Link {
         let (tx, rx) = channel();
         let ended: Ended = Arc::default();
-        self.routes.lock().unwrap_or_else(|p| p.into_inner()).insert(tab, (tx, ended.clone()));
-        self.send(&json!({"op": "attach", "tab": tab, "from": 0}));
-        Link { tab, client: self.clone(), rx, ended }
+        lock(&self.routes).insert(tab, Route { tx, ended: ended.clone(), last: 0 });
+        self.send(json!({"op": "attach", "tab": tab, "from": 0}), true);
+        Link { tab, remote: self.clone(), rx, ended }
     }
 }
 
 /// A host tab's engine, as a window's Session has it.
 pub struct Link {
     pub tab: u64,
-    client: Arc<Client>,
+    pub remote: Arc<Remote>,
     rx: Receiver<Ev>,
     ended: Ended,
 }
 
 impl Link {
     pub fn send(&self, line: &Value) -> bool {
-        self.client.send(&json!({"op": "send", "tab": self.tab, "line": line}))
+        self.remote.send(json!({"op": "send", "tab": self.tab, "line": line}), true);
+        true
     }
 
     pub fn drain(&self) -> Vec<Ev> {
@@ -448,48 +883,141 @@ impl Link {
     }
 
     pub fn exit_code(&self) -> Option<i32> {
-        self.ended.lock().ok()?.as_ref().map(|e| e.0)
+        lock(&self.ended).as_ref().map(|e| e.0)
     }
 
     pub fn stderr_tail(&self) -> Vec<String> {
-        self.ended.lock().ok().and_then(|e| e.as_ref().map(|e| e.1.clone())).unwrap_or_default()
+        lock(&self.ended).as_ref().map(|e| e.1.clone()).unwrap_or_default()
     }
 
     /// The host's engine started again (resuming or forking a conversation).
     pub fn restart(&self, resume: Option<&str>, fork: bool) {
-        self.client.send(&json!({"op": "restart", "tab": self.tab, "resume": resume, "fork": fork}));
+        self.remote.send(json!({"op": "restart", "tab": self.tab, "resume": resume, "fork": fork}), true);
     }
 
     /// The host is this computer (its tools' panels can be drawn here).
     pub fn local(&self) -> bool {
-        self.client.local
+        self.remote.local()
     }
 
-    pub fn me(&self) -> u64 {
-        self.client.me
+    /// What this window's request ids start with (unique among the host's windows).
+    pub fn tag(&self) -> String {
+        format!("w{}.{}-", safe_name(&hostname()), std::process::id())
     }
 }
 
 impl Drop for Link {
     fn drop(&mut self) {
-        self.client.routes.lock().unwrap_or_else(|p| p.into_inner()).remove(&self.tab);
-        self.client.send(&json!({"op": "detach", "tab": self.tab}));
+        lock(&self.remote.routes).remove(&self.tab);
+        self.remote.send(json!({"op": "detach", "tab": self.tab}), false);
     }
 }
 
-/// Start a host on this computer, on its own (it outlives what started it), and wait for its
-/// socket. True once it's there.
-pub fn start_host() -> bool {
+// --------------------------------------------------------------------------------- SSH ---
+
+/// Crud-Code's own SSH key (made the first time it's needed): what it reaches other computers
+/// with, so the user's own keys stay theirs.
+pub fn key_path() -> PathBuf {
+    crate::config::state_dir().join("remote").join("id_ed25519")
+}
+
+fn ensure_key() -> Result<PathBuf, String> {
+    let key = key_path();
+    if key.exists() && key.with_extension("pub").exists() {
+        return Ok(key);
+    }
+    let dir = key.parent().map(Path::to_path_buf).unwrap_or_default();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("can't make {}: {e}", dir.display()))?;
+    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    let out = Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-C"])
+        .arg(format!("crud-code@{}", safe_name(&hostname())))
+        .arg("-f")
+        .arg(&key)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("can't run ssh-keygen: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("ssh-keygen: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    Ok(key)
+}
+
+fn ssh_args(key: &Path) -> Vec<String> {
+    let mut a: Vec<String> = ["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-o", "IdentitiesOnly=yes", "-i"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    a.push(key.to_string_lossy().into_owned());
+    a
+}
+
+fn safe_name(s: &str) -> String {
+    s.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')).collect()
+}
+
+/// An address ssh takes as it is (`host`, `user@host`, an alias, `ssh://user@host:port`): no
+/// spaces, quotes or leading dash.
+pub fn valid_address(a: &str) -> bool {
+    !a.is_empty() && !a.starts_with('-') && a.len() < 200 && a.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '@' | '.' | '_' | '-' | ':' | '/' | '[' | ']' | '%'))
+}
+
+/// Why ssh didn't connect, from what it said; true: setting Crud-Code's key up there fixes it.
+fn explain(said: &str) -> (String, bool) {
+    let last = said.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+    if said.contains("Permission denied") || said.contains("Host key verification failed") || said.contains("host key is known") {
+        ("Crud-Code's key isn't set up there yet".into(), true)
+    } else if said.contains("command not found") || said.contains("crud-code: not found") {
+        ("Crud-Code isn't installed there".into(), false)
+    } else if said.contains("unexpected argument") || said.contains("attach-stdio") {
+        ("its Crud-Code is too old: update it there".into(), false)
+    } else if last.is_empty() {
+        ("it didn't answer".into(), false)
+    } else {
+        (last.trim_start_matches("ssh: ").to_string(), false)
+    }
+}
+
+/// The command that puts Crud-Code's key on `addr` (in the terminal: it may ask for a password,
+/// or to trust that computer the first time). The key there runs Crud-Code only.
+pub fn setup_command(addr: &str) -> Result<String, String> {
+    if !valid_address(addr) {
+        return Err("that address has characters ssh wouldn't take".into());
+    }
+    let key = ensure_key()?;
+    let public = std::fs::read_to_string(key.with_extension("pub")).map_err(|e| e.to_string())?;
+    let mut parts = public.split_whitespace();
+    let (Some(kind), Some(data)) = (parts.next(), parts.next()) else { return Err("Crud-Code's key is unreadable".into()) };
+    let ok = |s: &str| s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=' | '-'));
+    if !ok(kind) || !ok(data) {
+        return Err("Crud-Code's key is unreadable".into());
+    }
+    Ok(format!("ssh {addr} '{}'", setup_script(kind, data, &format!("crud-code@{}", safe_name(&hostname())))))
+}
+
+/// What the setup runs on the other computer: the key added once, able to run Crud-Code only.
+/// (Single-quoted for the shell here: it has no single quotes of its own.)
+fn setup_script(kind: &str, data: &str, label: &str) -> String {
+    format!(
+        "umask 077; mkdir -p ~/.ssh && (grep -qsF {data} ~/.ssh/authorized_keys || echo \"restrict,command=\\\"crud-code --attach-stdio\\\" {kind} {data} {label}\" >> ~/.ssh/authorized_keys) && echo Crud-Code can reach this computer now."
+    )
+}
+
+// ------------------------------------------------------------------------ starting one ---
+
+/// Start a host on this computer, on its own (it outlives what started it), its tabs running
+/// `bin`, and wait for its socket. True once it's there.
+pub fn start_host(bin: &str) -> bool {
     use std::os::unix::process::CommandExt;
     let Ok(exe) = std::env::current_exe() else { return false };
     let log = crate::config::state_dir().join("host.log");
     let _ = std::fs::create_dir_all(crate::config::state_dir());
-    let err = std::fs::OpenOptions::new().create(true).append(true).open(&log).map(std::process::Stdio::from).unwrap_or_else(|_| std::process::Stdio::null());
-    let spawned = std::process::Command::new(exe).arg("--host").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(err).process_group(0).spawn();
+    let err = std::fs::OpenOptions::new().create(true).append(true).open(&log).map(Stdio::from).unwrap_or_else(|_| Stdio::null());
+    let spawned = Command::new(exe).arg("--host").arg("--claude-bin").arg(bin).stdin(Stdio::null()).stdout(Stdio::null()).stderr(err).process_group(0).spawn();
     if spawned.is_err() {
         return false;
     }
-    let until = Instant::now() + Duration::from_secs(5);
+    let until = Instant::now() + Duration::from_secs(10);
     while Instant::now() < until {
         if UnixStream::connect(socket_path()).is_ok() {
             return true;
@@ -499,12 +1027,30 @@ pub fn start_host() -> bool {
     false
 }
 
+/// Bytes from `r` to `w` as they come, until `r` ends. (Not io::copy: under sshd its splice()
+/// path stalls and nothing gets through.)
+fn relay(r: &mut dyn Read, w: &mut dyn Write) {
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        match r.read(&mut buf) {
+            Ok(0) => return,
+            Ok(n) => {
+                if w.write_all(&buf[..n]).and_then(|_| w.flush()).is_err() {
+                    return;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return,
+        }
+    }
+}
+
 /// `crud-code --attach-stdio`: this computer's host on stdin and stdout (a window on another
 /// computer reaches it over SSH this way), starting one if none is running.
-pub fn attach_stdio() -> i32 {
+pub fn attach_stdio(bin: &str) -> i32 {
     let s = match UnixStream::connect(socket_path()) {
         Ok(s) => s,
-        Err(_) if start_host() => match UnixStream::connect(socket_path()) {
+        Err(_) if start_host(bin) => match UnixStream::connect(socket_path()) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("crud-code: can't reach the host: {e}");
@@ -517,11 +1063,64 @@ pub fn attach_stdio() -> i32 {
         }
     };
     let Ok(mut to) = s.try_clone() else { return 1 };
+    // Said before anything relayed, so the host knows this one comes from elsewhere.
+    if to.write_all(b"{\"op\":\"relay\"}\n").is_err() {
+        return 1;
+    }
     std::thread::spawn(move || {
-        let _ = std::io::copy(&mut std::io::stdin().lock(), &mut to);
+        relay(&mut std::io::stdin().lock(), &mut to);
         let _ = to.shutdown(std::net::Shutdown::Write);
     });
     let mut from = s;
-    let _ = std::io::copy(&mut from, &mut std::io::stdout().lock());
+    relay(&mut from, &mut std::io::stdout().lock());
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn addresses_ssh_takes_as_they_are() {
+        for a in ["box", "me@box", "me@100.101.5.7", "ssh://me@box.tail1234.ts.net:2222", "me@[fe80::1%eth0]"] {
+            assert!(valid_address(a), "{a}");
+        }
+        for a in ["", "-oProxyCommand=x", "me@box; rm", "a b", "me@'box'", "$(x)"] {
+            assert!(!valid_address(a), "{a}");
+        }
+    }
+
+    #[test]
+    fn what_ssh_said_explained() {
+        assert!(explain("me@box: Permission denied (publickey).\n").1);
+        assert!(explain("Host key verification failed.\n").1);
+        assert_eq!(explain("bash: line 1: crud-code: command not found\n").0, "Crud-Code isn't installed there");
+        assert_eq!(explain("ssh: Could not resolve hostname nope: Name or service not known\n"), ("Could not resolve hostname nope: Name or service not known".into(), false));
+    }
+
+    #[test]
+    fn the_setup_adds_the_key_once_running_crud_code_only() {
+        let home = std::env::temp_dir().join(format!("crud-setup-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        let script = setup_script("ssh-ed25519", "AAAAC3NzaC1lZDI1NTE5AAAAIExample+/=", "crud-code@box");
+        assert!(!script.contains('\''));
+        for _ in 0..2 {
+            let out = std::process::Command::new("sh").arg("-c").arg(&script).env("HOME", &home).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        }
+        let keys = std::fs::read_to_string(home.join(".ssh/authorized_keys")).unwrap();
+        assert_eq!(keys, "restrict,command=\"crud-code --attach-stdio\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample+/= crud-code@box\n");
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn history_starts_at_a_whole_line() {
+        let dir = std::env::temp_dir().join(format!("crud-hist-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("t.jsonl");
+        std::fs::write(&p, "{\"a\":1}\n{\"b\":2}\n{\"c\":3}\n").unwrap();
+        assert_eq!(history_text(&p, 16), "{\"a\":1}\n{\"b\":2}\n");
+        std::fs::remove_file(&p).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
 }
