@@ -1048,7 +1048,7 @@ fn main() {
                     let bands = p.bands().to_vec();
                     app.pic_hits = pics::draw_bands(&mut r, &mut d, &mut app.pics, &bands, &p.s.blocks, (gx, gy), cell);
                     (app.browse_hits, app.strips) = browse::draw(&mut r, &mut d, &mut app.pics, &bands, &mut p.s.blocks, (gx, gy), cell, app.mouse);
-                    (app.panel_hits, app.refit) = panel::draw(&mut r, &mut d, &bands, &p.s.blocks, (gx, gy), cell, app.mouse);
+                    (app.panel_hits, app.refit) = panel::draw(&mut r, &mut d, &bands, &p.s.blocks, (gx, gy), cell, app.mouse, panel::zoom(app.font_pt));
                     // A panel needs other rows than it was given: laid out again, drawn again.
                     app.dirty |= app.refit;
                 }

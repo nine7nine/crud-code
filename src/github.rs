@@ -133,6 +133,9 @@ pub struct Shown {
     pub scrolls: std::sync::Mutex<crate::bars::Scrolls>,
     /// Its parts' bars opened or shut against how they start.
     pub flipped: std::sync::Mutex<Vec<usize>>,
+    /// Its parts as they start (each one's number, and whether it starts open), as last drawn:
+    /// what "Expand all" and "Collapse all" turn.
+    pub starts: std::sync::Mutex<Vec<(usize, bool)>>,
     pub fit: crate::panel::Fit,
 }
 
@@ -315,7 +318,7 @@ impl Shown {
             }
             Data::One(d) => std::iter::once(d.repo.url.clone()).chain(d.commits.iter().map(|c| format!("{}/commit/{}", d.repo.url, c.sha))).collect(),
         };
-        Shown { data, links, scrolls: Default::default(), flipped: Default::default(), fit: crate::panel::Fit::default() }
+        Shown { data, links, scrolls: Default::default(), flipped: Default::default(), starts: Default::default(), fit: crate::panel::Fit::default() }
     }
 
     /// Rows it might take before it's drawn and known.
@@ -620,12 +623,16 @@ pub fn scroll(s: &Shown, lines: f32) -> bool {
     s.scrolls.lock().is_ok_and(|mut v| v.wheel(0, lines))
 }
 
-/// A click: a part opened or shut.
+/// A click: a part opened or shut, or all of them.
 pub fn act(s: &Shown, a: crate::panel::Act) {
-    if let crate::panel::Act::Fold(k) = a
-        && let Ok(mut v) = s.flipped.lock()
-    {
-        crate::bars::flip(&mut v, k as usize);
+    let Ok(mut v) = s.flipped.lock() else { return };
+    match a {
+        crate::panel::Act::Fold(k) => crate::bars::flip(&mut v, k as usize),
+        crate::panel::Act::All => {
+            let starts = s.starts.lock().map(|st| st.clone()).unwrap_or_default();
+            crate::bars::all(&starts, &mut v);
+        }
+        _ => {}
     }
 }
 
@@ -958,7 +965,6 @@ fn lay(d: &mut Desk, s: &Shown, x: f32, top: f32, w: f32, mouse: Option<(f32, f3
     let soft = desk::mix(l.fg, l.dim, 0.3);
     let flipped: Vec<usize> = s.flipped.lock().map(|v| v.clone()).unwrap_or_default();
     let mut y = top;
-    let right = bars::buttons(d, x + w, y + d.u(2.0), &[("Open on GitHub", Act::Link(0))], mouse, hit);
     // The header, then its parts.
     let (status, summary, parts): (Option<(&str, u32)>, bars::Words, Vec<Part>) = match &s.data {
         Data::List { owner, repos, cut, activity } => {
@@ -1044,6 +1050,12 @@ fn lay(d: &mut Desk, s: &Shown, x: f32, top: f32, w: f32, mouse: Option<(f32, f3
             (Some(status), summary, parts)
         }
     };
+    let starts: Vec<(usize, bool)> = parts.iter().map(|p| (p.id, p.open)).collect();
+    if let Ok(mut v) = s.starts.lock() {
+        v.clone_from(&starts);
+    }
+    let right = bars::buttons(d, x + w, y + d.u(2.0), &[("Open on GitHub", Act::Link(0))], mouse, hit);
+    let right = bars::all_button(d, x + d.u(160.0), right, y + d.u(2.0), &starts, &flipped, mouse, hit);
     y = bars::header(d, x, y, w, right, status, &summary) + d.u(8.0);
     if parts.is_empty() {
         return y - top;

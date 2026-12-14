@@ -196,11 +196,14 @@ pub struct Desk<'a> {
     pub look: Look,
     /// Display scale: logical pixels → physical.
     pub s: f32,
+    /// Text sizes × this (Crud-Code's own tools in the conversation: their text near the
+    /// conversation's, their bars and paddings as they were).
+    pub z: f32,
 }
 
 impl<'a> Desk<'a> {
     pub fn new(fonts: &'a mut Fonts, look: Look, scale: f32) -> Desk<'a> {
-        Desk { ops: Vec::new(), fonts, look, s: scale }
+        Desk { ops: Vec::new(), fonts, look, s: scale, z: 1.0 }
     }
 
     /// Logical pixels to physical.
@@ -268,7 +271,7 @@ impl<'a> Desk<'a> {
     }
 
     pub fn width(&mut self, s: &str, pt: f32, bold: bool) -> f32 {
-        self.fonts.ui_width_at(s, pt, bold)
+        self.fonts.ui_width_at(s, pt * self.z, bold)
     }
 
     /// Text vertically centred on `cy`; its width.
@@ -279,11 +282,11 @@ impl<'a> Desk<'a> {
 
     #[allow(clippy::too_many_arguments)]
     pub fn text_a(&mut self, x: f32, cy: f32, s: &str, pt: f32, bold: bool, c: u32, a: f32) -> f32 {
-        let (asc, desc) = self.fonts.ui_metrics_at(pt, bold);
+        let (asc, desc) = self.fonts.ui_metrics_at(pt * self.z, bold);
         let base = (cy + (asc + desc) / 2.0).round();
         let w = self.width(s, pt, bold);
         if !s.is_empty() {
-            self.ops.push(Op::Text { x: x.round(), base, s: s.to_string(), pt, bold, c, a });
+            self.ops.push(Op::Text { x: x.round(), base, s: s.to_string(), pt: pt * self.z, bold, c, a });
         }
         w
     }
@@ -297,7 +300,7 @@ impl<'a> Desk<'a> {
 
     /// The height of a line of text at `pt`.
     pub fn line_h(&mut self, pt: f32) -> f32 {
-        let (a, d) = self.fonts.ui_metrics_at(pt, false);
+        let (a, d) = self.fonts.ui_metrics_at(pt * self.z, false);
         (a - d).ceil()
     }
 

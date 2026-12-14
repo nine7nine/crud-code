@@ -10,6 +10,11 @@ use crate::desk::{self, Desk, Rect};
 pub const PAD: f32 = 14.0;
 /// A bar's height.
 pub const BAR: f32 = 36.0;
+/// Lines' pitch, × a line's height: close, as the text is as big as the conversation's and the
+/// rows no taller than they were.
+pub const LINE: f32 = 1.2;
+/// Small lines' pitch, × their height.
+pub const SMALL_LINE: f32 = 1.3;
 /// Bars' colours in turn: hues that don't read as a status.
 pub const HUES: [u32; 8] = [0x3e6fd0, 0x1f9488, 0x7b5fd1, 0xb7791f, 0x1d93a8, 0xc93d6a, 0x5f8a6e, 0x9b4fc2];
 
@@ -115,7 +120,7 @@ pub fn header(d: &mut Desk, x: f32, top: f32, w: f32, right: f32, status: Option
     let y = top + d.u(2.0);
     let bh = d.u(30.0);
     let cy = y + bh / 2.0;
-    let bp = (d.line_h(desk::BODY) * 1.32).round();
+    let bp = (d.line_h(desk::BODY) * LINE).round();
     let mut sx = x + d.u(2.0);
     if let Some((word, c)) = status {
         let pw = d.width(word, desk::SMALL, true) + d.u(20.0);
@@ -206,6 +211,30 @@ pub fn more(d: &mut Desk, said: &str, x: f32, y: f32, w: f32, tx: f32, mouse: Op
     }
     d.text(tx, y + rh / 2.0, said, desk::BODY, true, l.accent);
     (q, y + rh)
+}
+
+/// Whether every bar is open: `starts` says how each starts (its number, and whether open),
+/// `flipped` which are turned the other way.
+pub fn all_open(starts: &[(usize, bool)], flipped: &[usize]) -> bool {
+    starts.iter().all(|&(k, open)| open != flipped.contains(&k))
+}
+
+/// Every bar opened, or, if they all are, every one shut.
+pub fn all(starts: &[(usize, bool)], flipped: &mut Vec<usize>) {
+    let open = !all_open(starts, flipped);
+    *flipped = starts.iter().filter(|&&(_, s)| s != open).map(|&(k, _)| k).collect();
+}
+
+/// The button opening every bar ("Expand all"), or shutting them all ("Collapse all"), its
+/// right edge at `right`, as long as it stays right of `left` (none for fewer than two bars):
+/// the x left of it.
+#[allow(clippy::too_many_arguments)]
+pub fn all_button(d: &mut Desk, left: f32, right: f32, y: f32, starts: &[(usize, bool)], flipped: &[usize], mouse: Option<(f32, f32)>, hit: &mut dyn FnMut(Rect, crate::panel::Act)) -> f32 {
+    let label = if all_open(starts, flipped) { "Collapse all" } else { "Expand all" };
+    if starts.len() < 2 || right - d.width(label, desk::BODY, true) - d.u(26.0) < left {
+        return right;
+    }
+    buttons(d, right, y, &[(label, crate::panel::Act::All)], mouse, hit)
 }
 
 /// `k` in the set if it wasn't, out of it if it was (a bar's click turning its default round).

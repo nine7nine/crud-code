@@ -19,6 +19,10 @@ pub const TOOL: &str = "mcp__crud__show_report";
 const MOST_ROWS: usize = 500;
 /// A section's bullets, rows and bars shown before the rest wait behind "Show N more".
 const SHOWN: usize = 12;
+/// A section this short (in lines) starts open, if Claude didn't say which do…
+const SHORT: usize = 6;
+/// …as long as those open come to no more than this.
+const OPEN_ROWS: usize = 16;
 /// A sparkline's values at most.
 const MOST_SPARK: usize = 40;
 
@@ -58,7 +62,7 @@ pub fn definition() -> Value {
                         "total": {"type": "number", "description": "Left out: `done` is a percentage."},
                         "status": status()
                     }, "required": ["label", "done"]}},
-                    "open": {"type": "boolean", "description": "Shown open at first (sections start closed)."}
+                    "open": {"type": "boolean", "description": "Shown open at first. Left out on every section: the short ones start open, the long ones closed."}
                 }}}
             },
             "required": ["title"]
@@ -232,6 +236,10 @@ impl Section {
     fn items(&self) -> usize {
         self.bullets.len() + self.rows.len() + self.progress.len()
     }
+    /// About how many lines it takes, open.
+    fn size(&self) -> usize {
+        self.items() + self.text.lines().filter(|l| !l.trim().is_empty()).map(|l| 1 + l.chars().count() / 120).sum::<usize>() + usize::from(!self.columns.is_empty())
+    }
     /// Long: its items scroll in a window as tall as its first SHOWN.
     fn long(&self) -> bool {
         self.items() > SHOWN + 1
@@ -262,6 +270,9 @@ struct View {
     copied: Option<(Instant, u8)>,
     /// Sections the other way from how they start (closed; a report's only one, open).
     flipped: Vec<usize>,
+    /// Those that fold, as they start (each one's number, and whether it starts open), as last
+    /// drawn: what "Expand all" and "Collapse all" turn.
+    starts: Vec<(usize, bool)>,
     scrolls: crate::bars::Scrolls,
 }
 
@@ -305,12 +316,14 @@ impl Report {
         let s = |v: Option<&Value>| v.and_then(Value::as_str).map(str::trim).unwrap_or("").to_string();
         let mut left = MOST_ROWS;
         let mut sections = Vec::new();
+        let mut said_open = false;
         for v in input.get("sections").and_then(Value::as_array).into_iter().flatten() {
             if left == 0 {
                 break;
             }
             let mut sec =
                 Section { title: s(v.get("title")), text: s(v.get("text")), open: v.get("open").and_then(Value::as_bool).unwrap_or(false), preview: s(v.get("preview")), ..Section::default() };
+            said_open |= v.get("open").is_some_and(Value::is_boolean);
             for b in v.get("bullets").and_then(Value::as_array).into_iter().flatten() {
                 let (status, text) = match b {
                     Value::Object(m) => (Status::of(m.get("status")), s(m.get("text"))),
@@ -351,6 +364,17 @@ impl Report {
                 sec.progress.push(Prog { label: s(p.get("label")), frac, said, status });
             }
             sections.push(sec);
+        }
+        // Nobody said which start open: the short ones do, as far as about a screenful.
+        if !said_open {
+            let mut room = OPEN_ROWS;
+            for sec in sections.iter_mut().filter(|s| !s.title.is_empty() && s.has_body()) {
+                let n = sec.size();
+                if n <= SHORT && n <= room {
+                    sec.open = true;
+                    room -= n;
+                }
+            }
         }
         Report {
             title: s(input.get("title")),
@@ -551,12 +575,12 @@ fn draw_line(d: &mut Desk, x: f32, cy: f32, line: &Line, pt: f32, fg: u32) {
 
 /// A wrapped line's pitch: closer than lines apart, so a wrapped cell or bullet reads as one.
 fn tight(d: &mut Desk) -> f32 {
-    (d.line_h(desk::BODY) * 1.12).round()
+    (d.line_h(desk::BODY) * 1.02).round()
 }
 
 /// Text's line pitch at `pt`.
 pub(crate) fn pitch(d: &mut Desk, pt: f32) -> f32 {
-    (d.line_h(pt) * 1.32).round()
+    (d.line_h(pt) * crate::bars::LINE).round()
 }
 
 /// A status mark on a soft disc (radius `r`); none: a small dot.
@@ -837,6 +861,11 @@ pub fn act(r: &Report, a: Act) {
     match a {
         Act::Copy(k) => v.copied = Some((Instant::now(), k)),
         Act::Fold(k) => crate::bars::flip(&mut v.flipped, k as usize),
+        Act::All => {
+            let starts = std::mem::take(&mut v.starts);
+            crate::bars::all(&starts, &mut v.flipped);
+            v.starts = starts;
+        }
         _ => {}
     }
 }
@@ -885,10 +914,16 @@ fn lay(d: &mut Desk, rep: &Report, x: f32, top: f32, w: f32, mouse: Option<(f32,
         Ok(v) => (v.copied, v.flipped.clone(), (0..rep.sections.len()).map(|k| v.scrolls.off(k, d.s)).collect()),
         Err(_) => (None, Vec::new(), vec![0.0; rep.sections.len()]),
     };
-    // Its status and summary, the copy buttons beside them (its title is the call's own line).
+    // Its sections, and how each starts: closed, but a report's only one, and those Claude (or,
+    // if it didn't say, their shortness) opened.
+    let shown: Vec<usize> = (0..rep.sections.len()).filter(|&k| rep.sections[k].shows()).collect();
+    let alone = shown.len() == 1;
+    let starts: Vec<(usize, bool)> = shown.iter().filter(|&&k| !rep.sections[k].title.is_empty() && rep.sections[k].has_body()).map(|&k| (k, alone || rep.sections[k].open)).collect();
+    // Its status and summary, the buttons beside them (its title is the call's own line).
     let y = top + d.u(2.0);
     let bh = d.u(30.0);
     let bx = copy::buttons(d, x + w, y, copied, mouse, true, hit);
+    let bx = crate::bars::all_button(d, x + d.u(160.0), bx - d.u(8.0), y, &starts, &flipped, mouse, hit) + d.u(8.0);
     let cy = y + bh / 2.0;
     let mut sx = x + d.u(2.0);
     if let Some(s) = rep.status {
@@ -907,11 +942,9 @@ fn lay(d: &mut Desk, rep: &Report, x: f32, top: f32, w: f32, mouse: Option<(f32,
         bottom = bottom.max(ly);
     }
     // The sections in one card, each a bar: a click opens it under its bar, or closes it.
-    let shown: Vec<usize> = (0..rep.sections.len()).filter(|&k| rep.sections[k].shows()).collect();
     if shown.is_empty() {
         return bottom + d.u(4.0) - top;
     }
-    let alone = shown.len() == 1;
     let pad = d.u(PAD);
     let lead = shown.iter().map(|&k| bar_w(d, &rep.sections[k])).fold(0.0, f32::max).min((w - 2.0 * pad) * 0.4);
     let card_top = bottom + d.u(8.0);
@@ -926,6 +959,7 @@ fn lay(d: &mut Desk, rep: &Report, x: f32, top: f32, w: f32, mouse: Option<(f32,
         for (k, most) in rooms {
             v.scrolls.room(k, most, d.s);
         }
+        v.starts = starts;
     }
     y += d.u(3.0);
     under_card(d, mark, Rect::new(x, card_top, w, y - card_top));
@@ -952,7 +986,9 @@ fn preview(s: &Section) -> String {
             let pairs = s.rows.iter().map(|r| r.iter().map(|v| plain(&v.text)).filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" "));
             return pairs.filter(|p| !p.is_empty()).collect::<Vec<_>>().join("  ·  ");
         }
-        let keys = s.rows.iter().filter_map(|r| r.iter().map(|v| plain(&v.text)).find(|t| !t.is_empty()));
+        // Each row's first words, from its first column that isn't figures (a "#" says little).
+        let c = (0..s.right.len()).find(|&c| !s.right[c]).unwrap_or(0);
+        let keys = s.rows.iter().filter_map(|r| r.iter().skip(c).map(|v| plain(&v.text)).find(|t| !t.is_empty()));
         return keys.collect::<Vec<_>>().join(", ");
     }
     if !s.bullets.is_empty() {
@@ -1263,9 +1299,10 @@ mod tests {
         let mut d = Desk::new(&mut f, look, 1.0);
         let mut acts = Vec::new();
         let h = lay(&mut d, &r, 0.0, 0.0, 900.0, None, &mut |q, a| acts.push((q, a)));
-        assert_eq!(acts.iter().map(|a| a.1).collect::<Vec<_>>(), [Act::Copy(1), Act::Copy(0), Act::Fold(0), Act::Fold(1), Act::Fold(2)]);
+        assert_eq!(acts.iter().map(|a| a.1).collect::<Vec<_>>(), [Act::Copy(1), Act::Copy(0), Act::All, Act::Fold(0), Act::Fold(1), Act::Fold(2)]);
         assert!(acts.iter().all(|a| a.0.r() <= 900.5 && a.0.y + a.0.h <= h), "{acts:?} in {h}");
-        assert!(acts[..2].iter().all(|a| a.0.y < 10.0), "{acts:?}");
+        assert!(acts[..3].iter().all(|a| a.0.y < 10.0), "{acts:?}");
+        assert!(acts[2].0.r() < acts[1].0.x, "expand or collapse all, left of Copy: {acts:?}");
         act(&r, Act::Copy(0));
         assert!(r.view.lock().unwrap().copied.is_some_and(|c| c.1 == 0));
     }
@@ -1331,7 +1368,12 @@ mod tests {
     #[test]
     fn its_sections_are_bars_in_one_card_that_open_and_close() {
         let r = Report::new(&sample());
+        // Short, they start open; "Collapse all" shuts them.
+        let (_, t, _) = drawn(&r, 900.0);
+        assert!(t.iter().any(|s| s == "Collapse all") && t.iter().any(|s| s == "1 crash"), "{t:?}");
+        act(&r, Act::All);
         let (c, t, h) = drawn(&r, 900.0);
+        assert!(t.iter().any(|s| s == "Expand all"), "{t:?}");
         assert_eq!(c.len(), 1, "one card: {c:?}");
         assert!(c[0].h <= 3.0 * (crate::bars::BAR + 3.0) + 3.5, "three bars, closed: {c:?}");
         for want in ["What changed", "Parser handles {}  ·  Crash in lexer.rs", "fuzz-1, fuzz-2", "Parser 8 / 10, Docs 100%"] {
@@ -1346,10 +1388,40 @@ mod tests {
         assert!(h2 > h + 60.0 && c2[0].y == c[0].y, "{h} → {h2}");
         act(&r, Act::Fold(1));
         assert_eq!(drawn(&r, 900.0).2, h, "closed again: as it was");
+        // One open of three: "Expand all" opens the rest; then it says "Collapse all".
+        act(&r, Act::Fold(0));
+        act(&r, Act::All);
+        let (_, t, _) = drawn(&r, 900.0);
+        assert!(t.iter().any(|s| s == "1 crash") && t.iter().any(|s| s == "What changed") && t.iter().any(|s| s == "Collapse all"), "{t:?}");
+        assert!(!t.iter().any(|s| s == "fuzz-1, fuzz-2"), "{t:?}");
         // A report's only section starts open.
         let one = Report::new(&serde_json::json!({"sections": [bullets("a", 3)]}));
         let (_, t, _) = drawn(&one, 900.0);
         assert!(t.iter().any(|s| s == "a item 2"), "{t:?}");
+    }
+
+    #[test]
+    fn the_short_sections_start_open_unless_claude_said_which() {
+        let opens = |v: Value| Report::new(&v).sections.iter().map(|s| s.open).collect::<Vec<_>>();
+        // Short ones, as far as about a screenful; a long one closed.
+        let v = serde_json::json!({"sections": [bullets("a", 3), bullets("b", 9), bullets("c", 6), bullets("d", 5), bullets("e", 4)]});
+        assert_eq!(opens(v), [true, false, true, true, false]);
+        // Claude said which: as it said, the others closed.
+        let v = serde_json::json!({"sections": [bullets("a", 3), {"title": "b", "bullets": ["x"], "open": true}, bullets("c", 2)]});
+        assert_eq!(opens(v), [false, true, false]);
+        // A table's names take a line.
+        let v = serde_json::json!({"sections": [{"title": "t", "columns": ["x"], "rows": [[1], [2], [3], [4], [5], [6]]}, bullets("a", 6)]});
+        assert_eq!(opens(v), [false, true]);
+    }
+
+    #[test]
+    fn expand_all_steps_aside_when_theres_no_room() {
+        let r = Report::new(&sample());
+        let mut f = desk::test_fonts();
+        let mut d = Desk::new(&mut f, desk_look(), 1.0);
+        let mut acts = Vec::new();
+        lay(&mut d, &r, 0.0, 0.0, 260.0, None, &mut |q, a| acts.push((q, a)));
+        assert!(!acts.iter().any(|a| a.1 == Act::All) && acts.iter().all(|a| a.0.x >= 0.0), "{acts:?}");
     }
 
     #[test]

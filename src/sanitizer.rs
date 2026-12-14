@@ -867,6 +867,9 @@ pub struct View {
     pub all: bool,
     /// Problems' bars opened or shut against how they start.
     pub flipped: Vec<usize>,
+    /// The problems' bars as they start (each one's number, and whether it starts open), as
+    /// last drawn: what "Expand all" and "Collapse all" turn.
+    pub starts: Vec<(usize, bool)>,
 }
 
 impl View {
@@ -894,6 +897,11 @@ pub fn act(s: &Shown, a: crate::panel::Act) {
     match a {
         crate::panel::Act::Open(k) => crate::bars::flip(&mut v.open, k as usize),
         crate::panel::Act::Fold(k) => crate::bars::flip(&mut v.flipped, k as usize),
+        crate::panel::Act::All => {
+            let starts = std::mem::take(&mut v.starts);
+            crate::bars::all(&starts, &mut v.flipped);
+            v.starts = starts;
+        }
         crate::panel::Act::More => v.all = true,
         crate::panel::Act::Stacks => {
             v.stacks = !v.stacks;
@@ -975,8 +983,8 @@ fn lay(d: &mut crate::desk::Desk, s: &Shown, x: f32, top: f32, w: f32, mouse: Op
     };
     let under = |r: &Rect| mouse.is_some_and(|(mx, my)| r.contains(mx, my));
     let pad = d.u(bars::PAD);
-    let bp = (d.line_h(desk::BODY) * 1.32).round();
-    let sp = (d.line_h(desk::SMALL) * 1.45).round();
+    let bp = (d.line_h(desk::BODY) * bars::LINE).round();
+    let sp = (d.line_h(desk::SMALL) * bars::SMALL_LINE).round();
     let n = |k: usize, one: &str| format!("{k} {one}{}", if k == 1 { "" } else { "s" });
     let mut y = top;
 
@@ -1007,7 +1015,14 @@ fn lay(d: &mut crate::desk::Desk, s: &Shown, x: f32, top: f32, w: f32, mouse: Op
     if let Some(note) = &log.note {
         summary.push((note.clone(), l.warn));
     }
-    let mut right = x + w;
+    // The problems shown, and how each starts: those that would crash open, leaks shut (one
+    // alone, open).
+    let shown_n = if all { log.issues.len() } else { log.issues.len().min(SHOWN) };
+    let starts: Vec<(usize, bool)> = (0..shown_n).map(|k| (k, log.issues.len() == 1 || !log.issues[k].milder())).collect();
+    if let Ok(mut v) = s.view.lock() {
+        v.starts = starts.clone();
+    }
+    let mut right = bars::all_button(d, x + d.u(160.0), x + w, y + d.u(2.0), &starts, &flipped, mouse, hit);
     if log.issues.iter().any(|i| i.stacks.iter().any(|s| !s.frames.is_empty())) {
         right = bars::buttons(d, right, y + d.u(2.0), &[(if stacks { "Hide stacks" } else { "Show stacks" }, Act::Stacks)], mouse, hit);
     }

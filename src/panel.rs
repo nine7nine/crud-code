@@ -58,6 +58,8 @@ pub enum Act {
     Fold(u16),
     /// A long list's window (its number): the wheel scrolls it while the pointer is over it.
     Scroll(u16),
+    /// Every bar opened, or, if they all are, every one shut.
+    All,
 }
 
 /// A panel as tall as what it shows. Its text is measured when it's drawn, so the rows it needs
@@ -115,9 +117,17 @@ pub struct Hit {
     pub act: Act,
 }
 
+/// The text size of the tools drawn in bars, for the conversation's at `pt`: their body text as
+/// big as the conversation's (their bars and paddings stay as they are).
+pub fn zoom(pt: f32) -> f32 {
+    (pt / crate::desk::BODY).clamp(0.8, 1.6)
+}
+
 /// The tab's panels over the rows kept for them (`at`: the grid's corner, `cell`: a cell's size,
-/// `mouse`: where the pointer is). Backgrounds now; text in `d`, to play after. What to click,
-/// and whether a panel found it needs other rows than it has (draw again: it's laid out anew).
+/// `mouse`: where the pointer is, `zoom`: their text's, from [`zoom`]). Backgrounds now; text in
+/// `d`, to play after. What to click, and whether a panel found it needs other rows than it has
+/// (draw again: it's laid out anew).
+#[allow(clippy::too_many_arguments)]
 pub fn draw(
     r: &mut crate::render::Renderer,
     d: &mut crate::desk::Desk,
@@ -126,11 +136,15 @@ pub fn draw(
     at: (f32, f32),
     cell: (f32, f32),
     mouse: (f32, f32),
+    zoom: f32,
 ) -> (Vec<Hit>, bool) {
     let mut hits = Vec::new();
     let mut refit = false;
     for band in bands.iter().filter(|b| b.panel) {
-        match blocks.get(band.block).and_then(|b| b.panel.as_deref()) {
+        let panel = blocks.get(band.block).and_then(|b| b.panel.as_deref());
+        // Processes and profiles keep their own sizes.
+        d.z = if matches!(panel, Some(Panel::Processes(_) | Panel::Profile(_))) { 1.0 } else { zoom };
+        match panel {
             Some(Panel::Processes(live)) => crate::procs::draw(r, d, band, live, at, cell, mouse, &mut hits),
             Some(Panel::Profile(p)) => crate::profile::draw(r, d, band, p, at, cell, mouse, &mut hits),
             Some(Panel::Report(rep)) => {
@@ -161,6 +175,7 @@ pub fn draw(
             None => {}
         }
     }
+    d.z = 1.0;
     (hits, refit)
 }
 

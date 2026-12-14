@@ -2391,6 +2391,9 @@ pub struct View {
     pub copied: Option<(Instant, u8)>,
     /// Files' bars opened or closed from how they start.
     pub flipped: Vec<usize>,
+    /// The files' bars as they start (each one's number, and whether it starts open), as last
+    /// drawn: what "Expand all" and "Collapse all" turn.
+    pub starts: Vec<(usize, bool)>,
 }
 
 impl View {
@@ -2428,6 +2431,11 @@ pub fn act(s: &Shown, a: Act) {
         Act::Filter => v.errors_only = !v.errors_only,
         Act::Copy(k) => v.copied = Some((Instant::now(), k)),
         Act::Fold(g) => crate::bars::flip(&mut v.flipped, g as usize),
+        Act::All => {
+            let starts = std::mem::take(&mut v.starts);
+            crate::bars::all(&starts, &mut v.flipped);
+            v.starts = starts;
+        }
         _ => {}
     }
 }
@@ -2553,8 +2561,8 @@ fn lay(d: &mut crate::desk::Desk, s: &Shown, x: f32, top: f32, w: f32, mouse: Op
     };
     let under = |r: &Rect| mouse.is_some_and(|(mx, my)| r.contains(mx, my));
     let pad = d.u(bars::PAD);
-    let bp = (d.line_h(desk::BODY) * 1.32).round();
-    let sp = (d.line_h(desk::SMALL) * 1.45).round();
+    let bp = (d.line_h(desk::BODY) * bars::LINE).round();
+    let sp = (d.line_h(desk::SMALL) * bars::SMALL_LINE).round();
     let ch = d.cell().1;
     let mut y = top;
 
@@ -2591,6 +2599,14 @@ fn lay(d: &mut crate::desk::Desk, s: &Shown, x: f32, top: f32, w: f32, mouse: Op
     for n in &f.notes {
         summary.push((n.clone(), if n.starts_with("Only") || n.contains("-Werror") { l.warn } else { l.dim }));
     }
+    // The files, and how each starts: open with errors in it (or alone).
+    let gs = groups(f);
+    let alone = gs.len() == 1;
+    let starts: Vec<(usize, bool)> =
+        gs.iter().enumerate().map(|(g, (_, a, b))| (g, alone || f.problems[*a..*b].iter().any(|p| p.sev == Sev::Error))).filter(|&(_, errs)| !errors_only || errs).collect();
+    if let Ok(mut v) = s.view.lock() {
+        v.starts = starts.clone();
+    }
     let mut right = x + w;
     if !f.problems.is_empty() {
         let by = y + d.u(2.0);
@@ -2602,6 +2618,9 @@ fn lay(d: &mut crate::desk::Desk, s: &Shown, x: f32, top: f32, w: f32, mouse: Op
         }
         if f.problems.iter().any(Problem::opens) {
             toggles.push((if code_all { "Hide code" } else { "Show code" }, Act::Stacks));
+        }
+        if starts.len() > 1 {
+            toggles.push((if bars::all_open(&starts, &flipped) { "Collapse all" } else { "Expand all" }, Act::All));
         }
         while !toggles.is_empty() && right - toggles.iter().map(|t| d.width(t.0, desk::BODY, true) + d.u(34.0)).sum::<f32>() < x + d.u(320.0) {
             toggles.remove(0);
@@ -2632,8 +2651,6 @@ fn lay(d: &mut crate::desk::Desk, s: &Shown, x: f32, top: f32, w: f32, mouse: Op
     }
 
     // The problems: a bar for each file, those with errors open.
-    let gs = groups(f);
-    let alone = gs.len() == 1;
     let visible = |k: usize| !errors_only || f.problems[k].sev == Sev::Error;
     let mark = d.ops.len();
     let card_top = y;
