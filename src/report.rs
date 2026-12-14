@@ -976,6 +976,11 @@ fn preview(s: &Section) -> String {
         return plain(&s.preview);
     }
     if !s.rows.is_empty() {
+        // Names and values (no header): each with its value.
+        if s.columns.is_empty() && s.right.len() >= 2 {
+            let pairs = s.rows.iter().map(|r| r.iter().map(|v| plain(&v.text)).filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" "));
+            return pairs.filter(|p| !p.is_empty()).collect::<Vec<_>>().join("  ·  ");
+        }
         let keys = s.rows.iter().filter_map(|r| r.iter().map(|v| plain(&v.text)).find(|t| !t.is_empty()));
         return keys.collect::<Vec<_>>().join(", ");
     }
@@ -1360,6 +1365,18 @@ mod tests {
         let one = Report::new(&serde_json::json!({"sections": [bullets("a", 3)]}));
         let (_, t, _) = drawn(&one, 900.0);
         assert!(t.iter().any(|s| s == "a item 2"), "{t:?}");
+    }
+
+    #[test]
+    fn a_bar_previews_names_with_their_values_and_its_own_words_first() {
+        let r = Report::new(&serde_json::json!({"sections": [
+            {"title": "kv", "columns": ["", ""], "rows": [["Size", "9.8 MB"], ["Files", "11"]]},
+            {"title": "t", "columns": ["Package", "Size"], "rows": [["a", "1"], ["b", "2"]]},
+            {"title": "own", "rows": [["x", "y"]], "preview": "said so"}
+        ]}));
+        let p: Vec<String> = r.sections.iter().map(preview).collect();
+        assert_eq!(p, ["Size 9.8 MB  ·  Files 11", "a, b", "said so"]);
+        assert!(r.sections[0].columns.is_empty(), "no names: no header");
     }
 
     #[test]
