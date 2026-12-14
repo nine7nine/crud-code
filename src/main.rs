@@ -13,6 +13,7 @@
 //!   CRUD_SHADOW=0: no KWin window shadow.  Accounts: ~/.config/crud-code/config.json (config.rs).
 
 mod ask;
+mod bars;
 mod browse;
 mod browser;
 mod chrome;

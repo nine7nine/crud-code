@@ -1,0 +1,219 @@
+//! Bars that open: the look Crud-Code's own tools share (a report's sections, a build's files, a
+//! sanitizer's problems, a repository's parts). A header line (its status as a pill, a summary,
+//! its buttons at the right), then one card of bars, each washed softly in a hue of its own (as a
+//! file's kind tints its page), with a chevron, its title, a count, the worst of its marks while
+//! it's closed and a glimpse of what it holds; a click opens it under its bar, or closes it.
+
+use crate::desk::{self, Desk, Rect};
+
+/// A card's padding at the sides.
+pub const PAD: f32 = 14.0;
+/// A bar's height.
+pub const BAR: f32 = 36.0;
+/// Bars' colours in turn: hues that don't read as a status.
+pub const HUES: [u32; 8] = [0x3e6fd0, 0x1f9488, 0x7b5fd1, 0xb7791f, 0x1d93a8, 0xc93d6a, 0x5f8a6e, 0x9b4fc2];
+
+/// Words in their colours: a header's summary, a bar's tail.
+pub type Words = Vec<(String, u32)>;
+
+/// One section's bar.
+pub struct Bar<'a> {
+    pub title: &'a str,
+    /// Dim words after its title (a file's folder).
+    pub sub: &'a str,
+    /// How many things it holds (shown if more than one).
+    pub count: usize,
+    /// The worst of its marks, shown while it's closed: the mark and its colour.
+    pub worst: Option<(&'a str, u32)>,
+    /// Words at its right end, each in its colour ("1 error", "ASan").
+    pub tail: &'a [(String, u32)],
+    /// What it holds, in short, shown while it's closed.
+    pub preview: &'a str,
+    pub hue: u32,
+    pub open: bool,
+    /// It holds something (it opens).
+    pub folds: bool,
+}
+
+impl Bar<'_> {
+    /// Its title, count and mark: how far along the previews start, at least.
+    pub fn lead(&self, d: &mut Desk) -> f32 {
+        if self.title.is_empty() {
+            return 0.0;
+        }
+        d.width(self.title, desk::BODY, true) + if self.count > 1 { d.u(8.0) + d.width(&self.count.to_string(), desk::SMALL, false) } else { 0.0 } + if self.worst.is_some() { d.u(22.0) } else { 0.0 }
+    }
+}
+
+/// Where bars' previews start: after the widest of their titles, no further than 40% across.
+pub fn lead(d: &mut Desk, bars: &[Bar], w: f32) -> f32 {
+    bars.iter().map(|b| b.lead(d)).fold(0.0, f32::max).min((w - 2.0 * d.u(PAD)) * 0.4)
+}
+
+/// A bar from `top`, between `x` and `x + w`, its previews from `lead` past its title's start:
+/// where it can be clicked, and the y under it.
+pub fn bar(d: &mut Desk, b: &Bar, x: f32, top: f32, w: f32, lead: f32, mouse: Option<(f32, f32)>) -> (Rect, f32) {
+    let l = d.look;
+    let pad = d.u(PAD);
+    let (ix, right) = (x + pad, x + w - pad);
+    let tx = ix + d.u(18.0);
+    // Its words besides its title: softer than it, but as readable on its wash.
+    let soft = desk::mix(l.fg, l.dim, 0.3);
+    let y = top + d.u(3.0);
+    let bh = d.u(BAR);
+    let cy = y + bh / 2.0;
+    // Washed in its colour (more under the pointer).
+    let q = Rect::new(x + d.u(4.0), y + d.u(1.5), w - d.u(8.0), bh - d.u(3.0));
+    let hot = b.folds && mouse.is_some_and(|(mx, my)| q.contains(mx, my));
+    let wash = if l.light { 0.11 } else { 0.16 } + if hot { 0.08 } else { 0.0 };
+    d.frame(q, d.u(8.0), desk::mix(l.card, b.hue, wash), desk::mix(l.card_line, b.hue, 0.4));
+    if b.folds {
+        let c = desk::mix(b.hue, l.fg, 0.35);
+        if b.open {
+            d.chevron_down(ix + d.u(5.0), cy, c);
+        } else {
+            d.text(ix + d.u(2.0), cy, "›", desk::BIG, false, c);
+        }
+    }
+    // Its words at the right end, right to left.
+    let mut end = right;
+    for (t, c) in b.tail.iter().rev() {
+        end = d.text_right(end, cy, t, desk::SMALL, false, *c) - d.u(12.0);
+    }
+    let own = b.lead(d) - d.width(b.title, desk::BODY, true);
+    let title = d.fit(b.title, desk::BODY, true, (lead.max(own + d.u(40.0)) - own).min(end - tx - own).max(d.u(30.0)));
+    let mut cx = tx + d.text(tx, cy, &title, desk::BODY, true, l.fg);
+    if b.count > 1 {
+        cx += d.u(8.0);
+        cx += d.text(cx, cy, &b.count.to_string(), desk::SMALL, false, soft);
+    }
+    if let Some((m, c)) = b.worst.filter(|_| !b.open) {
+        badge(d, cx + d.u(15.0), cy, m, c, d.u(7.0), desk::SMALL);
+        cx += d.u(22.0);
+    }
+    // Its folder, then (closed) a glimpse of it, as room allows: as readable as the rest (never
+    // faint on its wash).
+    if !b.sub.is_empty() && end - cx > d.u(60.0) {
+        let s = d.fit_start(b.sub, desk::BODY, false, (end - cx - d.u(12.0)).min(if b.open { f32::MAX } else { d.u(280.0) }));
+        cx += d.u(12.0) + d.text(cx + d.u(12.0), cy, &s, desk::BODY, false, soft);
+    }
+    if !b.open && !b.preview.is_empty() {
+        let px = (tx + lead + d.u(24.0)).max(cx + d.u(16.0));
+        if end - px > d.u(60.0) {
+            let p = d.fit(b.preview, desk::BODY, false, end - px);
+            d.text(px, cy, &p, desk::BODY, false, soft);
+        }
+    }
+    (q, y + bh)
+}
+
+/// A tool's header line from `top`: its status as a pill (its word and colour), then its summary
+/// (pieces in their colours, " · " between them) as far as `right` (where its buttons start),
+/// wrapping, or under it all if there's no room beside. The y under it.
+pub fn header(d: &mut Desk, x: f32, top: f32, w: f32, right: f32, status: Option<(&str, u32)>, summary: &[(String, u32)]) -> f32 {
+    let l = d.look;
+    let y = top + d.u(2.0);
+    let bh = d.u(30.0);
+    let cy = y + bh / 2.0;
+    let bp = (d.line_h(desk::BODY) * 1.32).round();
+    let mut sx = x + d.u(2.0);
+    if let Some((word, c)) = status {
+        let pw = d.width(word, desk::SMALL, true) + d.u(20.0);
+        pill(d, sx + pw, cy, word, c);
+        sx += pw + d.u(10.0);
+    }
+    let mut bottom = y + bh;
+    if summary.is_empty() {
+        return bottom;
+    }
+    let room = right - d.u(16.0) - sx;
+    let (lx, lw, mut ly) = if room >= d.u(140.0) { (sx, room, cy - bp / 2.0) } else { (x + d.u(2.0), w - d.u(4.0), bottom + d.u(4.0)) };
+    // The pieces laid a word at a time, so a long one wraps where a word ends.
+    let sep = d.width(" · ", desk::BODY, false);
+    let space = d.width(" ", desk::BODY, false);
+    let mut px = lx;
+    for (k, (t, c)) in summary.iter().enumerate() {
+        if k > 0 {
+            if px + sep > lx + lw {
+                (px, ly) = (lx, ly + bp);
+            } else {
+                px += d.text(px, ly + bp / 2.0, " · ", desk::BODY, false, l.faint);
+            }
+        }
+        for (j, word) in t.split(' ').enumerate() {
+            let ww = d.width(word, desk::BODY, false);
+            if px > lx && px + ww > lx + lw {
+                (px, ly) = (lx, ly + bp);
+            } else if j > 0 {
+                px += space;
+            }
+            let word = if ww > lw { d.fit(word, desk::BODY, false, lw) } else { word.to_string() };
+            px += d.text(px, ly + bp / 2.0, &word, desk::BODY, false, *c);
+        }
+    }
+    bottom = bottom.max(ly + bp);
+    bottom
+}
+
+/// Buttons in a row, the last at `right`, from `y`: (label, lit?) each, with their acts; the x
+/// left of them.
+pub fn buttons<A: Copy>(d: &mut Desk, right: f32, y: f32, list: &[(&str, A)], mouse: Option<(f32, f32)>, hit: &mut dyn FnMut(Rect, A)) -> f32 {
+    let mut r = right;
+    for &(label, act) in list.iter().rev() {
+        let bw = d.width(label, desk::BODY, true) + d.u(26.0);
+        let q = Rect::new(r - bw, y, bw, d.u(30.0));
+        d.button(q, label, desk::Btn::Normal, mouse.is_some_and(|(mx, my)| q.contains(mx, my)));
+        hit(q, act);
+        r = q.x - d.u(8.0);
+    }
+    r
+}
+
+/// A rounded label in `c`, its right edge at `right`: its width.
+pub fn pill(d: &mut Desk, right: f32, cy: f32, text: &str, c: u32) -> f32 {
+    let l = d.look;
+    let h = d.u(22.0);
+    let w = d.width(text, desk::SMALL, true) + d.u(20.0);
+    let r = Rect::new(right - w, (cy - h / 2.0).round(), w, h);
+    d.fill(r, h / 2.0, desk::mix(l.card, c, if l.light { 0.14 } else { 0.2 }));
+    d.text(r.x + d.u(10.0), cy, text, desk::SMALL, true, c);
+    w
+}
+
+/// A mark in `c` on a soft disc of it (radius `r`).
+pub fn badge(d: &mut Desk, cx: f32, cy: f32, mark: &str, c: u32, r: f32, pt: f32) {
+    let l = d.look;
+    d.fill(Rect::new((cx - r).round(), (cy - r).round(), 2.0 * r, 2.0 * r), r, desk::mix(l.card, c, if l.light { 0.16 } else { 0.24 }));
+    let w = d.width(mark, pt, true);
+    d.text(cx - w / 2.0, cy, mark, pt, true, c);
+}
+
+/// What was drawn since `mark` put on a card `r` (drawn under it).
+pub fn under_card(d: &mut Desk, mark: usize, r: Rect) {
+    let over: Vec<desk::Op> = d.ops.drain(mark..).collect();
+    d.card(r);
+    d.ops.extend(over);
+}
+
+/// A "Show N more" row from `y` (at `tx`), between `x` and `x + w`: where it's clicked, the y
+/// under it.
+pub fn more(d: &mut Desk, said: &str, x: f32, y: f32, w: f32, tx: f32, mouse: Option<(f32, f32)>) -> (Rect, f32) {
+    let l = d.look;
+    let rh = d.u(32.0);
+    let q = Rect::new(x + d.u(5.0), y + d.u(3.0), w - d.u(10.0), rh - d.u(6.0));
+    if mouse.is_some_and(|(mx, my)| q.contains(mx, my)) {
+        d.fill(q, d.u(7.0), l.hover);
+    }
+    d.text(tx, y + rh / 2.0, said, desk::BODY, true, l.accent);
+    (q, y + rh)
+}
+
+/// `k` in the set if it wasn't, out of it if it was (a bar's click turning its default round).
+pub fn flip(set: &mut Vec<usize>, k: usize) {
+    match set.iter().position(|&o| o == k) {
+        Some(at) => {
+            set.remove(at);
+        }
+        None => set.push(k),
+    }
+}

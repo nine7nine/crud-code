@@ -578,21 +578,7 @@ fn badge(d: &mut Desk, cx: f32, cy: f32, st: Option<Status>, r: f32, pt: f32) {
         d.fill(Rect::new(cx - s, cy - s, 2.0 * s, 2.0 * s), s, l.faint);
         return;
     };
-    let c = st.colour(&l);
-    d.fill(Rect::new((cx - r).round(), (cy - r).round(), 2.0 * r, 2.0 * r), r, desk::mix(l.card, c, if l.light { 0.16 } else { 0.24 }));
-    let w = d.width(st.mark(), pt, true);
-    d.text(cx - w / 2.0, cy, st.mark(), pt, true, c);
-}
-
-/// A rounded label in `c`, its right edge at `right`: its width.
-fn pill(d: &mut Desk, right: f32, cy: f32, text: &str, c: u32) -> f32 {
-    let l = d.look;
-    let h = d.u(22.0);
-    let w = d.width(text, desk::SMALL, true) + d.u(20.0);
-    let r = Rect::new(right - w, (cy - h / 2.0).round(), w, h);
-    d.fill(r, h / 2.0, desk::mix(l.card, c, if l.light { 0.14 } else { 0.2 }));
-    d.text(r.x + d.u(10.0), cy, text, desk::SMALL, true, c);
-    w
+    crate::bars::badge(d, cx, cy, st.mark(), st.colour(&l), r, pt);
 }
 
 /// A bar `w` wide, `frac` of it in `c`, on a track.
@@ -695,9 +681,7 @@ fn draw_val(d: &mut Desk, x: f32, cy: f32, w: f32, v: &Val, right: bool, fg: u32
 
 /// What's drawn since `mark` goes over a card at `r` (drawn now, under it).
 pub(crate) fn under_card(d: &mut Desk, mark: usize, r: Rect) {
-    let over: Vec<desk::Op> = d.ops.drain(mark..).collect();
-    d.card(r);
-    d.ops.extend(over);
+    crate::bars::under_card(d, mark, r);
 }
 
 // -------------------------------------------------------------------------------- copying ---
@@ -856,16 +840,10 @@ pub fn markdown(r: &Report) -> String {
 /// A click on it: a copy button says so a moment; a section folds or opens, or opens whole.
 pub fn act(r: &Report, a: Act) {
     let Ok(mut v) = r.view.lock() else { return };
-    let flip = |set: &mut Vec<usize>, k: u16| match set.iter().position(|&o| o == k as usize) {
-        Some(at) => {
-            set.remove(at);
-        }
-        None => set.push(k as usize),
-    };
     match a {
         Act::Copy(k) => v.copied = Some((Instant::now(), k)),
-        Act::Fold(k) => flip(&mut v.flipped, k),
-        Act::Rest(k) => flip(&mut v.whole, k),
+        Act::Fold(k) => crate::bars::flip(&mut v.flipped, k as usize),
+        Act::Rest(k) => crate::bars::flip(&mut v.whole, k as usize),
         _ => {}
     }
 }
@@ -902,15 +880,9 @@ pub fn draw(d: &mut Desk, band: &Band, rep: &Report, at: (f32, f32), cell: (f32,
     h.map(|h| (h / ch).ceil() as usize)
 }
 
-/// A card's padding at the sides.
-const PAD: f32 = 14.0;
+use crate::bars::{HUES, PAD};
 /// Between a table's columns.
 const COL_GAP: f32 = 18.0;
-/// A section's bar.
-const BAR: f32 = 36.0;
-/// Sections' colours in turn, washed softly into their bars (as a file's kind tints its page):
-/// hues that don't read as a status.
-const HUES: [u32; 8] = [0x3e6fd0, 0x1f9488, 0x7b5fd1, 0xb7791f, 0x1d93a8, 0xc93d6a, 0x5f8a6e, 0x9b4fc2];
 
 /// The report drawn from (x, top), `w` wide (`mouse`: the pointer, if over it): its height.
 fn lay(d: &mut Desk, rep: &Report, x: f32, top: f32, w: f32, mouse: Option<(f32, f32)>, hit: &mut dyn FnMut(Rect, Act)) -> f32 {
@@ -928,7 +900,7 @@ fn lay(d: &mut Desk, rep: &Report, x: f32, top: f32, w: f32, mouse: Option<(f32,
     let mut sx = x + d.u(2.0);
     if let Some(s) = rep.status {
         let pw = d.width(s.word(), desk::SMALL, true) + d.u(20.0);
-        pill(d, sx + pw, cy, s.word(), s.colour(&l));
+        crate::bars::pill(d, sx + pw, cy, s.word(), s.colour(&l));
         sx += pw + d.u(10.0);
     }
     let mut bottom = y + bh;
@@ -1000,49 +972,21 @@ fn preview(s: &Section) -> String {
 fn section(d: &mut Desk, s: &Section, k: usize, hue: u32, x: f32, top: f32, w: f32, st: Fold, lead: f32, mouse: Option<(f32, f32)>, hit: &mut dyn FnMut(Rect, Act)) -> f32 {
     let l = d.look;
     let pad = d.u(PAD);
-    let (ix, right) = (x + pad, x + w - pad);
+    let ix = x + pad;
     let tx = ix + d.u(18.0);
     let body = s.has_body();
     let open = body && (st.open || s.title.is_empty());
     let mut y = top + d.u(3.0);
     if !s.title.is_empty() {
-        let bh = d.u(BAR);
-        let cy = y + bh / 2.0;
-        // Its bar, washed in its colour (more under the pointer).
-        let q = Rect::new(x + d.u(4.0), y + d.u(1.5), w - d.u(8.0), bh - d.u(3.0));
-        let hot = body && mouse.is_some_and(|(mx, my)| q.contains(mx, my));
-        let wash = if l.light { 0.11 } else { 0.16 } + if hot { 0.08 } else { 0.0 };
-        d.frame(q, d.u(8.0), desk::mix(l.card, hue, wash), desk::mix(l.card_line, hue, 0.4));
+        let title = plain(&s.title);
+        let worst = s.worst().map(|w| (w.mark(), w.colour(&l)));
+        let glimpse = if open || !body { String::new() } else { preview(s) };
+        let b = crate::bars::Bar { title: &title, sub: "", count: s.items() + s.more, worst, tail: &[], preview: &glimpse, hue, open, folds: body };
+        let (q, under) = crate::bars::bar(d, &b, x, top, w, lead, mouse);
         if body {
             hit(q, Act::Fold(k.min(u16::MAX as usize) as u16));
-            let c = desk::mix(hue, l.fg, 0.35);
-            if open {
-                d.chevron_down(ix + d.u(5.0), cy, c);
-            } else {
-                d.text(ix + d.u(2.0), cy, "›", desk::BIG, false, c);
-            }
         }
-        let n = s.items() + s.more;
-        let count = if n > 1 { n.to_string() } else { String::new() };
-        let worst = if open { None } else { s.worst() };
-        let tail = bar_w(d, s) - d.width(&plain(&s.title), desk::BODY, true);
-        let t = d.fit(&plain(&s.title), desk::BODY, true, (lead - tail).max(d.u(40.0)));
-        let mut cx = tx + d.text(tx, cy, &t, desk::BODY, true, l.fg);
-        if !count.is_empty() {
-            cx += d.u(8.0);
-            cx += d.text(cx, cy, &count, desk::SMALL, false, l.dim);
-        }
-        if worst.is_some() {
-            badge(d, cx + d.u(15.0), cy, worst, d.u(7.0), desk::SMALL);
-        }
-        if !open && body {
-            let px = tx + lead + d.u(24.0);
-            if right - px > d.u(60.0) {
-                let p = d.fit(&preview(s), desk::BODY, false, right - px);
-                d.text(px, cy, &p, desk::BODY, false, desk::mix(l.fg, l.dim, 0.3));
-            }
-        }
-        y += bh;
+        y = under;
     }
     if open {
         // (Under its title, and as far in.)
@@ -1348,7 +1292,7 @@ mod tests {
         let r = Report::new(&sample());
         let (c, t, h) = drawn(&r, 900.0);
         assert_eq!(c.len(), 1, "one card: {c:?}");
-        assert!(c[0].h <= 3.0 * (BAR + 3.0) + 3.5, "three bars, closed: {c:?}");
+        assert!(c[0].h <= 3.0 * (crate::bars::BAR + 3.0) + 3.5, "three bars, closed: {c:?}");
         for want in ["What changed", "Parser handles {}  ·  Crash in lexer.rs", "fuzz-1, fuzz-2", "Parser 8 / 10, Docs 100%"] {
             assert!(t.iter().any(|s| s == want), "a closed bar glimpses what it holds: {want} in {t:?}");
         }

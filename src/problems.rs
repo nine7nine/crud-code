@@ -2389,6 +2389,8 @@ pub struct View {
     pub all: bool,
     pub errors_only: bool,
     pub copied: Option<(Instant, u8)>,
+    /// Files' bars opened or closed from how they start.
+    pub flipped: Vec<usize>,
 }
 
 impl View {
@@ -2403,11 +2405,13 @@ impl Shown {
     }
     /// Rows it might take before it's drawn and known.
     pub fn guess(&self) -> usize {
+        // (As it first shows: a bar for each file, those with errors open.)
         let f = &self.found;
-        let shown = f.problems.len().min(SHOWN);
-        let groups = groups(f).iter().filter(|g| g.1 < shown).count();
+        let gs = groups(f);
+        let open: usize = gs.iter().filter(|g| gs.len() == 1 || f.problems[g.1..g.2].iter().any(|p| p.sev == Sev::Error)).map(|g| g.2 - g.1).sum();
+        let shown = open.min(SHOWN);
         let tail = if f.problems.is_empty() { f.tail.len() as f32 * 0.8 + 1.5 } else { 0.0 };
-        (4.0 + shown as f32 * 1.5 + groups as f32 * 1.4 + tail + if f.problems.len() > SHOWN { 1.7 } else { 0.0 }).ceil() as usize
+        (2.6 + gs.len() as f32 * 2.0 + shown as f32 * 1.45 + tail + if open > SHOWN { 1.7 } else { 0.0 }).ceil() as usize
     }
 }
 
@@ -2415,15 +2419,7 @@ impl Shown {
 pub fn act(s: &Shown, a: Act) {
     let Ok(mut v) = s.view.lock() else { return };
     match a {
-        Act::Open(k) => {
-            let k = k as usize;
-            match v.open.iter().position(|&o| o == k) {
-                Some(at) => {
-                    v.open.remove(at);
-                }
-                None => v.open.push(k),
-            }
-        }
+        Act::Open(k) => crate::bars::flip(&mut v.open, k as usize),
         Act::More => v.all = true,
         Act::Stacks => {
             v.code = !v.code;
@@ -2431,6 +2427,7 @@ pub fn act(s: &Shown, a: Act) {
         }
         Act::Filter => v.errors_only = !v.errors_only,
         Act::Copy(k) => v.copied = Some((Instant::now(), k)),
+        Act::Fold(g) => crate::bars::flip(&mut v.flipped, g as usize),
         _ => {}
     }
 }
@@ -2545,97 +2542,31 @@ fn code_line(d: &mut crate::desk::Desk, text: &str, dedent: usize, x: f32, top: 
 
 /// The log drawn from (x, top), `w` wide: its height. `hit`: something to click.
 fn lay(d: &mut crate::desk::Desk, s: &Shown, x: f32, top: f32, w: f32, mouse: Option<(f32, f32)>, hit: &mut dyn FnMut(crate::desk::Rect, Act)) -> f32 {
-    use crate::desk::{self, Btn, Rect};
+    use crate::bars;
+    use crate::desk::{self, Rect};
     let l = d.look;
     let f = &s.found;
-    let (code_all, all, errors_only, copied, open): (bool, bool, bool, Option<(Instant, u8)>, Vec<bool>) = match s.view.lock() {
-        Ok(v) => (v.code, v.all, v.errors_only, v.copied, (0..f.problems.len()).map(|k| v.is_open(k)).collect()),
-        Err(_) => (false, false, false, None, vec![false; f.problems.len()]),
+    let (code_all, all, errors_only, copied) = s.view.lock().map_or((false, false, false, None), |v| (v.code, v.all, v.errors_only, v.copied));
+    let (open, flipped): (Vec<bool>, Vec<usize>) = match s.view.lock() {
+        Ok(v) => ((0..f.problems.len()).map(|k| v.is_open(k)).collect(), v.flipped.clone()),
+        Err(_) => (vec![false; f.problems.len()], Vec::new()),
     };
     let under = |r: &Rect| mouse.is_some_and(|(mx, my)| r.contains(mx, my));
-    let pad = d.u(16.0);
+    let pad = d.u(bars::PAD);
     let bp = (d.line_h(desk::BODY) * 1.32).round();
     let sp = (d.line_h(desk::SMALL) * 1.45).round();
     let ch = d.cell().1;
-    let mut y = top + d.u(4.0);
+    let mut y = top;
 
-    // The header: how it went, what was run, the counts, what failed, the buttons.
+    // The header: how it went, the counts, who said them, what failed; its buttons.
     let (errors, warnings) = (f.errors(), f.warnings());
-    let worst = if errors > 0 || (f.problems.is_empty() && f.failed_run()) {
-        ("✗", l.err)
+    let status = if errors > 0 || (f.problems.is_empty() && f.failed_run()) {
+        ("Failed", l.err)
     } else if warnings > 0 {
-        ("!", l.warn)
+        ("Warnings", l.warn)
     } else {
-        ("✓", l.ok)
+        ("Clean", l.ok)
     };
-    let vp = d.u(10.0);
-    let icon = d.u(15.0);
-    let tx = x + pad + icon * 2.0 + d.u(12.0);
-    let tp = (d.line_h(desk::BIG) * 1.3).round();
-    let mut right = x + w - pad;
-    let mut info: Vec<(String, u32)> = Vec::new();
-    if !f.failed.is_empty() {
-        info.push((format!("Failed: {}", f.failed.join(", ")), l.err));
-    }
-    if let Some(t) = f.tests_said() {
-        info.push((format!("Tests: {t}"), if f.tests.is_some_and(|t| t.1 > 0) { l.err } else { l.ok }));
-    }
-    if let Some(e) = f.exit.filter(|e| *e != 0) {
-        info.push((format!("Exited with {e}"), l.dim));
-    }
-    for n in &f.notes {
-        info.push((n.clone(), if n.starts_with("Only") || n.contains("-Werror") { l.warn } else { l.dim }));
-    }
-    // What failed, the tests, the exit and the notes: on a line together, as many as fit.
-    let info_w = x + w - pad - tx;
-    let sep_w = d.width(" · ", desk::SMALL, false);
-    let mut info_lines: Vec<Vec<(String, u32)>> = Vec::new();
-    let mut used = 0.0;
-    for (t, c) in &info {
-        let tw = d.width(t, desk::SMALL, false);
-        match info_lines.last_mut() {
-            Some(line) if used + sep_w + tw <= info_w => {
-                line.push((t.clone(), *c));
-                used += sep_w + tw;
-            }
-            _ => {
-                let t = d.fit(t, desk::SMALL, false, info_w);
-                used = d.width(&t, desk::SMALL, false);
-                info_lines.push(vec![(t, *c)]);
-            }
-        }
-    }
-    let text_h = tp + bp + info_lines.len() as f32 * sp;
-    let hh = vp * 2.0 + text_h.max(icon * 2.0);
-    d.card(Rect::new(x, y, w, hh));
-    disc(d, x + pad + icon, y + vp + icon, icon, worst.0, worst.1, desk::BIG);
-    let ty = y + vp + ((icon * 2.0 - text_h).max(0.0) / 2.0).round();
-    let by = (ty + tp / 2.0 - d.u(15.0)).round();
-    if !f.problems.is_empty() {
-        right = copy::buttons(d, right, by, copied, mouse, false, hit) - d.u(8.0);
-        // The view's switches, while there's room for them and a title.
-        let has_code = f.problems.iter().any(Problem::opens);
-        let mut toggles: Vec<(&str, Act)> = Vec::new();
-        if has_code {
-            toggles.push((if code_all { "Hide code" } else { "Show code" }, Act::Stacks));
-        }
-        if errors > 0 && warnings + (f.problems.len() - errors - warnings) > 0 {
-            toggles.push((if errors_only { "All problems" } else { "Errors only" }, Act::Filter));
-        }
-        for (label, act) in toggles {
-            let bw = d.width(label, desk::BODY, true) + d.u(26.0);
-            if right - bw < tx + d.u(180.0) {
-                break;
-            }
-            let q = Rect::new(right - bw, by, bw, d.u(30.0));
-            d.button(q, label, Btn::Normal, under(&q));
-            hit(q, act);
-            right = q.x - d.u(8.0);
-        }
-    }
-    let title = d.fit(&f.name(), desk::BIG, true, (right - tx - d.u(8.0)).max(d.u(40.0)));
-    d.text(tx, ty + tp / 2.0, &title, desk::BIG, true, l.fg);
-    // The counts, then who said them as pills.
     let counts = if f.problems.is_empty() && !f.failed_run() {
         "No problems found".to_string()
     } else if f.problems.is_empty() {
@@ -2643,32 +2574,41 @@ fn lay(d: &mut crate::desk::Desk, s: &Shown, x: f32, top: f32, w: f32, mouse: Op
     } else {
         said_lines(f)[0].clone()
     };
-    let mut cx = tx + d.text(tx, ty + tp + bp / 2.0, &counts, desk::BODY, false, l.dim) + d.u(12.0);
-    for t in &f.tools {
-        let name = t.as_str();
-        if name.is_empty() {
-            continue;
-        }
-        let tw = d.width(name, desk::SMALL, true) + d.u(16.0);
-        if cx + tw > x + w - pad {
-            break;
-        }
-        let q = Rect::new(cx, (ty + tp + bp / 2.0 - d.u(10.0)).round(), tw, d.u(20.0));
-        d.fill(q, q.h / 2.0, desk::mix(l.card, l.fg, if l.light { 0.07 } else { 0.09 }));
-        d.text(q.x + d.u(8.0), q.cy(), name, desk::SMALL, true, l.dim);
-        cx = q.r() + d.u(6.0);
+    let mut summary: Vec<(String, u32)> = vec![(counts, l.fg)];
+    let tools: Vec<&str> = f.tools.iter().map(String::as_str).filter(|t| !t.is_empty()).collect();
+    if !tools.is_empty() {
+        summary.push((tools.join(", "), l.dim));
     }
-    for (k, line) in info_lines.iter().enumerate() {
-        let cy = ty + tp + bp + k as f32 * sp + sp / 2.0;
-        let mut ix = tx;
-        for (j, (t, c)) in line.iter().enumerate() {
-            if j > 0 {
-                ix += d.text(ix, cy, " · ", desk::SMALL, false, l.faint);
-            }
-            ix += d.text(ix, cy, t, desk::SMALL, false, *c);
-        }
+    if !f.failed.is_empty() {
+        summary.push((format!("Failed: {}", f.failed.join(", ")), l.err));
     }
-    y += hh + d.u(8.0);
+    if let Some(t) = f.tests_said() {
+        summary.push((format!("Tests: {t}"), if f.tests.is_some_and(|t| t.1 > 0) { l.err } else { l.ok }));
+    }
+    if let Some(e) = f.exit.filter(|e| *e != 0) {
+        summary.push((format!("Exited with {e}"), l.dim));
+    }
+    for n in &f.notes {
+        summary.push((n.clone(), if n.starts_with("Only") || n.contains("-Werror") { l.warn } else { l.dim }));
+    }
+    let mut right = x + w;
+    if !f.problems.is_empty() {
+        let by = y + d.u(2.0);
+        right = copy::buttons(d, right, by, copied, mouse, false, hit) - d.u(8.0);
+        // The view's switches, while there's room for them and the summary.
+        let mut toggles: Vec<(&str, Act)> = Vec::new();
+        if errors > 0 && warnings + (f.problems.len() - errors - warnings) > 0 {
+            toggles.push((if errors_only { "All problems" } else { "Errors only" }, Act::Filter));
+        }
+        if f.problems.iter().any(Problem::opens) {
+            toggles.push((if code_all { "Hide code" } else { "Show code" }, Act::Stacks));
+        }
+        while !toggles.is_empty() && right - toggles.iter().map(|t| d.width(t.0, desk::BODY, true) + d.u(34.0)).sum::<f32>() < x + d.u(320.0) {
+            toggles.remove(0);
+        }
+        right = bars::buttons(d, right, by, &toggles, mouse, hit);
+    }
+    y = bars::header(d, x, y, w, right, Some(status), &summary) + d.u(8.0);
 
     // Nothing recognised: the log's end, as it was.
     if f.problems.is_empty() {
@@ -2691,179 +2631,220 @@ fn lay(d: &mut crate::desk::Desk, s: &Shown, x: f32, top: f32, w: f32, mouse: Op
         return y + d.u(6.0) - top;
     }
 
-    // The problems, by file, in one card.
+    // The problems: a bar for each file, those with errors open.
+    let gs = groups(f);
+    let alone = gs.len() == 1;
+    let visible = |k: usize| !errors_only || f.problems[k].sev == Sev::Error;
     let mark = d.ops.len();
     let card_top = y;
-    let visible: Vec<usize> = (0..f.problems.len()).filter(|&k| !errors_only || f.problems[k].sev == Sev::Error).collect();
-    let shown = if all { visible.len() } else { visible.len().min(SHOWN) };
     let (ix, iw) = (x + pad, w - 2.0 * pad);
     let mx = ix + d.u(30.0);
     // One column for where in its file each is.
-    let place_w = visible[..shown].iter().filter_map(|&k| f.problems[k].at.as_ref().map(Place::short)).map(|s| d.width(&s, desk::SMALL, false)).fold(0.0, f32::max);
+    let place_w = (0..f.problems.len()).filter(|&k| visible(k)).filter_map(|k| f.problems[k].at.as_ref().map(Place::short)).map(|s| d.width(&s, desk::SMALL, false)).fold(0.0, f32::max);
     let place_w = if place_w > 0.0 { place_w.min(d.u(90.0)) + d.u(14.0) } else { 0.0 };
-    let mut group: Option<String> = None;
-    for (row, &k) in visible[..shown].iter().enumerate() {
-        let p = &f.problems[k];
-        let name = p.group();
-        // A file's heading: its name, its folder, its counts; the name opens it.
-        if group.as_deref() != Some(name.as_str()) {
-            if row > 0 {
-                d.row_line(x + d.u(1.0), x + w - d.u(1.0), y);
+    struct Group {
+        file: String,
+        dir: String,
+        tail: Vec<(String, u32)>,
+        preview: String,
+        errors: usize,
+        ks: Vec<usize>,
+    }
+    let groups: Vec<Group> = gs
+        .iter()
+        .map(|(name, a, b)| {
+            let ks: Vec<usize> = (*a..*b).filter(|&k| visible(k)).collect();
+            let errors = ks.iter().filter(|&&k| f.problems[k].sev == Sev::Error).count();
+            let warns = ks.iter().filter(|&&k| f.problems[k].sev == Sev::Warning).count();
+            let mut tail = Vec::new();
+            if errors > 0 {
+                tail.push((n(errors, "error"), l.err));
             }
-            let gh = d.u(28.0);
-            let cy = y + gh / 2.0 + d.u(1.0);
-            let in_group: Vec<&Problem> = f.problems.iter().filter(|q| q.group() == name).collect();
-            let (ge, gw) = (in_group.iter().filter(|q| q.sev == Sev::Error).count(), in_group.iter().filter(|q| q.sev == Sev::Warning).count());
-            let mut tally = Vec::new();
-            if ge > 0 {
-                tally.push((n(ge, "error"), l.err));
+            if warns > 0 {
+                tail.push((n(warns, "warning"), l.warn));
             }
-            if gw > 0 {
-                tally.push((n(gw, "warning"), l.warn));
-            }
-            let mut tr = ix + iw;
-            for (t, c) in tally.iter().rev() {
-                tr = d.text_right(tr, cy, t, desk::SMALL, false, *c) - d.u(12.0);
-            }
+            let first = &f.problems[*a];
             let (dir, file) = match name.rsplit_once('/') {
-                Some((dd, ff)) if p.file().is_some() => (format!("{dd}/"), ff.to_string()),
+                Some((dd, ff)) if first.file().is_some() => (format!("{dd}/"), ff.to_string()),
                 _ => (String::new(), name.clone()),
             };
-            let fw = if p.at.is_some() { link(d, hit, &file, ix, tr, cy, desk::BODY, true, l.fg, Act::Place(k as u32, 0, 0), mouse) } else { d.text(ix, cy, &file, desk::BODY, true, l.fg) };
-            if !dir.is_empty() {
-                let dw = (tr - (ix + fw + d.u(10.0))).max(0.0);
-                let dir = d.fit_start(&dir, desk::SMALL, false, dw);
-                d.text(ix + fw + d.u(10.0), cy, &dir, desk::SMALL, false, l.faint);
-            }
-            y += gh;
-            group = Some(name);
+            let preview = ks.first().map_or(String::new(), |&k| {
+                let p = &f.problems[k];
+                match p.at.as_ref().map(Place::short).filter(|s| !s.is_empty()) {
+                    Some(at) => format!("{at}  {}", p.msg),
+                    None => p.msg.clone(),
+                }
+            });
+            Group { file, dir, tail, preview, errors, ks }
+        })
+        .collect();
+    let opened = |g: usize| (alone || groups[g].errors > 0) != flipped.contains(&g);
+    let worst = |g: &Group| if g.errors > 0 { ("✗", l.err) } else { ("!", l.warn) };
+    let bar_of = |g: usize| bars::Bar {
+        title: &groups[g].file,
+        sub: &groups[g].dir,
+        count: 0,
+        worst: Some(worst(&groups[g])),
+        tail: &groups[g].tail,
+        preview: &groups[g].preview,
+        hue: bars::HUES[g % bars::HUES.len()],
+        open: opened(g),
+        folds: true,
+    };
+    let all_bars: Vec<bars::Bar> = (0..groups.len()).filter(|&g| !groups[g].ks.is_empty()).map(bar_of).collect();
+    let lead = bars::lead(d, &all_bars, w);
+    drop(all_bars);
+    let mut left = if all { usize::MAX } else { SHOWN };
+    let mut hidden = 0;
+    for (g, grp) in groups.iter().enumerate() {
+        if grp.ks.is_empty() {
+            continue;
         }
-        // Its line: a mark, where, what; its flag and count; whether it opens.
-        let (mark_s, c) = sev_look(&l, p.sev);
-        let lh = d.u(26.0);
-        let q = Rect::new(x + d.u(5.0), y, w - d.u(10.0), lh);
-        let opens = p.opens();
-        if opens {
-            if under(&q) {
+        let b = bar_of(g);
+        let (q, ny) = bars::bar(d, &b, x, y, w, lead, mouse);
+        hit(q, Act::Fold(g.min(u16::MAX as usize) as u16));
+        y = ny;
+        if !b.open {
+            continue;
+        }
+        y += d.u(3.0);
+        for &k in &grp.ks {
+            if left == 0 {
+                hidden += 1;
+                continue;
+            }
+            left -= 1;
+            let p = &f.problems[k];
+            // Its line: a mark, where, what; its flag and count; whether it opens.
+            let (mark_s, c) = sev_look(&l, p.sev);
+            let lh = d.u(26.0);
+            let q = Rect::new(x + d.u(5.0), y, w - d.u(10.0), lh);
+            let opens = p.opens();
+            if opens && under(&q) {
                 d.fill(q, d.u(7.0), l.hover);
             }
-            hit(q, Act::Open(k as u32));
-        }
-        let cy = y + lh / 2.0;
-        disc(d, ix + d.u(10.0), cy, d.u(8.0), mark_s, c, desk::SMALL);
-        let mut right = ix + iw - if opens { d.u(22.0) } else { 0.0 };
-        if p.count > 1 {
-            let t = format!("×{}", p.count);
-            let pw = d.width(&t, desk::SMALL, true) + d.u(14.0);
-            let r = Rect::new(right - pw, (cy - d.u(9.0)).round(), pw, d.u(18.0));
-            d.fill(r, r.h / 2.0, desk::mix(l.card, c, if l.light { 0.14 } else { 0.2 }));
-            d.text(r.x + d.u(7.0), cy, &t, desk::SMALL, true, c);
-            right = r.x - d.u(6.0);
-        }
-        if let Some(code) = &p.code {
-            let cw = (d.width(code, desk::SMALL, false) + d.u(16.0)).min(d.u(200.0)).min((right - mx) * 0.4);
-            if cw > d.u(40.0) {
-                let t = d.fit(code, desk::SMALL, false, cw - d.u(16.0));
-                let r = Rect::new(right - cw, (cy - d.u(9.0)).round(), cw, d.u(18.0));
-                d.fill(r, r.h / 2.0, desk::mix(l.card, l.fg, if l.light { 0.06 } else { 0.08 }));
-                d.text(r.x + d.u(8.0), cy, &t, desk::SMALL, false, l.dim);
-                right = r.x - d.u(8.0);
+            let cy = y + lh / 2.0;
+            disc(d, ix + d.u(10.0), cy, d.u(8.0), mark_s, c, desk::SMALL);
+            let mut right = ix + iw - if opens { d.u(22.0) } else { 0.0 };
+            if p.count > 1 {
+                let t = format!("×{}", p.count);
+                let pw = d.width(&t, desk::SMALL, true) + d.u(14.0);
+                let r = Rect::new(right - pw, (cy - d.u(9.0)).round(), pw, d.u(18.0));
+                d.fill(r, r.h / 2.0, desk::mix(l.card, c, if l.light { 0.14 } else { 0.2 }));
+                d.text(r.x + d.u(7.0), cy, &t, desk::SMALL, true, c);
+                right = r.x - d.u(6.0);
             }
-        }
-        let mut msg_x = mx;
-        if place_w > 0.0 {
-            if let Some(at) = p.at.as_ref().map(Place::short).filter(|s| !s.is_empty()) {
-                link(d, hit, &at, mx, mx + place_w - d.u(12.0), cy, desk::SMALL, false, l.dim, Act::Place(k as u32, 0, 0), mouse);
+            if let Some(code) = &p.code {
+                let cw = (d.width(code, desk::SMALL, false) + d.u(16.0)).min(d.u(200.0)).min((right - mx) * 0.4);
+                if cw > d.u(40.0) {
+                    let t = d.fit(code, desk::SMALL, false, cw - d.u(16.0));
+                    let r = Rect::new(right - cw, (cy - d.u(9.0)).round(), cw, d.u(18.0));
+                    d.fill(r, r.h / 2.0, desk::mix(l.card, l.fg, if l.light { 0.06 } else { 0.08 }));
+                    d.text(r.x + d.u(8.0), cy, &t, desk::SMALL, false, l.dim);
+                    right = r.x - d.u(8.0);
+                }
             }
-            msg_x += place_w;
-        }
-        let is_open = open[k];
-        let msg_lines = if is_open { d.wrap(&p.msg, desk::BODY, false, (right - msg_x).max(d.u(60.0))) } else { vec![d.fit(&p.msg, desk::BODY, false, (right - msg_x).max(d.u(40.0)))] };
-        d.text(msg_x, cy, msg_lines.first().map_or("", String::as_str), desk::BODY, false, l.fg);
-        if opens {
+            let mut msg_x = mx;
+            if place_w > 0.0 {
+                if let Some(at) = p.at.as_ref().map(Place::short).filter(|s| !s.is_empty()) {
+                    link(d, hit, &at, mx, mx + place_w - d.u(12.0), cy, desk::SMALL, false, l.dim, Act::Place(k as u32, 0, 0), mouse);
+                }
+                msg_x += place_w;
+            }
+            let is_open = open[k];
+            let msg_lines = if is_open { d.wrap(&p.msg, desk::BODY, false, (right - msg_x).max(d.u(60.0))) } else { vec![d.fit(&p.msg, desk::BODY, false, (right - msg_x).max(d.u(40.0)))] };
+            d.text(msg_x, cy, msg_lines.first().map_or("", String::as_str), desk::BODY, false, l.fg);
+            if opens {
+                if is_open {
+                    d.chevron_down(ix + iw - d.u(6.0), cy, l.dim);
+                } else {
+                    d.text_right(ix + iw - d.u(2.0), cy, "›", desk::BIG, false, l.dim);
+                }
+                // (After its place's link, which is clicked first.)
+                hit(q, Act::Open(k as u32));
+            }
+            y += lh;
             if is_open {
-                d.chevron_down(ix + iw - d.u(6.0), cy, l.dim);
-            } else {
-                d.text_right(ix + iw - d.u(2.0), cy, "›", desk::BIG, false, l.dim);
-            }
-        }
-        y += lh;
-        if is_open {
-            for m in msg_lines.iter().skip(1) {
-                d.text(msg_x, y + bp / 2.0 - d.u(4.0), m, desk::BODY, false, l.fg);
-                y += bp;
-            }
-            // Where it came from, then its code and notes; the code as far left as it goes.
-            let lx = msg_x;
-            let dedent = p.lines.iter().chain(&p.context).filter(|l| l.code && !l.text.trim().is_empty()).map(|l| l.text.len() - l.text.trim_start_matches(' ').len()).min().unwrap_or(0);
-            // (A place in its own file: where in it, as its row says.)
-            let label = |pl: &Place| if pl.line.is_some() && p.file() == Some(pl.file.as_str()) { pl.short() } else { pl.show() };
-            for (j, cl) in p.context.iter().enumerate() {
-                let cy = y + sp / 2.0;
-                if cl.code {
-                    code_line(d, &cl.text, dedent, lx, y + (sp - ch) / 2.0, ix + iw, c);
-                } else {
-                    let t = d.fit(&cl.text, desk::SMALL, false, (ix + iw - lx) * 0.6);
-                    let tw = d.text(lx, cy, &t, desk::SMALL, false, l.faint);
-                    if let Some(pl) = &cl.place {
-                        link(d, hit, &label(pl), lx + tw + d.u(8.0), ix + iw, cy, desk::SMALL, false, l.dim, Act::Place(k as u32, 2, j as u16), mouse);
-                    }
+                for m in msg_lines.iter().skip(1) {
+                    d.text(msg_x, y + bp / 2.0 - d.u(4.0), m, desk::BODY, false, l.fg);
+                    y += bp;
                 }
-                y += sp;
-            }
-            if !p.context.is_empty() {
-                y += d.u(2.0);
-            }
-            for (j, ln) in p.lines.iter().enumerate() {
-                // rustc's empty gutter lines: height, nothing more.
-                if ln.code && ln.text.trim() == "|" {
-                    continue;
-                }
-                if ln.code {
-                    code_line(d, &ln.text, dedent, lx, y, ix + iw, c);
-                    y += ch;
-                } else if ln.text.is_empty() {
-                    y += sp / 2.0;
-                } else {
+                // Where it came from, then its code and notes; the code as far left as it goes.
+                let lx = msg_x;
+                let dedent = p.lines.iter().chain(&p.context).filter(|l| l.code && !l.text.trim().is_empty()).map(|l| l.text.len() - l.text.trim_start_matches(' ').len()).min().unwrap_or(0);
+                // (A place in its own file: where in it, as its row says.)
+                let label = |pl: &Place| if pl.line.is_some() && p.file() == Some(pl.file.as_str()) { pl.short() } else { pl.show() };
+                for (j, cl) in p.context.iter().enumerate() {
                     let cy = y + sp / 2.0;
-                    let room = ix + iw - lx;
-                    let text_w = if ln.place.is_some() { room * 0.7 } else { room };
-                    let lines = d.wrap(&ln.text, desk::SMALL, false, text_w);
-                    let mut tw = 0.0;
-                    for (m, t) in lines.iter().take(4).enumerate() {
-                        tw = d.text(lx, cy + m as f32 * sp, t, desk::SMALL, false, l.dim);
+                    if cl.code {
+                        code_line(d, &cl.text, dedent, lx, y + (sp - ch) / 2.0, ix + iw, c);
+                    } else {
+                        let t = d.fit(&cl.text, desk::SMALL, false, (ix + iw - lx) * 0.6);
+                        let tw = d.text(lx, cy, &t, desk::SMALL, false, l.faint);
+                        if let Some(pl) = &cl.place {
+                            link(d, hit, &label(pl), lx + tw + d.u(8.0), ix + iw, cy, desk::SMALL, false, l.dim, Act::Place(k as u32, 2, j as u16), mouse);
+                        }
                     }
-                    if let Some(pl) = &ln.place
-                        && !ln.text.contains(&pl.show())
-                        && p.at.as_ref() != Some(pl)
-                    {
-                        link(d, hit, &label(pl), lx + tw + d.u(10.0), ix + iw, cy + (lines.len().clamp(1, 4) - 1) as f32 * sp, desk::SMALL, false, l.faint, Act::Place(k as u32, 1, j as u16), mouse);
-                    } else if ln.place.is_some() {
-                        hit(Rect::new(lx, y, tw, sp), Act::Place(k as u32, 1, j as u16));
-                    }
-                    y += sp * lines.len().clamp(1, 4) as f32;
+                    y += sp;
                 }
+                if !p.context.is_empty() {
+                    y += d.u(2.0);
+                }
+                for (j, ln) in p.lines.iter().enumerate() {
+                    // rustc's empty gutter lines: height, nothing more.
+                    if ln.code && ln.text.trim() == "|" {
+                        continue;
+                    }
+                    if ln.code {
+                        code_line(d, &ln.text, dedent, lx, y, ix + iw, c);
+                        y += ch;
+                    } else if ln.text.is_empty() {
+                        y += sp / 2.0;
+                    } else {
+                        let cy = y + sp / 2.0;
+                        let room = ix + iw - lx;
+                        let text_w = if ln.place.is_some() { room * 0.7 } else { room };
+                        let lines = d.wrap(&ln.text, desk::SMALL, false, text_w);
+                        let mut tw = 0.0;
+                        for (m, t) in lines.iter().take(4).enumerate() {
+                            tw = d.text(lx, cy + m as f32 * sp, t, desk::SMALL, false, l.dim);
+                        }
+                        if let Some(pl) = &ln.place
+                            && !ln.text.contains(&pl.show())
+                            && p.at.as_ref() != Some(pl)
+                        {
+                            link(
+                                d,
+                                hit,
+                                &label(pl),
+                                lx + tw + d.u(10.0),
+                                ix + iw,
+                                cy + (lines.len().clamp(1, 4) - 1) as f32 * sp,
+                                desk::SMALL,
+                                false,
+                                l.faint,
+                                Act::Place(k as u32, 1, j as u16),
+                                mouse,
+                            );
+                        } else if ln.place.is_some() {
+                            hit(Rect::new(lx, y, tw, sp), Act::Place(k as u32, 1, j as u16));
+                        }
+                        y += sp * lines.len().clamp(1, 4) as f32;
+                    }
+                }
+                y += d.u(6.0);
             }
-            y += d.u(6.0);
         }
+        y += d.u(4.0);
     }
-    if shown < visible.len() {
-        d.row_line(x + d.u(1.0), x + w - d.u(1.0), y);
-        let rh = d.u(32.0);
-        let q = Rect::new(x + d.u(5.0), y + d.u(3.0), w - d.u(10.0), rh - d.u(6.0));
-        if under(&q) {
-            d.fill(q, d.u(7.0), l.hover);
-        }
+    if hidden > 0 {
+        let (q, ny) = bars::more(d, &format!("Show {} more", n(hidden, "problem")), x, y, w, mx, mouse);
         hit(q, Act::More);
-        let more = visible.len() - shown;
-        d.text(mx, y + rh / 2.0, &format!("Show {} more", n(more, "problem")), desk::BODY, true, l.accent);
-        y += rh;
+        y = ny;
     }
-    y += d.u(4.0);
-    let over: Vec<desk::Op> = d.ops.drain(mark..).collect();
-    d.card(Rect::new(x, card_top, w, y - card_top));
-    d.ops.extend(over);
-    y + d.u(6.0) - top
+    y += d.u(3.0);
+    bars::under_card(d, mark, Rect::new(x, card_top, w, y - card_top));
+    y + d.u(4.0) - top
 }
 
 #[cfg(test)]
@@ -3593,13 +3574,23 @@ NameError: name 'undefined_name' is not defined
             (h, acts, texts)
         };
         let (h, acts, texts) = draw(&mut f, 1100.0);
-        for want in ["make -k", "2 errors, 4 warnings in 3 files", "Failed: main.o", "main.c", "util.h", "7:13", "-Wint-conversion", "×2", "Copy", "Errors only", "Show code"] {
-            assert!(texts.iter().any(|t| t.contains(want)), "{want} in {texts:?}");
+        let said = texts.join(" ");
+        for want in ["Failed 2 errors, 4 warnings in 3 files", "Failed: main.o", "main.c", "util.h", "7:13", "-Wint-conversion", "Copy", "Errors only", "Show code"] {
+            assert!(said.contains(want), "{want} in {texts:?}");
         }
+        // A file with warnings only starts shut; a click on its bar opens it.
+        assert!(!texts.iter().any(|t| t == "×2") && texts.iter().any(|t| t == "3:12  ‘helper’ defined but not used"));
+        act(&s, Act::Fold(1));
+        let (_, _, opened) = draw(&mut f, 1100.0);
+        assert!(opened.iter().any(|t| t == "×2"), "{opened:?}");
+        act(&s, Act::Fold(1));
         for a in [Act::Copy(0), Act::Filter, Act::Stacks, Act::Open(0), Act::Place(0, 0, 0)] {
             assert!(acts.iter().any(|x| x.1 == a), "{a:?}");
         }
         assert!(!acts.iter().any(|x| x.1 == Act::Copy(1)) && !texts.iter().any(|t| t == "Markdown"), "no Markdown for build errors");
+        // A place in a row that opens: the click opens its file, not the row.
+        let at = acts.iter().find(|x| x.1 == Act::Place(0, 0, 0)).unwrap().0;
+        assert_eq!(acts.iter().find(|x| x.0.contains(at.x + at.w / 2.0, at.y + at.h / 2.0)).map(|x| x.1), Some(Act::Place(0, 0, 0)));
         assert_eq!(place(&s, 0, 0, 0).unwrap().show(), "src/main.c:7:13");
         // Open: taller, its code shown; errors only: shorter.
         act(&s, Act::Open(0));

@@ -389,7 +389,7 @@ impl Table {
     /// Rows it might take before it's drawn and known.
     pub fn guess(&self) -> usize {
         let shown = self.view.lock().map_or(SHOWN, |v| v.shown).min(self.rows.len());
-        (5.0 + shown as f32 * 1.7 + if self.totals.is_some() { 1.7 } else { 0.0 }).ceil() as usize
+        (4.5 + shown as f32 * 1.5 + if self.totals.is_some() { 1.5 } else { 0.0 }).ceil() as usize
     }
 
     /// The rows in the order shown (sorted, if it is).
@@ -711,33 +711,22 @@ fn widths(d: &mut Desk, t: &Table, sample: &[usize], avail: f32) -> Vec<f32> {
 fn lay(d: &mut Desk, t: &Table, x: f32, top: f32, w: f32, most_h: f32, mouse: Option<(f32, f32)>, hit: &mut dyn FnMut(Rect, Act)) -> f32 {
     let l = d.look;
     let under = |r: &Rect| mouse.is_some_and(|(mx, my)| r.contains(mx, my));
-    let (pad, cpad) = (d.u(16.0), d.u(12.0));
-    let tp = crate::report::pitch(d, desk::TITLE);
-    let lp = crate::report::pitch(d, desk::SMALL);
-    let row_h = d.u(34.0);
+    let (pad, cpad) = (d.u(crate::bars::PAD), d.u(12.0));
+    let row_h = d.u(30.0);
     let (sort, shown, copied) = t.view.lock().map(|v| (v.sort, v.shown, v.copied)).unwrap_or((None, SHOWN, None));
     let order = t.order();
-    let y0 = top + d.u(4.0);
-    let mark = d.ops.len();
-    let mut y = y0 + pad;
-    // The title, its note, and the copy buttons.
-    let by = y + d.u(1.0);
-    let bx = copy::buttons(d, x + w - pad, by, copied, mouse, true, hit);
-    let room = bx - d.u(20.0) - (x + pad);
+    // The header line: its note and size (its title is the panel's), and the copy buttons.
+    let bx = copy::buttons(d, x + w, top + d.u(2.0), copied, mouse, true, hit) - d.u(8.0);
     let n = t.rows.len() + t.cut;
-    let count = format!("{n} row{} · {} column{}", if n == 1 { "" } else { "s" }, t.columns.len(), if t.columns.len() == 1 { "" } else { "s" });
-    if t.title.is_empty() {
-        d.text(x + pad, by + d.u(15.0), &count, desk::BODY, false, l.dim);
-        y = by + d.u(30.0) + d.u(10.0);
-    } else {
-        let title = d.fit(&t.title, desk::TITLE, true, room.max(d.u(40.0)));
-        d.text(x + pad, y + tp / 2.0, &title, desk::TITLE, true, l.fg);
-        y += tp;
-        let sub = if t.note.is_empty() { count.clone() } else { format!("{} · {count}", t.note) };
-        let sub = d.fit(&sub, desk::SMALL, false, room.max(d.u(40.0)));
-        d.text(x + pad, y + lp / 2.0, &sub, desk::SMALL, false, l.dim);
-        y = (y + lp).max(by + d.u(30.0)) + d.u(12.0);
+    let count = format!("{n} row{}, {} column{}", if n == 1 { "" } else { "s" }, t.columns.len(), if t.columns.len() == 1 { "" } else { "s" });
+    let mut summary = Vec::new();
+    if !t.note.is_empty() {
+        summary.push((t.note.clone(), l.fg));
     }
+    summary.push((count, l.dim));
+    let y0 = crate::bars::header(d, x, top, w, bx, None, &summary) + d.u(8.0);
+    let mark = d.ops.len();
+    let mut y = y0;
     // The columns, as wide as fit.
     let (tx, tw) = (x + d.u(4.0), w - d.u(8.0));
     let sample: Vec<usize> = order.iter().copied().take(400).collect();
@@ -750,9 +739,10 @@ fn lay(d: &mut Desk, t: &Table, x: f32, top: f32, w: f32, most_h: f32, mouse: Op
             Some(x0)
         })
         .collect();
-    // The header: names, the sorted one's arrow; a click sorts.
-    let hy = y;
-    d.fill(Rect::new(tx, hy, tw, row_h), d.u(6.0), desk::mix(l.card, l.fg, if l.light { 0.04 } else { 0.05 }));
+    // The header: names on a soft wash (as a bar's), the sorted one's arrow; a click sorts.
+    let hy = y + d.u(4.0);
+    let hue = crate::bars::HUES[0];
+    d.frame(Rect::new(tx, hy, tw, row_h), d.u(8.0), desk::mix(l.card, hue, if l.light { 0.11 } else { 0.16 }), desk::mix(l.card_line, hue, 0.4));
     for (c, col) in t.columns.iter().enumerate() {
         let q = Rect::new(lefts[c], hy, cols[c], row_h);
         let hot = under(&q);
@@ -762,7 +752,7 @@ fn lay(d: &mut Desk, t: &Table, x: f32, top: f32, w: f32, most_h: f32, mouse: Op
             _ => "",
         };
         let label = d.fit(&format!("{}{arrow}", col.name), desk::SMALL, true, cols[c] - 2.0 * cpad);
-        let colour = if hot || !arrow.is_empty() { l.fg } else { l.dim };
+        let colour = if hot || !arrow.is_empty() { l.fg } else { desk::mix(l.fg, l.dim, 0.3) };
         if col.right {
             d.text_right(q.r() - cpad, hy + row_h / 2.0, &label, desk::SMALL, true, colour);
         } else {
@@ -770,9 +760,9 @@ fn lay(d: &mut Desk, t: &Table, x: f32, top: f32, w: f32, most_h: f32, mouse: Op
         }
         hit(q, Act::Sort(c as u16));
     }
-    y += row_h;
+    y = hy + row_h + d.u(2.0);
     // The rows, as many as asked for and fit.
-    let foot_h = d.u(40.0);
+    let foot_h = d.u(34.0);
     let fit_rows = (((top + most_h - y - foot_h - if t.totals.is_some() { row_h } else { 0.0 } - pad) / row_h).floor().max(1.0)) as usize;
     let showing = shown.min(order.len()).min(fit_rows);
     let draw_row = |d: &mut Desk, y: f32, row: &[Cell], bold: bool| {
@@ -857,11 +847,11 @@ fn lay(d: &mut Desk, t: &Table, x: f32, top: f32, w: f32, most_h: f32, mouse: Op
         } else {
             format!("{showing} of {} shown", order.len())
         };
-        d.text_right(tx + tw - cpad, cy, &all, desk::SMALL, false, l.faint);
+        d.text_right(tx + tw - cpad, cy, &all, desk::SMALL, false, l.dim);
         y += foot_h;
     }
-    y += pad - d.u(4.0);
-    crate::report::under_card(d, mark, Rect::new(x, y0, w, y - y0));
+    y += d.u(6.0);
+    crate::bars::under_card(d, mark, Rect::new(x, y0, w, y - y0));
     y - top + d.u(6.0)
 }
 
@@ -976,9 +966,12 @@ mod tests {
             let mut acts = Vec::new();
             let h = lay(&mut d, &t, 0.0, 0.0, w, 5000.0, None, &mut |r, a| acts.push((r, a)));
             let texts: Vec<String> = d.ops.iter().filter_map(|o| if let desk::Op::Text { s, .. } = o { Some(s.clone()) } else { None }).collect();
-            for want in ["Backups last night", "Copy", "Markdown", "Host", "db-01", "failed", "Total"] {
+            for want in ["Copy", "Markdown", "Host", "db-01", "failed", "Total"] {
                 assert!(texts.iter().any(|s| s.contains(want)), "{want} in {texts:?}");
             }
+            // Its title is the panel's; the header line says its note and size.
+            let said = texts.join(" ");
+            assert!(!said.contains("Backups last night") && said.contains("From the NAS's log") && said.contains("3 rows, 4 columns"), "{said}");
             assert!(acts.iter().any(|a| a.1 == Act::Copy(0)) && acts.iter().filter(|a| matches!(a.1, Act::Sort(_))).count() == 4);
             // The header's cells reach across the whole width.
             let last = acts.iter().filter(|a| matches!(a.1, Act::Sort(_))).map(|a| a.0.r()).fold(0.0, f32::max);

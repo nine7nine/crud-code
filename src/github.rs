@@ -130,6 +130,8 @@ pub struct Shown {
     pub data: Data,
     pub links: Vec<String>,
     pub all: std::sync::atomic::AtomicBool,
+    /// Its parts' bars opened or shut against how they start.
+    pub flipped: std::sync::Mutex<Vec<usize>>,
     pub fit: crate::panel::Fit,
 }
 
@@ -312,7 +314,7 @@ impl Shown {
             }
             Data::One(d) => std::iter::once(d.repo.url.clone()).chain(d.commits.iter().map(|c| format!("{}/commit/{}", d.repo.url, c.sha))).collect(),
         };
-        Shown { data, links, all: Default::default(), fit: crate::panel::Fit::default() }
+        Shown { data, links, all: Default::default(), flipped: Default::default(), fit: crate::panel::Fit::default() }
     }
 
     /// Rows it might take before it's drawn and known.
@@ -605,10 +607,16 @@ fn lang_colour(name: &str) -> u32 {
     }
 }
 
-/// A click: every repository listed.
+/// A click: every repository listed, or a part opened or shut.
 pub fn act(s: &Shown, a: crate::panel::Act) {
-    if a == crate::panel::Act::More {
-        s.all.store(true, std::sync::atomic::Ordering::Relaxed);
+    match a {
+        crate::panel::Act::More => s.all.store(true, std::sync::atomic::Ordering::Relaxed),
+        crate::panel::Act::Fold(k) => {
+            if let Ok(mut v) = s.flipped.lock() {
+                crate::bars::flip(&mut v, k as usize);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -676,65 +684,6 @@ fn language(d: &mut Desk, x: f32, cy: f32, name: &str, c: u32) -> f32 {
     2.0 * r + d.u(6.0) + d.text(x + 2.0 * r + d.u(6.0), cy, name, desk::SMALL, false, c)
 }
 
-/// The header card: a disc with `initial`, the title (`owner/` dim before it), what's under
-/// it, and an "Open on GitHub" button: its height.
-#[allow(clippy::too_many_arguments)]
-fn header(
-    d: &mut Desk,
-    x: f32,
-    y: f32,
-    w: f32,
-    initial: &str,
-    owner: &str,
-    title: &str,
-    sub: &[String],
-    tags: &[String],
-    mouse: Option<(f32, f32)>,
-    hit: &mut dyn FnMut(Rect, crate::panel::Act),
-) -> f32 {
-    let l = d.look;
-    let (pad, vp, icon) = (d.u(16.0), d.u(14.0), d.u(17.0));
-    let tp = crate::report::pitch(d, desk::BIG);
-    let bp = crate::report::pitch(d, desk::BODY);
-    let tag_h = if tags.is_empty() { 0.0 } else { d.u(28.0) };
-    let text_h = tp + sub.len() as f32 * bp + tag_h;
-    let h = vp * 2.0 + text_h.max(icon * 2.0);
-    d.card(Rect::new(x, y, w, h));
-    let (cx, cy) = (x + pad + icon, y + vp + icon);
-    d.fill(Rect::new(cx - icon, cy - icon, 2.0 * icon, 2.0 * icon), icon, desk::mix(l.card, l.accent, if l.light { 0.18 } else { 0.28 }));
-    let iw = d.width(initial, desk::BIG, true);
-    d.text(cx - iw / 2.0, cy, initial, desk::BIG, true, l.accent);
-    let tx = x + pad + icon * 2.0 + d.u(14.0);
-    let ty = y + vp + ((icon * 2.0 - text_h).max(0.0) / 2.0).round();
-    let label = "Open on GitHub";
-    let bw = d.width(label, desk::BODY, true) + d.u(26.0);
-    let q = Rect::new(x + w - pad - bw, (ty + tp / 2.0 - d.u(15.0)).round(), bw, d.u(30.0));
-    d.button(q, label, desk::Btn::Normal, mouse.is_some_and(|(mx, my)| q.contains(mx, my)));
-    hit(q, crate::panel::Act::Link(0));
-    let room = q.x - d.u(12.0) - tx;
-    let mut px = tx;
-    if !owner.is_empty() {
-        let o = format!("{owner}/");
-        px += d.text(px, ty + tp / 2.0, &o, desk::BIG, false, l.dim);
-    }
-    let t = d.fit(title, desk::BIG, true, (room - (px - tx)).max(d.u(30.0)));
-    d.text(px, ty + tp / 2.0, &t, desk::BIG, true, l.fg);
-    for (k, line) in sub.iter().enumerate() {
-        let t = d.fit(line, desk::BODY, false, x + w - pad - tx);
-        d.text(tx, ty + tp + k as f32 * bp + bp / 2.0, &t, desk::BODY, false, l.dim);
-    }
-    // Its topics, as many as fit.
-    let mut gx = tx;
-    let cy = ty + tp + sub.len() as f32 * bp + tag_h / 2.0 + d.u(2.0);
-    for t in tags {
-        if gx + d.width(t, desk::SMALL, false) + d.u(16.0) > x + w - pad {
-            break;
-        }
-        gx += tag(d, gx, cy, t, l.accent) + d.u(6.0);
-    }
-    h
-}
-
 /// A contributions level's colour: GitHub's greens (its light or dark ones), none a faint square.
 fn level_colour(l: &desk::Look, level: u8) -> u32 {
     const DARK: [u32; 4] = [0x0e4429, 0x006d32, 0x26a641, 0x39d353];
@@ -789,12 +738,13 @@ fn days(n: usize) -> String {
     format!("{n} day{}", if n == 1 { "" } else { "s" })
 }
 
-/// The overview: a contributions calendar and what they were (beside it if there's room, else
-/// under it), each under its title. `link`: the first repository's link. Its height.
+/// The year: a contributions calendar and what they were (beside it if there's room, else
+/// under it), in the bar that holds them, from `y`. `link`: the first repository's link. Its
+/// height.
 #[allow(clippy::too_many_arguments)]
 fn overview(d: &mut Desk, a: &Activity, link: usize, x: f32, y: f32, w: f32, mouse: Option<(f32, f32)>, hit: &mut dyn FnMut(Rect, crate::panel::Act)) -> f32 {
     let l = d.look;
-    let (pad, gap) = (d.u(16.0), d.u(10.0));
+    let (pad, gap) = (d.u(crate::bars::PAD), d.u(24.0));
     let bp = crate::report::pitch(d, desk::BODY);
     let lp = crate::report::pitch(d, desk::SMALL);
     let under = |r: &Rect| mouse.is_some_and(|(mx, my)| r.contains(mx, my));
@@ -803,9 +753,8 @@ fn overview(d: &mut Desk, a: &Activity, link: usize, x: f32, y: f32, w: f32, mou
     let label_w = d.width("Wed", desk::SMALL, false) + d.u(8.0);
     let (most, least, room) = (d.u(22.0), d.u(9.0), d.u(340.0));
     let all = a.weeks.len().max(1);
-    let heading = format!("{} contribution{} in the last year", thousands(a.total), if a.total == 1 { "" } else { "s" });
-    // (At least as wide as its heading, and its dates beside Less ■■■■■ More.)
-    let least_w = 2.0 * pad + (d.width(&heading, desk::BODY, true)).max(d.width("Mmm 00, 0000 – Mmm 00, 0000", desk::SMALL, false) + d.u(150.0));
+    // (At least as wide as its dates beside Less ■■■■■ More.)
+    let least_w = 2.0 * pad + d.width("Mmm 00, 0000 – Mmm 00, 0000", desk::SMALL, false) + d.u(150.0);
     let fit = (w - 2.0 * pad - label_w) / all as f32;
     let cal_need = (2.0 * pad + label_w + all as f32 * most).max(least_w);
     let beside = fit > most && w - cal_need - gap >= room;
@@ -814,12 +763,13 @@ fn overview(d: &mut Desk, a: &Activity, link: usize, x: f32, y: f32, w: f32, mou
     let weeks = &a.weeks[a.weeks.len() - shown..];
     let cal_w = if beside { cal_need } else { w };
     let sq = (col * 0.8).round();
-    let cal_h = pad + bp + d.u(8.0) + lp + 6.0 * col + sq + d.u(10.0) + lp + pad;
+    let top = y + d.u(6.0);
+    let cal_h = lp + 6.0 * col + sq + d.u(10.0) + lp;
     // What they were: where to, then each kind as a bar.
-    let (ax, aw) = if beside { (x + cal_w + gap, w - cal_w - gap) } else { (x, w) };
+    let (ax, aw) = if beside { (x + cal_w - pad + gap, w - cal_w + pad - gap) } else { (x, w) };
     let kinds = [("Commits", a.commits), ("Pull requests", a.prs), ("Issues", a.issues), ("Code reviews", a.reviews)];
     let of: u64 = kinds.iter().map(|k| k.1).sum();
-    let row_h = d.u(30.0);
+    let row_h = d.u(28.0);
     let words = contributed(a, link);
     let space = d.width(" ", desk::BODY, false);
     // The words laid from (x0, y0) within `w0`, drawn if `draw`: their height.
@@ -856,21 +806,32 @@ fn overview(d: &mut Desk, a: &Activity, link: usize, x: f32, y: f32, w: f32, mou
         }
         py + bp - y0
     };
-    let words_h = flow(d, ax + pad, 0.0, aw - 2.0 * pad, false, &mut |_, _| {});
-    let figs_h = d.u(10.0) + bp + lp + d.u(4.0);
-    let act_h = pad + words_h + d.u(10.0) + kinds.len() as f32 * row_h + figs_h + pad - d.u(4.0);
-    let card_h = if beside { cal_h.max(act_h) } else { cal_h };
-    let title_h = bp + d.u(10.0);
-    let title = |d: &mut Desk, tx: f32, ty: f32, t: &str| {
-        d.text(tx + d.u(4.0), ty + d.u(4.0) + bp / 2.0, t, desk::BODY, true, l.accent);
+    // Its best day and streaks, in words: what each is, and how many.
+    let (best, longest, current) = streaks(a);
+    let mut figs: Vec<(String, String)> = Vec::new();
+    if let Some(b) = best {
+        figs.push(("Best day".into(), format!("{} on {}", thousands(u64::from(b.count)), b.date.strftime("%b %-d"))));
+    }
+    figs.push(("Longest streak".into(), days(longest)));
+    figs.push(("Current streak".into(), days(current)));
+    let fig_w: Vec<f32> = figs.iter().map(|(k, v)| d.width(k, desk::BODY, false) + space + d.width(v, desk::BODY, true)).collect();
+    let fig_gap = d.u(22.0);
+    let figs_lines = |w0: f32| {
+        let (mut lines, mut used) = (1, 0.0);
+        for fw in &fig_w {
+            if used > 0.0 && used + fw > w0 {
+                (lines, used) = (lines + 1, 0.0);
+            }
+            used += fw + fig_gap;
+        }
+        lines
     };
+    let words_h = flow(d, ax + pad, 0.0, aw - 2.0 * pad, false, &mut |_, _| {});
+    let figs_h = d.u(8.0) + figs_lines(aw - 2.0 * pad) as f32 * bp;
+    let act_h = words_h + d.u(8.0) + kinds.len() as f32 * row_h + figs_h;
     // The calendar.
-    title(d, x, y, "Contributions");
-    let top = y + title_h;
-    d.card(Rect::new(x, top, cal_w, card_h));
     let ix = x + pad;
-    d.text(ix, top + pad + bp / 2.0, &heading, desk::BODY, true, l.fg);
-    let months_y = top + pad + bp + d.u(8.0);
+    let months_y = top;
     let gx = ix + label_w;
     let gy = months_y + lp;
     // Months, where each starts (none crowding the next).
@@ -931,18 +892,11 @@ fn overview(d: &mut Desk, a: &Activity, link: usize, x: f32, y: f32, w: f32, mou
     lx -= d.u(5.0) + lw;
     d.text(lx, by, "Less", desk::SMALL, false, l.dim);
     let said = d.fit(&said, desk::SMALL, false, (lx - d.u(12.0) - ix).max(d.u(40.0)));
-    d.text(ix, by, &said, desk::SMALL, false, if hovered.is_some() { l.fg } else { l.faint });
+    d.text(ix, by, &said, desk::SMALL, false, if hovered.is_some() { l.fg } else { l.dim });
     // What they were.
-    let (at, ah) = if beside {
-        title(d, ax, y, "Activity");
-        (top, card_h)
-    } else {
-        title(d, ax, top + card_h + gap, "Activity");
-        (top + card_h + gap + title_h, act_h)
-    };
-    d.card(Rect::new(ax, at, aw, ah));
-    let words_h = flow(d, ax + pad, at + pad, aw - 2.0 * pad, true, hit);
-    let mut ry = at + pad + words_h + d.u(10.0);
+    let at = if beside { top } else { top + cal_h + d.u(14.0) };
+    let words_h = flow(d, ax + pad, at, aw - 2.0 * pad, true, hit);
+    let mut ry = at + words_h + d.u(8.0);
     let label_col = kinds.iter().map(|k| d.width(k.0, desk::BODY, false)).fold(0.0, f32::max) + d.u(16.0);
     let value_col = kinds.iter().map(|k| d.width(&format!("{} · {}", thousands(k.1), share(k.1, of)), desk::BODY, false)).fold(0.0, f32::max) + d.u(14.0);
     for (k, (name, n)) in kinds.iter().enumerate() {
@@ -954,129 +908,90 @@ fn overview(d: &mut Desk, a: &Activity, link: usize, x: f32, y: f32, w: f32, mou
             let fw = bw * *n as f32 / of.max(1) as f32;
             d.fill(Rect::new(bx, (cy - bh / 2.0).round(), fw.max(bh), bh), bh / 2.0, if k == 0 { level_colour(&l, 3) } else { l.accent });
         }
-        d.text_right(ax + aw - pad, cy, &format!("{} · {}", thousands(*n), share(*n, of)), desk::BODY, false, if *n > 0 { l.fg } else { l.faint });
+        d.text_right(ax + aw - pad, cy, &format!("{} · {}", thousands(*n), share(*n, of)), desk::BODY, false, if *n > 0 { l.fg } else { l.dim });
         ry += row_h;
     }
-    // Its best day and streaks, side by side.
-    let (best, longest, current) = streaks(a);
-    let figs = [
-        (best.map_or("–".to_string(), |b| thousands(u64::from(b.count))), best.map_or("Best day".to_string(), |b| format!("Best day, {}", b.date.strftime("%b %-d")))),
-        (days(longest), "Longest streak".to_string()),
-        (days(current), "Current streak".to_string()),
-    ];
-    let fy = ry + d.u(10.0);
-    d.row_line(ax + d.u(1.0), ax + aw - d.u(1.0), fy - d.u(5.0));
-    let fw = (aw - 2.0 * pad) / figs.len() as f32;
-    for (k, (value, label)) in figs.iter().enumerate() {
-        let fx = ax + pad + k as f32 * fw;
-        d.text(fx, fy + bp / 2.0, value, desk::BODY, true, l.fg);
-        let t = d.fit(label, desk::SMALL, false, fw - d.u(8.0));
-        d.text(fx, fy + bp + lp / 2.0, &t, desk::SMALL, false, l.dim);
+    let (mut fx, mut fy) = (ax + pad, ry + d.u(8.0));
+    for ((k, v), fw) in figs.iter().zip(&fig_w) {
+        if fx > ax + pad && fx + fw > ax + aw - pad {
+            (fx, fy) = (ax + pad, fy + bp);
+        }
+        let cy = fy + bp / 2.0;
+        let kw = d.text(fx, cy, k, desk::BODY, false, l.dim);
+        d.text(fx + kw + space, cy, v, desk::BODY, true, l.fg);
+        fx += fw + fig_gap;
     }
-    if beside { title_h + card_h } else { title_h + card_h + gap + title_h + act_h }
+    let h = if beside { cal_h.max(act_h) } else { cal_h + d.u(14.0) + act_h };
+    top + h + d.u(12.0) - y
+}
+
+/// A bar's state as it's drawn: its click's number, title, count, words at its end, glimpse, and
+/// whether it starts open.
+struct Part {
+    id: usize,
+    title: &'static str,
+    count: usize,
+    tail: Vec<(String, u32)>,
+    preview: String,
+    open: bool,
 }
 
 /// The panel drawn from (x, top), `w` wide: its height.
 fn lay(d: &mut Desk, s: &Shown, x: f32, top: f32, w: f32, mouse: Option<(f32, f32)>, hit: &mut dyn FnMut(Rect, crate::panel::Act)) -> f32 {
+    use crate::bars;
     use crate::panel::Act;
     let l = d.look;
-    let pad = d.u(16.0);
-    let gap = d.u(10.0);
+    let pad = d.u(bars::PAD);
     let under = |r: &Rect| mouse.is_some_and(|(mx, my)| r.contains(mx, my));
     let now = jiff::Timestamp::now().as_second();
     let ago = |t: i64| if t > 0 { crate::gitview::ago(t, now) } else { String::new() };
     let n = count;
-    let mut y = top + d.u(4.0);
-    match &s.data {
+    let soft = desk::mix(l.fg, l.dim, 0.3);
+    let flipped: Vec<usize> = s.flipped.lock().map(|v| v.clone()).unwrap_or_default();
+    let all = s.all.load(std::sync::atomic::Ordering::Relaxed);
+    let mut y = top;
+    let right = bars::buttons(d, x + w, y + d.u(2.0), &[("Open on GitHub", Act::Link(0))], mouse, hit);
+    // The header, then its parts.
+    let (status, summary, parts): (Option<(&str, u32)>, bars::Words, Vec<Part>) = match &s.data {
         Data::List { owner, repos, cut, activity } => {
             let stars: u64 = repos.iter().map(|r| r.stars).sum();
             let forks: u64 = repos.iter().map(|r| r.forks).sum();
-            let sub = format!("{}{} · {} · {}", if *cut { "Latest " } else { "" }, n(repos.len() as u64, "repository"), n(stars, "star"), n(forks, "fork"));
-            let initial = owner.chars().next().map_or("?".into(), |c| c.to_uppercase().to_string());
-            y += header(d, x, y, w, &initial, "", owner, &[sub], &[], mouse, hit) + gap;
+            let summary = vec![(owner.clone(), l.fg), (format!("{}{}, {}, {}", if *cut { "latest " } else { "" }, n(repos.len() as u64, "repository"), n(stars, "star"), n(forks, "fork")), l.dim)];
+            let mut parts = Vec::new();
             if let Some(a) = activity {
-                y += overview(d, a, 1 + repos.len(), x, y, w, mouse, hit) + gap;
+                let kinds = [(a.commits, "commit"), (a.prs, "pull request"), (a.issues, "issue"), (a.reviews, "code review")];
+                let said: Vec<String> = kinds.iter().filter(|k| k.0 > 0).map(|&(k, one)| n(k, one)).collect();
+                let tail = vec![(format!("{} in the last year", thousands(a.total)), soft)];
+                parts.push(Part { id: 0, title: "Contributions", count: 0, tail, preview: said.join("  ·  "), open: true });
             }
-            if repos.is_empty() {
-                return y - top;
+            if !repos.is_empty() {
+                let names: Vec<&str> = repos.iter().take(6).map(|r| r.name.as_str()).collect();
+                parts.push(Part { id: 1, title: "Repositories", count: repos.len(), tail: Vec::new(), preview: names.join(", "), open: true });
             }
-            let shown = if s.all.load(std::sync::atomic::Ordering::Relaxed) { repos.len() } else { repos.len().min(SHOWN) };
-            let mark = d.ops.len();
-            let card_top = y;
-            let (ix, ir) = (x + pad, x + w - pad);
-            // The right-hand columns: language, stars, forks, when; as wide as their widest.
-            let when_w = repos[..shown].iter().map(|r| d.width(&ago(r.when), desk::SMALL, false)).fold(0.0, f32::max);
-            let lang_w = repos[..shown].iter().filter_map(|r| r.language.as_deref()).map(|n| d.width(n, desk::SMALL, false) + d.u(15.0)).fold(0.0, f32::max);
-            let star_w = d.width("★ 0000", desk::SMALL, false);
-            let x_when = ir - when_w;
-            let x_fork = x_when - d.u(18.0) - star_w * 0.8;
-            let x_star = x_fork - d.u(10.0) - star_w;
-            let x_lang = x_star - d.u(14.0) - lang_w;
-            let wide = x_lang > ix + d.u(260.0);
-            for (k, r) in repos[..shown].iter().enumerate() {
-                if k > 0 {
-                    d.row_line(x + d.u(1.0), x + w - d.u(1.0), y);
-                }
-                let below = r.line();
-                let rh = if below.is_empty() { d.u(42.0) } else { d.u(56.0) };
-                let q = Rect::new(x + d.u(5.0), y + d.u(3.0), w - d.u(10.0), rh - d.u(6.0));
-                if under(&q) {
-                    d.fill(q, d.u(7.0), l.hover);
-                }
-                hit(q, Act::Link(k as u32 + 1));
-                let line1 = if below.is_empty() { y + rh / 2.0 } else { y + d.u(19.0) };
-                let name_room = if wide { x_lang - d.u(16.0) } else { ir - when_w - d.u(16.0) } - ix;
-                let name = d.fit(&r.name, desk::BODY, true, name_room.max(d.u(40.0)));
-                let mut nx = ix + d.text(ix, line1, &name, desk::BODY, true, l.accent) + d.u(8.0);
-                for (on, t, c) in [(r.private, "Private", l.warn), (r.fork, "Fork", l.dim), (r.archived, "Archived", l.err)] {
-                    if on && nx + d.u(70.0) < ix + name_room {
-                        nx += tag(d, nx, line1, t, c) + d.u(6.0);
-                    }
-                }
-                if !below.is_empty() {
-                    let room = if wide { x_lang - d.u(16.0) } else { ir } - ix;
-                    let t = d.fit(&below, desk::SMALL, false, room);
-                    d.text(ix, y + d.u(39.0), &t, desk::SMALL, false, l.dim);
-                }
-                if wide {
-                    if let Some(lang) = &r.language {
-                        language(d, x_lang, line1, lang, l.dim);
-                    }
-                    d.text(x_star, line1, &format!("★ {}", r.stars), desk::SMALL, false, if r.stars > 0 { l.fg } else { l.faint });
-                    let c = if r.forks > 0 { l.fg } else { l.faint };
-                    let iw = fork_icon(d, x_fork, line1, c);
-                    d.text(x_fork + iw + d.u(5.0), line1, &r.forks.to_string(), desk::SMALL, false, c);
-                }
-                d.text_right(ir, line1, &ago(r.when), desk::SMALL, false, l.faint);
-                y += rh;
-            }
-            if shown < repos.len() {
-                d.row_line(x + d.u(1.0), x + w - d.u(1.0), y);
-                let rh = d.u(40.0);
-                let q = Rect::new(x + d.u(5.0), y + d.u(3.0), w - d.u(10.0), rh - d.u(6.0));
-                if under(&q) {
-                    d.fill(q, d.u(7.0), l.hover);
-                }
-                hit(q, Act::More);
-                d.text(ix, y + rh / 2.0, &format!("Show {} more", repos.len() - shown), desk::BODY, true, l.accent);
-                y += rh;
-            }
-            crate::report::under_card(d, mark, Rect::new(x, card_top, w, y - card_top));
-            y += d.u(6.0);
+            (None, summary, parts)
         }
         Data::One(dt) => {
             let r = &dt.repo;
-            let (owner, name) = r.full.split_once('/').unwrap_or(("", &r.full));
-            let mut sub = Vec::new();
+            let status = if r.archived {
+                ("Archived", l.err)
+            } else if r.private {
+                ("Private", l.warn)
+            } else {
+                ("Public", l.accent)
+            };
+            let mut summary: Vec<(String, u32)> = Vec::new();
             if !r.description.is_empty() {
-                sub.push(r.description.clone());
+                summary.push((r.description.clone(), l.fg));
             }
-            let mut facts = vec![if r.private { "Private".to_string() } else { "Public".to_string() }];
+            summary.push((format!("{}, {}, {} watching", n(r.stars, "star"), n(r.forks, "fork"), dt.watchers), l.fg));
+            summary.push((n(dt.issues, "open issue"), if dt.issues > 0 { l.warn } else { l.dim }));
+            summary.push((n(dt.prs, "open pull request"), if dt.prs > 0 { l.accent } else { l.dim }));
+            if let Some((t, when)) = &dt.release {
+                summary.push((format!("{t} released {}", ago(*when)), l.ok));
+            }
+            let mut facts = Vec::new();
             if let Some(p) = &r.parent {
                 facts.push(format!("fork of {p}"));
-            }
-            if r.archived {
-                facts.push("archived".into());
             }
             if let Some(lic) = &dt.license {
                 facts.push(lic.clone());
@@ -1088,68 +1003,140 @@ fn lay(d: &mut Desk, s: &Shown, x: f32, top: f32, w: f32, mouse: Option<(f32, f3
                 facts.push(if dt.size_kb >= 1024 { format!("{:.1} MB", dt.size_kb as f64 / 1024.0) } else { format!("{} KB", dt.size_kb) });
             }
             facts.push(format!("pushed {}", ago(r.when)));
-            sub.push(facts.join(" · "));
-            let initial = name.chars().next().map_or("?".into(), |c| c.to_uppercase().to_string());
-            y += header(d, x, y, w, &initial, owner, name, &sub, &dt.topics, mouse, hit) + gap;
-            // Its figures, as tiles.
-            let mut tiles: Vec<(String, String, Option<u32>)> = vec![
-                (r.stars.to_string(), "Stars".into(), None),
-                (r.forks.to_string(), "Forks".into(), None),
-                (dt.watchers.to_string(), "Watching".into(), None),
-                (dt.issues.to_string(), "Open issues".into(), (dt.issues > 0).then_some(l.warn)),
-                (dt.prs.to_string(), "Open pull requests".into(), (dt.prs > 0).then_some(l.accent)),
-            ];
-            if let Some((t, when)) = &dt.release {
-                tiles.push((t.clone(), format!("Released {}", ago(*when)), Some(l.ok)));
+            summary.push((facts.join(", "), l.dim));
+            if !dt.topics.is_empty() {
+                summary.push((dt.topics.join(", "), l.accent));
             }
-            let tp = d.u(14.0);
-            let vh = crate::report::pitch(d, desk::TITLE);
-            let lh = crate::report::pitch(d, desk::SMALL);
-            let most = tiles.iter().map(|(v, lab, _)| d.width(v, desk::TITLE, true).max(d.width(lab, desk::SMALL, false)) + 2.0 * tp).fold(0.0, f32::max);
-            let mut per = tiles.len();
-            while per > 1 && (w - gap * (per - 1) as f32) / (per as f32) < most {
-                per -= 1;
-            }
-            // Rows as even as they can be, each as wide as the panel.
-            let rows = tiles.len().div_ceil(per);
-            let per = tiles.len().div_ceil(rows);
-            let th = tp + vh + lh + d.u(10.0);
-            for (k, (v, lab, c)) in tiles.iter().enumerate() {
-                let (row, col) = (k / per, k % per);
-                let here = (tiles.len() - row * per).min(per);
-                let tw = ((w - gap * (here - 1) as f32) / here as f32).floor();
-                let q = Rect::new(x + col as f32 * (tw + gap), y + row as f32 * (th + gap), if col + 1 == here { w - col as f32 * (tw + gap) } else { tw }, th);
-                d.card(q);
-                let vcy = q.y + tp + vh / 2.0;
-                let v = d.fit(v, desk::TITLE, true, tw - 2.0 * tp);
-                d.text(q.x + tp, vcy, &v, desk::TITLE, true, c.unwrap_or(l.fg));
-                let lab = d.fit(lab, desk::SMALL, false, tw - 2.0 * tp);
-                d.text(q.x + tp, vcy + vh / 2.0 + lh / 2.0, &lab, desk::SMALL, false, l.dim);
-            }
-            y += rows as f32 * th + (rows - 1) as f32 * gap + gap;
-            let bp = crate::report::pitch(d, desk::BODY);
-            let section = |d: &mut Desk, y: &mut f32, t: &str| {
-                *y += d.u(6.0);
-                d.text(x + d.u(4.0), *y + bp / 2.0, t, desk::BODY, true, l.accent);
-                *y += bp + d.u(6.0);
-            };
-            // Languages: a bar of them, by bytes, and their shares.
+            let mut parts = Vec::new();
             if !dt.languages.is_empty() {
-                section(d, &mut y, "Languages");
-                let mark = d.ops.len();
-                let card_top = y;
                 let total: u64 = dt.languages.iter().map(|l| l.1).sum::<u64>().max(1);
-                let (ix, iw) = (x + pad, w - 2.0 * pad);
-                y += d.u(16.0);
-                let bh = d.u(10.0);
-                d.fill(Rect::new(ix, y, iw, bh), bh / 2.0, desk::mix(l.card, l.fg, 0.1));
-                // Square pieces between round ends: the first's and last's colours.
-                let (lo, hi) = (ix + bh / 2.0, ix + iw - bh / 2.0);
-                if let (Some((first, _)), Some((last, _))) = (dt.languages.first(), dt.languages.last()) {
-                    d.fill(Rect::new(ix, y, bh, bh), bh / 2.0, lang_colour(first));
-                    d.fill(Rect::new(ix + iw - bh, y, bh, bh), bh / 2.0, lang_colour(last));
+                let said: Vec<String> = dt.languages.iter().take(6).map(|(lang, b)| format!("{lang} {}", percent(*b, total))).collect();
+                parts.push(Part { id: 0, title: "Languages", count: dt.languages.len(), tail: Vec::new(), preview: said.join("  ·  "), open: false });
+            }
+            if !dt.commits.is_empty() {
+                let first = dt.commits.first().map_or(String::new(), |c| format!("{}  {}", c.message, ago(c.when)));
+                parts.push(Part { id: 1, title: "Recent commits", count: dt.commits.len(), tail: Vec::new(), preview: first, open: true });
+            }
+            if !dt.runs.is_empty() {
+                let (ok, bad) = (dt.runs.iter().filter(|r| r.ok == Some(true)).count(), dt.runs.iter().filter(|r| r.ok == Some(false)).count());
+                let going = dt.runs.len() - ok - bad;
+                let mut tail = Vec::new();
+                if bad > 0 {
+                    tail.push((format!("{bad} failed"), l.err));
                 }
-                let mut bx = ix;
+                if going > 0 {
+                    tail.push((format!("{going} running"), l.accent));
+                }
+                if ok > 0 {
+                    tail.push((format!("{ok} passed"), l.ok));
+                }
+                let names: Vec<&str> = dt.runs.iter().map(|r| r.workflow.as_str()).collect();
+                parts.push(Part { id: 2, title: "Workflow runs", count: dt.runs.len(), tail, preview: names.join(", "), open: bad > 0 });
+            }
+            (Some(status), summary, parts)
+        }
+    };
+    y = bars::header(d, x, y, w, right, status, &summary) + d.u(8.0);
+    if parts.is_empty() {
+        return y - top;
+    }
+    fn bar_of<'a>(j: usize, p: &'a Part, flipped: &[usize]) -> bars::Bar<'a> {
+        bars::Bar {
+            title: p.title,
+            sub: "",
+            count: p.count,
+            worst: None,
+            tail: &p.tail,
+            preview: &p.preview,
+            hue: bars::HUES[j % bars::HUES.len()],
+            open: p.open != flipped.contains(&p.id),
+            folds: true,
+        }
+    }
+    let lead = {
+        let bs: Vec<bars::Bar> = parts.iter().enumerate().map(|(j, p)| bar_of(j, p, &flipped)).collect();
+        bars::lead(d, &bs, w)
+    };
+    let mark = d.ops.len();
+    let card_top = y;
+    let (ix, ir) = (x + pad, x + w - pad);
+    for (j, p) in parts.iter().enumerate() {
+        let b = bar_of(j, p, &flipped);
+        let (q, ny) = bars::bar(d, &b, x, y, w, lead, mouse);
+        hit(q, Act::Fold(p.id as u16));
+        y = ny;
+        if !b.open {
+            continue;
+        }
+        y += d.u(4.0);
+        match (&s.data, p.id) {
+            (Data::List { activity: Some(a), repos, .. }, 0) => y += overview(d, a, 1 + repos.len(), x, y, w, mouse, hit),
+            (Data::List { repos, .. }, _) => {
+                let shown = if all { repos.len() } else { repos.len().min(SHOWN) };
+                // The right-hand columns: language, stars, forks, when; as wide as their widest.
+                let when_w = repos[..shown].iter().map(|r| d.width(&ago(r.when), desk::SMALL, false)).fold(0.0, f32::max);
+                let lang_w = repos[..shown].iter().filter_map(|r| r.language.as_deref()).map(|n| d.width(n, desk::SMALL, false) + d.u(15.0)).fold(0.0, f32::max);
+                let star_w = d.width("★ 0000", desk::SMALL, false);
+                let x_when = ir - when_w;
+                let x_fork = x_when - d.u(18.0) - star_w * 0.8;
+                let x_star = x_fork - d.u(10.0) - star_w;
+                let x_lang = x_star - d.u(14.0) - lang_w;
+                let wide = x_lang > ix + d.u(260.0);
+                let tx = ix + d.u(18.0);
+                for (k, r) in repos[..shown].iter().enumerate() {
+                    let below = r.line();
+                    let rh = if below.is_empty() { d.u(30.0) } else { d.u(48.0) };
+                    let q = Rect::new(x + d.u(5.0), y, w - d.u(10.0), rh);
+                    if under(&q) {
+                        d.fill(q, d.u(7.0), l.hover);
+                    }
+                    hit(q, Act::Link(k as u32 + 1));
+                    let line1 = if below.is_empty() { y + rh / 2.0 } else { y + d.u(15.0) };
+                    let name_room = if wide { x_lang - d.u(16.0) } else { ir - when_w - d.u(16.0) } - tx;
+                    let name = d.fit(&r.name, desk::BODY, true, name_room.max(d.u(40.0)));
+                    let mut nx = tx + d.text(tx, line1, &name, desk::BODY, true, l.accent) + d.u(8.0);
+                    for (on, t, c) in [(r.private, "Private", l.warn), (r.fork, "Fork", l.dim), (r.archived, "Archived", l.err)] {
+                        if on && nx + d.u(70.0) < tx + name_room {
+                            nx += tag(d, nx, line1, t, c) + d.u(6.0);
+                        }
+                    }
+                    if !below.is_empty() {
+                        let room = if wide { x_lang - d.u(16.0) } else { ir } - tx;
+                        let t = d.fit(&below, desk::SMALL, false, room);
+                        d.text(tx, y + d.u(34.0), &t, desk::SMALL, false, l.dim);
+                    }
+                    if wide {
+                        if let Some(lang) = &r.language {
+                            language(d, x_lang, line1, lang, l.dim);
+                        }
+                        d.text(x_star, line1, &format!("★ {}", r.stars), desk::SMALL, false, if r.stars > 0 { l.fg } else { l.dim });
+                        let c = if r.forks > 0 { l.fg } else { l.dim };
+                        let iw = fork_icon(d, x_fork, line1, c);
+                        d.text(x_fork + iw + d.u(5.0), line1, &r.forks.to_string(), desk::SMALL, false, c);
+                    }
+                    d.text_right(ir, line1, &ago(r.when), desk::SMALL, false, l.dim);
+                    y += rh;
+                }
+                if shown < repos.len() {
+                    let (q, ny) = bars::more(d, &format!("Show {} more", repos.len() - shown), x, y, w, tx, mouse);
+                    hit(q, Act::More);
+                    y = ny;
+                }
+            }
+            (Data::One(dt), 0) => {
+                // A strip of them, by bytes, and their shares.
+                let total: u64 = dt.languages.iter().map(|l| l.1).sum::<u64>().max(1);
+                let (lx0, iw) = (ix + d.u(18.0), w - 2.0 * pad - d.u(18.0));
+                y += d.u(6.0);
+                let bh = d.u(10.0);
+                d.fill(Rect::new(lx0, y, iw, bh), bh / 2.0, desk::mix(l.card, l.fg, 0.1));
+                // Square pieces between round ends: the first's and last's colours.
+                let (lo, hi) = (lx0 + bh / 2.0, lx0 + iw - bh / 2.0);
+                if let (Some((first, _)), Some((last, _))) = (dt.languages.first(), dt.languages.last()) {
+                    d.fill(Rect::new(lx0, y, bh, bh), bh / 2.0, lang_colour(first));
+                    d.fill(Rect::new(lx0 + iw - bh, y, bh, bh), bh / 2.0, lang_colour(last));
+                }
+                let mut bx = lx0;
                 for (lang, bytes) in &dt.languages {
                     let sw = iw * *bytes as f32 / total as f32;
                     let (a, b) = (bx.max(lo), (bx + sw).min(hi));
@@ -1158,15 +1145,14 @@ fn lay(d: &mut Desk, s: &Shown, x: f32, top: f32, w: f32, mouse: Option<(f32, f3
                     }
                     bx += sw;
                 }
-                y += bh + d.u(14.0);
-                let mut lx = ix;
+                y += bh + d.u(10.0);
+                let mut lx = lx0;
                 let lp = crate::report::pitch(d, desk::SMALL);
                 for (lang, bytes) in &dt.languages {
-                    let pct = *bytes as f64 * 100.0 / total as f64;
-                    let label = if pct < 0.1 { "<0.1%".to_string() } else { format!("{pct:.1}%") };
+                    let label = percent(*bytes, total);
                     let lw = d.width(lang, desk::SMALL, true) + d.width(&label, desk::SMALL, false) + d.u(15.0 + 6.0 + 22.0);
-                    if lx + lw > ix + iw && lx > ix {
-                        lx = ix;
+                    if lx + lw > lx0 + iw && lx > lx0 {
+                        lx = lx0;
                         y += lp;
                     }
                     let cy = y + lp / 2.0;
@@ -1177,79 +1163,67 @@ fn lay(d: &mut Desk, s: &Shown, x: f32, top: f32, w: f32, mouse: Option<(f32, f3
                     d.text(tx, cy, &label, desk::SMALL, false, l.dim);
                     lx += lw;
                 }
-                y += lp + d.u(12.0);
-                crate::report::under_card(d, mark, Rect::new(x, card_top, w, y - card_top));
-                y += gap;
+                y += lp + d.u(4.0);
             }
-            // Recent commits: a click opens one.
-            if !dt.commits.is_empty() {
-                section(d, &mut y, "Recent commits");
-                let mark = d.ops.len();
-                let card_top = y;
-                let (ix, ir) = (x + pad, x + w - pad);
+            (Data::One(dt), 1) => {
+                // A click opens one.
+                let tx = ix + d.u(18.0);
                 let sha_w = d.width("0000000", desk::SMALL, false) + d.u(14.0);
                 let meta_w = dt.commits.iter().map(|c| d.width(&format!("{} · {}", c.author, ago(c.when)), desk::SMALL, false)).fold(0.0, f32::max).min(w * 0.35);
                 for (k, c) in dt.commits.iter().enumerate() {
-                    if k > 0 {
-                        d.row_line(x + d.u(1.0), x + w - d.u(1.0), y);
-                    }
-                    let rh = d.u(38.0);
-                    let q = Rect::new(x + d.u(5.0), y + d.u(3.0), w - d.u(10.0), rh - d.u(6.0));
+                    let rh = d.u(28.0);
+                    let q = Rect::new(x + d.u(5.0), y, w - d.u(10.0), rh);
                     if under(&q) {
                         d.fill(q, d.u(7.0), l.hover);
                     }
                     hit(q, Act::Link(k as u32 + 1));
                     let cy = y + rh / 2.0;
-                    d.text(ix, cy, &c.sha, desk::SMALL, false, l.faint);
-                    let m = d.fit(&c.message, desk::BODY, false, ir - meta_w - d.u(16.0) - ix - sha_w);
-                    d.text(ix + sha_w, cy, &m, desk::BODY, false, l.fg);
+                    d.text(tx, cy, &c.sha, desk::SMALL, false, l.dim);
+                    let m = d.fit(&c.message, desk::BODY, false, ir - meta_w - d.u(16.0) - tx - sha_w);
+                    d.text(tx + sha_w, cy, &m, desk::BODY, false, l.fg);
                     let meta = d.fit(&format!("{} · {}", c.author, ago(c.when)), desk::SMALL, false, meta_w);
                     d.text_right(ir, cy, &meta, desk::SMALL, false, l.dim);
                     y += rh;
                 }
-                crate::report::under_card(d, mark, Rect::new(x, card_top, w, y - card_top));
-                y += gap;
             }
-            // Workflow runs: passed, failed, running.
-            if !dt.runs.is_empty() {
-                section(d, &mut y, "Workflow runs");
-                let mark = d.ops.len();
-                let card_top = y;
-                let (ix, ir) = (x + pad, x + w - pad);
-                for (k, run) in dt.runs.iter().enumerate() {
-                    if k > 0 {
-                        d.row_line(x + d.u(1.0), x + w - d.u(1.0), y);
-                    }
-                    let rh = d.u(38.0);
+            (Data::One(dt), _) => {
+                // Passed, failed, running.
+                let tx = ix + d.u(18.0);
+                for run in &dt.runs {
+                    let rh = d.u(28.0);
                     let cy = y + rh / 2.0;
                     let (m, c) = match run.ok {
                         Some(true) => ("✓", l.ok),
                         Some(false) => ("✗", l.err),
                         None => ("◐", l.accent),
                     };
-                    let r9 = d.u(9.0);
-                    d.fill(Rect::new(ix, (cy - r9).round(), 2.0 * r9, 2.0 * r9), r9, desk::mix(l.card, c, if l.light { 0.16 } else { 0.24 }));
-                    let mw = d.width(m, desk::SMALL, true);
-                    d.text(ix + r9 - mw / 2.0, cy, m, desk::SMALL, true, c);
+                    bars::badge(d, tx + d.u(8.0), cy, m, c, d.u(8.0), desk::SMALL);
                     let when = ago(run.when);
                     let when_w = d.width(&when, desk::SMALL, false);
-                    let mut tx = ix + d.u(28.0);
-                    let wf = d.fit(&run.workflow, desk::BODY, true, (ir - when_w - tx) * 0.45);
-                    tx += d.text(tx, cy, &wf, desk::BODY, true, l.fg) + d.u(10.0);
-                    if !run.branch.is_empty() && tx + d.u(80.0) < ir - when_w {
-                        tx += tag(d, tx, cy, &run.branch, l.dim) + d.u(10.0);
+                    let mut rx = tx + d.u(26.0);
+                    let wf = d.fit(&run.workflow, desk::BODY, true, (ir - when_w - rx) * 0.45);
+                    rx += d.text(rx, cy, &wf, desk::BODY, true, l.fg) + d.u(10.0);
+                    if !run.branch.is_empty() && rx + d.u(80.0) < ir - when_w {
+                        rx += tag(d, rx, cy, &run.branch, l.dim) + d.u(10.0);
                     }
-                    let t = d.fit(&run.title, desk::BODY, false, (ir - when_w - d.u(16.0) - tx).max(0.0));
-                    d.text(tx, cy, &t, desk::BODY, false, l.dim);
-                    d.text_right(ir, cy, &when, desk::SMALL, false, l.faint);
+                    let t = d.fit(&run.title, desk::BODY, false, (ir - when_w - d.u(16.0) - rx).max(0.0));
+                    d.text(rx, cy, &t, desk::BODY, false, soft);
+                    d.text_right(ir, cy, &when, desk::SMALL, false, l.dim);
                     y += rh;
                 }
-                crate::report::under_card(d, mark, Rect::new(x, card_top, w, y - card_top));
-                y += gap;
             }
         }
+        y += d.u(6.0);
     }
-    y - top
+    y += d.u(4.0);
+    bars::under_card(d, mark, Rect::new(x, card_top, w, y - card_top));
+    y + d.u(6.0) - top
+}
+
+/// "98.1%", "<0.1%": a share of `total`.
+fn percent(n: u64, total: u64) -> String {
+    let pct = n as f64 * 100.0 / total.max(1) as f64;
+    if pct < 0.1 { "<0.1%".to_string() } else { format!("{pct:.1}%") }
 }
 
 #[cfg(test)]
@@ -1363,11 +1337,12 @@ mod tests {
                 with_year(),
                 vec![
                     "Contributions",
-                    "3,162 contributions in the last year",
+                    "3,162 in the last year",
                     "Mon",
                     "Less",
                     "More",
-                    "Activity",
+                    "Best day 84 on",
+                    "Longest streak",
                     "Contributed",
                     "nine7nine/wine-nspa-src",
                     "Commits",
@@ -1375,16 +1350,33 @@ mod tests {
                     "Nov 29, 2026 – Dec 12, 2026",
                 ],
             ),
-            (detail(VIEW, Some(COMMITS), Some(RUNS)).unwrap(), vec!["crud-code", "Stars", "Open issues", "v0.4.0", "Languages", "Rust", "6a0ce6f", "pages-build-deployment"]),
+            (
+                detail(VIEW, Some(COMMITS), Some(RUNS)).unwrap(),
+                vec![
+                    "Public 4 stars, 0 forks, 1 watching",
+                    "2 open issues",
+                    "0 open pull requests",
+                    "v0.4.0 released",
+                    "MIT License, main branch",
+                    "Languages",
+                    "Rust 98.1%",
+                    "Recent commits",
+                    "6a0ce6f",
+                    "Workflow runs",
+                    "1 running",
+                ],
+            ),
         ] {
             let s = Shown::new(data);
             let mut d = Desk::new(&mut f, look, 1.0);
             let mut links = 0;
             let h = lay(&mut d, &s, 0.0, 0.0, 900.0, None, &mut |_, a| links += usize::from(matches!(a, crate::panel::Act::Link(_))));
             let t: Vec<String> = d.ops.iter().filter_map(|o| if let desk::Op::Text { s, .. } = o { Some(s.clone()) } else { None }).collect();
+            let said = t.join(" ");
             for w in want {
-                assert!(t.iter().any(|s| s.contains(w)), "{w} in {t:?}");
+                assert!(said.contains(w), "{w} in {t:?}");
             }
+            assert!(!t.iter().any(|s| s == "Stars" || s == "Open issues"), "no figures in boxes: {t:?}");
             assert!(h > 100.0 && links >= 2, "{h} {links}");
         }
     }
