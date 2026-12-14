@@ -37,6 +37,7 @@ mod keys;
 mod launcher;
 mod links;
 mod markup;
+mod packages;
 mod panel;
 mod pics;
 mod platform;

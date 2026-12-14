@@ -4776,11 +4776,15 @@ fn tool_about(name: &str) -> (&'static str, &'static str) {
         "show_git" => ("Git history", "a repository's commits, or its changes not committed yet, on Crud-Code's git page."),
         "show_github" => ("GitHub", "a GitHub profile or repository: its figures, languages, recent commits and workflow runs, through gh as the tab's own login."),
         "show_table" => ("Tables", "rows, or a CSV or TSV file, as a sortable table that copies formatted into mail, Teams or a document."),
-        "show_report" => ("Reports", "work done (builds, tests, runs) summed up as a panel of figures, tables and bars."),
+        "show_report" => ("Reports", "a long piece of work summed up: its parts as bars that open, with tables, lists and progress."),
         "show_problems" => ("Problems", "a build's, a check's or a test run's problems read from its log, and PowerShell scripts checked without running them."),
         "show_sanitizer" => ("Sanitizer logs", "AddressSanitizer, ThreadSanitizer, UBSan and Valgrind findings, each problem once, with its stacks."),
         "show_profile" => ("CPU profiles", "a perf recording or folded stacks as a flame graph, with the hottest functions."),
         "show_processes" => ("Processes", "running processes or threads, live: CPU, memory, threads and scheduling."),
+        "show_packages" => (
+            "Packages",
+            "this Arch system's packages answered here: updates, orphans, why a package is installed, its libraries, files and history, searches, owners, a built package or PKGBUILD checked.",
+        ),
         _ => ("", ""),
     }
 }

@@ -175,6 +175,7 @@ pub fn only_shows(tool: &str) -> bool {
             | crate::github::TOOL
             | crate::table::TOOL
             | crate::problems::TOOL
+            | crate::packages::TOOL
     )
 }
 
@@ -1284,6 +1285,9 @@ impl Session {
                     crate::table::definition(),
                     crate::problems::definition(),
                 ];
+                if crate::packages::available() {
+                    tools.push(crate::packages::definition());
+                }
                 tools.retain(|t| !self.tool_off(t["name"].as_str().unwrap_or("")));
                 if self.handoff_tool {
                     tools.push(ask_work_tool());
@@ -1383,6 +1387,17 @@ impl Session {
                 self.start_job(request_id, rpc_id.clone(), "show_github", &args, move || {
                     let (text, is_error, shown) = crate::github::run(&input, &ctx);
                     crate::panel::Done { text, is_error, panel: shown.map(crate::panel::Panel::Github) }
+                });
+                return;
+            }
+            // pacman's database, log and tools read off the window's thread (its commands inside the
+            // tab's sandbox, if any).
+            ("tools/call", Some(rpc_id)) if m["params"]["name"] == "show_packages" => {
+                let args = m["params"]["arguments"].clone();
+                let (cwd, sandbox, input) = (self.cwd.clone(), self.opts.sandbox.clone(), args.clone());
+                self.start_job(request_id, rpc_id.clone(), "show_packages", &args, move || {
+                    let (text, is_error, r) = crate::packages::run(&input, &cwd, sandbox.as_deref());
+                    crate::panel::Done { text, is_error, panel: r.map(crate::panel::Panel::Report) }
                 });
                 return;
             }

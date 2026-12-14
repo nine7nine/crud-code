@@ -174,7 +174,7 @@ impl Graphics {
 
 /// Crud-Code's own tools for Claude that can be switched off (`tools`), in the settings' order.
 /// (`ask_work` goes with handoffs.)
-pub const TOOLS: &[&str] = &["show_files", "show_git", "show_github", "show_table", "show_report", "show_problems", "show_sanitizer", "show_profile", "show_processes"];
+pub const TOOLS: &[&str] = &["show_files", "show_git", "show_github", "show_table", "show_report", "show_problems", "show_sanitizer", "show_profile", "show_processes", "show_packages"];
 
 /// One's own theme's colours (`custom_theme`).
 pub const CUSTOM_THEME_KEYS: [&str; 3] = ["background", "bars", "accent"];

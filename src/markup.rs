@@ -927,6 +927,7 @@ fn tool(o: &mut Out, b: &Block, expand: bool) {
         crate::report::TOOL => named(&mut head, "Report", &sanitize(&crate::report::title(&input))),
         crate::sanitizer::TOOL => named(&mut head, "Sanitizer log", &sanitize(&crate::config::tilde(std::path::Path::new(&s("path"))))),
         crate::problems::TOOL => named(&mut head, "Problems", &sanitize(&crate::problems::summary(&input))),
+        crate::packages::TOOL => named(&mut head, "Packages", &sanitize(&crate::packages::summary(&input))),
         crate::table::TOOL => {
             let what = [s("title"), s("path")].into_iter().find(|v| !v.is_empty()).unwrap_or_else(|| "a table".into());
             named(&mut head, "Table", &sanitize(&what))
