@@ -123,11 +123,13 @@ enum Sec {
     Claude,
     Work,
     Tools,
+    Usage,
+    Behaviour,
     Appearance,
     Files,
 }
 
-const SECS: [Sec; 7] = [Sec::Accounts, Sec::Folders, Sec::Claude, Sec::Work, Sec::Tools, Sec::Appearance, Sec::Files];
+const SECS: [Sec; 9] = [Sec::Accounts, Sec::Folders, Sec::Claude, Sec::Usage, Sec::Work, Sec::Tools, Sec::Behaviour, Sec::Appearance, Sec::Files];
 
 impl Sec {
     fn name(self) -> &'static str {
@@ -137,6 +139,8 @@ impl Sec {
             Sec::Claude => "Claude Code",
             Sec::Work => "Sandbox & handoffs",
             Sec::Tools => "Built-in tools",
+            Sec::Usage => "Plan usage",
+            Sec::Behaviour => "Behaviour",
             Sec::Appearance => "Appearance",
             Sec::Files => "Files",
         }
@@ -147,6 +151,7 @@ impl Sec {
             Sec::Claude => "Claude",
             Sec::Work => "Sandbox",
             Sec::Tools => "Tools",
+            Sec::Usage => "Usage",
             Sec::Appearance => "Look",
             s => s.name(),
         }
@@ -158,7 +163,9 @@ impl Sec {
             Sec::Claude => "Each account's own settings.json, and what actually applies in its tabs.",
             Sec::Work => "What each account's Claude can see on this computer, and how a personal tab hands work a task.",
             Sec::Tools => "Crud-Code's own tools for Claude: each shows you something the terminal can't, or does here what would take Claude several steps.",
-            Sec::Appearance => "The window's look and feel.",
+            Sec::Usage => "What Claude Code spends of the plan, in every account's tabs.",
+            Sec::Behaviour => "The mouse, notifications and sleep.",
+            Sec::Appearance => "The window's look.",
             Sec::Files => "The files behind these pages. Every write keeps the previous version as .bak.",
         }
     }
@@ -1327,6 +1334,8 @@ impl Settings {
             Sec::Claude => self.rows_claude(),
             Sec::Work => self.rows_work(),
             Sec::Tools => self.rows_tools(),
+            Sec::Usage => self.rows_usage(),
+            Sec::Behaviour => self.rows_behaviour(),
             Sec::Appearance => self.rows_appearance(),
             Sec::Files => self.rows_files(),
         };
@@ -2037,8 +2046,11 @@ impl Settings {
             .note(crate::render::now().map(|n| format!("Now: {n}")).unwrap_or_default(), COL_HINT),
         );
         v.push(Row::hint("Changes apply right away (the size and graphics, the next time it opens). The --theme, --font-size and --size flags, when given, win over these."));
-        v.push(Row::gap());
-        v.push(Row::heading("Mouse"));
+        v
+    }
+
+    fn rows_behaviour(&self) -> Vec<Row> {
+        let mut v = vec![Row::heading("Mouse")];
         let rev = self.raw_get(&["reverse_scroll"]).and_then(Value::as_bool).unwrap_or(false);
         v.push(Row::control(
             "Reverse scroll direction",
@@ -2061,8 +2073,11 @@ impl Settings {
             "keep_awake: no sleep while a tab is working (waiting for you doesn't count). The screen still locks.",
             vec![Widget::Toggle { on, act: Act::KeepAwake }],
         ));
-        v.push(Row::gap());
-        v.push(Row::heading("Plan limits"));
+        v
+    }
+
+    fn rows_usage(&self) -> Vec<Row> {
+        let mut v = vec![Row::heading("Plan limits")];
         let on = self.raw_get(&["auto_continue"]).and_then(Value::as_bool).unwrap_or(false);
         v.push(Row::control(
             "Carry on by itself when the plan's limit resets",
@@ -2070,33 +2085,32 @@ impl Settings {
             vec![Widget::Toggle { on, act: Act::AutoContinue }],
         ));
         v.push(Row::gap());
-        v.push(Row::heading("Suggestions"));
+        v.push(Row::heading("Extra Claude calls"));
         let on = self.raw_get(&["prompt_suggestions"]).and_then(Value::as_bool).unwrap_or(false);
         v.push(Row::control(
             "Suggest what to send next",
             "prompt_suggestions: after each reply, Claude guesses what you might send next. It shows faintly in the empty input box, and Tab takes it. Each guess uses a little plan usage. Tabs started from now on.",
             vec![Widget::Toggle { on, act: Act::PromptSuggestions }],
         ));
-        v.push(Row::gap());
-        v.push(Row::heading("Plan usage"));
-        for (key, default, label, help) in [
-            (
-                "short_skills",
-                true,
-                "Skills listed in short",
-                "short_skills: each skill's description in Claude's list of skills is cut to 100 characters, a smaller start to every request. Every skill stays. Tabs started from now on.",
-            ),
+        for (key, label, help) in [
             (
                 "background_compacting",
-                false,
                 "Compact long conversations in the background",
                 "background_compacting: Claude Code compacts a long conversation while it's idle, or prepares the summary ahead, each a Claude call. Off: it compacts when it has to. Tabs started from now on.",
             ),
-            ("background_memory", false, "Consolidate memory in the background", "background_memory: Claude Code goes over its memory in the background, with Claude calls. Tabs started from now on."),
+            ("background_memory", "Consolidate memory in the background", "background_memory: Claude Code goes over its memory in the background, with Claude calls. Tabs started from now on."),
         ] {
-            let on = self.raw_get(&[key]).and_then(Value::as_bool).unwrap_or(default);
+            let on = self.raw_get(&[key]).and_then(Value::as_bool).unwrap_or(false);
             v.push(Row::control(label, help, vec![Widget::Toggle { on, act: Act::Usage(key) }]));
         }
+        v.push(Row::gap());
+        v.push(Row::heading("Every request"));
+        let on = self.raw_get(&["short_skills"]).and_then(Value::as_bool).unwrap_or(true);
+        v.push(Row::control(
+            "Skills listed in short",
+            "short_skills: each skill's description in Claude's list of skills is cut to 100 characters, a smaller start to every request. Every skill stays. Tabs started from now on.",
+            vec![Widget::Toggle { on, act: Act::Usage("short_skills") }],
+        ));
         v
     }
 
@@ -3809,7 +3823,14 @@ impl Settings {
         } else {
             let mut x = area.x + d.u(16.0);
             let cy = area.y + d.u(26.0);
-            for (i, s) in SECS.iter().enumerate() {
+            // Too many for the width: the strip starts further along, so the chosen one shows.
+            let room = area.r() - d.u(16.0) - x;
+            let ws: Vec<f32> = SECS.iter().enumerate().map(|(i, s)| d.width(s.short(), BODY, i == self.sec) + d.u(30.0)).collect();
+            let mut first = 0;
+            while first < self.sec && ws[first..=self.sec].iter().sum::<f32>() > room {
+                first += 1;
+            }
+            for (i, s) in SECS.iter().enumerate().skip(first) {
                 let sel = i == self.sec;
                 let w = d.width(s.short(), BODY, sel) + d.u(26.0);
                 if x + w > area.r() - d.u(16.0) {
