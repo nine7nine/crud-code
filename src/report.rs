@@ -57,7 +57,8 @@ pub fn definition() -> Value {
                         "done": {"type": "number"},
                         "total": {"type": "number", "description": "Left out: `done` is a percentage."},
                         "status": status()
-                    }, "required": ["label", "done"]}}
+                    }, "required": ["label", "done"]}},
+                    "open": {"type": "boolean", "description": "Shown open at first (sections start closed)."}
                 }}}
             },
             "required": ["title"]
@@ -217,6 +218,10 @@ struct Section {
     /// Rows past the most shown.
     more: usize,
     progress: Vec<Prog>,
+    /// Shown open at first.
+    open: bool,
+    /// What its bar shows of it, closed (else a glimpse of its rows or bullets).
+    preview: String,
 }
 
 impl Section {
@@ -313,7 +318,8 @@ impl Report {
             if left == 0 {
                 break;
             }
-            let mut sec = Section { title: s(v.get("title")), text: s(v.get("text")), ..Section::default() };
+            let mut sec =
+                Section { title: s(v.get("title")), text: s(v.get("text")), open: v.get("open").and_then(Value::as_bool).unwrap_or(false), preview: s(v.get("preview")), ..Section::default() };
             for b in v.get("bullets").and_then(Value::as_array).into_iter().flatten() {
                 let (status, text) = match b {
                     Value::Object(m) => (Status::of(m.get("status")), s(m.get("text"))),
@@ -331,6 +337,10 @@ impl Report {
             let take = rows.len().min(left);
             left -= take;
             sec.more = rows.len() - take;
+            // (Columns none of them named: no header.)
+            if sec.columns.iter().all(|c| c.trim().is_empty()) {
+                sec.columns.clear();
+            }
             let ncols = rows.iter().take(take).map(|r| r.len()).chain([sec.columns.len()]).max().unwrap_or(0);
             sec.right = (0..ncols).map(|c| numeric(&rows[..take], c)).collect();
             sec.rows = rows[..take].iter().map(|r| (0..ncols).map(|c| r.get(c).map(Val::of).unwrap_or_default()).collect()).collect();
@@ -375,7 +385,7 @@ impl Report {
         let room = cols - 6.0;
         for s in &shown {
             r += if s.title.is_empty() { 0.0 } else { 1.6 };
-            if s.has_body() && (shown.len() == 1 || s.title.is_empty()) {
+            if s.has_body() && (shown.len() == 1 || s.open || s.title.is_empty()) {
                 r += 0.4 + s.text.split('\n').filter(|p| !p.trim().is_empty()).map(|p| lines(p, room)).sum::<f32>();
                 let mut left = s.first();
                 r += s.bullets.iter().take(left).map(|b| lines(&b.text, room - 2.0) + 0.15).sum::<f32>();
@@ -493,7 +503,9 @@ fn words(s: &str) -> Vec<Vec<(String, Ink)>> {
     let mut words: Vec<Vec<(String, Ink)>> = Vec::new();
     let mut open = false;
     for (text, ink) in runs(s) {
-        for (k, piece) in text.split(' ').enumerate() {
+        // A short piece of code stays whole, on one pill.
+        let pieces: Vec<&str> = if ink == Ink::Code && text.chars().count() <= 40 { vec![text.trim()] } else { text.split(' ').collect() };
+        for (k, piece) in pieces.into_iter().enumerate() {
             if k > 0 {
                 open = false;
             }
@@ -941,7 +953,7 @@ fn lay(d: &mut Desk, rep: &Report, x: f32, top: f32, w: f32, mouse: Option<(f32,
     let mark = d.ops.len();
     let mut y = card_top;
     for (j, &k) in shown.iter().enumerate() {
-        let open = alone != flipped.contains(&k);
+        let open = (alone || rep.sections[k].open) != flipped.contains(&k);
         y = section(d, &rep.sections[k], k, HUES[j % HUES.len()], x, y, w, Fold { open, whole: whole.contains(&k) }, lead, mouse, hit);
     }
     y += d.u(3.0);
@@ -960,6 +972,9 @@ fn bar_w(d: &mut Desk, s: &Section) -> f32 {
 
 /// What a closed section's bar says of it: its table's first column, its bullets, its bars.
 fn preview(s: &Section) -> String {
+    if !s.preview.is_empty() {
+        return plain(&s.preview);
+    }
     if !s.rows.is_empty() {
         let keys = s.rows.iter().filter_map(|r| r.iter().map(|v| plain(&v.text)).find(|t| !t.is_empty()));
         return keys.collect::<Vec<_>>().join(", ");
@@ -1010,7 +1025,7 @@ fn section(d: &mut Desk, s: &Section, k: usize, hue: u32, x: f32, top: f32, w: f
         let mut cx = tx + d.text(tx, cy, &t, desk::BODY, true, l.fg);
         if !count.is_empty() {
             cx += d.u(8.0);
-            cx += d.text(cx, cy, &count, desk::SMALL, false, l.faint);
+            cx += d.text(cx, cy, &count, desk::SMALL, false, l.dim);
         }
         if worst.is_some() {
             badge(d, cx + d.u(15.0), cy, worst, d.u(7.0), desk::SMALL);
@@ -1019,7 +1034,7 @@ fn section(d: &mut Desk, s: &Section, k: usize, hue: u32, x: f32, top: f32, w: f
             let px = tx + lead + d.u(24.0);
             if right - px > d.u(60.0) {
                 let p = d.fit(&preview(s), desk::BODY, false, right - px);
-                d.text(px, cy, &p, desk::BODY, false, l.dim);
+                d.text(px, cy, &p, desk::BODY, false, desk::mix(l.fg, l.dim, 0.3));
             }
         }
         y += bh;
@@ -1231,6 +1246,7 @@ mod tests {
         assert_runs("a **b** `c d` e", &[("a ", Ink::Plain), ("b", Ink::Bold), (" ", Ink::Plain), ("c d", Ink::Code), (" e", Ink::Plain)]);
         assert_runs("a ` lone", &[("a ` lone", Ink::Plain)]);
         assert_runs("a``b", &[("ab", Ink::Plain)]);
+        assert_eq!(words("`pacman -T` finds none").len(), 3, "a short piece of code is one word, on one pill");
         assert_eq!(number(1.0 / 3.0), "0.33");
     }
 
