@@ -936,6 +936,7 @@ fn main() {
         };
         // (Lit for yours; a tab's light their tab's own button.)
         app.chrome.terminal = matches!(app.page, Some(Page::Terminal)) && app.terms.group.is_none();
+        app.chrome.terminals_open = app.terms.has(None);
         app.terms.standard = app.cfg.terminal_standard();
         if want != window.title() {
             let _ = window.set_title(&want);
@@ -1022,8 +1023,6 @@ fn main() {
             if side_w > 0.0 {
                 let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), app.scale);
                 let current = if app.page.is_none() && app.keys.is_none() && app.viewer.is_none() { app.current } else { usize::MAX };
-                app.sidebar.home_terminals = app.terms.has(None) && !app.panes.is_empty();
-                app.sidebar.home_shown = matches!(app.page, Some(Page::Terminal)) && app.terms.group.is_none();
                 app.sidebar.draw(&mut d, desk::Rect::new(0.0, bar_h, side_w, ph as f32 - bar_h), &app.cfg, &app.running.borrow(), &side_tabs, current);
                 ops.extend(d.ops);
             }
@@ -2987,7 +2986,6 @@ impl App {
                 self.switch(i);
             }
             sidebar::Act::New => self.open_launcher(),
-            sidebar::Act::Home => self.home_terminal(),
             sidebar::Act::Here(k) => {
                 let live = self.running.borrow().find(k).map(|s| (s.account, s.cwd.clone(), s.session.clone()));
                 if let Some((a, cwd, id)) = live

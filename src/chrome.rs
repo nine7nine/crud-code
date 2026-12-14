@@ -198,8 +198,10 @@ pub struct Chrome {
     pub left: bool,
     /// Reopening the tabs at start is on (its switch, beside the settings button, lit).
     pub reopen: bool,
-    /// The terminals are shown (their button lit).
+    /// Your terminals (the home folder's) are shown.
     pub terminal: bool,
+    /// Some are open (their button lit).
+    pub terminals_open: bool,
     pub hover: Option<Hit>,
     /// A tab being dragged: its index and where its left edge is (it follows the pointer).
     pub drag: Option<(usize, f32)>,
@@ -295,6 +297,7 @@ impl Chrome {
             left,
             reopen: false,
             terminal: false,
+            terminals_open: false,
             hover: None,
             drag: None,
             away: false,
@@ -481,13 +484,18 @@ impl Chrome {
         self.hits.push((reopen, Hit::Reopen));
         // The terminals: ">_", lit while they're shown.
         let term = Rect { x0: reopen.x0 - 4.0 * scale - rs, y0: gear.y0, x1: reopen.x0 - 4.0 * scale, y1: gear.y1 };
-        if self.hover == Some(Hit::Terminal) {
-            r.rounded(term.x0, term.y0, term.x1, term.y1, rs / 2.0, rgba(p.bars_fg, 0.08));
-        }
-        {
-            let c = if self.terminal { rgba(p.accent, 0.95) } else { rgba(p.bars_fg, 0.6) };
-            let tw = fonts.ui_width(TERM_GLYPH, true);
-            r.text(fonts, ((term.x0 + term.x1 - tw) / 2.0).round(), baseline - (1.0 * scale).round(), TERM_GLYPH, true, c);
+        let hot = self.hover == Some(Hit::Terminal);
+        let tw = fonts.ui_width(TERM_GLYPH, true);
+        let (tx, ty) = (((term.x0 + term.x1 - tw) / 2.0).round(), baseline - (1.0 * scale).round());
+        if self.terminals_open {
+            // Lit as a tab's is: on a fill of the accent, in a lighter shade of it.
+            r.rounded(term.x0, term.y0, term.x1, term.y1, 5.0 * scale, rgba(p.accent, if hot || self.terminal { 0.42 } else { 0.28 }));
+            r.text(fonts, tx, ty, TERM_GLYPH, true, rgba(crate::desk::mix(p.accent, 0xffffff, 0.55), 1.0));
+        } else {
+            if hot {
+                r.rounded(term.x0, term.y0, term.x1, term.y1, rs / 2.0, rgba(p.bars_fg, 0.08));
+            }
+            r.text(fonts, tx, ty, TERM_GLYPH, true, rgba(p.bars_fg, 0.6));
         }
         self.hits.push((term, Hit::Terminal));
 
