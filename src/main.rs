@@ -582,6 +582,8 @@ fn main() {
         app.mru.push(p.id);
     }
     // The other computers in the config, connected from the start (the sidebar lists them).
+    // Other computers' conversations shown last time aren't kept past it.
+    let _ = std::fs::remove_dir_all(config::cache_dir().join("remote"));
     app.sync_hosts();
     // Snapshots: CRUD_TABS=<n> more tabs on the first one's folder ("tab 2", "tab 3"…),
     // CRUD_TAB=<k> the one shown (from 1), CRUD_ATTENTION=<k> one that wants you.
@@ -2219,6 +2221,9 @@ impl App {
                 } else if let Some((account, cwd, id)) = fx.resume {
                     self.page = None;
                     self.open_resumed(account, cwd, &id);
+                } else if let Some(s) = fx.start_on {
+                    self.page = None;
+                    self.start_on(s);
                 } else if fx.close {
                     self.page = None;
                 }
@@ -2440,10 +2445,39 @@ impl App {
     }
 
     fn open_launcher(&mut self) {
-        let here = self.panes.get(self.current).map(|p| (p.s.account.clone(), p.s.cwd.clone()));
+        // (A tab on another computer: the page starts there too.)
+        let on = self.panes.get(self.current).and_then(|p| p.s.link()).filter(|l| !l.remote.local()).map(|l| l.remote.clone());
+        self.open_launcher_on(on);
+    }
+
+    /// The New tab page, on another computer (its host) if `on`.
+    fn open_launcher_on(&mut self, on: Option<Arc<host::Remote>>) {
+        let here = self.panes.get(self.current).filter(|p| p.s.hosted != Some(false)).map(|p| (p.s.account.clone(), p.s.cwd.clone()));
         let tabs = self.panes.iter().enumerate().filter(|(_, p)| !p.s.session_id.is_empty()).map(|(i, p)| (p.s.session_id.clone(), i)).collect();
-        let l = launcher::Launcher::new(&self.cfg, here, !self.panes.is_empty(), self.waker.clone(), &self.bin, tabs, self.running.clone());
+        let away: Vec<Arc<host::Remote>> = self.hosts.iter().filter(|r| !r.local()).cloned().collect();
+        let pick = on.and_then(|r| away.iter().position(|a| Arc::ptr_eq(a, &r))).map_or(0, |i| i + 1);
+        let computers = away.into_iter().map(|remote| launcher::Computer { name: remote.name(), remote }).collect();
+        let mut l = launcher::Launcher::new(&self.cfg, here, !self.panes.is_empty(), self.waker.clone(), &self.bin, tabs, self.running.clone(), computers);
+        l.pick_computer(pick);
         self.page = Some(Page::Launcher(Box::new(l)));
+    }
+
+    /// A tab the New tab page started on another computer (or one of its host's, opened here).
+    fn start_on(&mut self, s: launcher::StartOn) {
+        let r = s.remote.clone();
+        if let Some(tab) = s.tab {
+            let info = r.tabs().into_iter().find(|t| t["tab"].as_u64() == Some(tab)).unwrap_or_else(|| serde_json::json!({"tab": tab}));
+            self.open_host_tab(&r, tab, &info);
+            return;
+        }
+        let (tx, wake, ssh) = (self.host_tx.clone(), self.waker.clone(), r.ssh.clone());
+        r.ask(serde_json::json!({"op": "new", "account": s.account, "cwd": s.cwd, "resume": s.resume, "fork": s.fork}), move |a| {
+            let _ = tx.send(match a {
+                Ok(v) => HostDone::Started { host: ssh, tab: v["tab"].as_u64().unwrap_or(0) },
+                Err(e) => HostDone::Failed(e),
+            });
+            wake();
+        });
     }
 
     /// What every open tab knows about its account, for the settings page.
@@ -2545,7 +2579,7 @@ impl App {
                 if r.local() {
                     // This computer's host: only for what isn't open here.
                     let tabs: Vec<sidebar::HostTab> = tabs.into_iter().filter(|t| !open(r, t.id)).collect();
-                    return (!tabs.is_empty()).then(|| sidebar::HostInfo { index, name: "This computer's host".into(), note: String::new(), tabs });
+                    return (!tabs.is_empty()).then(|| sidebar::HostInfo { index, name: "This computer's host".into(), note: String::new(), tabs, away: false });
                 }
                 let note = match r.standing() {
                     host::Standing::Up | host::Standing::Off => String::new(),
@@ -2553,7 +2587,7 @@ impl App {
                     host::Standing::NeedsSetup(_) => "Not set up yet: Settings › Hosts".into(),
                     host::Standing::Failed(e) => format!("Can't connect: {e}"),
                 };
-                Some(sidebar::HostInfo { index, name: r.name(), note, tabs })
+                Some(sidebar::HostInfo { index, name: r.name(), note, tabs, away: true })
             })
             .collect()
     }
@@ -2564,15 +2598,7 @@ impl App {
 
     /// The hosts and their tabs, for Settings.
     fn host_view(&self) -> settings::HostView {
-        let local_accounts: Vec<String> = self.cfg.accounts.iter().map(|a| a.name.clone()).collect();
-        settings::HostView {
-            hosts: self
-                .hosts
-                .iter()
-                .map(|r| settings::HostEntry { ssh: r.ssh.clone(), name: r.name(), standing: r.standing(), tabs: r.tabs(), accounts: if r.local() { local_accounts.clone() } else { r.accounts() } })
-                .collect(),
-            here: self.here.1.clone(),
-        }
+        settings::HostView { hosts: self.hosts.iter().map(|r| settings::HostEntry { ssh: r.ssh.clone(), name: r.name(), standing: r.standing(), tabs: r.tabs() }).collect(), here: self.here.1.clone() }
     }
 
     /// Every frame: connections that dropped come back, Settings follows the hosts, answers
@@ -2607,7 +2633,7 @@ impl App {
                     }
                 }
                 HostDone::History { host, tab, text } => self.history_arrived(&host, tab, &text),
-                HostDone::Failed(e) => self.settings_error(&e),
+                HostDone::Failed(e) => self.host_error(&e),
             }
             self.dirty = true;
         }
@@ -2687,6 +2713,15 @@ impl App {
         }
     }
 
+    /// A host's answer that something failed: in Settings if it's open, else in the tab shown.
+    fn host_error(&mut self, e: &str) {
+        if let Some(Page::Settings(st)) = &mut self.page {
+            st.error(e);
+        } else if let Some(p) = self.panes.get_mut(self.current) {
+            p.note(session::Kind::Sys, format!("⇄ {e}"));
+        }
+    }
+
     fn host_act(&mut self, h: settings::HostAct) {
         let hosts = self.hosts.clone();
         let at = |i: usize| hosts.get(i).cloned();
@@ -2711,27 +2746,6 @@ impl App {
                     Ok(cmd) => self.run_in_terminal(&cmd),
                     Err(e) => self.settings_error(&e),
                 }
-            }
-            settings::HostAct::New { host, account, cwd } => {
-                let Some(r) = at(host) else { return };
-                if r.local() && r.standing() != host::Standing::Up {
-                    if !host::start_host(&self.bin) {
-                        self.settings_error("The host didn't start: see host.log in Crud-Code's state folder.");
-                        return;
-                    }
-                    if let Err(e) = r.connect_now() {
-                        self.settings_error(&e);
-                        return;
-                    }
-                }
-                let (tx, wake, ssh) = (self.host_tx.clone(), self.waker.clone(), r.ssh.clone());
-                r.ask(serde_json::json!({"op": "new", "account": account, "cwd": cwd}), move |a| {
-                    let _ = tx.send(match a {
-                        Ok(v) => HostDone::Started { host: ssh, tab: v["tab"].as_u64().unwrap_or(0) },
-                        Err(e) => HostDone::Failed(e),
-                    });
-                    wake();
-                });
             }
             settings::HostAct::Open { host, tab } => {
                 let Some(r) = at(host) else { return };
@@ -3470,7 +3484,11 @@ impl App {
                 self.viewer = None;
                 self.switch(i);
             }
-            sidebar::Act::New => self.open_launcher(),
+            sidebar::Act::New => self.open_launcher_on(None),
+            sidebar::Act::NewOn(hi) => {
+                let r = self.hosts.get(hi).cloned();
+                self.open_launcher_on(r);
+            }
             sidebar::Act::HostTab(hi, tab) => {
                 if self.page_kept() {
                     return;

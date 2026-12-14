@@ -123,6 +123,67 @@ fn gather(cfg: &Config) -> Vec<Entry> {
     v
 }
 
+/// `gather`, as a host sends it to a window on another computer.
+pub fn gather_wire(cfg: &Config) -> Value {
+    Value::Array(gather(cfg).into_iter().map(|e| json!({"path": e.path, "last": e.last, "at": e.at, "name": e.name})).collect())
+}
+
+fn entries_from_wire(v: &Value) -> Vec<Entry> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| {
+            let s = |k: &str| e.get(k).and_then(Value::as_str).map(String::from);
+            Some(Entry { path: PathBuf::from(s("path")?), last: s("last"), at: e["at"].as_i64().unwrap_or(0), name: s("name") })
+        })
+        .collect()
+}
+
+/// Another computer the page can start tabs on (its host).
+pub struct Computer {
+    pub name: String,
+    pub remote: std::sync::Arc<crate::host::Remote>,
+}
+
+/// What another computer answered.
+enum Said {
+    Info { accounts: Vec<Account>, default: String, folders: Vec<(PathBuf, String)>, entries: Vec<Entry>, home: PathBuf },
+    Dirs { dir: PathBuf, ok: bool, names: Vec<String> },
+    Live { live: Vec<Live>, tabs: Vec<Option<u64>>, errors: Vec<String> },
+    Found { words: String, found: Vec<crate::search::Found> },
+    Failed(String),
+}
+
+/// Another computer picked: its accounts, folders and sessions stand in for this one's (kept
+/// to go back to).
+struct Away {
+    at: usize,
+    home_cfg: Config,
+    home_entries: Vec<Entry>,
+    home_run: crate::running::Shared,
+    /// Its home folder (what ~ is there).
+    home: PathBuf,
+    /// Its host's tab for each of its running sessions that's one.
+    host_tabs: HashMap<String, u64>,
+    /// A typed path's folder as listed there: the folder, whether it is one, its subfolders.
+    dirs: Option<(PathBuf, bool, Vec<String>)>,
+    dirs_asked: Option<PathBuf>,
+    live_asked: Option<Instant>,
+    searching: bool,
+    ready: bool,
+    error: Option<String>,
+}
+
+/// Where a tab starts on another computer (or which of its host's tabs opens).
+pub struct StartOn {
+    pub remote: std::sync::Arc<crate::host::Remote>,
+    pub account: String,
+    pub cwd: String,
+    pub resume: Option<String>,
+    pub fork: bool,
+    pub tab: Option<u64>,
+}
+
 /// Subsequence match of `q` in `hay` (both lowercase): a score, higher is better.
 fn fuzzy(q: &str, hay: &str, base: &str) -> Option<i64> {
     if q.is_empty() {
@@ -183,6 +244,8 @@ pub struct LaunchFx {
     pub copy: Option<(Account, PathBuf, String)>,
     /// Reopen a past session in a new tab: (its account, its folder, its session id).
     pub resume: Option<(Account, PathBuf, String)>,
+    /// A tab on another computer.
+    pub start_on: Option<StartOn>,
 }
 
 /// The Sessions page's tabs: folders to open a session in, the sessions already running on this
@@ -279,6 +342,11 @@ pub struct Launcher {
     hover: Option<Hit>,
     list_view: Rect,
     row_h: f32,
+    /// Other computers to start tabs on, and the one picked.
+    computers: Vec<Computer>,
+    away: Option<Away>,
+    said_tx: std::sync::mpsc::Sender<(usize, Said)>,
+    said_rx: Receiver<(usize, Said)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -290,12 +358,16 @@ enum Hit {
     Account(usize),
     Browse,
     Back,
+    /// 0: this computer; else `computers[i - 1]`.
+    Computer(usize),
 }
 
 impl Launcher {
     /// `here`: the current tab's account and folder (Enter right away reopens it). `closable`:
     /// there are tabs to go back to. `bin`: the claude binary; `tabs`: the open tabs' sessions.
-    pub fn new(cfg: &Config, here: Option<(Account, PathBuf)>, closable: bool, wake: Waker, bin: &str, tabs: Vec<(String, usize)>, run: crate::running::Shared) -> Launcher {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(cfg: &Config, here: Option<(Account, PathBuf)>, closable: bool, wake: Waker, bin: &str, tabs: Vec<(String, usize)>, run: crate::running::Shared, computers: Vec<Computer>) -> Launcher {
+        let (said_tx, said_rx) = channel();
         let (tx, rx) = channel();
         let c = cfg.clone();
         let w = wake.clone();
@@ -339,9 +411,141 @@ impl Launcher {
             hover: None,
             list_view: Rect::default(),
             row_h: 1.0,
+            computers,
+            away: None,
+            said_tx,
+            said_rx,
         };
         l.refilter();
         l
+    }
+
+    /// Start tabs on this computer (0) or `computers[i - 1]`: its accounts, folders and sessions.
+    pub fn pick_computer(&mut self, i: usize) {
+        if self.away.as_ref().map_or(0, |a| a.at + 1) == i || i > self.computers.len() {
+            return;
+        }
+        if let Some(a) = self.away.take() {
+            self.cfg = a.home_cfg;
+            self.entries = a.home_entries;
+            self.run = a.home_run;
+        }
+        self.manual = None;
+        self.browser = None;
+        self.query.clear();
+        self.sel = 0;
+        self.moved = false;
+        if i > 0 {
+            let mut cfg = self.cfg.clone();
+            cfg.accounts.clear();
+            cfg.folders.clear();
+            self.away = Some(Away {
+                at: i - 1,
+                home_cfg: std::mem::replace(&mut self.cfg, cfg),
+                home_entries: std::mem::take(&mut self.entries),
+                home_run: std::mem::replace(&mut self.run, crate::running::Running::shared()),
+                home: PathBuf::from("/"),
+                host_tabs: HashMap::new(),
+                dirs: None,
+                dirs_asked: None,
+                live_asked: None,
+                searching: false,
+                ready: false,
+                error: None,
+            });
+            self.ask_away(json!({"op": "launcher"}), |v| Said::Info {
+                accounts: v["accounts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|a| Some(Account { name: a["name"].as_str()?.to_string(), config_dir: None, work: a["work"].as_bool() == Some(true) }))
+                    .collect(),
+                default: v["default"].as_str().unwrap_or("").to_string(),
+                folders: v["folders"].as_array().into_iter().flatten().filter_map(|f| Some((PathBuf::from(f[0].as_str()?), f[1].as_str()?.to_string()))).collect(),
+                entries: entries_from_wire(&v["entries"]),
+                home: PathBuf::from(v["home"].as_str().unwrap_or("/")),
+            });
+            if self.view == View::Usage {
+                self.view = View::Folders;
+            }
+        }
+        self.run_gen = u64::MAX;
+        match self.view {
+            View::Running => self.load_live(),
+            View::Search => self.search_now(),
+            _ => {}
+        }
+        self.refilter();
+    }
+
+    /// The computer picked, by name (None: this one).
+    fn away_name(&self) -> Option<&str> {
+        self.away.as_ref().map(|a| self.computers[a.at].name.as_str())
+    }
+
+    /// Ask the computer picked something; `read` makes the answer into what the page takes.
+    fn ask_away(&self, v: Value, read: impl FnOnce(Value) -> Said + Send + 'static) {
+        let Some(a) = &self.away else { return };
+        let (tx, wake, at) = (self.said_tx.clone(), self.wake.clone(), a.at);
+        self.computers[at].remote.ask(v, move |r| {
+            let _ = tx.send((at, r.map_or_else(Said::Failed, read)));
+            wake();
+        });
+    }
+
+    /// Take what the computer picked answered. True if anything changed.
+    fn pump_away(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok((at, said)) = self.said_rx.try_recv() {
+            let Some(a) = self.away.as_mut().filter(|a| a.at == at) else { continue };
+            changed = true;
+            match said {
+                Said::Info { accounts, default, folders, entries, home } => {
+                    let mut c = a.home_cfg.clone();
+                    (c.accounts, c.default_account, c.folders) = (accounts, default, folders);
+                    self.cfg = c;
+                    self.entries = entries;
+                    a.home = home;
+                    a.ready = true;
+                    a.error = None;
+                    self.refilter();
+                }
+                Said::Dirs { dir, ok, names } => {
+                    a.dirs = Some((dir, ok, names));
+                    self.refilter();
+                }
+                Said::Live { live, tabs, errors } => {
+                    a.host_tabs = live.iter().zip(tabs).filter_map(|(l, t)| Some((l.session.clone(), t?))).collect();
+                    let mut r = self.run.borrow_mut();
+                    (r.live, r.live_errors, r.live_loaded) = (live, errors, true);
+                    r.version += 1;
+                }
+                Said::Found { words, found } => {
+                    a.searching = false;
+                    let mut r = self.run.borrow_mut();
+                    (r.found, r.found_for) = (found, words);
+                    r.version += 1;
+                }
+                Said::Failed(e) => {
+                    a.searching = false;
+                    a.error = Some(e);
+                }
+            }
+        }
+        // Its running sessions, asked again while they show.
+        if self.view == View::Running && self.away.as_ref().is_some_and(|a| a.live_asked.is_some_and(|t| t.elapsed() > std::time::Duration::from_secs(4))) {
+            self.load_live();
+        }
+        changed
+    }
+
+    /// A path as typed, on the computer picked (~ is its home).
+    fn expand(&self, q: &str) -> PathBuf {
+        match &self.away {
+            Some(a) if q == "~" || q.starts_with("~/") => a.home.join(q.trim_start_matches('~').trim_start_matches('/')),
+            Some(_) => PathBuf::from(q),
+            None => config::expand(q),
+        }
     }
 
     /// Start with `account` chosen (as if picked with Tab), e.g. from the desktop entry's "New
@@ -351,7 +555,7 @@ impl Launcher {
     }
 
     pub fn pump(&mut self) -> bool {
-        let mut changed = false;
+        let mut changed = self.pump_away();
         if let Some(rx) = &self.loading
             && let Ok(v) = rx.try_recv()
         {
@@ -387,6 +591,16 @@ impl Launcher {
 
     /// Ask each account which sessions are running (again).
     fn load_live(&mut self) {
+        if let Some(a) = &mut self.away {
+            a.live_asked = Some(Instant::now());
+            self.ask_away(json!({"op": "running"}), |v| {
+                let live = serde_json::from_value(v["live"].clone()).unwrap_or_default();
+                let tabs = v["tabs"].as_array().into_iter().flatten().map(Value::as_u64).collect();
+                let errors = serde_json::from_value(v["errors"].clone()).unwrap_or_default();
+                Said::Live { live, tabs, errors }
+            });
+            return;
+        }
         self.run.borrow_mut().load_live(&self.bin, &self.cfg.accounts, self.wake.clone());
     }
 
@@ -418,6 +632,12 @@ impl Launcher {
                 self.search_now();
             }
             View::Usage => {
+                // (Plans are the accounts', read here.)
+                if self.away.is_some() {
+                    self.view = View::Folders;
+                    self.pick_computer(0);
+                    self.view = View::Usage;
+                }
                 let at = self.run.borrow().plans_at;
                 if at.is_none_or(|t| t.elapsed() > PLANS_FRESH) {
                     self.load_plans();
@@ -429,7 +649,17 @@ impl Launcher {
     /// Search for what's typed (every account's past conversations).
     fn search_now(&mut self) {
         let q = self.query.clone();
-        self.run.borrow_mut().search(&q, &self.cfg.accounts, self.wake.clone());
+        if let Some(a) = &mut self.away {
+            a.searching = !q.trim().is_empty();
+            if a.searching {
+                self.ask_away(json!({"op": "search", "words": q}), |v| Said::Found {
+                    words: v["words"].as_str().unwrap_or("").to_string(),
+                    found: serde_json::from_value(v["found"].clone()).unwrap_or_default(),
+                });
+            }
+        } else {
+            self.run.borrow_mut().search(&q, &self.cfg.accounts, self.wake.clone());
+        }
         self.found_sel = 0;
         self.scroll = 0.0;
     }
@@ -450,7 +680,12 @@ impl Launcher {
             return LaunchFx { switch_to: Some(t), ..LaunchFx::default() };
         }
         let Some(a) = self.cfg.accounts.get(f.account).cloned() else { return LaunchFx::default() };
-        if self.run.borrow().live.iter().any(|l| l.session == f.id) {
+        let running = self.run.borrow().live.iter().any(|l| l.session == f.id);
+        if let Some(w) = &self.away {
+            let tab = w.host_tabs.get(&f.id).copied();
+            return self.start_on(&a.name, &f.cwd.to_string_lossy(), Some(f.id), running && tab.is_none(), tab);
+        }
+        if running {
             return LaunchFx { copy: Some((a, f.cwd, f.id)), ..LaunchFx::default() };
         }
         LaunchFx { resume: Some((a, f.cwd, f.id)), ..LaunchFx::default() }
@@ -499,7 +734,18 @@ impl Launcher {
             return LaunchFx { switch_to: Some(t), ..LaunchFx::default() };
         }
         let Some(a) = self.cfg.accounts.get(l.account) else { return LaunchFx::default() };
+        if let Some(w) = &self.away {
+            let tab = w.host_tabs.get(&l.session).copied();
+            return self.start_on(&a.name, &l.cwd.to_string_lossy(), Some(l.session.clone()), tab.is_none(), tab);
+        }
         LaunchFx { copy: Some((a.clone(), l.cwd.clone(), l.session.clone())), ..LaunchFx::default() }
+    }
+
+    /// A tab on the computer picked: `tab`, its host's, or one started there.
+    fn start_on(&self, account: &str, cwd: &str, resume: Option<String>, fork: bool, tab: Option<u64>) -> LaunchFx {
+        let Some(a) = &self.away else { return LaunchFx::default() };
+        let remote = self.computers[a.at].remote.clone();
+        LaunchFx { start_on: Some(StartOn { remote, account: account.to_string(), cwd: cwd.to_string(), resume, fork, tab }), ..LaunchFx::default() }
     }
 
     pub fn animating(&self) -> bool {
@@ -518,7 +764,7 @@ impl Launcher {
 
     /// Nothing is still loading (the folders, the running sessions).
     pub fn settled(&self) -> bool {
-        self.loading.is_none() && !self.run.borrow().live_loading() && !self.browser.as_ref().is_some_and(|b| b.loading())
+        self.loading.is_none() && !self.run.borrow().live_loading() && !self.browser.as_ref().is_some_and(|b| b.loading()) && self.away.as_ref().is_none_or(|a| a.ready || a.error.is_some())
     }
 
     /// The folder a typed path names (`~/x`, `/x`), if the query is one.
@@ -527,8 +773,8 @@ impl Launcher {
         if !(q.starts_with('/') || q.starts_with('~')) {
             return None;
         }
-        let full = config::expand(q);
-        if q.ends_with('/') || full.is_dir() && q.ends_with('/') {
+        let full = self.expand(q);
+        if q.ends_with('/') {
             return Some((full, String::new()));
         }
         let parent = full.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("/"));
@@ -540,7 +786,41 @@ impl Launcher {
         // A row the user picked stays picked as the list reloads.
         let keep = self.rows.get(self.sel).filter(|_| self.moved).map(|r| r.path.clone());
         self.rows.clear();
-        if let Some((dir, base)) = self.typed_path() {
+        // Another computer's: nothing until it's said what it has.
+        if self.away.as_ref().is_some_and(|a| !a.ready) {
+            return;
+        }
+        if let Some((dir, base)) = self.typed_path()
+            && self.away.is_some()
+        {
+            // The same, from that computer's listing (asked for when the folder changes).
+            let full = self.expand(self.query.trim());
+            let listed = self.away.as_ref().and_then(|a| a.dirs.clone()).filter(|(d, _, _)| *d == dir);
+            if listed.is_none() && self.away.as_ref().is_some_and(|a| a.dirs_asked.as_ref() != Some(&dir)) {
+                if let Some(a) = &mut self.away {
+                    a.dirs_asked = Some(dir.clone());
+                }
+                let asked = dir.clone();
+                self.ask_away(json!({"op": "ls", "path": dir}), move |v| Said::Dirs {
+                    dir: asked,
+                    ok: v["ok"].as_bool() == Some(true),
+                    names: serde_json::from_value(v["names"].clone()).unwrap_or_default(),
+                });
+            }
+            if let Some((_, ok, names)) = listed {
+                let lb = base.to_lowercase();
+                if ok && (base.is_empty() || names.contains(&base)) {
+                    self.rows.push(Row { path: full.clone(), last: None, at: None, scratch: false, name: None });
+                }
+                self.rows.extend(names.iter().filter(|n| (!n.starts_with('.') || lb.starts_with('.')) && n.to_lowercase().starts_with(&lb) && **n != base).take(200).map(|n| Row {
+                    path: dir.join(n),
+                    last: None,
+                    at: None,
+                    scratch: false,
+                    name: None,
+                }));
+            }
+        } else if let Some((dir, base)) = self.typed_path() {
             // The folder itself first, then its subfolders matching what's typed after the slash.
             let full = config::expand(self.query.trim());
             if full.is_dir() {
@@ -563,13 +843,13 @@ impl Launcher {
             }
         } else {
             let q = self.query.trim().to_lowercase();
-            // A scratch chat is always on offer (and found by typing "scratch").
-            if q.is_empty() || fuzzy(&q, "scratch chat", "scratch").is_some() {
+            // A scratch chat is always on offer (and found by typing "scratch"), here.
+            if self.away.is_none() && (q.is_empty() || fuzzy(&q, "scratch chat", "scratch").is_some()) {
                 self.rows.push(Row { path: crate::scratch::dir(), last: None, at: None, scratch: true, name: None });
             }
             let mut scored: Vec<(i64, usize)> = Vec::new();
             // The current tab's folder leads when nothing's typed.
-            let here = self.here.as_ref().map(|(_, p)| p.clone());
+            let here = self.here.as_ref().map(|(_, p)| p.clone()).filter(|_| self.away.is_none());
             for (i, e) in self.entries.iter().enumerate() {
                 let (hay, base) = match &e.name {
                     Some(n) => (format!("scratch {n}").to_lowercase(), n.to_lowercase()),
@@ -604,6 +884,9 @@ impl Launcher {
 
     /// Ctrl+N: a scratch chat, on the account picked with Tab, else the default one.
     fn scratch(&self) -> LaunchFx {
+        if self.away.is_some() {
+            return LaunchFx::default();
+        }
         let i = self.manual.unwrap_or_else(|| self.cfg.accounts.iter().position(|a| a.name == self.cfg.default_account).unwrap_or(0));
         LaunchFx { scratch: self.cfg.accounts.get(i).cloned(), ..LaunchFx::default() }
     }
@@ -643,7 +926,10 @@ impl Launcher {
 
     fn open_selected(&self) -> LaunchFx {
         let Some(r) = self.rows.get(self.sel) else { return LaunchFx::default() };
-        let a = self.cfg.accounts[self.account_for_row(r)].clone();
+        let Some(a) = self.cfg.accounts.get(self.account_for_row(r)).cloned() else { return LaunchFx::default() };
+        if self.away.is_some() {
+            return self.start_on(&a.name, &r.path.to_string_lossy(), None, false, None);
+        }
         if r.scratch {
             return LaunchFx { scratch: Some(a), ..LaunchFx::default() };
         }
@@ -652,6 +938,9 @@ impl Launcher {
 
     fn cycle_account(&mut self, back: bool) {
         let n = self.cfg.accounts.len();
+        if n == 0 {
+            return;
+        }
         let cur = self.rows.get(self.sel).map(|r| self.account_for_row(r)).unwrap_or(0);
         self.manual = Some(if back { (cur + n - 1) % n } else { (cur + 1) % n });
     }
@@ -700,17 +989,21 @@ impl Launcher {
         let th = d.line_h(TITLE);
         d.text(x0, y + th / 2.0, "Session", TITLE, true, l.fg);
         let sub_y = y + th + d.u(12.0);
-        let sub = match self.view {
-            View::Folders => "Pick a folder to work in, or a scratch chat. The account follows the folder.",
-            View::Running => "Claude sessions running on this computer, on each account.",
-            View::Search => "Find a past conversation, on any account, by what was said in it.",
-            View::Usage => "How much of each account's plan is used, and when it resets.",
+        let on = self.away_name().map(String::from);
+        let sub = match (self.view, &on) {
+            (View::Folders, None) => "Pick a folder to work in, or a scratch chat. The account follows the folder.".to_string(),
+            (View::Folders, Some(c)) => format!("Pick a folder on {c} to work in. The account follows the folder."),
+            (View::Running, None) => "Claude sessions running on this computer, on each account.".to_string(),
+            (View::Running, Some(c)) => format!("Claude sessions running on {c}, on each account."),
+            (View::Search, None) => "Find a past conversation, on any account, by what was said in it.".to_string(),
+            (View::Search, Some(c)) => format!("Find a past conversation on {c}, on any account, by what was said in it."),
+            (View::Usage, _) => "How much of each account's plan is used, and when it resets.".to_string(),
         };
-        d.text(x0, sub_y, sub, BODY, false, l.dim);
+        d.text(x0, sub_y, &sub, BODY, false, l.dim);
         let bh = d.u(36.0);
         let mut bx = x1;
         for (label, hit, kind) in [("Browse…", Hit::Browse, Btn::Normal), ("Back", Hit::Back, Btn::Flat)] {
-            if hit == Hit::Back && !self.closable || hit == Hit::Browse && self.view != View::Folders {
+            if hit == Hit::Back && !self.closable || hit == Hit::Browse && (self.view != View::Folders || self.away.is_some()) {
                 continue;
             }
             let bw = d.button_w(label);
@@ -734,6 +1027,18 @@ impl Launcher {
             }
             self.hits.push((Rect::new(tx - d.u(6.0), ty - d.u(14.0), tw + d.u(12.0), d.u(34.0)), Hit::View(v)));
             tx += tw + d.u(28.0);
+        }
+        // Which computer: this one, or another's host (right of the tabs).
+        if !self.computers.is_empty() && self.view != View::Usage {
+            let picked = self.away.as_ref().map_or(0, |a| a.at + 1);
+            let names: Vec<String> = std::iter::once("This computer".to_string()).chain(self.computers.iter().map(|c| c.name.clone())).collect();
+            let widths: Vec<f32> = names.iter().enumerate().map(|(i, n)| d.chip_rect(0.0, 0.0, false, n, i == picked, 0.0).w).collect();
+            let mut cx = x1 - widths.iter().sum::<f32>() - d.u(8.0) * (widths.len() - 1) as f32;
+            for (i, n) in names.iter().enumerate() {
+                let r = d.chip(cx, ty, None, n, i == picked, l.accent);
+                self.hits.push((r, Hit::Computer(i)));
+                cx = r.r() + d.u(8.0);
+            }
         }
         d.row_line(x0, x1, ty + d.u(19.0));
         y = ty + d.u(19.0) + d.u(18.0);
@@ -785,14 +1090,22 @@ impl Launcher {
         }
         self.scroll = self.scroll.clamp(0.0, (total - view.h).max(0.0));
         if self.rows.is_empty() {
-            let msg = if self.loading.is_some() {
-                "Reading your recent folders…"
+            let msg = if let Some(a) = &self.away {
+                match (&a.error, a.ready) {
+                    (Some(e), _) => format!("Can't reach {}: {e}", self.computers[a.at].name),
+                    (None, false) => format!("Asking {}…", self.computers[a.at].name),
+                    (None, true) if self.query.is_empty() => "No recent folders there yet. Type a path: ~/… or /…".to_string(),
+                    _ => "Nothing matches.".to_string(),
+                }
+            } else if self.loading.is_some() {
+                "Reading your recent folders…".to_string()
             } else if self.query.is_empty() {
-                "No recent folders yet. Type a path, or Browse."
+                "No recent folders yet. Type a path, or Browse.".to_string()
             } else {
-                "Nothing matches."
+                "Nothing matches.".to_string()
             };
-            d.text(view.x + d.u(18.0), view.y + row_h / 2.0, msg, BODY, false, l.dim);
+            let msg = d.fit(&msg, BODY, false, view.w - d.u(36.0));
+            d.text(view.x + d.u(18.0), view.y + row_h / 2.0, &msg, BODY, false, l.dim);
         }
         d.clip(Some(view));
         let first = (self.scroll / row_h).floor() as usize;
@@ -861,7 +1174,14 @@ impl Launcher {
 
         // Keys, and where in the list.
         let hy = area.b() - hint_h / 2.0 - d.u(4.0);
-        let mut hints = vec![("Enter", "open"), ("Tab", "account"), ("↑ ↓", "move"), ("Ctrl+O", "browse"), ("Ctrl+N", "scratch"), ("Ctrl+Tab", "running")];
+        let mut hints = vec![("Enter", "open"), ("Tab", "account"), ("↑ ↓", "move")];
+        if self.away.is_none() {
+            hints.extend([("Ctrl+O", "browse"), ("Ctrl+N", "scratch")]);
+        }
+        if !self.computers.is_empty() {
+            hints.push(("Ctrl+E", "computer"));
+        }
+        hints.push(("Ctrl+Tab", "running"));
         hints.push(if self.closable { ("Esc", "back") } else { ("Ctrl+Q", "quit") });
         hints.push(("F1", "all keys"));
         d.key_hints(x0, hy, &hints, x1 - d.u(90.0));
@@ -887,16 +1207,20 @@ impl Launcher {
         let n = self.live_rows.len();
         let nothing = !self.query.is_empty();
         // (title, its rows, what an empty card says)
-        let here = if self.run.borrow().live_loading() {
-            "Looking for running sessions…"
-        } else if nothing {
-            "Nothing matches."
-        } else {
-            "No Claude sessions are running on this computer."
+        let away = self.away.as_ref().map(|a| (self.computers[a.at].name.clone(), a.error.clone(), self.run.borrow().live_loaded));
+        let here = match &away {
+            Some((name, Some(e), _)) => format!("Can't reach {name}: {e}"),
+            Some((_, None, false)) => "Looking for running sessions…".to_string(),
+            Some(_) if nothing => "Nothing matches.".to_string(),
+            Some((name, None, true)) => format!("No Claude sessions are running on {name}."),
+            None if self.run.borrow().live_loading() => "Looking for running sessions…".to_string(),
+            None if nothing => "Nothing matches.".to_string(),
+            None => "No Claude sessions are running on this computer.".to_string(),
         };
-        let title = match &self.host {
-            Some(h) => format!("This computer · {h}"),
-            None => "This computer".to_string(),
+        let title = match (&away, &self.host) {
+            (Some((name, _, _)), _) => name.clone(),
+            (None, Some(h)) => format!("This computer · {h}"),
+            (None, None) => "This computer".to_string(),
         };
         let groups: Vec<(String, Vec<usize>, String)> = vec![(title, (0..n).collect(), here.to_string())];
         // Each group's card: (its top, its height), from the top of the column.
@@ -960,8 +1284,10 @@ impl Launcher {
         d.scrollbar(view, total, view.h, self.scroll);
 
         let hy = area.b() - hint_h / 2.0 - d.u(4.0);
-        let enter = match self.live_rows.get(self.live_sel) {
-            Some(&i) if self.live(i).is_some_and(|l| self.tab_of(&l).is_some()) => "go to its tab",
+        let enter = match self.live_rows.get(self.live_sel).and_then(|&i| self.live(i)) {
+            Some(l) if self.tab_of(&l).is_some() => "go to its tab",
+            Some(l) if self.away.as_ref().is_some_and(|a| a.host_tabs.contains_key(&l.session)) => "open its tab",
+            _ if self.away.is_some() => "open a copy there",
             _ => "open a copy here",
         };
         let mut hints = vec![("Enter", enter), ("↑ ↓", "move"), ("Ctrl+R", "refresh"), ("Ctrl+Tab", self.view.next().label())];
@@ -1095,7 +1421,7 @@ impl Launcher {
         let edge = d.u(1.0);
         let (found, found_for, searching) = {
             let r = self.run.borrow();
-            (r.found.clone(), r.found_for.clone(), r.searching())
+            (r.found.clone(), r.found_for.clone(), r.searching() || self.away.as_ref().is_some_and(|a| a.searching))
         };
         // What's shown is for the words typed (an older answer is cleared as they change).
         let found = if found_for.trim() == self.query.trim() && !self.query.trim().is_empty() { found } else { Vec::new() };
@@ -1352,6 +1678,12 @@ impl Launcher {
     }
 
     pub fn key(&mut self, k: Key, m: Mods) -> LaunchFx {
+        // Ctrl+E: the next computer (Shift: the one before).
+        if k == Key::Char('e') && m.ctrl && !self.computers.is_empty() && self.view != View::Usage {
+            let (n, cur) = (self.computers.len() + 1, self.away.as_ref().map_or(0, |a| a.at + 1));
+            self.pick_computer(if m.shift { (cur + n - 1) % n } else { (cur + 1) % n });
+            return LaunchFx::default();
+        }
         if self.browser.is_some() {
             if k == Key::Tab {
                 let target = self.browser.as_ref().map(|b| b.target()).unwrap_or_default();
@@ -1441,6 +1773,10 @@ impl Launcher {
 
     /// Open the folder browser: in the selected folder's parent, with it selected (else home).
     fn start_browse(&mut self) {
+        // (The desktop's folder picker is this computer's.)
+        if self.away.is_some() {
+            return;
+        }
         let sel = self.rows.get(self.sel).map(|r| r.path.clone()).filter(|p| p.parent().is_some());
         let (dir, select) = match &sel {
             Some(p) => (p.parent().map(Path::to_path_buf).unwrap_or_else(config::home), Some(p.clone())),
@@ -1560,6 +1896,7 @@ impl Launcher {
                 }
                 Some(Hit::Account(i)) => self.manual = Some(i),
                 Some(Hit::Browse) => self.start_browse(),
+                Some(Hit::Computer(i)) => self.pick_computer(i),
                 Some(Hit::Back) => return LaunchFx { close: true, ..LaunchFx::default() },
                 // One click opens: this is a launcher, not a file manager.
                 Some(Hit::Row(i)) => {
@@ -1625,7 +1962,7 @@ mod tests {
             terminal_colours: None,
         };
         let run = crate::running::Running::shared();
-        let mut l = Launcher::new(&cfg, None, true, std::sync::Arc::new(|| {}), "/nonexistent/claude", vec![("s2".into(), 3)], run.clone());
+        let mut l = Launcher::new(&cfg, None, true, std::sync::Arc::new(|| {}), "/nonexistent/claude", vec![("s2".into(), 3)], run.clone(), Vec::new());
         run.borrow_mut().live = vec![
             Live { account: 1, pid: 0, session: "s1".into(), name: "hunt".into(), cwd: "/w/app".into(), kind: String::new(), status: "idle".into(), started: 9 },
             Live { account: 0, pid: 0, session: "s2".into(), name: String::new(), cwd: "/p/site".into(), kind: String::new(), status: "idle".into(), started: 1 },
@@ -1703,7 +2040,7 @@ mod tests {
             terminal_colours: None,
         };
         let run = crate::running::Running::shared();
-        let mut l = Launcher::new(&cfg, None, true, std::sync::Arc::new(|| {}), "/nonexistent/claude", vec![("open".into(), 2)], run.clone());
+        let mut l = Launcher::new(&cfg, None, true, std::sync::Arc::new(|| {}), "/nonexistent/claude", vec![("open".into(), 2)], run.clone(), Vec::new());
         l.view = View::Search;
         l.query = "cache".into();
         let f = |account: usize, id: &str| crate::search::Found {
@@ -1732,6 +2069,40 @@ mod tests {
         l.query = "cache stale".into();
         let fx = enter(&mut l);
         assert!(fx.resume.is_none() && fx.copy.is_none() && fx.switch_to.is_none());
+    }
+
+    #[test]
+    fn another_computers_folders_accounts_and_paths_start_a_tab_there() {
+        let mut cfg = crate::config::Config::load_from(Path::new("/nonexistent/crud-config.json"));
+        cfg.accounts = vec![Account { name: "personal".into(), config_dir: None, work: false }];
+        let wake: Waker = std::sync::Arc::new(|| {});
+        let remote = crate::host::Remote::new(Some("me@box".into()), wake.clone());
+        let computers = vec![Computer { name: "box".into(), remote }];
+        let mut l = Launcher::new(&cfg, None, true, wake, "/nonexistent/claude", Vec::new(), crate::running::Running::shared(), computers);
+        l.pick_computer(1);
+        assert!(l.rows.is_empty(), "nothing until it says what it has");
+        let tx = l.said_tx.clone();
+        let entry = |p: &str| Entry { path: p.into(), last: Some("work".into()), at: 5, name: None };
+        let accounts = vec![Account { name: "personal".into(), config_dir: None, work: false }, Account { name: "work".into(), config_dir: None, work: true }];
+        tx.send((0, Said::Info { accounts, default: "personal".into(), folders: Vec::new(), entries: vec![entry("/home/me/proj")], home: "/home/me".into() })).unwrap();
+        l.pump();
+        assert_eq!(l.rows.len(), 1, "its folders, no scratch chat");
+        assert_eq!(l.account_for_row(&l.rows[0]), 1, "its own last account there");
+        // A typed path is that computer's: ~ is its home, its folders listed from there.
+        l.query = "~/pr".into();
+        l.refilter();
+        tx.send((0, Said::Dirs { dir: "/home/me".into(), ok: true, names: vec!["proj".into(), "prose".into(), "other".into()] })).unwrap();
+        l.pump();
+        let paths: Vec<_> = l.rows.iter().map(|r| r.path.clone()).collect();
+        assert_eq!(paths, vec![PathBuf::from("/home/me/proj"), PathBuf::from("/home/me/prose")]);
+        let fx = l.open_selected();
+        let s = fx.start_on.expect("a tab there");
+        assert_eq!((s.cwd.as_str(), s.account.as_str(), s.resume, s.tab), ("/home/me/proj", "work", None, None), "the account last used in that folder there");
+        assert!(fx.open.is_none());
+        // Back to this computer: its own again.
+        l.pick_computer(0);
+        assert_eq!(l.cfg.accounts.len(), 1);
+        assert!(l.rows[0].scratch);
     }
 
     #[test]
@@ -1769,7 +2140,7 @@ mod tests {
             terminal_colours: None,
         };
         let here = Some((cfg.accounts[0].clone(), PathBuf::from("/p/here")));
-        let mut l = Launcher::new(&cfg, here, true, std::sync::Arc::new(|| {}), "/nonexistent/claude", Vec::new(), crate::running::Running::shared());
+        let mut l = Launcher::new(&cfg, here, true, std::sync::Arc::new(|| {}), "/nonexistent/claude", Vec::new(), crate::running::Running::shared(), Vec::new());
         let entry = |p: &str, at| Entry { path: p.into(), last: None, at, name: None };
         // The folders load after the window opens: the scratch chat stays lit.
         l.entries = vec![entry("/p/here", 9), entry("/p/a", 5), entry("/p/b", 1)];

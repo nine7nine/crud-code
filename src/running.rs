@@ -230,7 +230,7 @@ impl Running {
 }
 
 /// A Claude session running on this computer, as `claude agents --json` lists it.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Live {
     /// Which of Crud-Code's accounts listed it.
     pub account: usize,

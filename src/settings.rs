@@ -71,12 +71,6 @@ pub struct SetFx {
 pub enum HostAct {
     /// This computer's host.
     Start,
-    /// On `host` (an index in HostView.hosts).
-    New {
-        host: usize,
-        account: String,
-        cwd: String,
-    },
     Open {
         host: usize,
         tab: u64,
@@ -107,7 +101,6 @@ pub struct HostEntry {
     pub standing: crate::host::Standing,
     /// The host's list of its tabs.
     pub tabs: Vec<Value>,
-    pub accounts: Vec<String>,
 }
 
 impl SetFx {
@@ -415,10 +408,6 @@ enum Act {
     HostStart,
     HostOpen(usize, u64),
     HostStop(usize, u64),
-    HostWhere,
-    HostAccount,
-    HostDir,
-    HostNew,
     HostAddr,
     HostAdd,
     HostRemove(usize),
@@ -716,9 +705,6 @@ enum UserFile {
 struct Draft {
     name: String,
     dir: String,
-    host_where: usize,
-    host_account: usize,
-    host_dir: String,
     host_addr: String,
     work: bool,
     folder: String,
@@ -1559,22 +1545,6 @@ impl Settings {
             }
             v.push(Row::gap());
         }
-        v.push(Row::heading("New tab on a host"));
-        let wi = self.draft.host_where.min(hosts.len().saturating_sub(1));
-        if hosts.len() > 1 {
-            let opts: Vec<String> = hosts.iter().map(|h| if h.ssh.is_none() { "This computer".to_string() } else { h.name.clone() }).collect();
-            v.push(Row::control("Where", "", vec![Widget::Pills { opts, sel: Some(wi), act: Act::HostWhere }]));
-        }
-        let names = match hosts.get(wi) {
-            Some(h) if h.ssh.is_some() => h.accounts.clone(),
-            _ => self.names(),
-        };
-        if !names.is_empty() {
-            v.push(Row::control("Account", "", vec![Widget::Pills { opts: names.clone(), sel: Some(self.draft.host_account.min(names.len() - 1)), act: Act::HostAccount }]));
-        }
-        v.push(Row::control("Folder", "", vec![Widget::field(&self.draft.host_dir, "~/…", 0, Act::HostDir)]));
-        v.push(Row::control("", "", vec![Widget::Button { label: "Start tab".into(), act: Act::HostNew, tone: Tone::Primary }]).after());
-        v.push(Row::gap());
         v.push(Row::heading("Add a computer"));
         v.push(Row::control(
             "Address",
@@ -2720,7 +2690,7 @@ impl Settings {
     /// written to a file behind the user's back).
     fn commit_quietly(&mut self) {
         if let Some(e) = &self.editing
-            && matches!(e.act, Act::NewName | Act::NewDir | Act::NewFolder | Act::TryFolder | Act::NewSbPath { .. } | Act::HostDir | Act::HostAddr)
+            && matches!(e.act, Act::NewName | Act::NewDir | Act::NewFolder | Act::TryFolder | Act::NewSbPath { .. } | Act::HostAddr)
         {
             let _ = self.commit_edit();
         }
@@ -3216,41 +3186,11 @@ impl Settings {
                     Ok(())
                 })
             }
-            Act::HostWhere => {
-                if let Some(i) = pick(&how) {
-                    self.draft.host_where = i;
-                    self.draft.host_account = 0;
-                }
-                SetFx::default()
-            }
-            Act::HostAccount => {
-                if let Some(i) = pick(&how) {
-                    self.draft.host_account = i;
-                }
-                SetFx::default()
-            }
-            Act::HostDir => {
-                if let Some(t) = text(&how) {
-                    self.draft.host_dir = t;
-                }
-                SetFx::default()
-            }
             Act::HostAddr => {
                 if let Some(t) = text(&how) {
                     self.draft.host_addr = t;
                 }
                 SetFx::default()
-            }
-            Act::HostNew => {
-                let hosts = self.host.as_ref().map(|h| h.hosts.clone()).unwrap_or_default();
-                let host = self.draft.host_where.min(hosts.len().saturating_sub(1));
-                let names = match hosts.get(host) {
-                    Some(h) if h.ssh.is_some() => h.accounts.clone(),
-                    _ => self.names(),
-                };
-                let account = names.get(self.draft.host_account).cloned().unwrap_or_default();
-                let cwd = if self.draft.host_dir.trim().is_empty() { "~".to_string() } else { self.draft.host_dir.trim().to_string() };
-                SetFx { host: Some(HostAct::New { host, account, cwd }), ..SetFx::default() }
             }
             Act::HostAdd => {
                 let addr = self.draft.host_addr.trim().to_string();

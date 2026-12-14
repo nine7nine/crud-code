@@ -248,6 +248,8 @@ enum In {
     Msg(u64, Value),
     Gone(u64),
     Wake,
+    /// An answer worked out off the loop, for a connection.
+    Reply(u64, Value),
 }
 
 struct Tab {
@@ -279,6 +281,10 @@ struct Host {
     greeted: HashSet<u64>,
     /// The tab list as the windows last had it.
     shown: Value,
+    /// For answers worked out off the loop.
+    tx: Sender<In>,
+    /// Past conversations, read once (a window's search).
+    index: Arc<Mutex<crate::search::Index>>,
 }
 
 /// `crud-code --host`: serve until stopped. The exit status.
@@ -308,12 +314,14 @@ pub fn run(bin: String) -> i32 {
             let _ = lock(&tx).send(In::Wake);
         })
     };
-    std::thread::spawn(move || accept(listener, tx));
+    let tx2 = tx.clone();
+    std::thread::spawn(move || accept(listener, tx2));
     eprintln!("crud-code: host listening at {}", path.display());
     let boot = format!("{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
     let cfg = crate::config::Config::load();
     set_own_name(&cfg);
-    let mut h = Host { cfg, bin, wake, tabs: Vec::new(), next: 1, conns: HashMap::new(), boot, relayed: HashSet::new(), greeted: HashSet::new(), shown: Value::Null };
+    let mut h =
+        Host { cfg, bin, wake, tabs: Vec::new(), next: 1, conns: HashMap::new(), boot, relayed: HashSet::new(), greeted: HashSet::new(), shown: Value::Null, tx: tx.clone(), index: Arc::default() };
     while let Ok(first) = rx.recv() {
         h.take(first);
         while let Ok(m) = rx.try_recv() {
@@ -358,6 +366,7 @@ impl Host {
                 self.conns.insert(id, s);
             }
             In::Gone(id) => self.drop_conn(id),
+            In::Reply(c, r) => self.say(c, &r),
             In::Msg(c, v) => {
                 if let Some(mut r) = self.op(c, &v) {
                     if let Some(re) = v.get("id") {
@@ -434,6 +443,47 @@ impl Host {
                 let lines: Vec<Value> = t.log.iter().filter(|e| e["n"].as_u64().unwrap_or(0) >= from).cloned().collect();
                 Some(json!({"ev": "log", "tab": tab, "lines": lines}))
             }
+            // What the New tab page needs to start tabs here: the accounts, the folder mappings and
+            // the folders worth offering.
+            "launcher" => {
+                self.cfg = crate::config::Config::load();
+                let cfg = self.cfg.clone();
+                self.later(c, v, move || {
+                    let accounts: Vec<Value> = cfg.accounts.iter().map(|a| json!({"name": a.name, "work": a.is_work()})).collect();
+                    let folders: Vec<Value> = cfg.folders.iter().map(|(p, a)| json!([p, a])).collect();
+                    json!({"ev": "launcher", "accounts": accounts, "default": cfg.default_account, "folders": folders, "entries": crate::launcher::gather_wire(&cfg), "home": crate::config::home()})
+                });
+                None
+            }
+            // A folder's subfolders (a path typed on the New tab page).
+            "ls" => {
+                let dir = crate::config::expand(v["path"].as_str().unwrap_or("~"));
+                let mut names: Vec<String> =
+                    std::fs::read_dir(&dir).into_iter().flatten().flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+                names.sort();
+                names.truncate(2000);
+                Some(json!({"ev": "ls", "dir": dir, "ok": dir.is_dir(), "names": names}))
+            }
+            // The Claude sessions running here, on each account (this host's tabs said so).
+            "running" => {
+                let mine: HashMap<String, u64> = self.tabs.iter().filter(|t| !t.s.session_id.is_empty()).map(|t| (t.s.session_id.clone(), t.id)).collect();
+                let (bin, accounts) = (self.bin.clone(), self.cfg.accounts.clone());
+                self.later(c, v, move || {
+                    let (live, errors) = crate::running::list_running(&bin, &accounts);
+                    let tabs: Vec<Value> = live.iter().map(|l| mine.get(&l.session).map_or(Value::Null, |t| json!(t))).collect();
+                    json!({"ev": "running", "live": live, "tabs": tabs, "errors": errors})
+                });
+                None
+            }
+            // Past conversations here with these words, on any account.
+            "search" => {
+                let (index, accounts, words) = (self.index.clone(), self.cfg.accounts.clone(), v["words"].as_str().unwrap_or("").to_string());
+                self.later(c, v, move || {
+                    let found = lock(&index).search(&accounts, &words, 200);
+                    json!({"ev": "search", "words": words, "found": found})
+                });
+                None
+            }
             // A live panel's figures now (a window on another computer showing it asks each second).
             "panel" => {
                 let now = t.and_then(|t| t.s.shared.get(v["key"].as_str().unwrap_or(""))).and_then(|p| p.now());
@@ -481,12 +531,25 @@ impl Host {
         }
     }
 
+    /// Answer `v` from a thread of its own (what takes a while shouldn't hold the tabs up).
+    fn later(&self, c: u64, v: &Value, work: impl FnOnce() -> Value + Send + 'static) {
+        let (tx, re, wake) = (self.tx.clone(), v.get("id").cloned(), self.wake.clone());
+        std::thread::spawn(move || {
+            let mut r = work();
+            if let Some(re) = re {
+                r["re"] = re;
+            }
+            let _ = tx.send(In::Reply(c, r));
+            wake();
+        });
+    }
+
     fn list(&self) -> Vec<Value> {
         self.tabs
             .iter()
             .map(|t| {
                 json!({"tab": t.id, "account": t.s.account.name, "work": t.s.account.is_work(), "cwd": t.s.cwd, "title": t.s.title(), "busy": t.s.busy,
-                    "status": t.s.status, "asks": t.s.perm.is_some(), "alive": t.s.alive, "resumed": t.hist.is_some()})
+                    "status": t.s.status, "asks": t.s.perm.is_some(), "alive": t.s.alive, "resumed": t.hist.is_some(), "session": t.s.session_id})
             })
             .collect()
     }
@@ -503,12 +566,13 @@ impl Host {
         }
         let resume = v["resume"].as_str().filter(|r| !r.is_empty()).map(String::from);
         let hist = resume.as_deref().and_then(|id| crate::history::session(&account, &cwd, id)).and_then(|st| Some((st.path.clone(), std::fs::metadata(&st.path).ok()?.len())));
+        crate::launcher::remember(&account.name, &cwd);
         let mut s = Session::new(account, cwd, self.bin.clone(), self.wake.clone());
         crate::prepare(&mut s, &self.cfg);
         // Handoffs are a window's business.
         s.handoff_tool = false;
         s.log = Some(Vec::new());
-        s.start(resume, false);
+        s.start(resume, v["fork"].as_bool() == Some(true));
         let id = self.next;
         self.next += 1;
         self.tabs.push(Tab { id, s, log: Vec::new(), seq: 0, subs: Vec::new(), hist });
@@ -647,7 +711,6 @@ struct St {
     client: Option<Arc<Client>>,
     name: String,
     boot: String,
-    accounts: Vec<String>,
     tabs: Vec<Value>,
     error: Option<String>,
     setup: bool,
@@ -712,10 +775,6 @@ impl Remote {
     pub fn tabs(&self) -> Vec<Value> {
         let st = lock(&self.st);
         if st.client.is_some() { st.tabs.clone() } else { Vec::new() }
-    }
-
-    pub fn accounts(&self) -> Vec<String> {
-        lock(&self.st).accounts.clone()
     }
 
     /// Something Settings shows changed since this was last asked.
@@ -809,7 +868,6 @@ impl Remote {
                 let boot = hello["boot"].as_str().unwrap_or("").to_string();
                 let again = !st.boot.is_empty() && st.boot != boot;
                 st.name = hello["name"].as_str().unwrap_or("").to_string();
-                st.accounts = hello["accounts"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
                 st.boot = boot;
                 st.error = None;
                 st.setup = false;

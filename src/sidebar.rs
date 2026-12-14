@@ -53,6 +53,8 @@ pub struct HostInfo {
     /// How it stands, when it isn't connected (else empty).
     pub note: String,
     pub tabs: Vec<HostTab>,
+    /// Another computer's (not this one's own host).
+    pub away: bool,
 }
 
 /// A host's tab, as the host lists it.
@@ -124,6 +126,8 @@ pub enum Act {
     Here(u64),
     /// A host's tab not open here (its host's index, its id there): opened in a new tab.
     HostTab(usize, u64),
+    /// The new-tab launcher on another computer (its host's index).
+    NewOn(usize),
 }
 
 enum Mark {
@@ -546,8 +550,24 @@ impl Sidebar {
                     terminal: None,
                 });
             }
-            if shown == 0 {
-                v.push(Entry::Note(if h.note.is_empty() { "Nothing is running there.".into() } else { h.note.clone() }));
+            if !h.note.is_empty() {
+                v.push(Entry::Note(h.note.clone()));
+            } else if shown == 0 && !h.away {
+                v.push(Entry::Note("Nothing is running there.".into()));
+            }
+            if h.away {
+                v.push(Entry::Row {
+                    act: Act::NewOn(h.index),
+                    mark: Mark::Plus,
+                    name: format!("New tab on {}…", h.name),
+                    sub: "A folder, or a session there".into(),
+                    badge: String::new(),
+                    current: false,
+                    path: false,
+                    activity: Default::default(),
+                    hue: None,
+                    terminal: None,
+                });
             }
         }
         v

@@ -34,7 +34,7 @@ pub struct Index {
 }
 
 /// A conversation that has the words.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Found {
     /// Index into the accounts searched.
     pub account: usize,
