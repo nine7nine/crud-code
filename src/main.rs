@@ -1308,7 +1308,10 @@ impl App {
                 return;
             }
             Event::DropText { filename, .. } => {
-                if self.page.is_none()
+                if matches!(self.page, Some(Page::Terminal)) {
+                    self.terms.paste(filename);
+                    self.dirty = true;
+                } else if self.page.is_none()
                     && let Some(p) = self.panes.get_mut(self.current)
                 {
                     p.paste_text(filename);
@@ -2316,10 +2319,11 @@ impl App {
     }
 
     /// A file or folder dropped on the window: a folder on the Sessions page opens a tab there;
-    /// on a tab, it goes into the message.
+    /// on the terminals, its path goes to the prompt; on a tab, it goes into the message.
     fn dropped(&mut self, path: PathBuf) {
         self.dirty = true;
         match &self.page {
+            Some(Page::Terminal) => self.terms.drop_path(&path),
             Some(Page::Launcher(_)) if path.is_dir() => {
                 let dir = std::fs::canonicalize(&path).unwrap_or(path);
                 let account = self.cfg.account_for(&dir).clone();

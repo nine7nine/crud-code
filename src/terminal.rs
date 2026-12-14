@@ -753,6 +753,12 @@ impl Terminals {
         }
     }
 
+    /// A file or folder dropped on it: its path at the prompt, quoted if the shell needs it, and
+    /// a space after (as other terminals do); not run.
+    pub fn drop_path(&mut self, path: &std::path::Path) {
+        self.paste(&format!("{} ", shell_word(&path.to_string_lossy())));
+    }
+
     /// Put `cmd` at the prompt of one of tab `owner`'s terminals, the one used last that isn't
     /// running a program, and bring it to the front: pasted once its shell is ready, never run
     /// (Enter is yours). False: none of them is free (open one, then put).
@@ -976,6 +982,12 @@ fn mouse_report(b: u8, col: usize, row: usize, press: bool, sgr: bool) -> Vec<u8
 
 /// What a key sends to the shell, as xterm does: `app_cursor` when the program switched the
 /// arrows to their application form (vim, less). None for a key it doesn't take.
+/// `s` as one word to a POSIX shell: as it is if nothing in it is special, else in single quotes.
+pub fn shell_word(s: &str) -> String {
+    let plain = !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || "/._-+,:@%=".contains(c));
+    if plain { s.to_string() } else { crate::platform::sh_quote(s) }
+}
+
 pub fn key_bytes(k: Key, m: Mods, app_cursor: bool) -> Option<Vec<u8>> {
     // xterm's modifier number: 1 plus Shift 1, Alt 2, Ctrl 4.
     let n = 1 + m.shift as u8 + 2 * m.alt as u8 + 4 * m.ctrl as u8;
@@ -1046,6 +1058,14 @@ pub fn key_bytes(k: Key, m: Mods, app_cursor: bool) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dropped_path_is_one_word_to_the_shell() {
+        assert_eq!(shell_word("/home/me/pkgbuild/Linux-NSPA-pkgbuild"), "/home/me/pkgbuild/Linux-NSPA-pkgbuild");
+        assert_eq!(shell_word("/tmp/a b"), "'/tmp/a b'");
+        assert_eq!(shell_word("/tmp/it's $HOME"), "'/tmp/it'\\''s $HOME'");
+        assert_eq!(shell_word("/tmp/café-1.2+x"), "/tmp/café-1.2+x");
+    }
     use std::time::{Duration, Instant};
 
     fn ctrl() -> Mods {
