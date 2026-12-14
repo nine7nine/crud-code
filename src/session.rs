@@ -355,6 +355,14 @@ pub struct Session {
     engine: Option<Engine>,
     wake: Waker,
     pub alive: bool,
+    /// A host's tab (crate::host), opened here: whether the host is this computer. It answers
+    /// Claude's requests of Crud-Code itself; this one only sends what the user does.
+    pub hosted: Option<bool>,
+    /// The host's own: every line the engine said ({"o"}) and was sent ({"i"}), restarts and
+    /// its end, for the windows following it.
+    pub log: Option<Vec<Value>>,
+    /// Put in this tab's request ids, so a host's and its windows' never meet.
+    id_tag: String,
 
     // What the engine reports about itself.
     pub init: Option<InitReply>,
@@ -509,7 +517,7 @@ pub struct Session {
 impl Session {
     /// Its engine's process, while it has one.
     pub fn engine_pid(&self) -> Option<u32> {
-        self.engine.as_ref().map(Engine::pid)
+        self.engine.as_ref().map(Engine::pid).filter(|&p| p != 0)
     }
 
     pub fn new(account: Account, cwd: PathBuf, bin: String, wake: Waker) -> Session {
@@ -520,6 +528,9 @@ impl Session {
             cwd,
             opts,
             engine: None,
+            hosted: None,
+            log: None,
+            id_tag: String::new(),
             wake,
             alive: false,
             init: None,
@@ -608,7 +619,7 @@ impl Session {
 
     fn id(&mut self, what: &str) -> String {
         self.next_id += 1;
-        format!("crud-code-{what}-{}", self.next_id)
+        format!("crud-code-{}{what}-{}", self.id_tag, self.next_id)
     }
 
     fn send(&mut self, v: &serde_json::Value) -> bool {
@@ -617,9 +628,116 @@ impl Session {
             sink.push(v.clone());
             return true;
         }
-        match self.engine.as_mut() {
+        let sent = match self.engine.as_mut() {
             Some(e) => e.send(v),
             None => false,
+        };
+        if sent && let Some(l) = self.log.as_mut() {
+            l.push(serde_json::json!({"i": v, "by": 0}));
+        }
+        sent
+    }
+
+    /// An answer to a request of the engine's that Crud-Code makes by itself: a host's tab
+    /// leaves them to the host.
+    fn answer_engine(&mut self, v: &Value) -> bool {
+        self.hosted.is_none() && self.send(v)
+    }
+
+    /// Open a host's tab here: its engine is the host's, and its log (from the start, then live)
+    /// builds the tab as it was.
+    pub fn attach(&mut self, link: crate::host::Link) {
+        self.hosted = Some(link.local());
+        self.id_tag = format!("w{}-", link.me());
+        self.engine = Some(Engine::hosted(link));
+        self.alive = true;
+        self.status = "starting".into();
+        self.request(Req::Usage { show: false });
+        self.request(Req::Context { show: false, memory: false });
+        self.request(Req::Settings);
+        self.version += 1;
+    }
+
+    /// The host's tab this is, if it's one.
+    pub fn host_tab(&self) -> Option<u64> {
+        self.engine.as_ref().and_then(Engine::link).map(|l| l.tab)
+    }
+
+    /// The host: a line a window sent, to the engine as it is (and in the log as theirs).
+    pub fn forward(&mut self, v: Value, by: u64) {
+        self.took_sent(&v);
+        if let Some(e) = self.engine.as_mut() {
+            e.send(&v);
+        }
+        if let Some(l) = self.log.as_mut() {
+            l.push(serde_json::json!({"i": v, "by": by}));
+        }
+        self.version += 1;
+    }
+
+    /// A line someone else sent this tab's engine (another window, or the host): what it
+    /// changes here, as if it had been sent from here.
+    fn took_sent(&mut self, v: &Value) {
+        match v["type"].as_str() {
+            Some("user") => {
+                let uuid = v["uuid"].as_str().unwrap_or("").to_string();
+                if !uuid.is_empty() && self.blocks.iter().any(|b| b.uuid.as_deref() == Some(uuid.as_str())) {
+                    return;
+                }
+                let text = match &v["message"]["content"] {
+                    Value::String(t) => t.clone(),
+                    Value::Array(parts) => parts.iter().filter_map(|p| p.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join("\n"),
+                    _ => String::new(),
+                };
+                let mut b = Block::new(Kind::User, text.clone());
+                b.uuid = (!uuid.is_empty()).then(|| uuid.clone());
+                self.push(b);
+                if v["priority"] == "next" && self.busy {
+                    self.waiting.push(Waiting { uuid, text, images: Vec::new() });
+                } else {
+                    self.in_flight += 1;
+                    if self.in_flight == 1 {
+                        self.streamed = false;
+                    }
+                    self.busy = true;
+                    self.turn_started = Some(Instant::now());
+                    self.status = "requesting".into();
+                }
+            }
+            Some("control_response") => {
+                let id = v["response"]["request_id"].as_str().unwrap_or("");
+                if self.perm.as_ref().is_some_and(|p| p.request_id == id) {
+                    self.perm = None;
+                    self.status = "responding".into();
+                }
+            }
+            Some("control_request") if v["request"]["subtype"] == "interrupt" => {
+                self.busy = false;
+                self.perm = None;
+                self.cur_text = None;
+                self.cur_think = None;
+                self.status = "interrupted".into();
+            }
+            _ => {}
+        }
+        self.version += 1;
+    }
+
+    /// What a new engine starts without: turns, questions, what was queued for the old one.
+    fn reset_turns(&mut self) {
+        self.busy = false;
+        self.in_flight = 0;
+        self.tools_listed = false;
+        self.perm = None;
+        self.cur_text = None;
+        self.cur_think = None;
+        self.queue.clear();
+        // A new engine never got them: back to the input box.
+        for w in std::mem::take(&mut self.waiting) {
+            self.put_back.push((w.text, w.images));
+        }
+        for b in &mut self.blocks {
+            b.queued = false;
         }
     }
 
@@ -637,7 +755,7 @@ impl Session {
         if self.tools_listed {
             let id = self.id("tools");
             let note = serde_json::json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"});
-            self.send(&protocol::control(&id, serde_json::json!({"subtype": "mcp_message", "server_name": HANDOFF_SERVER, "message": note})));
+            self.answer_engine(&protocol::control(&id, serde_json::json!({"subtype": "mcp_message", "server_name": HANDOFF_SERVER, "message": note})));
         }
     }
 
@@ -1003,6 +1121,11 @@ impl Session {
 
     /// (Re)start the engine: kills the old one, optionally resuming (or forking) a stored session.
     pub fn start(&mut self, resume: Option<String>, fork: bool) {
+        // A host's tab: the host starts it again, and its log says when.
+        if let Some(l) = self.engine.as_ref().and_then(Engine::link) {
+            l.restart(resume.as_deref(), fork);
+            return;
+        }
         self.engine = None;
         // What the engine this replaces was asked, it can't answer now.
         self.pending.clear();
@@ -1041,19 +1164,9 @@ impl Session {
         self.opts.fork = fork;
         self.opts.resume_at = self.resume_at.take().filter(|_| self.opts.resume.is_some());
         self.opts.permission_mode = self.permission_mode.clone();
-        self.busy = false;
-        self.in_flight = 0;
-        self.tools_listed = false;
-        self.perm = None;
-        self.cur_text = None;
-        self.cur_think = None;
-        self.queue.clear();
-        // A new engine never got them: back to the input box.
-        for w in std::mem::take(&mut self.waiting) {
-            self.put_back.push((w.text, w.images));
-        }
-        for b in &mut self.blocks {
-            b.queued = false;
+        self.reset_turns();
+        if let Some(l) = self.log.as_mut() {
+            l.push(serde_json::json!({"restart": true}));
         }
         match Engine::spawn(&self.opts, self.wake.clone()) {
             Ok(e) => {
@@ -1206,7 +1319,17 @@ impl Session {
         }
         for ev in evs {
             match ev {
-                Ev::Line(v) => self.apply(protocol::parse(v)),
+                Ev::Line(v) => {
+                    if let Some(l) = self.log.as_mut() {
+                        l.push(serde_json::json!({"o": v.clone()}));
+                    }
+                    self.apply(protocol::parse(v));
+                }
+                Ev::Sent(v) => self.took_sent(&v),
+                Ev::Restart => {
+                    self.pending.clear();
+                    self.reset_turns();
+                }
                 Ev::Junk => {}
                 Ev::Closed => self.engine_closed(),
             }
@@ -1236,13 +1359,17 @@ impl Session {
                 self.panels.insert(key, std::sync::Arc::new(p));
             }
             let rpc = serde_json::json!({"jsonrpc": "2.0", "id": rpc_id, "result": {"content": [{"type": "text", "text": d.text}], "isError": d.is_error}});
-            self.send(&protocol::mcp_reply(&request_id, rpc));
+            self.answer_engine(&protocol::mcp_reply(&request_id, rpc));
         }
         any
     }
 
     /// Work for a display tool's call, off the window's thread; Claude's answer waits for it.
     fn start_job(&mut self, request_id: String, rpc_id: Value, tool: &str, args: &Value, work: impl FnOnce() -> crate::panel::Done + Send + 'static) {
+        // Another computer's tab: its tools run there, not here.
+        if self.hosted == Some(false) {
+            return;
+        }
         let (tx, rx) = std::sync::mpsc::channel();
         let wake = self.wake.clone();
         std::thread::spawn(move || {
@@ -1268,7 +1395,7 @@ impl Session {
     /// Answer an `ask_work` call.
     pub fn mcp_result(&mut self, call: &McpCall, text: &str, is_error: bool) {
         let rpc = serde_json::json!({"jsonrpc": "2.0", "id": call.rpc_id, "result": {"content": [{"type": "text", "text": text}], "isError": is_error}});
-        self.send(&protocol::mcp_reply(&call.request_id, rpc));
+        self.answer_engine(&protocol::mcp_reply(&call.request_id, rpc));
     }
 
     fn mcp(&mut self, request_id: String, server: String, m: Value) {
@@ -1485,7 +1612,7 @@ impl Session {
             (_, None) => serde_json::json!({"jsonrpc": "2.0", "result": {}}),
             (_, Some(_)) => serde_json::json!({"jsonrpc": "2.0", "id": id.clone().unwrap_or(Value::Null), "error": {"code": -32601, "message": format!("no method {method}")}}),
         };
-        self.send(&protocol::mcp_reply(&request_id, rpc));
+        self.answer_engine(&protocol::mcp_reply(&request_id, rpc));
     }
 
     fn engine_closed(&mut self) {
@@ -1502,6 +1629,9 @@ impl Session {
         }
         let tail = e.stderr_tail();
         drop(e);
+        if let Some(l) = self.log.as_mut() {
+            l.push(serde_json::json!({"closed": code, "stderr": tail}));
+        }
         self.alive = false;
         self.busy = false;
         self.perm = None;
@@ -1735,7 +1865,7 @@ impl Session {
             // Crud-Code's own tools are gated by Crud-Code (the handoff prompt), whatever the mode.
             // (show_files, show_git and the like only show the user something: nothing to ask.)
             Msg::Permission(p) if only_shows(&p.tool) || (self.handoff_tool && p.tool.starts_with("mcp__crud__")) => {
-                self.send(&protocol::allow(&p.request_id, &p.input, &[]));
+                self.answer_engine(&protocol::allow(&p.request_id, &p.input, &[]));
             }
             Msg::Permission(p) => {
                 if p.tool == "ExitPlanMode"

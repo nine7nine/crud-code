@@ -62,6 +62,24 @@ pub struct SetFx {
     /// The opacity slider is being dragged: show the window this solid (percent) until it's
     /// let go and saved.
     pub preview_opacity: Option<u8>,
+    /// Something for this computer's host (crate::host) to do.
+    pub host: Option<HostAct>,
+}
+
+/// What the Hosts page asks of the host.
+#[derive(Clone, Debug)]
+pub enum HostAct {
+    Start,
+    New { account: String, cwd: String },
+    Open(u64),
+    Stop(u64),
+}
+
+/// This computer's host, as the Hosts page shows it: its name and its tabs (the host's list).
+#[derive(Clone, Debug, Default)]
+pub struct HostView {
+    pub name: String,
+    pub tabs: Vec<Value>,
 }
 
 impl SetFx {
@@ -75,6 +93,9 @@ impl SetFx {
         }
         if b.open.is_some() {
             self.open = b.open;
+        }
+        if b.host.is_some() {
+            self.host = b.host;
         }
         if b.copy.is_some() {
             self.copy = b.copy;
@@ -120,6 +141,7 @@ impl Paths {
 enum Sec {
     Accounts,
     Folders,
+    Hosts,
     Claude,
     Work,
     Tools,
@@ -129,13 +151,14 @@ enum Sec {
     Files,
 }
 
-const SECS: [Sec; 9] = [Sec::Accounts, Sec::Folders, Sec::Claude, Sec::Usage, Sec::Work, Sec::Tools, Sec::Behaviour, Sec::Appearance, Sec::Files];
+const SECS: [Sec; 10] = [Sec::Accounts, Sec::Folders, Sec::Hosts, Sec::Claude, Sec::Usage, Sec::Work, Sec::Tools, Sec::Behaviour, Sec::Appearance, Sec::Files];
 
 impl Sec {
     fn name(self) -> &'static str {
         match self {
             Sec::Accounts => "Accounts",
             Sec::Folders => "Folders",
+            Sec::Hosts => "Hosts",
             Sec::Claude => "Claude Code",
             Sec::Work => "Sandbox & handoffs",
             Sec::Tools => "Built-in tools",
@@ -160,6 +183,7 @@ impl Sec {
         match self {
             Sec::Accounts => "Each account is its own Claude Code login: a config folder with its own settings, memory and history.",
             Sec::Folders => "Which account a new tab opens on, by its folder.",
+            Sec::Hosts => "Tabs that run with no window: open them here, or from another computer over SSH.",
             Sec::Claude => "Each account's own settings.json, and what actually applies in its tabs.",
             Sec::Work => "What each account's Claude can see on this computer, and how a personal tab hands work a task.",
             Sec::Tools => "Crud-Code's own tools for Claude: each shows you something the terminal can't, or does here what would take Claude several steps.",
@@ -360,6 +384,12 @@ enum Act {
     NewDir,
     NewRole,
     AddAccount,
+    HostStart,
+    HostOpen(u64),
+    HostStop(u64),
+    HostAccount,
+    HostDir,
+    HostNew,
     DefaultAccount,
     FolderPath(usize),
     FolderAccount(usize),
@@ -649,6 +679,8 @@ enum UserFile {
 struct Draft {
     name: String,
     dir: String,
+    host_account: usize,
+    host_dir: String,
     work: bool,
     folder: String,
     folder_account: usize,
@@ -808,6 +840,8 @@ pub struct Settings {
     cc_pick: usize,
     draft: Draft,
     editing: Option<Editing>,
+    /// This computer's host and its tabs (main asks it), if one is running.
+    pub host: Option<HostView>,
     /// The window's size now (main keeps it current), for "Use this window's".
     pub window_now: (u32, u32),
     confirm: Option<Act>,
@@ -930,6 +964,7 @@ impl Settings {
             cc_pick,
             draft: Draft::default(),
             editing: None,
+            host: None,
             window_now: config::DEFAULT_WINDOW,
             confirm: None,
             status: None,
@@ -1331,6 +1366,7 @@ impl Settings {
         let mut rows = match SECS[self.sec] {
             Sec::Accounts => self.rows_accounts(),
             Sec::Folders => self.rows_folders(),
+            Sec::Hosts => self.rows_hosts(),
             Sec::Claude => self.rows_claude(),
             Sec::Work => self.rows_work(),
             Sec::Tools => self.rows_tools(),
@@ -1432,6 +1468,41 @@ impl Settings {
             .after(),
         );
         v.push(Row::hint("Removing an account only takes it out of Crud-Code: its folder, settings and login stay where they are."));
+        v
+    }
+
+    fn rows_hosts(&self) -> Vec<Row> {
+        let mut v = Vec::new();
+        let Some(h) = &self.host else {
+            v.push(Row::heading("This computer"));
+            v.push(Row::control("Host", "crud-code --host isn't running.", vec![Widget::Button { label: "Start".into(), act: Act::HostStart, tone: Tone::Primary }]));
+            return v;
+        };
+        v.push(Row::heading(format!("{} · {} tab{}", h.name, h.tabs.len(), if h.tabs.len() == 1 { "" } else { "s" })));
+        for t in &h.tabs {
+            let tab = t["tab"].as_u64().unwrap_or(0);
+            let s = |k: &str| t[k].as_str().unwrap_or("").to_string();
+            let state = if t["asks"].as_bool() == Some(true) {
+                "waiting for you".to_string()
+            } else if t["alive"].as_bool() == Some(false) {
+                "stopped".to_string()
+            } else {
+                s("status")
+            };
+            let about = format!("{} · {} · {state}", s("account"), self.tilde(std::path::Path::new(&s("cwd"))));
+            let col = if t["asks"].as_bool() == Some(true) { COL_WARN } else { COL_DIM };
+            v.push(
+                Row::control(s("title"), "", vec![Widget::button("Open", Act::HostOpen(tab)), Widget::Button { label: "Stop".into(), act: Act::HostStop(tab), tone: Tone::Danger }])
+                    .note(about, col)
+                    .after(),
+            );
+        }
+        v.push(Row::gap());
+        v.push(Row::heading("New tab on the host"));
+        let names = self.names();
+        v.push(Row::control("Account", "", vec![Widget::Pills { opts: names.clone(), sel: Some(self.draft.host_account.min(names.len().saturating_sub(1))), act: Act::HostAccount }]));
+        v.push(Row::control("Folder", "", vec![Widget::field(&self.draft.host_dir, "~/…", 0, Act::HostDir)]));
+        v.push(Row::control("", "", vec![Widget::Button { label: "Start tab".into(), act: Act::HostNew, tone: Tone::Primary }]).after());
         v
     }
 
@@ -2553,7 +2624,7 @@ impl Settings {
     /// written to a file behind the user's back).
     fn commit_quietly(&mut self) {
         if let Some(e) = &self.editing
-            && matches!(e.act, Act::NewName | Act::NewDir | Act::NewFolder | Act::TryFolder | Act::NewSbPath { .. })
+            && matches!(e.act, Act::NewName | Act::NewDir | Act::NewFolder | Act::TryFolder | Act::NewSbPath { .. } | Act::HostDir)
         {
             let _ = self.commit_edit();
         }
@@ -2945,6 +3016,11 @@ impl Settings {
 
     // ------------------------------------------------------------------ actions ---
 
+    /// A problem from main's side (the host), on the status line.
+    pub fn error(&mut self, s: impl Into<String>) {
+        self.say(s, COL_ERR);
+    }
+
     fn say(&mut self, s: impl Into<String>, col: u32) {
         self.status = Some((s.into(), col, Instant::now()));
     }
@@ -3010,6 +3086,26 @@ impl Settings {
                 SetFx::default()
             }
             Act::AddAccount => self.add_account(),
+            Act::HostStart => SetFx { host: Some(HostAct::Start), ..SetFx::default() },
+            Act::HostOpen(t) => SetFx { host: Some(HostAct::Open(t)), ..SetFx::default() },
+            Act::HostStop(t) => SetFx { host: Some(HostAct::Stop(t)), ..SetFx::default() },
+            Act::HostAccount => {
+                if let Some(i) = pick(&how) {
+                    self.draft.host_account = i;
+                }
+                SetFx::default()
+            }
+            Act::HostDir => {
+                if let Some(t) = text(&how) {
+                    self.draft.host_dir = t;
+                }
+                SetFx::default()
+            }
+            Act::HostNew => {
+                let account = self.names().get(self.draft.host_account).cloned().unwrap_or_default();
+                let cwd = if self.draft.host_dir.trim().is_empty() { "~".to_string() } else { self.draft.host_dir.trim().to_string() };
+                SetFx { host: Some(HostAct::New { account, cwd }), ..SetFx::default() }
+            }
             Act::DefaultAccount => pick(&how).map(|i| self.set_default(i)).unwrap_or_default(),
             Act::FolderPath(i) => text(&how).map(|t| self.rename_folder(i, &t)).unwrap_or_default(),
             Act::FolderAccount(i) => pick(&how).map(|j| self.set_folder_account(i, j)).unwrap_or_default(),
@@ -5704,7 +5800,7 @@ mod tests {
     #[test]
     fn clicks_toggle_and_the_pointer_matches() {
         let (t, mut s) = setup("mouse");
-        s.go_sec(2);
+        s.go_sec(SECS.iter().position(|&x| x == Sec::Claude).unwrap());
         let mut f = crate::desk::test_fonts();
         let area = Rect::new(0.0, 40.0, 1180.0, 1400.0);
         s.draw(&mut desk(&mut f), area, Instant::now(), &crate::theme::ColourMap::new(crate::theme::Content::Own));

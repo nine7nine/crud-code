@@ -140,13 +140,25 @@ impl SpawnOpts {
 
 pub enum Ev {
     Line(Value),
+    /// What someone else sent a host tab's engine (another window, or the host itself).
+    Sent(Value),
+    /// A host tab's engine started again.
+    Restart,
     /// A line that wasn't JSON (skipped).
     Junk,
     /// stdout closed: the engine exited (or is about to).
     Closed,
 }
 
-pub struct Engine {
+/// A tab's engine: its own claude process, or a host tab's (crate::host).
+pub struct Engine(Inner);
+
+enum Inner {
+    Own(Own),
+    Hosted(crate::host::Link),
+}
+
+struct Own {
     child: Child,
     stdin: Option<ChildStdin>,
     rx: Receiver<Ev>,
@@ -228,21 +240,41 @@ impl Engine {
             })?;
         }
         let stdin = child.stdin.take();
-        Ok(Engine { child, stdin, rx, stderr })
+        Ok(Engine(Inner::Own(Own { child, stdin, rx, stderr })))
     }
 
-    /// Its process (for a sandboxed engine, the sandbox's).
+    /// A host tab's engine.
+    pub fn hosted(link: crate::host::Link) -> Engine {
+        Engine(Inner::Hosted(link))
+    }
+
+    /// The host tab it is, if it's one.
+    pub fn link(&self) -> Option<&crate::host::Link> {
+        match &self.0 {
+            Inner::Hosted(l) => Some(l),
+            Inner::Own(_) => None,
+        }
+    }
+
+    /// Its process (for a sandboxed engine, the sandbox's; a host's: none here, 0).
     pub fn pid(&self) -> u32 {
-        self.child.id()
+        match &self.0 {
+            Inner::Own(o) => o.child.id(),
+            Inner::Hosted(_) => 0,
+        }
     }
 
     /// Write one message (a JSON line). False once the engine's stdin is gone.
     pub fn send(&mut self, v: &Value) -> bool {
-        let Some(w) = self.stdin.as_mut() else { return false };
+        let o = match &mut self.0 {
+            Inner::Own(o) => o,
+            Inner::Hosted(l) => return l.send(v),
+        };
+        let Some(w) = o.stdin.as_mut() else { return false };
         let mut line = v.to_string();
         line.push('\n');
         if w.write_all(line.as_bytes()).and_then(|_| w.flush()).is_err() {
-            self.stdin = None;
+            o.stdin = None;
             return false;
         }
         true
@@ -250,20 +282,29 @@ impl Engine {
 
     /// Everything the engine has said since the last call.
     pub fn drain(&self) -> Vec<Ev> {
-        self.rx.try_iter().collect()
+        match &self.0 {
+            Inner::Own(o) => o.rx.try_iter().collect(),
+            Inner::Hosted(l) => l.drain(),
+        }
     }
 
     /// The exit status, once it has exited.
     pub fn exit_code(&mut self) -> Option<i32> {
-        self.child.try_wait().ok().flatten().map(|s| s.code().unwrap_or(-1))
+        match &mut self.0 {
+            Inner::Own(o) => o.child.try_wait().ok().flatten().map(|s| s.code().unwrap_or(-1)),
+            Inner::Hosted(l) => l.exit_code(),
+        }
     }
 
     pub fn stderr_tail(&self) -> Vec<String> {
-        self.stderr.lock().map(|k| k.iter().cloned().collect()).unwrap_or_default()
+        match &self.0 {
+            Inner::Own(o) => o.stderr.lock().map(|k| k.iter().cloned().collect()).unwrap_or_default(),
+            Inner::Hosted(l) => l.stderr_tail(),
+        }
     }
 }
 
-impl Drop for Engine {
+impl Drop for Own {
     fn drop(&mut self) {
         // Close stdin first (a clean EOF), then make sure: kill the exact child we started, reap it.
         self.stdin = None;

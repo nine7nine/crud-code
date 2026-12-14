@@ -31,6 +31,7 @@ mod gitview;
 mod grid;
 mod handoff;
 mod history;
+mod host;
 mod input;
 mod instance;
 mod jsonview;
@@ -105,6 +106,10 @@ struct Args {
     resume: Option<String>,
     model: Option<String>,
     claude_bin: Option<String>,
+    /// --host: no window; tabs that windows (here, or elsewhere over SSH) open.
+    host: bool,
+    /// --attach-stdio: this computer's host on stdin and stdout (SSH runs it).
+    attach_stdio: bool,
     /// Snapshot test hook: send this message first and snapshot once the turn ends or asks.
     send: Option<String>,
     /// -c: continue the most recent session here.
@@ -145,6 +150,8 @@ fn args() -> Args {
         resume: None,
         model: None,
         claude_bin: None,
+        host: false,
+        attach_stdio: false,
         send: None,
         cont: false,
         type_: None,
@@ -181,6 +188,8 @@ fn args() -> Args {
             "--agent" => a.start.agent = it.next(),
             "--add-dir" => a.start.add_dirs.extend(it.next()),
             "--claude-bin" | "--bin" => a.claude_bin = it.next(),
+            "--host" => a.host = true,
+            "--attach-stdio" => a.attach_stdio = true,
             "--send" => a.send = it.next(),
             "--type" => a.type_ = it.next(),
             "--pick" => a.pick = true,
@@ -304,6 +313,10 @@ fn main() {
     // Scratch sessions left by a run that didn't get to clean up.
     std::thread::spawn(scratch::sweep);
     let cfg = Config::load();
+    if a.host || a.attach_stdio {
+        let bin = a.claude_bin.clone().or_else(|| std::env::var("CRUD_CLAUDE_BIN").ok()).or_else(|| cfg.claude_bin.clone()).unwrap_or_else(|| "claude".into());
+        std::process::exit(if a.host { host::run(bin) } else { host::attach_stdio() });
+    }
     // The command line wins; else config.json (the settings page); else Crud-Code's own.
     if a.theme.is_empty() {
         a.theme = cfg.theme.clone().unwrap_or_else(|| "Crud-Code".into());
@@ -503,6 +516,7 @@ fn main() {
     let pic_waker = waker.clone();
     let mut app = App {
         quit: false,
+        host: None,
         hidden: false,
         reshadow: false,
         dirty: true,
@@ -1181,6 +1195,8 @@ fn prepare(s: &mut Session, cfg: &config::Config) {
 
 struct App {
     quit: bool,
+    /// This computer's host (crate::host), once asked for.
+    host: Option<std::sync::Arc<host::Client>>,
     /// The window closed with tabs still working (`keep_running`): it's hidden, they carry on, and
     /// Crud-Code started again shows it.
     hidden: bool,
@@ -2405,6 +2421,7 @@ impl App {
         }
         let mut st = settings::Settings::new(&self.cfg, self.live(), self.waker.clone());
         st.claude_bin = self.bin.clone();
+        st.host = self.host_view();
         self.page = Some(Page::Settings(Box::new(st)));
     }
 
@@ -2418,7 +2435,93 @@ impl App {
         }
     }
 
+    /// This computer's host, if one is running (connected once, again if it went).
+    fn host_client(&mut self) -> Option<std::sync::Arc<host::Client>> {
+        if let Some(c) = &self.host
+            && c.alive()
+        {
+            return Some(c.clone());
+        }
+        self.host = host::Client::local(self.waker.clone());
+        self.host.clone()
+    }
+
+    /// The host and its tabs, for Settings.
+    fn host_view(&mut self) -> Option<settings::HostView> {
+        let c = self.host_client()?;
+        let r = c.ask(serde_json::json!({"op": "list"}))?;
+        Some(settings::HostView { name: c.name.clone(), tabs: r["tabs"].as_array().cloned().unwrap_or_default() })
+    }
+
+    /// A host's tab, opened here (or the one already open on it).
+    fn open_host_tab(&mut self, c: &std::sync::Arc<host::Client>, tab: u64, account: &str, cwd: &std::path::Path) {
+        if let Some(i) = self.panes.iter().position(|p| p.s.host_tab() == Some(tab)) {
+            self.page = None;
+            self.switch(i);
+            return;
+        }
+        // (Its account by name: a work tab's ! commands run in its sandbox here too.)
+        let Some(a) = self.cfg.account(account).cloned() else {
+            self.settings_error(&format!("There's no account {account} here."));
+            return;
+        };
+        let mut s = Session::new(a, cwd.to_path_buf(), self.bin.clone(), self.waker.clone());
+        prepare(&mut s, &self.cfg);
+        s.handoff_tool = false;
+        s.attach(c.link(tab));
+        self.panes.push(Pane::new(s, self.waker.clone()));
+        self.page = None;
+        self.switch(self.panes.len() - 1);
+    }
+
+    fn settings_error(&mut self, e: &str) {
+        if let Some(Page::Settings(st)) = &mut self.page {
+            st.error(e);
+        }
+    }
+
+    fn host_act(&mut self, h: settings::HostAct) {
+        if let settings::HostAct::Start = h {
+            if !host::start_host() {
+                self.settings_error("The host didn't start: see host.log in Crud-Code's state folder.");
+            }
+        } else if let Some(c) = self.host_client() {
+            let tabs = c.ask(serde_json::json!({"op": "list"})).and_then(|r| r["tabs"].as_array().cloned()).unwrap_or_default();
+            let find = |tab: u64| tabs.iter().find(|t| t["tab"].as_u64() == Some(tab)).cloned();
+            match h {
+                settings::HostAct::New { account, cwd } => match c.ask(serde_json::json!({"op": "new", "account": account, "cwd": cwd})) {
+                    Some(r) if r["tab"].is_u64() => {
+                        let at = config::expand(&cwd);
+                        self.open_host_tab(&c, r["tab"].as_u64().unwrap_or(0), &account, &at);
+                        return;
+                    }
+                    Some(r) => self.settings_error(r["error"].as_str().unwrap_or("The host couldn't start it.")),
+                    None => self.settings_error("The host didn't answer."),
+                },
+                settings::HostAct::Open(tab) => {
+                    if let Some(t) = find(tab) {
+                        let cwd = PathBuf::from(t["cwd"].as_str().unwrap_or("~"));
+                        self.open_host_tab(&c, tab, t["account"].as_str().unwrap_or(""), &cwd);
+                        return;
+                    }
+                }
+                settings::HostAct::Stop(tab) => {
+                    c.ask(serde_json::json!({"op": "close", "tab": tab}));
+                }
+                settings::HostAct::Start => {}
+            }
+        }
+        let v = self.host_view();
+        if let Some(Page::Settings(st)) = &mut self.page {
+            st.host = v;
+        }
+        self.dirty = true;
+    }
+
     fn settings_effects(&mut self, fx: settings::SetFx) {
+        if let Some(h) = fx.host.clone() {
+            self.host_act(h);
+        }
         if let Some(t) = &fx.copy {
             let _ = self.clipboard.set_clipboard_text(t);
             let _ = self.clipboard.set_primary_selection_text(t);
@@ -2774,7 +2877,9 @@ impl App {
         if !self.record || !self.reopen.on {
             return;
         }
-        let tabs: Vec<reopen::Saved> = self.panes.iter().map(|p| reopen::Saved { account: p.s.account.name.clone(), cwd: p.s.cwd.clone(), session: p.s.session_id.clone() }).collect();
+        // (A host's tabs are the host's: opened here again, they'd be a second engine on them.)
+        let tabs: Vec<reopen::Saved> =
+            self.panes.iter().filter(|p| p.s.hosted.is_none()).map(|p| reopen::Saved { account: p.s.account.name.clone(), cwd: p.s.cwd.clone(), session: p.s.session_id.clone() }).collect();
         let current = self.current.min(tabs.len().saturating_sub(1));
         if tabs != self.reopen.tabs || current != self.reopen.current {
             (self.reopen.tabs, self.reopen.current) = (tabs, current);
@@ -2916,7 +3021,7 @@ impl App {
     /// on (Crud-Code started again brings it back, as it was); else Crud-Code quits. Ctrl+Q and
     /// the menu's Quit always quit.
     fn close_window(&mut self, window: &mut sdl3::video::Window) {
-        if self.cfg.keep_running && self.instance_rx.is_some() && self.panes.iter().any(|p| p.s.alive) {
+        if self.cfg.keep_running && self.instance_rx.is_some() && self.panes.iter().any(|p| p.s.alive && p.s.hosted.is_none()) {
             window.hide();
             self.hidden = true;
         } else {
