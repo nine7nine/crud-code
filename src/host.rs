@@ -50,9 +50,195 @@ pub fn socket_path() -> PathBuf {
     own
 }
 
-/// This computer's name, as hosts are known by.
+/// This computer's hostname.
 pub fn hostname() -> String {
     std::fs::read_to_string("/proc/sys/kernel/hostname").map(|s| s.trim().to_string()).unwrap_or_else(|_| "this computer".into())
+}
+
+static OWN_NAME: Mutex<String> = Mutex::new(String::new());
+
+/// What this computer is called: its name in Settings › Hosts (`computer_name`), else its
+/// hostname.
+pub fn own_name() -> String {
+    let n = lock(&OWN_NAME).clone();
+    if n.is_empty() { hostname() } else { n }
+}
+
+pub fn set_own_name(cfg: &crate::config::Config) {
+    *lock(&OWN_NAME) = cfg.computer_name.clone();
+}
+
+/// This computer's Crud-Code id, made once: computers with the same name are still told apart,
+/// and this one is never taken for another.
+pub fn computer_id() -> String {
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(|| {
+        let path = crate::config::state_dir().join("computer-id");
+        if let Ok(s) = std::fs::read_to_string(&path)
+            && s.trim().len() >= 16
+        {
+            return s.trim().to_string();
+        }
+        let mut b = [0u8; 12];
+        let _ = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b));
+        let id: String = b.iter().map(|x| format!("{x:02x}")).collect();
+        if let Some(d) = path.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        let _ = std::fs::write(&path, &id);
+        id
+    })
+    .clone()
+}
+
+/// How other computers reach this one.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Here {
+    /// (what it's on: Network, Tailscale, WireGuard, VPN; the address to add there).
+    pub addrs: Vec<(String, String)>,
+    /// Its IP addresses.
+    pub ips: Vec<String>,
+    pub ssh: Sshd,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Sshd {
+    #[default]
+    Missing,
+    Off,
+    On,
+}
+
+/// This computer's addresses (`ip` says), and whether its SSH server is on.
+pub fn here() -> Here {
+    let user = std::env::var("USER").ok().filter(|u| !u.is_empty() && safe_name(u) == *u);
+    let port = sshd_port();
+    let ssh = if !["/usr/bin/sshd", "/usr/sbin/sshd"].iter().any(|p| Path::new(p).exists()) {
+        Sshd::Missing
+    } else if listening(port) {
+        Sshd::On
+    } else {
+        Sshd::Off
+    };
+    let mut h = Here { ssh, ..Here::default() };
+    if let Ok(o) = Command::new("ip").args(["-j", "-4", "addr", "show", "scope", "global"]).stdin(Stdio::null()).stderr(Stdio::null()).output()
+        && let Ok(Value::Array(ifs)) = serde_json::from_slice::<Value>(&o.stdout)
+    {
+        for i in &ifs {
+            let Some(kind) = net_kind(i["ifname"].as_str().unwrap_or("")) else { continue };
+            for ip in i["addr_info"].as_array().into_iter().flatten().filter_map(|a| a["local"].as_str()) {
+                let at = user.as_ref().map(|u| format!("{u}@")).unwrap_or_default();
+                h.addrs.push((kind.to_string(), if port == 22 { format!("{at}{ip}") } else { format!("ssh://{at}{ip}:{port}") }));
+                h.ips.push(ip.to_string());
+            }
+        }
+    }
+    h
+}
+
+/// What a network interface is on (None: containers' and VMs' own).
+fn net_kind(ifname: &str) -> Option<&'static str> {
+    let is = |p: &[&str]| p.iter().any(|p| ifname.starts_with(p));
+    if is(&["tailscale"]) {
+        Some("Tailscale")
+    } else if is(&["wg"]) {
+        Some("WireGuard")
+    } else if is(&["tun", "tap", "ppp", "zt", "nebula"]) {
+        Some("VPN")
+    } else if is(&["docker", "br-", "virbr", "veth", "lxc", "podman", "vnet", "cni"]) {
+        None
+    } else {
+        Some("Network")
+    }
+}
+
+/// The port this computer's sshd takes (its config's first Port, includes too; else 22).
+fn sshd_port() -> u16 {
+    fn scan(path: &Path, depth: u32) -> Option<u16> {
+        let text = std::fs::read_to_string(path).ok()?;
+        for line in text.lines() {
+            let line = line.trim().replacen('=', " ", 1);
+            let mut w = line.split_whitespace();
+            let Some(k) = w.next() else { continue };
+            if k.eq_ignore_ascii_case("port") {
+                if let Some(p) = w.next().and_then(|v| v.parse().ok()) {
+                    return Some(p);
+                }
+            } else if k.eq_ignore_ascii_case("include") && depth < 4 {
+                for pat in w {
+                    let pat = if pat.starts_with('/') { PathBuf::from(pat) } else { Path::new("/etc/ssh").join(pat) };
+                    let files = match (pat.parent(), pat.file_name().and_then(|n| n.to_str()).and_then(|n| n.split_once('*'))) {
+                        (Some(dir), Some((pre, suf))) => {
+                            let mut f: Vec<PathBuf> = std::fs::read_dir(dir)
+                                .into_iter()
+                                .flatten()
+                                .flatten()
+                                .map(|e| e.path())
+                                .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(pre) && n.ends_with(suf)))
+                                .collect();
+                            f.sort();
+                            f
+                        }
+                        _ => vec![pat],
+                    };
+                    if let Some(p) = files.iter().find_map(|f| scan(f, depth + 1)) {
+                        return Some(p);
+                    }
+                }
+            } else if k.eq_ignore_ascii_case("match") {
+                break;
+            }
+        }
+        None
+    }
+    scan(Path::new("/etc/ssh/sshd_config"), 0).unwrap_or(22)
+}
+
+/// Something on this computer takes connections on `port`.
+fn listening(port: u16) -> bool {
+    let at = format!(":{port:04X}");
+    ["/proc/net/tcp", "/proc/net/tcp6"].iter().any(|f| {
+        std::fs::read_to_string(f).is_ok_and(|s| {
+            s.lines().skip(1).any(|l| {
+                let mut w = l.split_whitespace();
+                w.nth(1).is_some_and(|local| local.ends_with(&at)) && w.nth(1) == Some("0A")
+            })
+        })
+    })
+}
+
+/// The computer `addr` goes to, as ssh makes it out (its ~/.ssh/config aliases too).
+fn target(addr: &str) -> String {
+    if let Ok(o) = Command::new("ssh").args(["-G", "--", addr]).stdin(Stdio::null()).stderr(Stdio::null()).output()
+        && o.status.success()
+        && let Some(h) = String::from_utf8_lossy(&o.stdout).lines().find_map(|l| l.strip_prefix("hostname "))
+    {
+        return h.trim().to_string();
+    }
+    host_part(addr)
+}
+
+/// The computer in an address, as written.
+fn host_part(addr: &str) -> String {
+    let a = addr.strip_prefix("ssh://").unwrap_or(addr);
+    let a = a.rsplit_once('@').map_or(a, |(_, h)| h);
+    if let Some(v6) = a.strip_prefix('[') {
+        return v6.split(']').next().unwrap_or(v6).to_string();
+    }
+    a.split([':', '/']).next().unwrap_or(a).to_string()
+}
+
+/// `addr` is this computer itself, by its name (two computers with the same name: the name is
+/// this one here) or one of `ips`: what it goes to, if so.
+pub fn names_this_computer(addr: &str, ips: &[String]) -> Option<String> {
+    let t = target(addr);
+    is_me(&t, &hostname(), ips).then_some(t)
+}
+
+fn is_me(host: &str, me: &str, ips: &[String]) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let me = me.to_ascii_lowercase();
+    host == me || host.strip_suffix(".local") == Some(me.as_str()) || ips.contains(&host)
 }
 
 // ------------------------------------------------------------------------------- the host ---
@@ -125,7 +311,9 @@ pub fn run(bin: String) -> i32 {
     std::thread::spawn(move || accept(listener, tx));
     eprintln!("crud-code: host listening at {}", path.display());
     let boot = format!("{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
-    let mut h = Host { cfg: crate::config::Config::load(), bin, wake, tabs: Vec::new(), next: 1, conns: HashMap::new(), boot, relayed: HashSet::new(), greeted: HashSet::new(), shown: Value::Null };
+    let cfg = crate::config::Config::load();
+    set_own_name(&cfg);
+    let mut h = Host { cfg, bin, wake, tabs: Vec::new(), next: 1, conns: HashMap::new(), boot, relayed: HashSet::new(), greeted: HashSet::new(), shown: Value::Null };
     while let Ok(first) = rx.recv() {
         h.take(first);
         while let Ok(m) = rx.try_recv() {
@@ -224,7 +412,8 @@ impl Host {
         match v["op"].as_str().unwrap_or("") {
             "hello" => {
                 let accounts: Vec<&str> = self.cfg.accounts.iter().map(|a| a.name.as_str()).collect();
-                Some(json!({"ev": "hello", "version": VERSION, "conn": c, "name": hostname(), "boot": self.boot, "accounts": accounts}))
+                set_own_name(&crate::config::Config::load());
+                Some(json!({"ev": "hello", "version": VERSION, "conn": c, "name": own_name(), "id": computer_id(), "boot": self.boot, "accounts": accounts}))
             }
             // Said by `--attach-stdio` itself, before what it relays.
             "relay" => {
@@ -485,21 +674,20 @@ impl Remote {
         self.ssh.is_none()
     }
 
-    /// What it's called: its own name once it said it (unless this computer has the same one:
-    /// then its address), else its address.
+    /// What it's called: this computer's own name; another's name once it said it (unless it's
+    /// this one's too: then its address), else its address.
     pub fn name(&self) -> String {
+        let Some(addr) = &self.ssh else { return own_name() };
         let st = lock(&self.st);
-        if !st.name.is_empty() && (self.local() || st.name != hostname()) {
-            return st.name.clone();
-        }
-        self.ssh.clone().unwrap_or_else(hostname)
+        if !st.name.is_empty() && st.name != own_name() { st.name.clone() } else { addr.clone() }
     }
 
     pub fn standing(&self) -> Standing {
         let st = lock(&self.st);
         if st.client.is_some() {
             Standing::Up
-        } else if st.connecting {
+        } else if st.connecting && st.error.is_none() {
+            // (Trying again after it failed: why it did stays up meanwhile.)
             Standing::Connecting
         } else if let Some(e) = &st.error {
             if self.local() {
@@ -544,6 +732,13 @@ impl Remote {
             st.tries = 0;
         }
         self.tick();
+    }
+
+    /// Try now, showing it's trying.
+    pub fn retry(self: &Arc<Self>) {
+        lock(&self.st).error = None;
+        self.changed();
+        self.want();
     }
 
     /// Connect again if it dropped and something wants it (called every frame: cheap).
@@ -667,6 +862,9 @@ impl Remote {
                 if !valid_address(addr) {
                     return Err(("that address has characters ssh wouldn't take".into(), false));
                 }
+                if let Some(t) = names_this_computer(addr, &[]) {
+                    return Err((format!("{t} is this computer: add the other one by an address from its Settings › Hosts"), false));
+                }
                 let key = ensure_key().map_err(|e| (e, false))?;
                 let mut c = Command::new("ssh");
                 c.args(ssh_args(&key)).arg("--").arg(addr).args(["crud-code", "--attach-stdio"]);
@@ -740,6 +938,13 @@ impl Remote {
         };
         if hello["version"].as_u64() != Some(VERSION) {
             return Err(("its Crud-Code is a different version: update both".into(), false));
+        }
+        if self.ssh.is_some() && hello["id"].as_str() == Some(computer_id().as_str()) {
+            if let Some(mut c) = lock(&child).take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            return Err(("that address is this computer: add the other one by an address from its Settings › Hosts".into(), false));
         }
         let me = hello["conn"].as_u64().ok_or(("no hello".to_string(), false))?;
         if let Some(t) = socket {
@@ -971,6 +1176,12 @@ fn explain(said: &str) -> (String, bool) {
         ("Crud-Code isn't installed there".into(), false)
     } else if said.contains("unexpected argument") || said.contains("attach-stdio") {
         ("its Crud-Code is too old: update it there".into(), false)
+    } else if said.contains("Connection refused") {
+        ("its SSH is off: turn it on in its Settings › Hosts".into(), false)
+    } else if said.contains("Could not resolve hostname") {
+        ("no computer by that name here".into(), false)
+    } else if said.contains("No route to host") || said.contains("timed out") || said.contains("Network is unreachable") {
+        ("it can't be reached from here".into(), false)
     } else if last.is_empty() {
         ("it didn't answer".into(), false)
     } else {
@@ -992,7 +1203,7 @@ pub fn setup_command(addr: &str) -> Result<String, String> {
     if !ok(kind) || !ok(data) {
         return Err("Crud-Code's key is unreadable".into());
     }
-    Ok(format!("ssh {addr} '{}'", setup_script(kind, data, &format!("crud-code@{}", safe_name(&hostname())))))
+    Ok(format!("ssh {addr} '{}'", setup_script(kind, data, &format!("crud-code@{}", safe_name(&own_name())))))
 }
 
 /// What the setup runs on the other computer: the key added once, able to run Crud-Code only.
@@ -1095,7 +1306,27 @@ mod tests {
         assert!(explain("me@box: Permission denied (publickey).\n").1);
         assert!(explain("Host key verification failed.\n").1);
         assert_eq!(explain("bash: line 1: crud-code: command not found\n").0, "Crud-Code isn't installed there");
-        assert_eq!(explain("ssh: Could not resolve hostname nope: Name or service not known\n"), ("Could not resolve hostname nope: Name or service not known".into(), false));
+        assert_eq!(explain("ssh: Could not resolve hostname nope: Name or service not known\n"), ("no computer by that name here".into(), false));
+        assert_eq!(explain("ssh: connect to host box port 22: Connection refused\n").0, "its SSH is off: turn it on in its Settings › Hosts");
+        assert_eq!(explain("kex_exchange_identification: read: Connection reset by peer\n").0, "kex_exchange_identification: read: Connection reset by peer");
+    }
+
+    #[test]
+    fn this_computer_known_by_its_name_or_addresses() {
+        assert_eq!(host_part("me@box"), "box");
+        assert_eq!(host_part("ssh://me@box.lan:2222"), "box.lan");
+        assert_eq!(host_part("ssh://me@[fd00::1]:2222"), "fd00::1");
+        assert_eq!(host_part("alias"), "alias");
+        let ips = vec!["192.168.1.8".to_string()];
+        assert!(is_me("ArchLinux", "archlinux", &[]));
+        assert!(is_me("archlinux.local.", "archlinux", &[]));
+        assert!(is_me("192.168.1.8", "archlinux", &ips));
+        assert!(!is_me("192.168.1.9", "archlinux", &ips));
+        assert!(!is_me("laptop", "archlinux", &ips));
+        assert_eq!(net_kind("tailscale0"), Some("Tailscale"));
+        assert_eq!(net_kind("wg0"), Some("WireGuard"));
+        assert_eq!(net_kind("wlan0"), Some("Network"));
+        assert_eq!(net_kind("docker0"), None);
     }
 
     #[test]

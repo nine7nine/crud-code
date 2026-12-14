@@ -136,6 +136,8 @@ pub struct Config {
     /// Other computers whose hosts Settings › Hosts lists: addresses as ssh takes them
     /// (`remotes`).
     pub remotes: Vec<String>,
+    /// What other computers call this one (`computer_name`); empty: its hostname.
+    pub computer_name: String,
     /// Crud-Code's own tools for Claude that are switched off (`"tools": {"show_github": false}`):
     /// left out of what its tabs are offered. Every one is on unless switched off.
     pub tools_off: Vec<String>,
@@ -434,6 +436,7 @@ struct Raw {
     background_memory: Option<bool>,
     keep_running: Option<bool>,
     remotes: Option<Vec<String>>,
+    computer_name: Option<String>,
     tools: Option<BTreeMap<String, bool>>,
     window_size: Option<Vec<u32>>,
     graphics: Option<String>,
@@ -470,6 +473,7 @@ pub fn known_keys(path: &[&str]) -> Option<&'static [&'static str]> {
             "background_memory",
             "keep_running",
             "remotes",
+            "computer_name",
             "tools",
             "window_size",
             "graphics",
@@ -674,6 +678,7 @@ impl Config {
             background_memory: raw.background_memory.unwrap_or(false),
             keep_running: raw.keep_running.unwrap_or(true),
             remotes: raw.remotes.unwrap_or_default(),
+            computer_name: raw.computer_name.map(|n| n.trim().to_string()).unwrap_or_default(),
             tools_off: raw.tools.unwrap_or_default().into_iter().filter(|(name, on)| !on && TOOLS.contains(&name.as_str())).map(|(name, _)| name).collect(),
             window_size: raw.window_size.filter(|v| v.len() == 2 && window_size_ok(v[0], v[1])).map(|v| (v[0], v[1])),
             graphics: raw.graphics.as_deref().and_then(Graphics::parse).unwrap_or_default(),
@@ -752,6 +757,7 @@ mod tests {
             background_memory: false,
             keep_running: true,
             remotes: Vec::new(),
+            computer_name: String::new(),
             tools_off: Vec::new(),
             custom_theme: None,
             text_custom_dark: Vec::new(),

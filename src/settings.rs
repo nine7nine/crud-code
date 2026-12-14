@@ -88,12 +88,15 @@ pub enum HostAct {
     /// Crud-Code's key put on that computer (in the terminal).
     Setup(usize),
     Retry(usize),
+    /// A command in the user's terminal (turning SSH on).
+    Run(String),
 }
 
 /// The hosts as the Hosts page shows them: this computer's first, then the other computers'.
 #[derive(Clone, Debug, Default)]
 pub struct HostView {
     pub hosts: Vec<HostEntry>,
+    pub here: crate::host::Here,
 }
 
 #[derive(Clone, Debug)]
@@ -419,6 +422,9 @@ enum Act {
     HostAddr,
     HostAdd,
     HostRemove(usize),
+    ComputerName,
+    HostCopy(usize),
+    SshOn,
     HostSetup(usize),
     HostRetry(usize),
     DefaultAccount,
@@ -1514,6 +1520,9 @@ impl Settings {
                 Some(a) if *a != h.name => format!("{} · {a}", h.name),
                 Some(a) => a.clone(),
             }));
+            if h.ssh.is_none() {
+                self.rows_here(&mut v);
+            }
             let retry = || Widget::button("Try again", Act::HostRetry(hi));
             let remove = || Widget::Button { label: "Remove".into(), act: Act::HostRemove(hi), tone: Tone::Danger };
             match (&h.standing, h.ssh.is_some()) {
@@ -1573,6 +1582,24 @@ impl Settings {
             vec![Widget::field(&self.draft.host_addr, "user@computer", 0, Act::HostAddr), Widget::Button { label: "Add".into(), act: Act::HostAdd, tone: Tone::Primary }],
         ));
         v
+    }
+
+    /// This computer: its name, the addresses to add it by elsewhere, its SSH.
+    fn rows_here(&self, v: &mut Vec<Row>) {
+        use crate::host::Sshd;
+        let Some(view) = &self.host else { return };
+        v.push(Row::control("Name", "", vec![Widget::field(&self.cfg.computer_name, &crate::host::hostname(), 0, Act::ComputerName)]));
+        if view.here.addrs.is_empty() {
+            v.push(Row::info("Address", "no network"));
+        }
+        for (i, (kind, addr)) in view.here.addrs.iter().enumerate() {
+            v.push(Row::control(addr.clone(), "", vec![Widget::button("Copy", Act::HostCopy(i))]).note(kind.clone(), COL_DIM).after());
+        }
+        v.push(match view.here.ssh {
+            Sshd::On => Row::info("SSH", "on"),
+            Sshd::Off => Row::control("SSH", "", vec![Widget::Button { label: "Turn on".into(), act: Act::SshOn, tone: Tone::Primary }]).note("off", COL_WARN).after(),
+            Sshd::Missing => Row::control("SSH", "", vec![Widget::Button { label: "Install".into(), act: Act::SshOn, tone: Tone::Primary }]).note("not installed", COL_WARN).after(),
+        });
     }
 
     fn rows_folders(&self) -> Vec<Row> {
@@ -3160,6 +3187,35 @@ impl Settings {
             Act::HostStop(host, tab) => SetFx { host: Some(HostAct::Stop { host, tab }), ..SetFx::default() },
             Act::HostSetup(i) => SetFx { host: Some(HostAct::Setup(i)), ..SetFx::default() },
             Act::HostRetry(i) => SetFx { host: Some(HostAct::Retry(i)), ..SetFx::default() },
+            Act::HostCopy(i) => {
+                let Some((_, a)) = self.host.as_ref().and_then(|h| h.here.addrs.get(i)).cloned() else { return SetFx::default() };
+                self.say(format!("Copied {a}"), COL_OK);
+                SetFx { copy: Some(a), ..SetFx::default() }
+            }
+            Act::SshOn => {
+                let on = "sudo systemctl enable --now sshd.service";
+                let cmd = match self.host.as_ref().map(|h| h.here.ssh) {
+                    Some(crate::host::Sshd::Missing) => format!("sudo pacman -S --needed openssh && {on}"),
+                    _ => on.to_string(),
+                };
+                SetFx { host: Some(HostAct::Run(cmd)), ..SetFx::default() }
+            }
+            Act::ComputerName => {
+                let Some(t) = text(&how) else { return SetFx::default() };
+                let name = t.trim().to_string();
+                if name.chars().count() > 40 || name.chars().any(char::is_control) {
+                    return self.fail("A name of up to 40 characters.");
+                }
+                let shown = if name.is_empty() { crate::host::hostname() } else { name.clone() };
+                self.edit_config(&format!("this computer's name ({shown})"), |m, _| {
+                    if name.is_empty() {
+                        m.remove("computer_name");
+                    } else {
+                        m.insert("computer_name".into(), json!(name));
+                    }
+                    Ok(())
+                })
+            }
             Act::HostWhere => {
                 if let Some(i) = pick(&how) {
                     self.draft.host_where = i;
@@ -3200,6 +3256,10 @@ impl Settings {
                 let addr = self.draft.host_addr.trim().to_string();
                 if !crate::host::valid_address(&addr) {
                     return self.fail("That isn't an address ssh takes: user@computer, an alias from ~/.ssh/config, or ssh://user@computer:port.");
+                }
+                let ips = self.host.as_ref().map(|h| h.here.ips.clone()).unwrap_or_default();
+                if let Some(t) = crate::host::names_this_computer(&addr, &ips) {
+                    return self.fail(format!("{t} is this computer. Add the other one by an address from its Settings › Hosts."));
                 }
                 let fx = self.edit_config(&format!("{addr} added"), |m, _| {
                     let list = m.entry("remotes").or_insert_with(|| json!([]));
@@ -5356,6 +5416,7 @@ mod tests {
             background_memory: false,
             keep_running: true,
             remotes: Vec::new(),
+            computer_name: String::new(),
             tools_off: Vec::new(),
             custom_theme: None,
             text_custom_dark: Vec::new(),
@@ -6010,6 +6071,7 @@ mod tests {
             background_memory: false,
             keep_running: true,
             remotes: Vec::new(),
+            computer_name: String::new(),
             tools_off: Vec::new(),
             custom_theme: None,
             text_custom_dark: Vec::new(),

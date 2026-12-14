@@ -521,6 +521,7 @@ fn main() {
         host_tx,
         host_rx,
         moving: Vec::new(),
+        here: (None, host::Here::default()),
         hidden: false,
         reshadow: false,
         dirty: true,
@@ -1242,6 +1243,9 @@ struct App {
     host_rx: std::sync::mpsc::Receiver<HostDone>,
     /// Tabs to move onto this computer's host (true) or back (false) once their turn ends.
     moving: Vec<(u64, bool)>,
+    /// How other computers reach this one, and when that was looked at (while Settings › Hosts
+    /// is open).
+    here: (Option<Instant>, host::Here),
     /// The window closed with tabs still working (`keep_running`): it's hidden, they carry on, and
     /// Crud-Code started again shows it.
     hidden: bool,
@@ -2470,6 +2474,7 @@ impl App {
         for r in &self.hosts {
             r.want();
         }
+        self.here = (Some(Instant::now()), host::here());
         st.host = Some(self.host_view());
         self.page = Some(Page::Settings(Box::new(st)));
     }
@@ -2487,6 +2492,7 @@ impl App {
     /// The hosts as the config has them: this computer's, then each address in `remotes` (the
     /// same connection kept for one that stays).
     fn sync_hosts(&mut self) {
+        host::set_own_name(&self.cfg);
         let mut keep = std::mem::take(&mut self.hosts);
         let mut want = vec![None];
         want.extend(self.cfg.remotes.iter().cloned().map(Some));
@@ -2565,6 +2571,7 @@ impl App {
                 .iter()
                 .map(|r| settings::HostEntry { ssh: r.ssh.clone(), name: r.name(), standing: r.standing(), tabs: r.tabs(), accounts: if r.local() { local_accounts.clone() } else { r.accounts() } })
                 .collect(),
+            here: self.here.1.clone(),
         }
     }
 
@@ -2572,6 +2579,14 @@ impl App {
     /// arrive, tabs whose turn ended move.
     fn host_tick(&mut self) {
         let mut changed = false;
+        if let Some(Page::Settings(st)) = &self.page
+            && st.host.is_some()
+            && self.here.0.is_none_or(|t| t.elapsed() > Duration::from_secs(3))
+        {
+            let h = host::here();
+            changed |= h != self.here.1;
+            self.here = (Some(Instant::now()), h);
+        }
         for r in &self.hosts {
             r.tick();
             changed |= r.take_changed();
@@ -2684,9 +2699,10 @@ impl App {
                     r.want();
                 }
             }
+            settings::HostAct::Run(cmd) => self.run_in_terminal(&cmd),
             settings::HostAct::Retry(i) => {
                 if let Some(r) = at(i) {
-                    r.want();
+                    r.retry();
                 }
             }
             settings::HostAct::Setup(i) => {
