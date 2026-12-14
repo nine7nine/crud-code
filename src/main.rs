@@ -1093,11 +1093,20 @@ fn main() {
         }
         // CRUD_CLICK=<x,y>: a click there once it's drawn (what's to click is known then), then
         // drawn again. <x,y>x2,y2>: pressed there and dragged to x2,y2, still held. Steps
-        // separated by ; are taken a frame apart; wait:<ms> lets that long go by.
+        // separated by ; are taken a frame apart; wait:<ms> lets that long go by;
+        // wheel:<x,y,lines> turns the wheel there (up, or down if less than none).
         if let Some(v) = clicks.pop() {
             if let Some(ms) = v.trim().strip_prefix("wait:").and_then(|m| m.parse().ok()) {
                 std::thread::sleep(Duration::from_millis(ms));
                 app.pump_engines(&mut window);
+                app.dirty = true;
+                continue;
+            }
+            if let Some([x, y, lines]) =
+                v.trim().strip_prefix("wheel:").and_then(|w| w.split(',').map(|n| n.trim().parse::<f32>().ok()).collect::<Option<Vec<f32>>>()).and_then(|n| <[f32; 3]>::try_from(n).ok())
+            {
+                app.input(Input::Motion { x, y, held: false }, &mut window);
+                app.input(Input::Wheel { lines, across: 0.0, x, y }, &mut window);
                 app.dirty = true;
                 continue;
             }
