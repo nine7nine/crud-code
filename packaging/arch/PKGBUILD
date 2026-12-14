@@ -6,7 +6,7 @@
 # dependency (it isn't in the official repositories): install it with Anthropic's installer.
 
 pkgname=crud-code
-pkgver=0.16.0
+pkgver=0.17.0
 pkgrel=1
 pkgdesc="Claude Code sessions for your personal and work accounts, in tabs (a desktop front-end for the claude CLI)"
 arch=('x86_64')
