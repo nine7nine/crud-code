@@ -345,6 +345,9 @@ fn main() {
     sdl3::hint::set("SDL_APP_ID", "crud-code");
     // GLVND's libOpenGL rather than libGL (as CodeName).
     sdl3::hint::set("SDL_OPENGL_LIBRARY", "libOpenGL.so.0");
+    // Closing the window is ours to decide (it may only hide); SDL's quit is then a signal's
+    // (logging out, shutting down), and quits.
+    sdl3::hint::set("SDL_QUIT_ON_LAST_WINDOW_CLOSE", "0");
     let sdl = sdl3::init().expect("SDL init");
     let video = sdl.video().expect("SDL video");
     let keyboard = sdl.keyboard();
@@ -426,7 +429,7 @@ fn main() {
     let scale = window.display_scale().max(0.5);
     let fonts = Fonts::new(&a.font, a.font_pt, 10.5, scale);
     // A shadow from KWin around the borderless window (CRUD_SHADOW=0: none; never on snapshots).
-    let _shadow = if a.snapshot.is_some() || matches!(std::env::var("CRUD_SHADOW").as_deref(), Ok("0")) { None } else { shadow::attach(&window, chrome::WINDOW_RADIUS as i32) };
+    let mut _shadow = if a.snapshot.is_some() || matches!(std::env::var("CRUD_SHADOW").as_deref(), Ok("0")) { None } else { shadow::attach(&window, chrome::WINDOW_RADIUS as i32) };
     let geom: SharedGeom = Arc::new(Mutex::new(HitGeom::default()));
     {
         let g = geom.clone();
@@ -500,6 +503,8 @@ fn main() {
     let pic_waker = waker.clone();
     let mut app = App {
         quit: false,
+        hidden: false,
+        reshadow: false,
         dirty: true,
         panes: first_tab.into_iter().collect(),
         current: 0,
@@ -886,7 +891,11 @@ fn main() {
             }
             app.dirty = true;
         }
-        if !app.dirty || app.quit {
+        if std::mem::take(&mut app.reshadow) && _shadow.is_some() {
+            _shadow = None;
+            _shadow = shadow::attach(&window, chrome::WINDOW_RADIUS as i32);
+        }
+        if !app.dirty || app.quit || app.hidden {
             continue;
         }
         app.dirty = false;
@@ -1172,6 +1181,11 @@ fn prepare(s: &mut Session, cfg: &config::Config) {
 
 struct App {
     quit: bool,
+    /// The window closed with tabs still working (`keep_running`): it's hidden, they carry on, and
+    /// Crud-Code started again shows it.
+    hidden: bool,
+    /// The window just came back: KWin's shadow goes on again.
+    reshadow: bool,
     dirty: bool,
     panes: Vec<Pane>,
     current: usize,
@@ -1335,6 +1349,7 @@ impl App {
             }
             Event::Window { win_event, .. } => {
                 match win_event {
+                    WindowEvent::CloseRequested => self.close_window(window),
                     WindowEvent::Maximized => self.maximized = true,
                     WindowEvent::Restored => self.maximized = false,
                     WindowEvent::FocusGained => {
@@ -1494,7 +1509,7 @@ impl App {
             }
             Input::Press { x, y, button: 1, .. } => match self.chrome.hit(*x, *y) {
                 Some(Hit::Button(Button::Close)) => {
-                    self.quit = true;
+                    self.close_window(window);
                     return;
                 }
                 Some(Hit::Button(Button::Minimize)) => {
@@ -2897,7 +2912,29 @@ impl App {
     /// A kept scratch chat, back where it left off (on its own account).
     /// What a later start of Crud-Code asked for (its folder, a scratch chat, the launcher,
     /// settings), opened here; then the window comes to the front.
+    /// The window's close: with tabs working and keep_running on, the window goes and they carry
+    /// on (Crud-Code started again brings it back, as it was); else Crud-Code quits. Ctrl+Q and
+    /// the menu's Quit always quit.
+    fn close_window(&mut self, window: &mut sdl3::video::Window) {
+        if self.cfg.keep_running && self.instance_rx.is_some() && self.panes.iter().any(|p| p.s.alive) {
+            window.hide();
+            self.hidden = true;
+        } else {
+            self.quit = true;
+        }
+    }
+
     fn open_request(&mut self, r: instance::Request, window: &mut sdl3::video::Window) {
+        // Back from hiding: the window as it was, unless something else was asked for.
+        if std::mem::take(&mut self.hidden) {
+            window.show();
+            window.raise();
+            self.reshadow = true;
+            self.dirty = true;
+            if r.dir.is_none() && r.resume.is_none() && !r.cont && !r.scratch && !r.settings {
+                return;
+            }
+        }
         let account = r.account.as_deref().and_then(|n| self.cfg.account(n).cloned());
         if r.settings {
             if !matches!(self.page, Some(Page::Settings(_))) {

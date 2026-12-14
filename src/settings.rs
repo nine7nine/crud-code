@@ -164,7 +164,7 @@ impl Sec {
             Sec::Work => "What each account's Claude can see on this computer, and how a personal tab hands work a task.",
             Sec::Tools => "Crud-Code's own tools for Claude: each shows you something the terminal can't, or does here what would take Claude several steps.",
             Sec::Usage => "What Claude Code spends of the plan, in every account's tabs.",
-            Sec::Behaviour => "The mouse, notifications and sleep.",
+            Sec::Behaviour => "Closing the window, the mouse, notifications and sleep.",
             Sec::Appearance => "The window's look.",
             Sec::Files => "The files behind these pages. Every write keeps the previous version as .bak.",
         }
@@ -410,7 +410,7 @@ enum Act {
     KeepAwake,
     AutoContinue,
     PromptSuggestions,
-    /// A plan usage switch: its config key.
+    /// A switch kept in config.json: its key.
     Usage(&'static str),
     /// config::TOOLS' n-th built-in tool, on or off.
     Tool(usize),
@@ -2050,7 +2050,15 @@ impl Settings {
     }
 
     fn rows_behaviour(&self) -> Vec<Row> {
-        let mut v = vec![Row::heading("Mouse")];
+        let mut v = vec![Row::heading("Closing the window")];
+        let on = self.raw_get(&["keep_running"]).and_then(Value::as_bool).unwrap_or(true);
+        v.push(Row::control(
+            "Keep tabs running when the window closes",
+            "keep_running: closing the window leaves Crud-Code and its working tabs running; starting Crud-Code again brings the window back as it was. Quit (Ctrl+Q) stops them.",
+            vec![Widget::Toggle { on, act: Act::Usage("keep_running") }],
+        ));
+        v.push(Row::gap());
+        v.push(Row::heading("Mouse"));
         let rev = self.raw_get(&["reverse_scroll"]).and_then(Value::as_bool).unwrap_or(false);
         v.push(Row::control(
             "Reverse scroll direction",
@@ -5135,6 +5143,7 @@ mod tests {
             short_skills: true,
             background_compacting: false,
             background_memory: false,
+            keep_running: true,
             tools_off: Vec::new(),
             custom_theme: None,
             text_custom_dark: Vec::new(),
@@ -5787,6 +5796,7 @@ mod tests {
             short_skills: true,
             background_compacting: false,
             background_memory: false,
+            keep_running: true,
             tools_off: Vec::new(),
             custom_theme: None,
             text_custom_dark: Vec::new(),
