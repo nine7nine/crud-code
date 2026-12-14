@@ -1,7 +1,8 @@
-//! show_report: a card Claude fills in (a status, a summary, and sections of bullets, tables and
-//! progress bars), drawn in the conversation as a panel: a header card, then each section a
-//! titled card. It's drawn from the call's input, so a resumed
-//! conversation shows it again.
+//! show_report: a report Claude fills in (a status, a summary, and sections of bullets, tables
+//! and progress bars), drawn in the conversation as a panel: the status and summary on a line,
+//! then the sections as tiles side by side, each folding to its title, a long one showing its
+//! first rows until it's opened. It's drawn from the call's input, so a resumed conversation
+//! shows it again.
 
 use std::sync::Mutex;
 use std::time::Instant;
@@ -16,6 +17,8 @@ use crate::pics::Band;
 pub const TOOL: &str = "mcp__crud__show_report";
 /// Rows (bullets, table rows, bars) drawn at most, all sections together.
 const MOST_ROWS: usize = 500;
+/// A section's bullets, rows and bars shown before the rest wait behind "Show N more".
+const SHOWN: usize = 12;
 /// A sparkline's values at most.
 const MOST_SPARK: usize = 40;
 
@@ -36,7 +39,7 @@ pub fn definition() -> Value {
     });
     serde_json::json!({
         "name": "show_report",
-        "description": "Show the user a report in Crud-Code, the app this conversation runs in: a title, a status, a short summary, and sections of bullets, tables and progress bars, drawn as a neat panel in the conversation. Use it to sum up work done (a long or overnight run, builds, tests, benchmarks, profiling or fixes), progress on a task, or results the user asked for, instead of long Markdown lists or tables. Keep it concise. Table cells and bullets can carry a status (a coloured mark), a bar or a sparkline. Text takes **bold** and `code`. The user reads it there, so don't repeat or sum it up afterwards.",
+        "description": "Show the user a report in Crud-Code, the app this conversation runs in: a status, a short summary, and sections of bullets, tables and progress bars, drawn as tiles side by side that the user can fold, a long section showing its first rows until opened. Use it only to sum up a long piece of work with several parts (an overnight run, a round of builds and tests, a series of benchmarks or fixes); a short answer reads better as text. Give each section a short title. Table cells and bullets can carry a status (a coloured mark), a bar or a sparkline. Text takes **bold** and `code`. The user reads it there, so don't repeat or sum it up afterwards.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -220,6 +223,50 @@ impl Section {
     fn has_body(&self) -> bool {
         !self.text.trim().is_empty() || !self.bullets.is_empty() || !self.rows.is_empty() || !self.columns.is_empty() || !self.progress.is_empty()
     }
+    /// Its bullets, rows and bars.
+    fn items(&self) -> usize {
+        self.bullets.len() + self.rows.len() + self.progress.len()
+    }
+    /// Those shown, before it's opened whole.
+    fn first(&self) -> usize {
+        if self.items() <= SHOWN + 1 { self.items() } else { SHOWN }
+    }
+    /// The worst its marks say, if a failure or a warning.
+    fn worst(&self) -> Option<Status> {
+        let marks = self.bullets.iter().map(|b| b.status).chain(self.rows.iter().flatten().map(|v| v.status)).chain(self.progress.iter().map(|p| p.status));
+        let mut worst = None;
+        for m in marks.flatten() {
+            match m {
+                Status::Fail => return Some(Status::Fail),
+                Status::Warn => worst = Some(Status::Warn),
+                _ => {}
+            }
+        }
+        worst
+    }
+    /// Anything to show at all.
+    fn shows(&self) -> bool {
+        !self.title.is_empty() || self.has_body()
+    }
+}
+
+/// What the user did to it: copied it, opened or closed sections, opened long ones whole.
+#[derive(Debug, Default)]
+struct View {
+    /// Copied (formatted: 0, Markdown: 1), when: its button says so a moment.
+    copied: Option<(Instant, u8)>,
+    /// Sections the other way from how they start (closed; a report's only one, open).
+    flipped: Vec<usize>,
+    whole: Vec<usize>,
+}
+
+/// A section as the user left it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Fold {
+    /// Open under its bar.
+    open: bool,
+    /// Long, and opened whole.
+    whole: bool,
 }
 
 #[derive(Debug)]
@@ -229,8 +276,7 @@ pub struct Report {
     summary: String,
     sections: Vec<Section>,
     pub fit: crate::panel::Fit,
-    /// Copied (formatted: 0, Markdown: 1), when: its button says so a moment.
-    copied: Mutex<Option<(Instant, u8)>>,
+    view: Mutex<View>,
 }
 
 /// True if the column (after its header) is numbers, figures with units, or empty: set right.
@@ -305,30 +351,44 @@ impl Report {
             }
             sections.push(sec);
         }
-        Report { title: s(input.get("title")), status: Status::of(input.get("status")), summary: s(input.get("summary")), sections, fit: crate::panel::Fit::default(), copied: Mutex::new(None) }
+        Report {
+            title: s(input.get("title")),
+            status: Status::of(input.get("status")),
+            summary: s(input.get("summary")),
+            sections,
+            fit: crate::panel::Fit::default(),
+            view: Mutex::new(View::default()),
+        }
     }
 
-    /// Rows it might take `cols` cells wide, before it's drawn and known.
+    /// Rows it might take `cols` cells wide, before it's drawn and known (as it first shows: its
+    /// sections closed, an only one open).
     pub fn guess(&self, cols: i32) -> usize {
         let cols = cols.max(20) as f32;
-        let lines = |s: &str, share: f32| (s.chars().count() as f32 * 0.68 / (cols * share)).ceil().max(1.0);
-        // (With its copy buttons under it.)
-        let mut r = 2.4;
-        if !self.title.is_empty() || !self.summary.is_empty() {
-            r += 2.3 + if self.summary.is_empty() { 0.0 } else { lines(&self.summary, 0.85) * 0.95 };
+        // (A line of its text is about a row, a character of it about 0.68 of a cell.)
+        let lines = |s: &str, room: f32| (s.chars().count() as f32 * 0.68 / room.max(8.0)).ceil().max(1.0);
+        let shown: Vec<&Section> = self.sections.iter().filter(|s| s.shows()).collect();
+        let mut r: f32 = 1.9;
+        if !self.summary.is_empty() {
+            r = r.max(0.6 + lines(&self.summary, cols * 0.7)) + 0.5;
         }
-        for s in &self.sections {
+        let room = cols - 6.0;
+        for s in &shown {
             r += if s.title.is_empty() { 0.0 } else { 1.6 };
-            if !s.has_body() {
-                continue;
+            if s.has_body() && (shown.len() == 1 || s.title.is_empty()) {
+                r += 0.4 + s.text.split('\n').filter(|p| !p.trim().is_empty()).map(|p| lines(p, room)).sum::<f32>();
+                let mut left = s.first();
+                r += s.bullets.iter().take(left).map(|b| lines(&b.text, room - 2.0) + 0.15).sum::<f32>();
+                left = left.saturating_sub(s.bullets.len());
+                r += s.rows.len().min(left) as f32 * 1.3 + if s.columns.is_empty() { 0.0 } else { 1.1 };
+                left = left.saturating_sub(s.rows.len());
+                r += s.progress.len().min(left) as f32 * 1.4;
+                if s.items() > s.first() {
+                    r += 1.4;
+                }
             }
-            r += 0.6;
-            r += s.text.split('\n').map(|p| lines(p, 0.9) * 0.95).sum::<f32>() + if s.text.is_empty() { 0.0 } else { 0.9 };
-            r += s.bullets.iter().map(|b| (lines(&b.text, 0.85) * 0.95 + 0.8).max(1.75)).sum::<f32>();
-            r += (s.rows.len() + usize::from(!s.columns.is_empty()) + usize::from(s.more > 0)) as f32 * 1.55;
-            r += s.progress.len() as f32 * 1.85;
         }
-        r.ceil() as usize
+        (r + 0.8).ceil() as usize
     }
 }
 
@@ -399,25 +459,7 @@ fn wrap(d: &mut Desk, s: &str, pt: f32, max: f32) -> Vec<Line> {
     let mut lines: Vec<Line> = Vec::new();
     let mut line: Line = Vec::new();
     let mut x = 0.0;
-    // Words, each perhaps in pieces of different inks ("`a.rs`,").
-    let mut words: Vec<Vec<(String, Ink)>> = Vec::new();
-    let mut open = false;
-    for (text, ink) in runs(s) {
-        for (k, piece) in text.split(' ').enumerate() {
-            if k > 0 {
-                open = false;
-            }
-            if piece.is_empty() {
-                continue;
-            }
-            match words.last_mut() {
-                Some(w) if open => w.push((piece.to_string(), ink)),
-                _ => words.push(vec![(piece.to_string(), ink)]),
-            }
-            open = true;
-        }
-    }
-    for word in words {
+    for word in words(s) {
         let widths: Vec<f32> = word.iter().map(|(t, ink)| piece_w(d, t, *ink, pt)).collect();
         let ww: f32 = widths.iter().sum();
         if !line.is_empty() {
@@ -439,6 +481,33 @@ fn wrap(d: &mut Desk, s: &str, pt: f32, max: f32) -> Vec<Line> {
         lines.push(line);
     }
     lines
+}
+
+/// The widest word in `s`: as narrow as it wraps without cutting one.
+fn widest_word(d: &mut Desk, s: &str, pt: f32) -> f32 {
+    words(s).iter().map(|w| w.iter().map(|(t, ink)| piece_w(d, t, *ink, pt)).sum::<f32>()).fold(0.0, f32::max)
+}
+
+/// `s`'s words, each perhaps in pieces of different inks ("`a.rs`,").
+fn words(s: &str) -> Vec<Vec<(String, Ink)>> {
+    let mut words: Vec<Vec<(String, Ink)>> = Vec::new();
+    let mut open = false;
+    for (text, ink) in runs(s) {
+        for (k, piece) in text.split(' ').enumerate() {
+            if k > 0 {
+                open = false;
+            }
+            if piece.is_empty() {
+                continue;
+            }
+            match words.last_mut() {
+                Some(w) if open => w.push((piece.to_string(), ink)),
+                _ => words.push(vec![(piece.to_string(), ink)]),
+            }
+            open = true;
+        }
+    }
+    words
 }
 
 /// A line's width.
@@ -477,6 +546,11 @@ fn draw_line(d: &mut Desk, x: f32, cy: f32, line: &Line, pt: f32, fg: u32) {
             }
         }
     }
+}
+
+/// A wrapped line's pitch: closer than lines apart, so a wrapped cell or bullet reads as one.
+fn tight(d: &mut Desk) -> f32 {
+    (d.line_h(desk::BODY) * 1.12).round()
 }
 
 /// Text's line pitch at `pt`.
@@ -554,15 +628,42 @@ fn val_w(d: &mut Desk, v: &Val) -> f32 {
     parts.iter().sum::<f32>() + gap * parts.len().saturating_sub(1) as f32
 }
 
-/// A cell at (x, cy), `w` wide (set right if `right`).
-fn draw_val(d: &mut Desk, x: f32, cy: f32, w: f32, v: &Val, right: bool, fg: u32) {
+/// What goes before a cell's text: its mark, bar and sparkline, with the gaps after them.
+fn val_lead(d: &Desk, v: &Val) -> f32 {
+    let gap = d.u(8.0);
+    let mut w = 0.0;
+    if v.status.is_some() {
+        w += d.u(16.0) + gap;
+    }
+    if v.bar.is_some() {
+        w += d.u(64.0) + gap;
+    }
+    if !v.spark.is_empty() {
+        w += spark_w(d, v.spark.len()) + gap;
+    }
+    w
+}
+
+/// A cell's lines in a column `w` wide: its text wraps (one set right stays one line if it fits).
+fn val_lines(d: &mut Desk, v: &Val, w: f32, right: bool) -> usize {
+    if v.text.is_empty() || (right && val_w(d, v) <= w + 0.5) {
+        return 1;
+    }
+    let room = (w - val_lead(d, v)).max(d.u(12.0));
+    wrap(d, &v.text, desk::BODY, room).len()
+}
+
+/// A cell at x, its first line centred on `cy`, `w` wide (set right if `right` and it fits): its
+/// text wraps, a line apart.
+#[allow(clippy::too_many_arguments)]
+fn draw_val(d: &mut Desk, x: f32, cy: f32, w: f32, v: &Val, right: bool, fg: u32, bp: f32) {
     let l = d.look;
     let need = val_w(d, v);
     let gap = d.u(8.0);
     let mut cx = if right && need < w { x + w - need } else { x };
     let c = v.status.map_or(l.accent, |s| s.colour(&l));
     if v.status.is_some() {
-        badge(d, cx + d.u(8.0), cy, v.status, d.u(8.0), desk::SMALL);
+        badge(d, cx + d.u(7.0), cy, v.status, d.u(7.0), desk::SMALL);
         cx += d.u(16.0) + gap;
     }
     if let Some(f) = v.bar {
@@ -574,9 +675,8 @@ fn draw_val(d: &mut Desk, x: f32, cy: f32, w: f32, v: &Val, right: bool, fg: u32
         cx += spark_w(d, v.spark.len()) + gap;
     }
     if !v.text.is_empty() {
-        let lines = wrap(d, &v.text, desk::BODY, (x + w - cx).max(d.u(12.0)));
-        if let Some(line) = lines.first() {
-            draw_line(d, cx, cy, line, desk::BODY, fg);
+        for (j, line) in wrap(d, &v.text, desk::BODY, (x + w - cx).max(d.u(12.0))).iter().enumerate() {
+            draw_line(d, cx, cy + j as f32 * bp, line, desk::BODY, fg);
         }
     }
 }
@@ -741,10 +841,20 @@ pub fn markdown(r: &Report) -> String {
     text.trim().to_string() + "\n"
 }
 
-/// A click on its copy buttons: the button says so a moment.
+/// A click on it: a copy button says so a moment; a section folds or opens, or opens whole.
 pub fn act(r: &Report, a: Act) {
-    if let (Act::Copy(k), Ok(mut c)) = (a, r.copied.lock()) {
-        *c = Some((Instant::now(), k));
+    let Ok(mut v) = r.view.lock() else { return };
+    let flip = |set: &mut Vec<usize>, k: u16| match set.iter().position(|&o| o == k as usize) {
+        Some(at) => {
+            set.remove(at);
+        }
+        None => set.push(k as usize),
+    };
+    match a {
+        Act::Copy(k) => v.copied = Some((Instant::now(), k)),
+        Act::Fold(k) => flip(&mut v.flipped, k),
+        Act::Rest(k) => flip(&mut v.whole, k),
+        _ => {}
     }
 }
 
@@ -780,154 +890,266 @@ pub fn draw(d: &mut Desk, band: &Band, rep: &Report, at: (f32, f32), cell: (f32,
     h.map(|h| (h / ch).ceil() as usize)
 }
 
+/// A card's padding at the sides.
+const PAD: f32 = 14.0;
+/// Between a table's columns.
+const COL_GAP: f32 = 18.0;
+/// A section's bar.
+const BAR: f32 = 36.0;
+/// Sections' colours in turn, washed softly into their bars (as a file's kind tints its page):
+/// hues that don't read as a status.
+const HUES: [u32; 8] = [0x3e6fd0, 0x1f9488, 0x7b5fd1, 0xb7791f, 0x1d93a8, 0xc93d6a, 0x5f8a6e, 0x9b4fc2];
+
 /// The report drawn from (x, top), `w` wide (`mouse`: the pointer, if over it): its height.
 fn lay(d: &mut Desk, rep: &Report, x: f32, top: f32, w: f32, mouse: Option<(f32, f32)>, hit: &mut dyn FnMut(Rect, Act)) -> f32 {
     let l = d.look;
-    let pad = d.u(16.0);
-    let gap = d.u(10.0);
     let bp = pitch(d, desk::BODY);
-    let mut y = top + d.u(4.0);
-
-    // The header: its status (a disc and a pill), title and summary.
-    if !rep.title.is_empty() || !rep.summary.is_empty() {
-        let vp = d.u(14.0);
-        let icon = d.u(17.0);
-        let tx = x + pad + if rep.status.is_some() { icon * 2.0 + d.u(14.0) } else { 0.0 };
-        let pill_w = rep.status.map_or(0.0, |s| d.width(s.word(), desk::SMALL, true) + d.u(32.0));
-        let tp = if rep.title.is_empty() { 0.0 } else { pitch(d, desk::BIG) };
-        let sum = if rep.summary.is_empty() { Vec::new() } else { wrap(d, &rep.summary, desk::BODY, x + w - pad - tx) };
-        let text_h = tp + if sum.is_empty() { 0.0 } else { d.u(2.0) + sum.len() as f32 * bp };
-        let h = vp * 2.0 + text_h.max(icon * 2.0);
-        d.card(Rect::new(x, y, w, h));
-        if rep.status.is_some() {
-            badge(d, x + pad + icon, y + vp + icon, rep.status, icon, desk::BIG);
-        }
-        let mut ty = y + vp + ((icon * 2.0 - text_h).max(0.0) / 2.0).round();
-        let first_cy = ty + if tp > 0.0 { tp / 2.0 } else { bp / 2.0 };
-        if let Some(s) = rep.status {
-            pill(d, x + w - pad, first_cy, s.word(), s.colour(&l));
-        }
-        if tp > 0.0 {
-            let t = d.fit(&plain(&rep.title), desk::BIG, true, (x + w - pad - pill_w - tx).max(d.u(40.0)));
-            d.text(tx, ty + tp / 2.0, &t, desk::BIG, true, l.fg);
-            ty += tp + d.u(2.0);
-        }
-        for line in &sum {
-            draw_line(d, tx, ty + bp / 2.0, line, desk::BODY, desk::mix(l.fg, l.dim, 0.25));
-            ty += bp;
-        }
-        y += h + gap;
+    let (copied, flipped, whole) = match rep.view.lock() {
+        Ok(v) => (v.copied, v.flipped.clone(), v.whole.clone()),
+        Err(_) => (None, Vec::new(), Vec::new()),
+    };
+    // Its status and summary, the copy buttons beside them (its title is the call's own line).
+    let y = top + d.u(2.0);
+    let bh = d.u(30.0);
+    let bx = copy::buttons(d, x + w, y, copied, mouse, true, hit);
+    let cy = y + bh / 2.0;
+    let mut sx = x + d.u(2.0);
+    if let Some(s) = rep.status {
+        let pw = d.width(s.word(), desk::SMALL, true) + d.u(20.0);
+        pill(d, sx + pw, cy, s.word(), s.colour(&l));
+        sx += pw + d.u(10.0);
     }
+    let mut bottom = y + bh;
+    if !rep.summary.is_empty() {
+        let room = bx - d.u(16.0) - sx;
+        let (lx, lw, mut ly) = if room >= d.u(140.0) { (sx, room, cy - bp / 2.0) } else { (x + d.u(2.0), w - d.u(4.0), bottom + d.u(4.0)) };
+        for line in wrap(d, &rep.summary, desk::BODY, lw) {
+            draw_line(d, lx, ly + bp / 2.0, &line, desk::BODY, l.fg);
+            ly += bp;
+        }
+        bottom = bottom.max(ly);
+    }
+    // The sections in one card, each a bar: a click opens it under its bar, or closes it.
+    let shown: Vec<usize> = (0..rep.sections.len()).filter(|&k| rep.sections[k].shows()).collect();
+    if shown.is_empty() {
+        return bottom + d.u(4.0) - top;
+    }
+    let alone = shown.len() == 1;
+    let pad = d.u(PAD);
+    let lead = shown.iter().map(|&k| bar_w(d, &rep.sections[k])).fold(0.0, f32::max).min((w - 2.0 * pad) * 0.4);
+    let card_top = bottom + d.u(8.0);
+    let mark = d.ops.len();
+    let mut y = card_top;
+    for (j, &k) in shown.iter().enumerate() {
+        let open = alone != flipped.contains(&k);
+        y = section(d, &rep.sections[k], k, HUES[j % HUES.len()], x, y, w, Fold { open, whole: whole.contains(&k) }, lead, mouse, hit);
+    }
+    y += d.u(3.0);
+    under_card(d, mark, Rect::new(x, card_top, w, y - card_top));
+    y + d.u(4.0) - top
+}
 
-    // Sections: a title, then a card of its text, bullets, table and progress bars.
-    for s in &rep.sections {
-        if !s.title.is_empty() {
+/// A section's title and count, as its bar shows them.
+fn bar_w(d: &mut Desk, s: &Section) -> f32 {
+    if s.title.is_empty() {
+        return 0.0;
+    }
+    let n = s.items() + s.more;
+    d.width(&plain(&s.title), desk::BODY, true) + if n > 1 { d.u(8.0) + d.width(&n.to_string(), desk::SMALL, false) } else { 0.0 } + if s.worst().is_some() { d.u(22.0) } else { 0.0 }
+}
+
+/// What a closed section's bar says of it: its table's first column, its bullets, its bars.
+fn preview(s: &Section) -> String {
+    if !s.rows.is_empty() {
+        let keys = s.rows.iter().filter_map(|r| r.iter().map(|v| plain(&v.text)).find(|t| !t.is_empty()));
+        return keys.collect::<Vec<_>>().join(", ");
+    }
+    if !s.bullets.is_empty() {
+        return s.bullets.iter().map(|b| plain(&b.text)).collect::<Vec<_>>().join("  ·  ");
+    }
+    if !s.progress.is_empty() {
+        return s.progress.iter().map(|p| format!("{} {}", plain(&p.label), p.said)).collect::<Vec<_>>().join(", ");
+    }
+    plain(s.text.lines().find(|p| !p.trim().is_empty()).unwrap_or(""))
+}
+
+/// Section `k` from `top` in the report's card at `x`, `w` wide: its bar (a chevron, its title
+/// and count; closed, the worst of its marks and a glimpse of it from `lead` along), then, open,
+/// what it holds. The y after it.
+#[allow(clippy::too_many_arguments)]
+fn section(d: &mut Desk, s: &Section, k: usize, hue: u32, x: f32, top: f32, w: f32, st: Fold, lead: f32, mouse: Option<(f32, f32)>, hit: &mut dyn FnMut(Rect, Act)) -> f32 {
+    let l = d.look;
+    let pad = d.u(PAD);
+    let (ix, right) = (x + pad, x + w - pad);
+    let tx = ix + d.u(18.0);
+    let body = s.has_body();
+    let open = body && (st.open || s.title.is_empty());
+    let mut y = top + d.u(3.0);
+    if !s.title.is_empty() {
+        let bh = d.u(BAR);
+        let cy = y + bh / 2.0;
+        // Its bar, washed in its colour (more under the pointer).
+        let q = Rect::new(x + d.u(4.0), y + d.u(1.5), w - d.u(8.0), bh - d.u(3.0));
+        let hot = body && mouse.is_some_and(|(mx, my)| q.contains(mx, my));
+        let wash = if l.light { 0.11 } else { 0.16 } + if hot { 0.08 } else { 0.0 };
+        d.frame(q, d.u(8.0), desk::mix(l.card, hue, wash), desk::mix(l.card_line, hue, 0.4));
+        if body {
+            hit(q, Act::Fold(k.min(u16::MAX as usize) as u16));
+            let c = desk::mix(hue, l.fg, 0.35);
+            if open {
+                d.chevron_down(ix + d.u(5.0), cy, c);
+            } else {
+                d.text(ix + d.u(2.0), cy, "›", desk::BIG, false, c);
+            }
+        }
+        let n = s.items() + s.more;
+        let count = if n > 1 { n.to_string() } else { String::new() };
+        let worst = if open { None } else { s.worst() };
+        let tail = bar_w(d, s) - d.width(&plain(&s.title), desk::BODY, true);
+        let t = d.fit(&plain(&s.title), desk::BODY, true, (lead - tail).max(d.u(40.0)));
+        let mut cx = tx + d.text(tx, cy, &t, desk::BODY, true, l.fg);
+        if !count.is_empty() {
+            cx += d.u(8.0);
+            cx += d.text(cx, cy, &count, desk::SMALL, false, l.faint);
+        }
+        if worst.is_some() {
+            badge(d, cx + d.u(15.0), cy, worst, d.u(7.0), desk::SMALL);
+        }
+        if !open && body {
+            let px = tx + lead + d.u(24.0);
+            if right - px > d.u(60.0) {
+                let p = d.fit(&preview(s), desk::BODY, false, right - px);
+                d.text(px, cy, &p, desk::BODY, false, l.dim);
+            }
+        }
+        y += bh;
+    }
+    if open {
+        // (Under its title, and as far in.)
+        let inset = if s.title.is_empty() { 0.0 } else { tx - ix };
+        y = contents(d, s, k, x + inset, y, w - inset, st.whole, mouse, hit);
+    }
+    y
+}
+
+/// What section `k` holds, from `top` between `x` and `x + w` (padded): its text, bullets, table
+/// and bars, a long one's first few until it's opened whole. The y after it.
+#[allow(clippy::too_many_arguments)]
+fn contents(d: &mut Desk, s: &Section, k: usize, x: f32, top: f32, w: f32, whole: bool, mouse: Option<(f32, f32)>, hit: &mut dyn FnMut(Rect, Act)) -> f32 {
+    let l = d.look;
+    let pad = d.u(PAD);
+    let bp = pitch(d, desk::BODY);
+    let lp = tight(d);
+    let (ix, iw) = (x + pad, w - 2.0 * pad);
+    let mut y = top + d.u(if s.title.is_empty() { 8.0 } else { 0.0 });
+    let total = s.items();
+    let mut left = if whole { total } else { s.first() };
+    if !s.text.trim().is_empty() {
+        for para in s.text.split('\n').filter(|p| !p.trim().is_empty()) {
+            for line in wrap(d, para, desk::BODY, iw) {
+                draw_line(d, ix, y + bp / 2.0, &line, desk::BODY, l.fg);
+                y += bp;
+            }
+        }
+        if total > 0 {
             y += d.u(6.0);
-            let t = d.fit(&plain(&s.title), desk::BODY, true, w - d.u(8.0));
-            d.text(x + d.u(4.0), y + bp / 2.0, &t, desk::BODY, true, l.accent);
-            y += bp + d.u(6.0);
         }
-        if !s.has_body() {
-            y += gap;
-            continue;
+    }
+    // Bullets: a mark (its status, or a dot), then the text.
+    let tx = ix + d.u(20.0);
+    for b in s.bullets.iter().take(left) {
+        let lines = wrap(d, &b.text, desk::BODY, ix + iw - tx);
+        badge(d, ix + d.u(7.0), y + bp / 2.0, b.status, d.u(7.0), desk::SMALL);
+        for (j, line) in lines.iter().enumerate() {
+            draw_line(d, tx, y + bp / 2.0 + j as f32 * lp, line, desk::BODY, l.fg);
         }
-        let mark = d.ops.len();
-        let card_top = y;
-        let (ix, iw) = (x + pad, w - 2.0 * pad);
-        let mut first = true;
-        let line_above = |d: &mut Desk, y: f32, first: &mut bool| {
-            if !*first {
-                d.row_line(x + d.u(1.0), x + w - d.u(1.0), y);
+        y += bp + (lines.len() - 1) as f32 * lp + d.u(3.0);
+    }
+    left = left.saturating_sub(s.bullets.len());
+    if left > 0 && (!s.rows.is_empty() || !s.columns.is_empty()) {
+        if !s.bullets.is_empty() {
+            y += d.u(6.0);
+        }
+        y = table(d, s, x, y, w, left, mouse);
+        left = left.saturating_sub(s.rows.len());
+    }
+    if left > 0 && !s.progress.is_empty() {
+        let lw = s.progress.iter().map(|p| d.width(&plain(&p.label), desk::BODY, false)).fold(0.0, f32::max).min(iw * 0.38);
+        let vw = s.progress.iter().map(|p| d.width(&p.said, desk::BODY, false)).fold(0.0, f32::max) + d.u(24.0);
+        for p in s.progress.iter().take(left) {
+            let rh = bp + d.u(8.0);
+            let cy = y + rh / 2.0;
+            let label = d.fit(&plain(&p.label), desk::BODY, false, lw);
+            d.text(ix, cy, &label, desk::BODY, false, l.fg);
+            let done = p.status == Some(Status::Ok);
+            let c = p.status.map_or(l.accent, |st| st.colour(&l));
+            let (bx, br) = (ix + lw + d.u(14.0), ix + iw - vw - d.u(10.0));
+            if br > bx + d.u(20.0) {
+                bar(d, bx, cy, br - bx, d.u(6.0), p.frac, c);
             }
-            *first = false;
-        };
-        if !s.text.trim().is_empty() {
-            line_above(d, y, &mut first);
-            y += d.u(10.0);
-            for para in s.text.split('\n').filter(|p| !p.trim().is_empty()) {
-                for line in wrap(d, para, desk::BODY, iw) {
-                    draw_line(d, ix, y + bp / 2.0, &line, desk::BODY, l.fg);
-                    y += bp;
-                }
-            }
-            y += d.u(10.0);
-        }
-        for b in &s.bullets {
-            line_above(d, y, &mut first);
-            let tx = ix + d.u(28.0);
-            let lines = wrap(d, &b.text, desk::BODY, ix + iw - tx);
-            let rh = (lines.len() as f32 * bp + d.u(16.0)).max(d.u(38.0));
-            let ty = y + ((rh - lines.len() as f32 * bp) / 2.0).round();
-            badge(d, ix + d.u(9.0), ty + bp / 2.0, b.status, d.u(9.0), desk::SMALL);
-            for (k, line) in lines.iter().enumerate() {
-                draw_line(d, tx, ty + k as f32 * bp + bp / 2.0, line, desk::BODY, l.fg);
+            d.text_right(ix + iw - d.u(22.0), cy, &p.said, desk::BODY, done, if done { c } else { l.dim });
+            if let Some(st) = p.status.filter(|s| !matches!(s, Status::Info | Status::Running)) {
+                badge(d, ix + iw - d.u(7.0), cy, Some(st), d.u(7.0), desk::SMALL);
             }
             y += rh;
         }
-        if !s.rows.is_empty() || !s.columns.is_empty() {
-            line_above(d, y, &mut first);
-            y = table(d, s, x, y, w, pad, mouse);
-        }
-        if !s.progress.is_empty() {
-            let lw = s.progress.iter().map(|p| d.width(&plain(&p.label), desk::BODY, false)).fold(0.0, f32::max).min(iw * 0.38);
-            let vw = s.progress.iter().map(|p| d.width(&p.said, desk::BODY, false)).fold(0.0, f32::max) + d.u(28.0);
-            for p in &s.progress {
-                line_above(d, y, &mut first);
-                let rh = d.u(40.0);
-                let cy = y + rh / 2.0;
-                let label = d.fit(&plain(&p.label), desk::BODY, false, lw);
-                d.text(ix, cy, &label, desk::BODY, false, l.fg);
-                let done = p.status == Some(Status::Ok);
-                let c = p.status.map_or(l.accent, |st| st.colour(&l));
-                let (bx, br) = (ix + lw + d.u(18.0), ix + iw - vw - d.u(14.0));
-                if br > bx + d.u(20.0) {
-                    bar(d, bx, cy, br - bx, d.u(8.0), p.frac, c);
-                }
-                d.text_right(ix + iw - d.u(28.0), cy, &p.said, desk::BODY, done, if done { c } else { l.dim });
-                if let Some(st) = p.status.filter(|s| !matches!(s, Status::Info | Status::Running)) {
-                    badge(d, ix + iw - d.u(9.0), cy, Some(st), d.u(9.0), desk::SMALL);
-                }
-                y += rh;
-            }
-        }
-        under_card(d, mark, Rect::new(x, card_top, w, y - card_top));
-        y += gap;
     }
-    // Under it all: copy it, formatted for mail, Teams and documents, or as Markdown.
-    let copied = rep.copied.lock().ok().and_then(|c| *c);
-    copy::buttons(d, x + w, y, copied, mouse, true, hit);
-    y + d.u(34.0) - top
+    // A long one: the rest, or its first few again.
+    if total > s.first() {
+        let rest = if whole { 0 } else { total - s.first() };
+        let said = if rest > 0 { format!("Show {rest} more") } else { "Show fewer".to_string() };
+        let rh = bp + d.u(8.0);
+        let q = Rect::new(x + d.u(4.0), y + d.u(2.0), w - d.u(8.0), rh - d.u(4.0));
+        if mouse.is_some_and(|(mx, my)| q.contains(mx, my)) {
+            d.fill(q, d.u(8.0), l.hover);
+        }
+        hit(q, Act::Rest(k.min(u16::MAX as usize) as u16));
+        d.text(ix, y + rh / 2.0, &said, desk::BODY, true, l.accent);
+        y += rh;
+    }
+    y + d.u(8.0)
 }
 
-/// A section's table, from `y` in its card: the y after it.
-fn table(d: &mut Desk, s: &Section, x: f32, y: f32, w: f32, pad: f32, mouse: Option<(f32, f32)>) -> f32 {
-    let l = d.look;
+/// A table's columns: as narrow as they go without cutting a word (a column of figures doesn't
+/// wrap), and as wide as their widest cell or name.
+fn col_widths(d: &mut Desk, s: &Section) -> Vec<(f32, f32)> {
     let n = s.right.len().max(s.columns.len()).max(1);
-    let colgap = d.u(22.0);
-    let (ix, iw) = (x + pad, w - 2.0 * pad);
-    let mut cw: Vec<f32> = (0..n).map(|c| s.columns.get(c).map_or(0.0, |h| d.width(&plain(h), desk::SMALL, true))).collect();
+    let mut cw: Vec<(f32, f32)> = (0..n).map(|c| (0.0, s.columns.get(c).map_or(0.0, |h| d.width(&plain(h), desk::SMALL, true)))).collect();
     for row in &s.rows {
-        for (c, v) in row.iter().enumerate() {
-            cw[c] = cw[c].max(val_w(d, v));
+        for (c, v) in row.iter().enumerate().take(n) {
+            let hi = val_w(d, v);
+            let lo = if s.right.get(c).copied().unwrap_or(false) || v.text.is_empty() { hi } else { val_lead(d, v) + widest_word(d, &v.text, desk::BODY) };
+            cw[c] = (cw[c].0.max(lo), cw[c].1.max(hi));
         }
     }
-    // Too wide: the text columns give way (to a floor), then all of them.
-    let total = cw.iter().sum::<f32>() + colgap * (n - 1) as f32;
-    if total > iw {
-        let floor = d.u(56.0);
-        let give: f32 = (0..n).filter(|&c| !s.right.get(c).copied().unwrap_or(false)).map(|c| (cw[c] - floor).max(0.0)).sum();
-        let over = total - iw;
-        if give > 0.0 {
-            for c in (0..n).filter(|&c| !s.right.get(c).copied().unwrap_or(false)) {
-                cw[c] -= (cw[c] - floor).max(0.0) * (over / give).min(1.0);
-            }
-        }
-        let total = cw.iter().sum::<f32>() + colgap * (n - 1) as f32;
-        if total > iw {
-            let k = (iw - colgap * (n - 1) as f32).max(0.0) / cw.iter().sum::<f32>().max(1.0);
-            cw.iter_mut().for_each(|c| *c *= k);
-        }
+    cw.into_iter().map(|(lo, hi)| (lo.min(hi), hi)).collect()
+}
+
+/// Columns fitted to `room`: as wide as they'd be if that fits, else each as narrow as it goes
+/// and what's left shared by how much more each would take.
+fn fit_columns(cols: &[(f32, f32)], room: f32) -> Vec<f32> {
+    let (lo, hi): (f32, f32) = cols.iter().fold((0.0, 0.0), |(a, b), (l, h)| (a + l, b + h));
+    if hi <= room {
+        cols.iter().map(|c| c.1).collect()
+    } else if lo <= room && hi > lo {
+        cols.iter().map(|(l, h)| l + (room - lo) * (h - l) / (hi - lo)).collect()
+    } else {
+        cols.iter().map(|(l, _)| l * room / lo.max(1.0)).collect()
     }
+}
+
+/// A section's table in its card at `x`, `w` wide, from `y` (its first `most` rows): the y after
+/// it. Text too long for its column wraps.
+#[allow(clippy::too_many_arguments)]
+fn table(d: &mut Desk, s: &Section, x: f32, y: f32, w: f32, most: usize, mouse: Option<(f32, f32)>) -> f32 {
+    let l = d.look;
+    let bp = pitch(d, desk::BODY);
+    let colgap = d.u(COL_GAP);
+    let (ix, iw) = (x + d.u(PAD), w - 2.0 * d.u(PAD));
+    let cols = col_widths(d, s);
+    let n = cols.len();
+    let right = |c: usize| s.right.get(c).copied().unwrap_or(false);
+    let cw = fit_columns(&cols, iw - colgap * (n - 1) as f32);
     let xs: Vec<f32> = cw
         .iter()
         .scan(ix, |at, w| {
@@ -936,10 +1158,9 @@ fn table(d: &mut Desk, s: &Section, x: f32, y: f32, w: f32, pad: f32, mouse: Opt
             Some(x)
         })
         .collect();
-    let right = |c: usize| s.right.get(c).copied().unwrap_or(false);
     let mut y = y;
     if !s.columns.is_empty() {
-        let hh = d.u(32.0);
+        let hh = d.u(24.0);
         for (c, h) in s.columns.iter().enumerate().take(n) {
             let t = d.fit(&plain(h), desk::SMALL, true, cw[c]);
             if right(c) {
@@ -950,24 +1171,26 @@ fn table(d: &mut Desk, s: &Section, x: f32, y: f32, w: f32, pad: f32, mouse: Opt
         }
         y += hh;
     }
-    let rh = d.u(36.0);
-    for (k, row) in s.rows.iter().enumerate() {
-        if k > 0 || !s.columns.is_empty() {
+    let shown = s.rows.len().min(most);
+    let lp = tight(d);
+    for (k, row) in s.rows[..shown].iter().enumerate() {
+        if k > 0 {
             d.row_line(x + d.u(1.0), x + w - d.u(1.0), y);
         }
-        let q = Rect::new(x + d.u(5.0), y + d.u(3.0), w - d.u(10.0), rh - d.u(6.0));
+        let lines = row.iter().enumerate().map(|(c, v)| val_lines(d, v, cw[c], right(c))).max().unwrap_or(1);
+        let rh = bp + (lines - 1) as f32 * lp + d.u(6.0);
+        let q = Rect::new(x + d.u(4.0), y + d.u(2.0), w - d.u(8.0), rh - d.u(4.0));
         if mouse.is_some_and(|(mx, my)| q.contains(mx, my)) {
             d.fill(q, d.u(7.0), l.hover);
         }
         for (c, v) in row.iter().enumerate() {
-            draw_val(d, xs[c], y + rh / 2.0, cw[c], v, right(c), if c == 0 { l.fg } else { desk::mix(l.fg, l.dim, 0.3) });
+            draw_val(d, xs[c], y + d.u(3.0) + bp / 2.0, cw[c], v, right(c), if c == 0 { l.fg } else { desk::mix(l.fg, l.dim, 0.3) }, lp);
         }
         y += rh;
     }
-    if s.more > 0 {
-        d.row_line(x + d.u(1.0), x + w - d.u(1.0), y);
-        d.text(ix, y + rh / 2.0, &format!("{} more row{}", s.more, if s.more == 1 { "" } else { "s" }), desk::SMALL, false, l.faint);
-        y += rh;
+    if s.more > 0 && shown == s.rows.len() {
+        d.text(ix, y + d.u(3.0) + bp / 2.0, &format!("{} more row{} not shown", s.more, if s.more == 1 { "" } else { "s" }), desk::SMALL, false, l.faint);
+        y += bp + d.u(6.0);
     }
     y
 }
@@ -1028,16 +1251,17 @@ mod tests {
         let m = markdown(&r);
         assert!(m.starts_with("## Overnight · ✓ Done\n\nThree runs; **one** crash found and fixed in `lexer.rs`.\n\n### What changed\n\n- Parser handles `{}`\n- ✓ Crash in lexer.rs\n"), "{m}");
         assert!(m.contains("| Run | Time | Result |\n| --- | ---: | --- |\n| fuzz-1 | 2h 10m | 0 crashes |") && m.ends_with("- Parser: 8 / 10\n- Docs: 100% ✓\n"), "{m}");
-        // Its buttons, under it all.
+        // Its buttons, at the top beside the summary; then each section's title, to fold it.
         let mut f = desk::test_fonts();
         let look = Look::new(&crate::theme::palette(&crate::theme::Appearance::default()));
         let mut d = Desk::new(&mut f, look, 1.0);
         let mut acts = Vec::new();
         let h = lay(&mut d, &r, 0.0, 0.0, 900.0, None, &mut |q, a| acts.push((q, a)));
-        assert_eq!(acts.iter().map(|a| a.1).collect::<Vec<_>>(), [Act::Copy(1), Act::Copy(0)]);
+        assert_eq!(acts.iter().map(|a| a.1).collect::<Vec<_>>(), [Act::Copy(1), Act::Copy(0), Act::Fold(0), Act::Fold(1), Act::Fold(2)]);
         assert!(acts.iter().all(|a| a.0.r() <= 900.5 && a.0.y + a.0.h <= h), "{acts:?} in {h}");
+        assert!(acts[..2].iter().all(|a| a.0.y < 10.0), "{acts:?}");
         act(&r, Act::Copy(0));
-        assert!(r.copied.lock().unwrap().is_some_and(|c| c.1 == 0));
+        assert!(r.view.lock().unwrap().copied.is_some_and(|c| c.1 == 0));
     }
 
     fn assert_runs(s: &str, want: &[(&str, Ink)]) {
@@ -1054,8 +1278,9 @@ mod tests {
         let mut d = Desk::new(&mut f, look, 1.0);
         let wide = lay(&mut d, &r, 0.0, 0.0, 900.0, None, &mut |_, _| {});
         let t = texts(&d);
-        assert!(!t.iter().any(|s| s.contains("254") || s.contains("Run time")), "no tiles: {t:?}");
-        for want in ["Overnight", "Done", "What changed", "lexer.rs", "Parser handles", "Run", "fuzz-2", "1 crash", "8 / 10", "100%"] {
+        assert!(!t.iter().any(|s| s.contains("254") || s.contains("Run time")), "no figures in boxes: {t:?}");
+        assert!(!t.iter().any(|s| s.contains("Overnight")), "its title is the call's own line, not drawn again: {t:?}");
+        for want in ["Done", "What changed", "lexer.rs", "Parser handles", "Run", "fuzz-2", "8 / 10", "100%"] {
             assert!(t.iter().any(|s| s.contains(want)), "{want} in {t:?}");
         }
         assert!(!t.iter().any(|s| s.contains("**") || s.contains('`')), "marks aren't shown: {t:?}");
@@ -1068,6 +1293,89 @@ mod tests {
                 assert!(*x >= 0.0 && *x < 260.0, "{o:?}");
             }
         }
+    }
+
+    fn desk_look() -> Look {
+        Look::new(&crate::theme::palette(&crate::theme::Appearance::default()))
+    }
+
+    /// The cards drawn (their outer edges), in order.
+    fn cards(d: &Desk) -> Vec<Rect> {
+        let (line, rad) = (d.look.card_line, d.u(12.0));
+        d.ops
+            .iter()
+            .filter_map(|o| match o {
+                desk::Op::Fill { r, rad: rr, c, .. } if *c == line && (*rr - rad).abs() < 0.01 => Some(*r),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn drawn(r: &Report, w: f32) -> (Vec<Rect>, Vec<String>, f32) {
+        let mut f = desk::test_fonts();
+        let mut d = Desk::new(&mut f, desk_look(), 1.0);
+        let h = lay(&mut d, r, 0.0, 0.0, w, None, &mut |_, _| {});
+        (cards(&d), texts(&d), h)
+    }
+
+    fn bullets(title: &str, n: usize) -> Value {
+        serde_json::json!({"title": title, "bullets": (0..n).map(|k| format!("{title} item {k}")).collect::<Vec<_>>()})
+    }
+
+    #[test]
+    fn its_sections_are_bars_in_one_card_that_open_and_close() {
+        let r = Report::new(&sample());
+        let (c, t, h) = drawn(&r, 900.0);
+        assert_eq!(c.len(), 1, "one card: {c:?}");
+        assert!(c[0].h <= 3.0 * (BAR + 3.0) + 3.5, "three bars, closed: {c:?}");
+        for want in ["What changed", "Parser handles {}  ·  Crash in lexer.rs", "fuzz-1, fuzz-2", "Parser 8 / 10, Docs 100%"] {
+            assert!(t.iter().any(|s| s == want), "a closed bar glimpses what it holds: {want} in {t:?}");
+        }
+        assert!(!t.iter().any(|s| s.contains("1 crash")), "{t:?}");
+        assert!(t.iter().any(|s| s == "✗"), "closed, the worst of its marks shows on its bar: {t:?}");
+        act(&r, Act::Fold(1));
+        let (c2, t, h2) = drawn(&r, 900.0);
+        assert!(t.iter().any(|s| s == "1 crash") && !t.iter().any(|s| s == "fuzz-1, fuzz-2"), "open: what it holds, not the glimpse: {t:?}");
+        assert_eq!(t.iter().filter(|s| *s == "✗").count(), 1, "the mark on its row, not again on its bar: {t:?}");
+        assert!(h2 > h + 60.0 && c2[0].y == c[0].y, "{h} → {h2}");
+        act(&r, Act::Fold(1));
+        assert_eq!(drawn(&r, 900.0).2, h, "closed again: as it was");
+        // A report's only section starts open.
+        let one = Report::new(&serde_json::json!({"sections": [bullets("a", 3)]}));
+        let (_, t, _) = drawn(&one, 900.0);
+        assert!(t.iter().any(|s| s == "a item 2"), "{t:?}");
+    }
+
+    #[test]
+    fn a_long_section_shows_its_first_rows_until_its_opened_whole() {
+        let r = Report::new(&serde_json::json!({"sections": [bullets("x", 30), bullets("y", 13)]}));
+        act(&r, Act::Fold(0));
+        act(&r, Act::Fold(1));
+        let (_, t, h) = drawn(&r, 900.0);
+        assert!(t.iter().any(|s| s == "x item 11") && !t.iter().any(|s| s == "x item 12"), "{t:?}");
+        assert!(t.iter().any(|s| s == "Show 18 more"), "{t:?}");
+        assert!(t.iter().any(|s| s == "y item 12") && t.iter().filter(|s| s.starts_with("Show")).count() == 1, "one more than the first few: all of them, no button: {t:?}");
+        act(&r, Act::Rest(0));
+        let (_, t, whole) = drawn(&r, 900.0);
+        assert!(t.iter().any(|s| s == "x item 29") && t.iter().any(|s| s == "Show fewer") && whole > h, "{t:?}");
+    }
+
+    #[test]
+    fn its_rows_are_a_line_apart_and_long_text_wraps_instead_of_being_cut() {
+        let rows: Vec<Value> = (0..7).map(|k| serde_json::json!([format!("pkg{k}"), "short"])).collect();
+        let r = Report::new(&serde_json::json!({"sections": [{"title": "deps", "columns": ["Package", "For"], "rows": rows}]}));
+        let mut f = desk::test_fonts();
+        let mut d = Desk::new(&mut f, desk_look(), 1.0);
+        lay(&mut d, &r, 0.0, 0.0, 360.0, None, &mut |_, _| {});
+        let bp = pitch(&mut d, desk::BODY);
+        let bases: Vec<f32> = d.ops.iter().filter_map(|o| if let desk::Op::Text { base, s, .. } = o { s.starts_with("pkg").then_some(*base) } else { None }).collect();
+        assert_eq!(bases.len(), 7);
+        assert!(bases.windows(2).all(|w| w[1] - w[0] == bp + 6.0), "a line and a little apart ({bp}): {bases:?}");
+        let words = "every one of these words shows somewhere in its narrow column without an ellipsis";
+        let r = Report::new(&serde_json::json!({"sections": [{"title": "t", "rows": [["key", words]]}]}));
+        let (_, t, _) = drawn(&r, 320.0);
+        let all = t.join(" ");
+        assert!(words.split(' ').all(|w| all.contains(w)) && !all.contains('…'), "{t:?}");
     }
 
     #[test]

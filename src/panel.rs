@@ -54,6 +54,10 @@ pub enum Act {
     Filter,
     /// Copied: formatted (0), or as Markdown (1).
     Copy(u8),
+    /// A report's section folded to its title, or open again.
+    Fold(u16),
+    /// A report's long section shown whole, or its first rows again.
+    Rest(u16),
 }
 
 /// A panel as tall as what it shows. Its text is measured when it's drawn, so the rows it needs
