@@ -126,7 +126,7 @@ struct Args {
     start: instance::Start,
 }
 
-const USAGE: &str = "usage: crud-code [dir] [message…] [--account <name>] [-c | -r <name|id>] [--model <m>] [--effort <level>] [--permission-mode <mode>]\n                [-n <name>] [--agent <agent>] [--add-dir <dir>]… [--pick] [--scratch] [--settings] [--claude-bin <path>]\n                [--theme <preset>] [--font <family>] [--font-size <pt>] [--size WxH] [--new-window] [--sidebar] [--snapshot <out.png>]\n\nWith Crud-Code already running, it opens what was asked for in that window (--new-window: a window of its own).";
+const USAGE: &str = "usage: crud-code [dir] [message…] [--account <name>] [-c | -r <name|id>] [--model <m>] [--effort <level>] [--permission-mode <mode>]\n                [-n <name>] [--agent <agent>] [--add-dir <dir>]… [--pick] [--scratch] [--settings] [--claude-bin <path>]\n                [--theme <preset>] [--font <family>] [--font-size <pt>] [--size WxH] [--new-window] [--sidebar] [--snapshot <out.png>] [--version]\n\nWith Crud-Code already running, it opens what was asked for in that window (--new-window: a window of its own).";
 
 fn args() -> Args {
     let mut a = Args {
@@ -187,6 +187,10 @@ fn args() -> Args {
             "--settings" => a.settings = true,
             "--new-window" => a.new_window = true,
             "--sidebar" => a.sidebar = true,
+            "-V" | "--version" => {
+                println!("crud-code {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
             "-h" | "--help" => {
                 eprintln!("{USAGE}");
                 eprintln!("themes: {}, {} (your own, from Settings)", theme::PRESETS.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", "), theme::CUSTOM);
@@ -202,7 +206,11 @@ fn args() -> Args {
                 a.dir = Some(config::expand(d));
             }
             w if !w.starts_with('-') => words.push(w.to_string()),
-            other => eprintln!("crud-code: ignoring {other}"),
+            // An option it doesn't know stops it (it doesn't go on to open a tab without it).
+            other => {
+                eprintln!("crud-code: {other} isn't an option\n{USAGE}");
+                std::process::exit(2);
+            }
         }
     }
     a.start.prompt = (!words.is_empty()).then(|| words.join(" "));
