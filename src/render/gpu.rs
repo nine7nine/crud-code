@@ -29,7 +29,6 @@ const FRAG: &[u8] = include_bytes!("quad.frag.spv");
 const OFFSCREEN: TextureFormat = TextureFormat::R8g8b8a8Unorm;
 
 pub(super) struct Gpu {
-    dev: Device,
     /// The window drawn into (none for snapshots, which draw offscreen).
     window: Option<sdl3::video::Window>,
     vert: Shader,
@@ -47,6 +46,9 @@ pub(super) struct Gpu {
     verts: Option<(Buffer, TransferBuffer)>,
     pics: HashMap<u64, Texture<'static>>,
     offscreen: Option<Texture<'static>>,
+    /// Last: fields are dropped in order, and what's made on the device is released through it
+    /// (gone first, they'd be left behind).
+    dev: Device,
 }
 
 /// A GPU device that takes our shaders, or why there isn't one.
