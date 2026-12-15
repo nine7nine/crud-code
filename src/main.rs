@@ -1173,7 +1173,7 @@ fn main() {
         // drawn again. <x,y>x2,y2>: pressed there and dragged to x2,y2, still held. Steps
         // separated by ; are taken a frame apart; wait:<ms> lets that long go by;
         // wheel:<x,y,lines> turns the wheel there (up, or down if less than none); type:<text>
-        // types it, and enter presses Enter.
+        // types it, enter presses Enter, and paste Ctrl+V.
         if let Some(v) = clicks.pop() {
             if let Some(t) = v.strip_prefix("type:") {
                 app.input(Input::Text(t.to_string()), &mut window);
@@ -1182,6 +1182,11 @@ fn main() {
             }
             if v.trim() == "enter" {
                 app.input(Input::Key(Key::Enter, keys::Mods::default()), &mut window);
+                app.dirty = true;
+                continue;
+            }
+            if v.trim() == "paste" {
+                app.input(Input::Key(Key::Char('v'), keys::Mods { ctrl: true, ..keys::Mods::default() }), &mut window);
                 app.dirty = true;
                 continue;
             }
@@ -3222,8 +3227,14 @@ impl App {
             let _ = self.clipboard.set_primary_selection_text(&t);
         }
         if fx.paste {
-            match clipboard_png() {
-                Some(png) => self.panes[tab].paste_image(&png),
+            match clipboard_paste() {
+                Some(Clip::Image(media_type, data)) => self.panes[tab].paste_image(media_type, &data),
+                // Copied in a file manager: as if dropped (images attached, the rest @ mentioned).
+                Some(Clip::Files(files)) => {
+                    for f in files {
+                        self.panes[tab].drop_path(&f);
+                    }
+                }
                 None => {
                     if let Ok(t) = self.clipboard.clipboard_text() {
                         self.panes[tab].paste_text(&t);
@@ -4473,10 +4484,29 @@ fn clipboard_rich(html: String, plain: String) -> bool {
     unsafe { SDL_SetClipboardData(Some(data), Some(cleanup), offer.cast(), types.as_ptr(), types.len()) }
 }
 
-/// A PNG on the clipboard (Ctrl+V image paste), straight from SDL.
-fn clipboard_png() -> Option<Vec<u8>> {
+/// What Ctrl+V pastes besides text.
+enum Clip {
+    /// An image Claude takes (its media type).
+    Image(&'static str, Vec<u8>),
+    /// Files copied in a file manager.
+    Files(Vec<PathBuf>),
+}
+
+/// An image on the clipboard (PNG first, then the other kinds Claude takes, as other apps copy
+/// them), else files copied in a file manager; None: paste its text.
+fn clipboard_paste() -> Option<Clip> {
+    for (mime, media_type) in [(c"image/png", "image/png"), (c"image/jpeg", "image/jpeg"), (c"image/webp", "image/webp"), (c"image/gif", "image/gif")] {
+        if let Some(data) = clipboard_data(mime).filter(|d| d.len() > 64) {
+            return Some(Clip::Image(media_type, data));
+        }
+    }
+    let files = clipboard_data(c"text/uri-list").map(|l| file_uris(&String::from_utf8_lossy(&l))).unwrap_or_default();
+    (!files.is_empty()).then_some(Clip::Files(files))
+}
+
+/// The clipboard's data as `mime`, if it has it, straight from SDL.
+fn clipboard_data(mime: &std::ffi::CStr) -> Option<Vec<u8>> {
     use sdl3::sys::clipboard::{SDL_GetClipboardData, SDL_HasClipboardData};
-    let mime = c"image/png";
     // SAFETY: SDL owns the data until SDL_free, and n bytes of it are copied out before that.
     unsafe {
         if !SDL_HasClipboardData(mime.as_ptr()) {
@@ -4489,8 +4519,32 @@ fn clipboard_png() -> Option<Vec<u8>> {
         }
         let v = std::slice::from_raw_parts(p as *const u8, n).to_vec();
         sdl3::sys::stdinc::SDL_free(p);
-        (v.len() > 64).then_some(v)
+        Some(v)
     }
+}
+
+/// The files in a text/uri-list (`file://` ones, %-escapes undone; comments and web links left
+/// out).
+fn file_uris(list: &str) -> Vec<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let undo = |s: &str| {
+        let (b, mut out, mut i) = (s.as_bytes(), Vec::new(), 0);
+        while i < b.len() {
+            let hex = (b[i] == b'%').then(|| s.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok())).flatten();
+            match hex {
+                Some(c) => (out.push(c), i += 3),
+                None => (out.push(b[i]), i += 1),
+            };
+        }
+        PathBuf::from(std::ffi::OsString::from_vec(out))
+    };
+    list.lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with('#'))
+        .filter_map(|l| l.strip_prefix("file://"))
+        // (file:///path, or file://host/path.)
+        .filter_map(|rest| rest.find('/').map(|at| undo(&rest[at..])))
+        .collect()
 }
 
 fn write_png(path: &str, w: u32, h: u32, rgba: &[u8]) {
@@ -4504,6 +4558,14 @@ fn write_png(path: &str, w: u32, h: u32, rgba: &[u8]) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn files_copied_in_a_file_manager_are_read_off_the_clipboard() {
+        let list = "# copied\r\nfile:///home/a%20b/%C3%9Cn%C3%AF.png\r\nfile://box/etc/x%2Fy\r\nhttps://example.com/a.png\r\n\r\nfile:///bad%zz%2\n";
+        let want: Vec<std::path::PathBuf> = ["/home/a b/Ünï.png", "/etc/x/y", "/bad%zz%2"].iter().map(std::path::PathBuf::from).collect();
+        assert_eq!(super::file_uris(list), want);
+        assert!(super::file_uris("hello\nfile:relative").is_empty());
+    }
     /// The formatted copy as other programs see it: in a KWin of its own (on a virtual screen,
     /// never the desktop's clipboard), SDL offers HTML and plain text over Wayland, each what was
     /// given. `cargo test -- --ignored copy_offers`, with kwin_wayland and wl-clipboard installed.

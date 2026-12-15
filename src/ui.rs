@@ -3528,14 +3528,30 @@ impl Pane {
     }
 
     /// A pasted PNG: attached to the next message, with an [Image #N] chip in the text.
-    pub fn paste_image(&mut self, png: &[u8]) {
-        self.attach_image("image/png", png);
+    pub fn paste_image(&mut self, media_type: &str, data: &[u8]) {
+        self.attach_image(media_type, data);
     }
 
     fn attach_image(&mut self, media_type: &str, data: &[u8]) -> bool {
         if self.images.len() >= 8 || self.s.perm.is_some() {
             return false;
         }
+        // Too big for Claude (a big screen's screenshot): sent as it would see it anyway.
+        let smaller;
+        let (media_type, data) = if data.len() as u64 > MAX_IMAGE_BYTES {
+            match shrink_image(data) {
+                Some(png) => {
+                    smaller = png;
+                    ("image/png", smaller.as_slice())
+                }
+                None => {
+                    self.note(Kind::Error, "That image is too big to send (Claude takes up to 5 MB), and it couldn't be made smaller.");
+                    return false;
+                }
+            }
+        } else {
+            (media_type, data)
+        };
         self.images.push(Image { media_type: media_type.into(), data: base64(data) });
         let chip = format!("[Image #{}]", self.images.len());
         self.ed.paste(&chip);
@@ -5492,6 +5508,23 @@ fn panel_command(cmd: &str, arg: &str) -> Option<(&'static str, Value)> {
 /// bigger ones go in as @ mentions, which Claude Code reads and scales itself.
 const MAX_IMAGE_BYTES: u64 = 3_750_000;
 
+/// An image too big for Claude, as a PNG it takes: at most 1568 px a side (what Claude scales a
+/// bigger one to), smaller again while that's still too big.
+fn shrink_image(data: &[u8]) -> Option<Vec<u8>> {
+    for side in [1568u32, 1024, 768] {
+        let d = crate::pics::decode(data, (side, side)).ok()?;
+        let mut png = Vec::new();
+        let mut enc = png::Encoder::new(&mut png, d.w, d.h);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.write_header().ok()?.write_image_data(&d.px).ok()?;
+        if png.len() as u64 <= MAX_IMAGE_BYTES {
+            return Some(png);
+        }
+    }
+    None
+}
+
 /// The media type of an image Claude takes, by its file name.
 fn image_type(p: &Path) -> Option<&'static str> {
     match p.extension()?.to_str()?.to_ascii_lowercase().as_str() {
@@ -5598,6 +5631,40 @@ fn release_notes_for(text: &str, running: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    /// A PNG of noise (it doesn't compress): `w`×`h`.
+    fn noise_png(w: u32, h: u32) -> Vec<u8> {
+        let mut x = 0x2545_f491_u32;
+        let px: Vec<u8> = (0..w * h * 4)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                x as u8
+            })
+            .collect();
+        let mut png = Vec::new();
+        let mut enc = png::Encoder::new(&mut png, w, h);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.write_header().unwrap().write_image_data(&px).unwrap();
+        png
+    }
+
+    #[test]
+    fn an_image_too_big_for_claude_is_sent_smaller() {
+        // A big screen's screenshot: 1568 px across, as Claude would see it.
+        let big = noise_png(2000, 600);
+        assert!(big.len() as u64 > MAX_IMAGE_BYTES);
+        let small = shrink_image(&big).unwrap();
+        let d = crate::pics::decode(&small, (9999, 9999)).unwrap();
+        assert_eq!((d.w, d.h, small.len() as u64 <= MAX_IMAGE_BYTES), (1568, 470, true));
+        // Still too big at that: smaller again.
+        let small = shrink_image(&noise_png(1500, 1500)).unwrap();
+        let d = crate::pics::decode(&small, (9999, 9999)).unwrap();
+        assert_eq!((d.w, d.h), (768, 768));
+        assert!(shrink_image(b"not a picture").is_none());
+    }
     use super::*;
 
     #[test]
