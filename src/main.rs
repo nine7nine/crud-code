@@ -16,6 +16,7 @@ mod ask;
 mod bars;
 mod browse;
 mod browser;
+mod checks;
 mod chrome;
 mod closing;
 mod config;

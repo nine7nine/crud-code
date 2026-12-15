@@ -251,6 +251,9 @@ fn n(k: usize, one: &str) -> String {
     format!("{k} {one}{}", plural(k))
 }
 
+/// Told to Claude after the problems when the user has the panel (not in what the user sends).
+const SEEN: &str = "\nThey see each one with its code and notes, so there's no need to list them again.";
+
 impl Found {
     pub fn errors(&self) -> usize {
         self.problems.iter().filter(|p| p.sev == Sev::Error).count()
@@ -326,6 +329,12 @@ impl Found {
     }
 
     /// What Claude hears: the errors in full, the warnings in short, what failed.
+    /// What a check that went wrong found, as a message for Claude (the user sends it, or not).
+    pub fn for_claude(&self) -> String {
+        let r = self.reply().replace(SEEN, "");
+        format!("{}\n\nFix these.", r.strip_prefix("Shown to the user: ").unwrap_or(&r).trim_end())
+    }
+
     pub fn reply(&self) -> String {
         let names: Vec<&str> = self.tools.iter().map(String::as_str).filter(|s| !s.is_empty()).collect();
         let what = if names.is_empty() { self.name() } else { format!("{} ({})", self.name(), names.join(", ")) };
@@ -398,7 +407,7 @@ impl Found {
                 s.push_str(&format!("\n… and {} more ({}).", rest.len() - MOST_WARNINGS_TOLD, list.join(", ")));
             }
         }
-        s.push_str("\nThey see each one with its code and notes, so there's no need to list them again.");
+        s.push_str(SEEN);
         s
     }
 }
@@ -2266,8 +2275,9 @@ pub fn run(input: &Value, cwd: &Path, sandbox: Option<&[String]>) -> (String, bo
 /// The call's header in the conversation: what was run, else the log.
 pub fn summary(input: &Value) -> String {
     let s = |k: &str| input.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
-    let t = s("title");
-    if !t.is_empty() { t } else { crate::config::tilde(Path::new(&s("path"))) }
+    // (/check's: the command run.)
+    let t = [s("title"), s("check")].into_iter().find(|t| !t.is_empty());
+    t.unwrap_or_else(|| crate::config::tilde(Path::new(&s("path"))))
 }
 
 // ------------------------------------------------------------------------------- copying ---

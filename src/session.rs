@@ -145,6 +145,21 @@ struct ToolJob {
     rpc_id: Value,
     key: String,
     rx: std::sync::mpsc::Receiver<crate::panel::Done>,
+    /// Typed as a command (Session::show_here): its result block's id; nothing goes to Claude.
+    here: Option<String>,
+}
+
+/// The display tools whose panels are worked out (off the window's thread).
+const PANEL_TOOLS: [&str; 10] = ["show_sanitizer", "show_problems", "show_processes", "show_table", "show_github", "show_packages", "show_system", "show_network", "show_json", "show_profile"];
+
+type Work = Box<dyn FnOnce() -> crate::panel::Done + Send>;
+
+/// A host's tab: what's typed asked of its host (which shares the panel as Claude's are).
+fn asked(a: crate::host::Asker, q: Value) -> Work {
+    Box::new(move || match a.ask(q) {
+        Ok(_) => crate::panel::Done { text: String::new(), is_error: false, panel: None },
+        Err(e) => crate::panel::Done { text: e, is_error: true, panel: None },
+    })
 }
 
 /// A call to the `ask_work` tool, waiting on the window: approval, then a work tab's answer.
@@ -519,6 +534,8 @@ pub struct Session {
     pub mcp_calls: Vec<McpCall>,
     /// The git page Claude asked to show the user (show_git): the folder, and its changes first.
     pub git_wanted: Option<(PathBuf, bool)>,
+    /// A /check that went wrong: what it found, for the input box (the user sends it, or not).
+    pub check_failed: Option<String>,
     /// A host tab another window put on another conversation: its history to be read again.
     pub reload_history: bool,
     /// The id its engine runs under, known from its start (what `claude agents` lists it by): the
@@ -634,6 +651,7 @@ impl Session {
             sandbox_said: false,
             mcp_calls: Vec::new(),
             git_wanted: None,
+            check_failed: None,
             reload_history: false,
             engine_id: String::new(),
             jobs: Vec::new(),
@@ -1433,7 +1451,18 @@ impl Session {
                     self.version += 1;
                 }
                 Ev::Panel(key, p) => {
-                    self.panels.insert(key, p);
+                    // One typed as a command here (show_here), waiting for its host's.
+                    let here = self.blocks.iter().filter(|b| b.kind == Kind::Tool && b.tool_use_id.as_deref().is_some_and(|i| i.starts_with("crud-here-"))).find_map(|t| {
+                        let (tool, input) = (t.tool.as_deref()?, t.input.as_ref()?);
+                        (crate::panel::key(tool, input) == key).then(|| t.tool_use_id.clone()).flatten()
+                    });
+                    let waiting = here.filter(|id| self.blocks.iter().any(|b| b.kind == Kind::Result && b.tool_use_id.as_deref() == Some(id.as_str()) && b.panel.is_none()));
+                    match waiting {
+                        Some(id) => self.here_shown(&id, p),
+                        None => {
+                            self.panels.insert(key, p);
+                        }
+                    }
                 }
                 Ev::Files(id, browse, pics) => {
                     if let Some(b) = self.blocks.iter_mut().rev().find(|b| b.kind == Kind::Result && b.tool_use_id.as_deref() == Some(id.as_str())) {
@@ -1456,41 +1485,200 @@ impl Session {
         let mut done = Vec::new();
         self.jobs.retain(|j| match j.rx.try_recv() {
             Ok(d) => {
-                done.push((j.request_id.clone(), j.rpc_id.clone(), j.key.clone(), d));
+                done.push((j.request_id.clone(), j.rpc_id.clone(), j.key.clone(), j.here.clone(), d));
                 false
             }
             Err(TryRecvError::Empty) => true,
             Err(TryRecvError::Disconnected) => {
-                done.push((j.request_id.clone(), j.rpc_id.clone(), j.key.clone(), crate::panel::Done { text: "It stopped before it finished.".into(), is_error: true, panel: None }));
+                let d = crate::panel::Done { text: "It stopped before it finished.".into(), is_error: true, panel: None };
+                done.push((j.request_id.clone(), j.rpc_id.clone(), j.key.clone(), j.here.clone(), d));
                 false
             }
         });
         let any = !done.is_empty();
-        for (request_id, rpc_id, key, d) in done {
-            if let Some(p) = d.panel {
-                let p = std::sync::Arc::new(p);
-                self.share(&key, &p);
-                self.panels.insert(key, p);
+        for (request_id, rpc_id, key, here, d) in done {
+            let p = d.panel.map(std::sync::Arc::new);
+            if let Some(p) = &p {
+                self.share(&key, p);
             }
-            let rpc = serde_json::json!({"jsonrpc": "2.0", "id": rpc_id, "result": {"content": [{"type": "text", "text": d.text}], "isError": d.is_error}});
-            self.answer_engine(&protocol::mcp_reply(&request_id, rpc));
+            match here {
+                // Typed as a command: shown in its place (or why not), and that's all. (A host's
+                // tab: its host has started it; the panel comes as Ev::Panel.)
+                Some(id) => match p {
+                    Some(p) => self.here_shown(&id, p),
+                    None if d.is_error || !d.text.is_empty() => {
+                        if let Some(b) = self.blocks.iter_mut().rev().find(|b| b.kind == Kind::Result && b.tool_use_id.as_deref() == Some(id.as_str()) && b.panel.is_none()) {
+                            (b.text, b.is_error) = (d.text, d.is_error);
+                        }
+                    }
+                    None => {}
+                },
+                None => {
+                    if let Some(p) = p {
+                        self.panels.insert(key, p);
+                    }
+                    let rpc = serde_json::json!({"jsonrpc": "2.0", "id": rpc_id, "result": {"content": [{"type": "text", "text": d.text}], "isError": d.is_error}});
+                    self.answer_engine(&protocol::mcp_reply(&request_id, rpc));
+                }
+            }
         }
         any
     }
 
     /// Work for a display tool's call, off the window's thread; Claude's answer waits for it.
-    fn start_job(&mut self, request_id: String, rpc_id: Value, tool: &str, args: &Value, work: impl FnOnce() -> crate::panel::Done + Send + 'static) {
+    fn start_job(&mut self, request_id: String, rpc_id: Value, tool: &str, args: &Value, work: Work) {
         // Another computer's tab: its tools run there, not here.
         if self.elsewhere() {
             return;
         }
+        self.run_job(ToolJob { request_id, rpc_id, key: crate::panel::key(tool, args), rx: std::sync::mpsc::channel().1, here: None }, work);
+    }
+
+    fn run_job(&mut self, mut job: ToolJob, work: Work) {
         let (tx, rx) = std::sync::mpsc::channel();
         let wake = self.wake.clone();
         std::thread::spawn(move || {
             let _ = tx.send(work());
             wake();
         });
-        self.jobs.push(ToolJob { request_id, rpc_id, key: crate::panel::key(tool, args), rx });
+        job.rx = rx;
+        self.jobs.push(job);
+    }
+
+    /// What a display tool (PANEL_TOOLS) works out for `args`, to run off the window's thread.
+    fn panel_work(&self, name: &str, args: &Value) -> Option<Work> {
+        use crate::panel::{Done, Panel};
+        let (cwd, sandbox, input) = (self.cwd.clone(), self.opts.sandbox.clone(), args.clone());
+        Some(match name {
+            "show_sanitizer" => Box::new(move || {
+                let (text, is_error, log) = crate::sanitizer::run(&input, &cwd, sandbox.as_deref());
+                Done { text, is_error, panel: log.map(|l| Panel::Sanitizer(crate::sanitizer::Shown::new(l))) }
+            }),
+            "show_problems" => Box::new(move || {
+                let (text, is_error, found) = crate::problems::run(&input, &cwd, sandbox.as_deref());
+                Done { text, is_error, panel: found.map(|f| Panel::Problems(crate::problems::Shown::new(f))) }
+            }),
+            // Sampled twice (CPU is a rate); a sandboxed tab sees only what's in its sandbox.
+            "show_processes" => {
+                let root = if self.sandbox.is_some() { Some(self.engine_pid().unwrap_or(u32::MAX)) } else { None };
+                let (spec, wake) = (crate::procs::Spec::from(args, root), self.wake.clone());
+                Box::new(move || match spec.problem.clone() {
+                    Some(why) => Done { text: why, is_error: true, panel: None },
+                    None => {
+                        let live = crate::procs::Live::new(spec, wake);
+                        Done { text: live.reply(), is_error: false, panel: Some(Panel::Processes(std::sync::Arc::new(live))) }
+                    }
+                })
+            }
+            "show_table" => Box::new(move || {
+                let (text, is_error, t) = crate::table::run(&input, &cwd, sandbox.as_deref());
+                Done { text, is_error, panel: t.map(Panel::Table) }
+            }),
+            // gh: in a work tab, inside its sandbox, as its own login.
+            "show_github" => {
+                let ctx = crate::github::Ctx { sandbox, gh_dir: self.opts.env.iter().find(|(k, _)| k == "GH_CONFIG_DIR").map(|(_, v)| v.clone()) };
+                Box::new(move || {
+                    let (text, is_error, shown) = crate::github::run(&input, &ctx);
+                    Done { text, is_error, panel: shown.map(Panel::Github) }
+                })
+            }
+            "show_packages" => Box::new(move || {
+                let (text, is_error, r) = crate::packages::run(&input, &cwd, sandbox.as_deref());
+                Done { text, is_error, panel: r.map(Panel::Report) }
+            }),
+            "show_system" => Box::new(move || {
+                let (text, is_error, r) = crate::system::run(&input, &cwd, sandbox.as_deref());
+                Done { text, is_error, panel: r.map(Panel::Report) }
+            }),
+            "show_network" => Box::new(move || {
+                let (text, is_error, r) = crate::network::run(&input, sandbox.as_deref());
+                Done { text, is_error, panel: r.map(Panel::Report) }
+            }),
+            "show_json" => Box::new(move || {
+                let (text, is_error, r) = crate::jsonview::run(&input, &cwd, sandbox.as_deref());
+                Done { text, is_error, panel: r.map(Panel::Report) }
+            }),
+            "show_profile" => Box::new(move || {
+                let (text, is_error, p) = crate::profile::run(&input, sandbox.as_deref());
+                Done { text, is_error, panel: p.map(Panel::Profile) }
+            }),
+            _ => return None,
+        })
+    }
+
+    /// A display tool's panel typed as a command, for the user alone: nothing goes to Claude and
+    /// nothing of the plan is used. A host's tab asks its host, which works it out where the tab
+    /// runs and shares the panel as it shares Claude's.
+    pub fn show_here(&mut self, name: &str, args: Value) -> bool {
+        if !PANEL_TOOLS.contains(&name) {
+            return false;
+        }
+        let work = match self.asker() {
+            Some(a) => asked(a, serde_json::json!({"op": "tool", "name": name, "args": args})),
+            None => match self.panel_work(name, &args) {
+                Some(w) => w,
+                None => return false,
+            },
+        };
+        self.here(name, args, work);
+        true
+    }
+
+    /// `/check`: `cmd` run where the tab runs (in its sandbox, if any), and what went wrong in it
+    /// shown as show_problems shows it. Nothing goes to Claude; if it went wrong, what it found
+    /// is put in the input box (check_failed) for the user to send.
+    pub fn check_here(&mut self, cmd: &str) {
+        let args = serde_json::json!({"check": cmd});
+        let work = match self.asker() {
+            Some(a) => asked(a, serde_json::json!({"op": "check", "cmd": cmd})),
+            None => {
+                let (cmd, cwd, sandbox) = (cmd.to_string(), self.cwd.clone(), self.opts.sandbox.clone());
+                Box::new(move || {
+                    let (log, code) = crate::place::run_check(&cmd, &cwd, sandbox.as_deref(), &crate::config::cache_dir().join("checks"));
+                    let mut input = serde_json::json!({"path": log, "title": cmd});
+                    if let Some(c) = code {
+                        input["exit_code"] = c.into();
+                    }
+                    // (The log is Crud-Code's, outside any sandbox.)
+                    let (text, is_error, found) = crate::problems::run(&input, &cwd, None);
+                    crate::panel::Done { text, is_error, panel: found.map(|f| crate::panel::Panel::Problems(crate::problems::Shown::new(f))) }
+                })
+            }
+        };
+        self.here("show_problems", args, work);
+    }
+
+    /// A tool's call and its result typed here (show_here, check_here), the result in once
+    /// `work` is done (a host's tab: once its host shares the panel).
+    fn here(&mut self, name: &str, args: Value, work: Work) {
+        let id = format!("crud-here-{}", self.blocks.len());
+        let tool = format!("mcp__crud__{name}");
+        let mut call = Block::new(Kind::Tool, &tool);
+        (call.tool, call.input, call.tool_use_id) = (Some(tool.clone()), Some(args.clone()), Some(id.clone()));
+        let mut shown = Block::new(Kind::Result, "running…");
+        (shown.tool, shown.tool_use_id) = (Some(tool), Some(id.clone()));
+        self.push(call);
+        self.push(shown);
+        let key = crate::panel::key(name, &args);
+        self.run_job(ToolJob { request_id: String::new(), rpc_id: Value::Null, key, rx: std::sync::mpsc::channel().1, here: Some(id) }, work);
+    }
+
+    /// A panel come for a result typed here: in its place, and a check that went wrong said in
+    /// the input box.
+    fn here_shown(&mut self, id: &str, p: std::sync::Arc<crate::panel::Panel>) {
+        let check = self.blocks.iter().rev().find(|b| b.kind == Kind::Tool && b.tool_use_id.as_deref() == Some(id)).and_then(|b| b.input.as_ref()).is_some_and(|i| i.get("check").is_some());
+        if check
+            && let crate::panel::Panel::Problems(sh) = &*p
+            && sh.found.failed_run()
+        {
+            self.check_failed = Some(sh.found.for_claude());
+        }
+        if let Some(b) = self.blocks.iter_mut().rev().find(|b| b.kind == Kind::Result && b.tool_use_id.as_deref() == Some(id)) {
+            b.panel = Some(p);
+            b.text.clear();
+            b.is_error = false;
+        }
+        self.version += 1;
     }
 
     /// A tagged turn (and any queued ones) won't finish: tell whoever is waiting.
@@ -1590,98 +1778,14 @@ impl Session {
                 }
                 reply(serde_json::json!({"content": [{"type": "text", "text": text}], "isError": bad}))
             }
-            // The log read and gathered off the window's thread, inside the tab's sandbox if any.
-            ("tools/call", Some(rpc_id)) if m["params"]["name"] == "show_sanitizer" => {
-                let args = m["params"]["arguments"].clone();
-                let (cwd, sandbox, input) = (self.cwd.clone(), self.opts.sandbox.clone(), args.clone());
-                self.start_job(request_id, rpc_id.clone(), "show_sanitizer", &args, move || {
-                    let (text, is_error, log) = crate::sanitizer::run(&input, &cwd, sandbox.as_deref());
-                    crate::panel::Done { text, is_error, panel: log.map(|l| crate::panel::Panel::Sanitizer(crate::sanitizer::Shown::new(l))) }
-                });
-                return;
-            }
-            // Sampled off the window's thread (twice: CPU is a rate); a sandboxed tab sees only
-            // what's in its sandbox.
-            // A build's log read and gathered off the window's thread, inside the tab's sandbox if any.
-            ("tools/call", Some(rpc_id)) if m["params"]["name"] == "show_problems" => {
-                let args = m["params"]["arguments"].clone();
-                let (cwd, sandbox, input) = (self.cwd.clone(), self.opts.sandbox.clone(), args.clone());
-                self.start_job(request_id, rpc_id.clone(), "show_problems", &args, move || {
-                    let (text, is_error, found) = crate::problems::run(&input, &cwd, sandbox.as_deref());
-                    crate::panel::Done { text, is_error, panel: found.map(|f| crate::panel::Panel::Problems(crate::problems::Shown::new(f))) }
-                });
-                return;
-            }
-            ("tools/call", Some(rpc_id)) if m["params"]["name"] == "show_processes" => {
-                let args = m["params"]["arguments"].clone();
-                let root = if self.sandbox.is_some() { Some(self.engine_pid().unwrap_or(u32::MAX)) } else { None };
-                let (spec, wake) = (crate::procs::Spec::from(&args, root), self.wake.clone());
-                self.start_job(request_id, rpc_id.clone(), "show_processes", &args, move || match spec.problem.clone() {
-                    Some(why) => crate::panel::Done { text: why, is_error: true, panel: None },
-                    None => {
-                        let live = crate::procs::Live::new(spec, wake);
-                        crate::panel::Done { text: live.reply(), is_error: false, panel: Some(crate::panel::Panel::Processes(std::sync::Arc::new(live))) }
-                    }
-                });
-                return;
-            }
-            // A table: its rows (or its file, read inside the tab's sandbox), off the window's thread.
-            ("tools/call", Some(rpc_id)) if m["params"]["name"] == "show_table" => {
-                let args = m["params"]["arguments"].clone();
-                let (cwd, sandbox, input) = (self.cwd.clone(), self.opts.sandbox.clone(), args.clone());
-                self.start_job(request_id, rpc_id.clone(), "show_table", &args, move || {
-                    let (text, is_error, t) = crate::table::run(&input, &cwd, sandbox.as_deref());
-                    crate::panel::Done { text, is_error, panel: t.map(crate::panel::Panel::Table) }
-                });
-                return;
-            }
-            // gh run off the window's thread: in a work tab, inside its sandbox, as its own login.
-            ("tools/call", Some(rpc_id)) if m["params"]["name"] == "show_github" => {
-                let args = m["params"]["arguments"].clone();
-                let ctx = crate::github::Ctx { sandbox: self.opts.sandbox.clone(), gh_dir: self.opts.env.iter().find(|(k, _)| k == "GH_CONFIG_DIR").map(|(_, v)| v.clone()) };
-                let input = args.clone();
-                self.start_job(request_id, rpc_id.clone(), "show_github", &args, move || {
-                    let (text, is_error, shown) = crate::github::run(&input, &ctx);
-                    crate::panel::Done { text, is_error, panel: shown.map(crate::panel::Panel::Github) }
-                });
-                return;
-            }
-            // pacman's database, log and tools read off the window's thread (its commands inside the
-            // tab's sandbox, if any).
-            ("tools/call", Some(rpc_id)) if m["params"]["name"] == "show_packages" => {
-                let args = m["params"]["arguments"].clone();
-                let (cwd, sandbox, input) = (self.cwd.clone(), self.opts.sandbox.clone(), args.clone());
-                self.start_job(request_id, rpc_id.clone(), "show_packages", &args, move || {
-                    let (text, is_error, r) = crate::packages::run(&input, &cwd, sandbox.as_deref());
-                    crate::panel::Done { text, is_error, panel: r.map(crate::panel::Panel::Report) }
-                });
-                return;
-            }
-            // This computer's state, its network's or a domain's, or a JSON file's shape, worked out
-            // off the window's thread (inside the tab's sandbox, if any).
-            ("tools/call", Some(rpc_id)) if matches!(m["params"]["name"].as_str(), Some("show_system" | "show_network" | "show_json")) => {
+            // Display tools that work something out: off the window's thread, inside the tab's
+            // sandbox if any; Claude's answer waits for it.
+            ("tools/call", Some(rpc_id)) if m["params"]["name"].as_str().is_some_and(|n| PANEL_TOOLS.contains(&n)) => {
                 let args = m["params"]["arguments"].clone();
                 let name = m["params"]["name"].as_str().unwrap_or("").to_string();
-                let (cwd, sandbox, input) = (self.cwd.clone(), self.opts.sandbox.clone(), args.clone());
-                self.start_job(request_id, rpc_id.clone(), &name.clone(), &args, move || {
-                    let (text, is_error, r) = match name.as_str() {
-                        "show_system" => crate::system::run(&input, &cwd, sandbox.as_deref()),
-                        "show_network" => crate::network::run(&input, sandbox.as_deref()),
-                        _ => crate::jsonview::run(&input, &cwd, sandbox.as_deref()),
-                    };
-                    crate::panel::Done { text, is_error, panel: r.map(crate::panel::Panel::Report) }
-                });
-                return;
-            }
-            // perf script run (or the folded stacks read) off the window's thread, inside the tab's
-            // sandbox if any.
-            ("tools/call", Some(rpc_id)) if m["params"]["name"] == "show_profile" => {
-                let args = m["params"]["arguments"].clone();
-                let (sandbox, input) = (self.opts.sandbox.clone(), args.clone());
-                self.start_job(request_id, rpc_id.clone(), "show_profile", &args, move || {
-                    let (text, is_error, p) = crate::profile::run(&input, sandbox.as_deref());
-                    crate::panel::Done { text, is_error, panel: p.map(crate::panel::Panel::Profile) }
-                });
+                if let Some(work) = self.panel_work(&name, &args) {
+                    self.start_job(request_id, rpc_id.clone(), &name, &args, work);
+                }
                 return;
             }
             // The window opens it (only for the user to see).
@@ -2748,6 +2852,7 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::sync::Arc;
+    use std::time::Duration;
 
     fn session() -> Session {
         Session::new(Account { name: "personal".into(), config_dir: None, work: false }, "/tmp".into(), "claude".into(), Arc::new(|| {}))
@@ -3186,6 +3291,78 @@ mod tests {
         feed(&mut s, done);
         assert_eq!(nudges(&s), 3);
         assert!(s.blocks.last().unwrap().text.contains("past this tab's 60.0k limit"));
+    }
+
+    /// A check that went wrong: its panel in place, and what it found in the input box to send;
+    /// one that passed puts nothing there.
+    #[test]
+    fn a_check_that_went_wrong_is_put_in_the_input_box() {
+        let dir = std::env::temp_dir().join(format!("crud-check-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = sinking();
+        for (cmd, log, code) in [("cargo build", "error[E0425]: cannot find value `x` in this scope\n --> src/main.rs:3:5\n", 101), ("true", "", 0)] {
+            let path = dir.join(format!("{code}.log"));
+            std::fs::write(&path, log).unwrap();
+            let input = json!({"path": path, "title": cmd, "exit_code": code});
+            s.here(
+                "show_problems",
+                json!({"check": cmd}),
+                Box::new(move || {
+                    let (text, is_error, found) = crate::problems::run(&input, std::path::Path::new("/"), None);
+                    crate::panel::Done { text, is_error, panel: found.map(|f| crate::panel::Panel::Problems(crate::problems::Shown::new(f))) }
+                }),
+            );
+            let until = Instant::now() + Duration::from_secs(10);
+            while s.blocks.last().is_none_or(|b| b.panel.is_none()) {
+                assert!(Instant::now() < until, "no panel");
+                std::thread::sleep(Duration::from_millis(5));
+                s.pump();
+            }
+            let said = s.check_failed.take();
+            if code == 0 {
+                assert_eq!(said, None);
+            } else {
+                let said = said.expect("what failed, to send");
+                assert!(
+                    said.starts_with("cargo build (rustc): 1 error in 1 file. It exited with 101.")
+                        && !said.contains("They see")
+                        && said.contains("cannot find value `x`")
+                        && said.ends_with("Fix these."),
+                    "{said}"
+                );
+            }
+        }
+        assert!(s.sink.as_ref().unwrap().is_empty(), "nothing went to the engine");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A panel typed as a command: worked out here, shown in its place, and nothing to Claude.
+    #[test]
+    fn a_panel_typed_as_a_command_is_shown_and_not_sent() {
+        let dir = std::env::temp_dir().join(format!("crud-here-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.json"), r#"{"name": "x", "list": [1, 2, 3]}"#).unwrap();
+        let mut s = sinking();
+        assert!(!s.show_here("show_git", json!({})), "only the tools that work something out");
+        assert!(s.show_here("show_json", json!({"path": dir.join("a.json")})));
+        let until = Instant::now() + Duration::from_secs(10);
+        while s.blocks.last().is_none_or(|b| b.panel.is_none()) {
+            assert!(Instant::now() < until, "no panel");
+            std::thread::sleep(Duration::from_millis(5));
+            s.pump();
+        }
+        let (call, shown) = (&s.blocks[s.blocks.len() - 2], s.blocks.last().unwrap());
+        assert_eq!((call.kind, call.tool.as_deref(), shown.kind, shown.is_error), (Kind::Tool, Some("mcp__crud__show_json"), Kind::Result, false));
+        assert!(s.sink.as_ref().unwrap().is_empty(), "nothing went to the engine");
+        // One that can't: why, in its place.
+        s.show_here("show_json", json!({"path": dir.join("gone.json")}));
+        while s.blocks.last().is_some_and(|b| b.text == "running…") {
+            assert!(Instant::now() < until, "no answer");
+            std::thread::sleep(Duration::from_millis(5));
+            s.pump();
+        }
+        assert!(s.blocks.last().unwrap().is_error && s.blocks.last().unwrap().panel.is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

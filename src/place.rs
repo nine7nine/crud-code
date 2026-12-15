@@ -284,6 +284,41 @@ fn read(base: &Path, path: &Path) -> Result<Read, String> {
     Ok(Read::Text(path, String::from_utf8_lossy(&b).into_owned()))
 }
 
+/// `/check`'s command run in `cwd` (inside `sandbox`, if any), all it says (out and err) in the
+/// folder's own log in `logs`: the log, and its exit code (None: it didn't start, or a signal ended
+/// it).
+pub fn run_check(cmd: &str, cwd: &Path, sandbox: Option<&[String]>, logs: &Path) -> (PathBuf, Option<i32>) {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    cwd.hash(&mut h);
+    let _ = std::fs::create_dir_all(logs);
+    let log = logs.join(format!("{:016x}.log", h.finish()));
+    let (out, err) = match std::fs::File::create(&log).and_then(|f| Ok((f.try_clone()?, f))) {
+        Ok(f) => f,
+        Err(_) => return (log, None),
+    };
+    let mut c = match sandbox {
+        Some(sb) => {
+            let mut c = std::process::Command::new("bwrap");
+            c.args(sb).arg("--chdir").arg(cwd).arg("--").arg("sh");
+            c
+        }
+        None => {
+            let mut c = std::process::Command::new("sh");
+            c.current_dir(cwd);
+            c
+        }
+    };
+    let ran = c.arg("-c").arg(cmd).stdin(std::process::Stdio::null()).stdout(out).stderr(err).status();
+    match ran {
+        Ok(s) => (log, s.code()),
+        Err(e) => {
+            let _ = std::fs::write(&log, format!("couldn't run it: {e}\n"));
+            (log, None)
+        }
+    }
+}
+
 // ------------------------------------------------- a computer's, for the New tab page ---
 //
 // Not a tab's: what a computer has to start tabs with. The page keeps its own state for each
@@ -518,6 +553,18 @@ mod tests {
         assert!(ok);
         assert!(names.contains(&"sub".to_string()) && !names.contains(&"notes.txt".to_string()), "{names:?}");
         assert!(!read_dirs(&wire(ls_answer(&json!({"path": root.join("gone")})))).0);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_check_says_everything_in_its_folders_log_and_how_it_ended() {
+        let (root, h) = here("check");
+        let logs = root.join("logs");
+        let (log, code) = run_check("echo out; echo err >&2; exit 3", &h.cwd, None, &logs);
+        assert_eq!((std::fs::read_to_string(&log).unwrap().as_str(), code), ("out\nerr\n", Some(3)));
+        let (again, code) = run_check("pwd", &h.cwd, None, &logs);
+        assert_eq!((again, code), (log.clone(), Some(0)), "the folder's own log, over again");
+        assert_eq!(std::fs::read_to_string(&log).unwrap().trim(), h.cwd.to_string_lossy());
         std::fs::remove_dir_all(&root).unwrap();
     }
 

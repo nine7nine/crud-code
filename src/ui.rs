@@ -67,6 +67,11 @@ const CLIENT_COMMANDS: &[(&str, &str)] = &[
     ("keep", "Keep this scratch chat (it's deleted when the tab closes otherwise)"),
     ("files", "Look through a folder here (this tab's, or one named): no Claude, nothing of the plan"),
     ("open", "Look at a file here (its name is enough; name:line for a line): no Claude, nothing of the plan"),
+    ("check", "Run this folder's checks (a build, tests, a script) and see what failed: /check <command> sets it"),
+    ("ps", "Processes running (or those named), live: no Claude, nothing of the plan"),
+    ("system", "This computer: overview, disk [folder], journal [since], services [units]: no Claude, nothing of the plan"),
+    ("net", "The network: overview, ports, connections, or a domain's records: no Claude, nothing of the plan"),
+    ("pkg", "Packages: overview, the ones named, or search <words>: no Claude, nothing of the plan"),
     ("add-dir", "Let Claude work in another folder too, for this tab"),
     ("remote-control", "Use this tab from the Claude app or claude.ai, and let Claude reach your other devices (on/off)"),
     ("crud-control", "Run this tab on this computer's host, for your other computers to open (off: back here)"),
@@ -1157,6 +1162,13 @@ impl Pane {
             self.toast("Not sent: it's back in the input box".to_string());
             changed = true;
         }
+        // A /check that went wrong: what it found, ready to send (an empty box only).
+        if let Some(t) = self.s.check_failed.take()
+            && self.ed.is_empty()
+        {
+            self.ed.paste(&t);
+            changed = true;
+        }
         let mut done = Vec::new();
         self.bash_jobs.retain(|rx| match rx.try_recv() {
             Ok(d) => {
@@ -1545,8 +1557,9 @@ impl Pane {
         let ex = self.expand || self.expanded.contains(&i);
         // (Files shown to browse: how many, which a folder gone to changes.)
         let shown = b.browse.as_ref().map_or(0, |x| x.len(b.pics.len()) + 1);
-        // (A panel as tall as what it shows: when it found it needs other rows.)
-        let fit = b.panel.as_deref().map_or(0, crate::panel::Panel::changes);
+        // (A panel as tall as what it shows: when it found it needs other rows; and one that
+        // came after its result, as one typed as a command does.)
+        let fit = b.panel.as_deref().map_or(0, |p| p.changes() + 1);
         ((b.text.len(), b.queued, b.is_error, w, ex, b.input.is_some(), shown, fit), ex)
     }
 
@@ -4872,6 +4885,29 @@ impl Pane {
             }
             "/files" => self.show_files(arg),
             "/open" => self.open_file(arg, fx),
+            "/check" => {
+                // Kept for the folder, on the computer the tab runs on.
+                let computer = self.s.remote_name.clone().filter(|_| self.s.elsewhere()).unwrap_or_default();
+                let cmd = if arg.is_empty() {
+                    crate::checks::get(&computer, &self.s.cwd)
+                } else {
+                    crate::checks::set(&computer, &self.s.cwd, arg);
+                    Some(arg.to_string())
+                };
+                match cmd {
+                    Some(c) => {
+                        self.s.check_here(&c);
+                        self.scroll = 0;
+                    }
+                    None => self.note(Kind::Sys, "/check <command> runs this folder's checks (cargo test, make check, npm test, a script…), and /check runs it again."),
+                }
+            }
+            "/ps" | "/system" | "/net" | "/pkg" => {
+                if let Some((name, args)) = panel_command(cmd, arg) {
+                    self.s.show_here(name, args);
+                    self.scroll = 0;
+                }
+            }
             "/keep" => {
                 if !self.s.scratch {
                     self.note(Kind::Sys, "This conversation is already kept, like every one that isn't a scratch chat.");
@@ -5453,7 +5489,38 @@ const HELP: &str = "Crud-Code — keys & modes   (f1 or ctrl+/ shows every key, 
   /statusline [what to show]  Claude sets up a status line (shown under the input box)
   /hooks · /permissions  edit them, checked as you type   ·   /theme · /keybindings · /release-notes
   /model · /effort · /plan · /vim · /usage · /cost · /status · /export · /diff
+  /ps [names] · /system [disk|journal|services] · /net [ports|connections|domain] · /pkg [names|search words]
+                  shown here, no Claude: on the computer the tab runs on
+  /check [command]  this folder's checks run where the tab runs; what failed is put in the input box to send
   start: crud-code [dir] [--account work] [-c | -r <name|id>]";
+
+/// `/ps`, `/system`, `/net` and `/pkg`: the display tool, and what it's asked (as Claude would
+/// ask it).
+fn panel_command(cmd: &str, arg: &str) -> Option<(&'static str, Value)> {
+    let words: Vec<&str> = arg.split_whitespace().collect();
+    let rest = |from: usize| words.get(from..).unwrap_or_default().join(" ");
+    let list = |from: usize| json!(words.get(from..).unwrap_or_default());
+    Some(match (cmd, words.first().copied()) {
+        ("/ps", None) => ("show_processes", json!({})),
+        ("/ps", Some(_)) => ("show_processes", json!({"names": list(0)})),
+        ("/system", None | Some("overview")) => ("show_system", json!({})),
+        ("/system", Some("disk")) if words.len() > 1 => ("show_system", json!({"view": "disk", "path": rest(1)})),
+        ("/system", Some("disk")) => ("show_system", json!({"view": "disk"})),
+        ("/system", Some("journal")) if words.len() > 1 => ("show_system", json!({"view": "journal", "since": rest(1)})),
+        ("/system", Some("journal")) => ("show_system", json!({"view": "journal"})),
+        ("/system", Some("services")) if words.len() > 1 => ("show_system", json!({"view": "services", "units": list(1)})),
+        ("/system", Some("services")) => ("show_system", json!({"view": "services"})),
+        // (A folder alone: what could go from it.)
+        ("/system", Some(_)) => ("show_system", json!({"view": "disk", "path": rest(0)})),
+        ("/net", None | Some("overview")) => ("show_network", json!({})),
+        ("/net", Some(v @ ("ports" | "connections"))) => ("show_network", json!({"view": v})),
+        ("/net", Some(d)) => ("show_network", json!({"view": "domain", "domain": d})),
+        ("/pkg", None) => ("show_packages", json!({})),
+        ("/pkg", Some("search")) if words.len() > 1 => ("show_packages", json!({"view": "search", "query": rest(1)})),
+        ("/pkg", Some(_)) => ("show_packages", json!({"names": list(0)})),
+        _ => return None,
+    })
+}
 
 /// Images up to this size are attached when dropped (base64 stays under the API's 5 MB);
 /// bigger ones go in as @ mentions, which Claude Code reads and scales itself.
@@ -5978,6 +6045,23 @@ mod tests {
         assert_eq!(terminal_command(&s).unwrap(), "cd '/srv/it'\\''s' && CLAUDE_CONFIG_DIR='/tmp/a b/.claude-work' claude --resume 1234-abcd");
         s.account.config_dir = None;
         assert_eq!(terminal_command(&s).unwrap(), "cd '/srv/it'\\''s' && claude --resume 1234-abcd");
+    }
+
+    #[test]
+    fn panel_commands_ask_their_tools_as_claude_would() {
+        let c = |cmd: &str, arg: &str| panel_command(cmd, arg);
+        assert_eq!(c("/ps", ""), Some(("show_processes", json!({}))));
+        assert_eq!(c("/ps", "firefox kwin"), Some(("show_processes", json!({"names": ["firefox", "kwin"]}))));
+        assert_eq!(c("/system", ""), Some(("show_system", json!({}))));
+        assert_eq!(c("/system", "disk ~/Github"), Some(("show_system", json!({"path": "~/Github", "view": "disk"}))));
+        assert_eq!(c("/system", "~/Downloads"), Some(("show_system", json!({"path": "~/Downloads", "view": "disk"}))));
+        assert_eq!(c("/system", "journal 2h"), Some(("show_system", json!({"since": "2h", "view": "journal"}))));
+        assert_eq!(c("/system", "services sshd tailscaled"), Some(("show_system", json!({"units": ["sshd", "tailscaled"], "view": "services"}))));
+        assert_eq!(c("/net", "ports"), Some(("show_network", json!({"view": "ports"}))));
+        assert_eq!(c("/net", "example.com"), Some(("show_network", json!({"domain": "example.com", "view": "domain"}))));
+        assert_eq!(c("/pkg", "search pipewire jack"), Some(("show_packages", json!({"query": "pipewire jack", "view": "search"}))));
+        assert_eq!(c("/pkg", "linux mesa"), Some(("show_packages", json!({"names": ["linux", "mesa"]}))));
+        assert_eq!(c("/files", "x"), None);
     }
 
     #[test]

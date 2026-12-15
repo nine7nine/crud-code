@@ -632,6 +632,23 @@ impl Host {
                 }
                 None
             }
+            // /check typed in a window: run here, where the tab runs; its panel shared.
+            "check" => {
+                let t = t?;
+                match v["cmd"].as_str().map(str::trim).filter(|c| !c.is_empty()) {
+                    Some(cmd) => {
+                        t.s.check_here(cmd);
+                        Some(json!({"ev": "check"}))
+                    }
+                    None => Some(json!({"ev": "error", "error": "no command"})),
+                }
+            }
+            // A display tool's panel a window's user typed a command for: worked out here, where the
+            // tab runs, and shared as Claude's are.
+            "tool" => {
+                let t = t?;
+                if t.s.show_here(v["name"].as_str().unwrap_or(""), v["args"].clone()) { Some(json!({"ev": "tool"})) } else { Some(json!({"ev": "error", "error": format!("no tool {}", v["name"])})) }
+            }
             "restart" => {
                 let t = t?;
                 let resume = v["resume"].as_str().map(String::from);

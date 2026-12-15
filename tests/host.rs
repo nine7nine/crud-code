@@ -241,6 +241,31 @@ fn a_new_tab_and_a_copy_run_under_ids_known_at_once() {
 }
 
 #[test]
+fn a_panel_typed_in_a_window_is_worked_out_by_the_host() {
+    let Some(mut rig) = Rig::new("tool") else { return };
+    rig.start();
+    let (mut w, _) = rig.window();
+    let tab = w.ask(json!({"op": "new", "account": "", "cwd": rig.proj}))["tab"].as_u64().unwrap();
+    w.ask(json!({"op": "attach", "tab": tab, "from": 0}));
+    let file = rig.proj.join("shape.json");
+    std::fs::write(&file, r#"{"a": [1, 2], "b": {"c": true}}"#).unwrap();
+    let args = json!({"path": file});
+    assert_eq!(w.ask(json!({"op": "tool", "tab": tab, "name": "show_json", "args": args}))["ev"], "tool");
+    // Shared with the tab's windows as Claude's panels are: under the same key.
+    let key = format!("show_json\n{args}");
+    w.until("the panel", |v| v["ev"] == "log" && v["lines"].as_array().is_some_and(|l| l.iter().any(|e| e["panel"] == key.as_str() && e["wire"].is_object())));
+    // /check: run where the tab runs, and shown as show_problems shows it.
+    let cmd = "echo 'src/lib.rs:7:3: error: expected one thing' >&2; exit 2";
+    assert_eq!(w.ask(json!({"op": "check", "tab": tab, "cmd": cmd}))["ev"], "check");
+    let key = format!("show_problems\n{}", json!({"check": cmd}));
+    let shared = w.until("the check's panel", |v| v["ev"] == "log" && v["lines"].as_array().is_some_and(|l| l.iter().any(|e| e["panel"] == key.as_str())));
+    let wire = shared["lines"].as_array().unwrap().iter().find(|e| e["panel"] == key.as_str()).unwrap()["wire"].to_string();
+    assert!(wire.contains("expected one thing"), "{wire}");
+    let no = w.ask(json!({"op": "tool", "tab": tab, "name": "rm", "args": {}}));
+    assert_eq!((no["ev"].as_str(), no["error"].as_str()), (Some("error"), Some("no tool \"rm\"")));
+}
+
+#[test]
 fn running_sessions_that_are_tabs_are_known_before_their_first_message() {
     let Some(mut rig) = Rig::new("running") else { return };
     rig.start();
