@@ -561,7 +561,11 @@ impl Launcher {
         if let Some(rx) = &self.loading
             && let Ok(v) = rx.try_recv()
         {
-            self.entries = v;
+            // (This computer's: kept for it while another one is picked.)
+            match &mut self.away {
+                Some(a) => a.home_entries = v,
+                None => self.entries = v,
+            }
             self.loading = None;
             self.refilter();
             if std::mem::take(&mut self.browse_pending) {
@@ -2097,6 +2101,12 @@ mod tests {
         assert!(l.rows.is_empty(), "nothing until it says what it has");
         let tx = l.said_tx.clone();
         let entry = |p: &str| Entry { path: p.into(), last: Some("work".into()), at: 5, name: None };
+        // This computer's recent folders, read after the other one was picked, stay off its list.
+        let (here_tx, here_rx) = std::sync::mpsc::channel();
+        l.loading = Some(here_rx);
+        here_tx.send(vec![entry("/here/mine")]).unwrap();
+        l.pump();
+        assert!(l.rows.is_empty(), "not this computer's");
         let accounts = vec![Account { name: "personal".into(), config_dir: None, work: false }, Account { name: "work".into(), config_dir: None, work: true }];
         tx.send((0, Said::Info { accounts, default: "personal".into(), folders: Vec::new(), entries: vec![entry("/home/me/proj")], home: "/home/me".into() })).unwrap();
         l.pump();
@@ -2121,6 +2131,7 @@ mod tests {
         l.pick_computer(0);
         assert_eq!(l.cfg.accounts.len(), 1);
         assert!(l.rows[0].scratch);
+        assert!(l.rows.iter().any(|r| r.path == Path::new("/here/mine")), "its own, read while away");
     }
 
     #[test]

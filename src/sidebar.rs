@@ -65,6 +65,8 @@ pub struct HostTab {
     pub badge: String,
     pub work: bool,
     pub busy: bool,
+    /// Its Claude Code session (this computer's host's: running here, listed once, as its tab).
+    pub session: String,
 }
 
 /// Where the width it was last left at is kept.
@@ -498,37 +500,6 @@ impl Sidebar {
             terminal: None,
         });
 
-        v.push(Entry::Title("Running on this computer".into()));
-        let mut here = 0;
-        for s in &run.live {
-            // This window's own are its tabs, listed above.
-            if run.is_ours(s) || tabs.iter().any(|t| !t.session.is_empty() && t.session == s.session) {
-                continue;
-            }
-            here += 1;
-            let work = cfg.accounts.get(s.account).is_some_and(|a| a.is_work());
-            let name = if s.name.is_empty() { s.cwd.file_name().map(|b| b.to_string_lossy().into_owned()).unwrap_or_else(|| "/".into()) } else { s.name.clone() };
-            let mut sub = tilde(&s.cwd);
-            if !s.kind.is_empty() && s.kind != "interactive" {
-                sub = format!("{} · {sub}", s.kind);
-            }
-            // Working: its ring breathes, as a tab's dot does; anything else unusual is said.
-            let badge = match s.status.as_str() {
-                "busy" | "idle" | "" => String::new(),
-                o => o.to_string(),
-            };
-            let activity = if s.status == "busy" { crate::chrome::Activity::Working } else { crate::chrome::Activity::Still };
-            v.push(Entry::Row { act: Act::Here(crate::running::key(&s.session)), mark: Mark::Ring(colour(work)), name, sub, badge, current: false, path: true, activity, hue: None, terminal: None });
-        }
-        if here == 0 {
-            v.push(Entry::Note(if run.live_loading() && !run.live_loaded { "Looking…" } else { "Nothing else is running here." }.into()));
-        }
-        // Why an account couldn't list them, in a few lines.
-        for e in &run.live_errors {
-            for line in d.wrap(e, SMALL, false, w - d.u(40.0)).into_iter().take(3) {
-                v.push(Entry::Note(line));
-            }
-        }
         // Each other computer: its tabs open here, then the rest of what runs there.
         for h in hosts {
             v.push(Entry::Title(h.name.clone()));
@@ -589,6 +560,50 @@ impl Sidebar {
                     terminal: None,
                 });
             }
+        }
+        // Last, and only when something else runs here: Claude Code sessions outside Crud-Code
+        // (a terminal's, an editor's).
+        let mut others = Vec::new();
+        for s in &run.live {
+            // This window's own are its tabs, listed above; this computer's host's, below.
+            let host_tab = hosts.iter().filter(|h| !h.away).flat_map(|h| &h.tabs).any(|t| !t.session.is_empty() && t.session == s.session);
+            if run.is_ours(s) || host_tab || tabs.iter().any(|t| !t.session.is_empty() && t.session == s.session) {
+                continue;
+            }
+            let work = cfg.accounts.get(s.account).is_some_and(|a| a.is_work());
+            let name = if s.name.is_empty() { s.cwd.file_name().map(|b| b.to_string_lossy().into_owned()).unwrap_or_else(|| "/".into()) } else { s.name.clone() };
+            let mut sub = tilde(&s.cwd);
+            if !s.kind.is_empty() && s.kind != "interactive" {
+                sub = format!("{} · {sub}", s.kind);
+            }
+            // Working: its ring breathes, as a tab's dot does; anything else unusual is said.
+            let badge = match s.status.as_str() {
+                "busy" | "idle" | "" => String::new(),
+                o => o.to_string(),
+            };
+            let activity = if s.status == "busy" { crate::chrome::Activity::Working } else { crate::chrome::Activity::Still };
+            others.push(Entry::Row {
+                act: Act::Here(crate::running::key(&s.session)),
+                mark: Mark::Ring(colour(work)),
+                name,
+                sub,
+                badge,
+                current: false,
+                path: true,
+                activity,
+                hue: None,
+                terminal: None,
+            });
+        }
+        // Why an account couldn't list them, in a few lines.
+        for e in &run.live_errors {
+            for line in d.wrap(e, SMALL, false, w - d.u(40.0)).into_iter().take(3) {
+                others.push(Entry::Note(line));
+            }
+        }
+        if !others.is_empty() {
+            v.push(Entry::Title("Running on this computer".into()));
+            v.append(&mut others);
         }
         v
     }
@@ -691,6 +706,48 @@ mod tests {
         let first = |sb: &Sidebar, (x, y): (f32, f32)| sb.hits.iter().find(|h| h.0.contains(x, y)).map(|h| h.1);
         assert_eq!(first(&sb, (x.x + x.w / 2.0, x.cy())), Some(Act::Close(0)));
         assert_eq!(first(&sb, (t.x + t.w / 2.0, t.cy())), Some(Act::Terminal(0)));
+    }
+
+    #[test]
+    fn sessions_running_here_are_listed_once_and_last() {
+        use crate::desk::{Desk, Look, test_fonts};
+        let mut f = test_fonts();
+        let look = Look::new(&crate::theme::palette(&crate::theme::Appearance::default()));
+        let cfg = Config::load_from(Path::new("/nonexistent/crud-code/config.json"));
+        let live = |session: &str, name: &str| crate::running::Live {
+            account: 0,
+            pid: 1,
+            session: session.into(),
+            name: name.into(),
+            cwd: "/tmp".into(),
+            kind: "interactive".into(),
+            status: "idle".into(),
+            started: 0,
+        };
+        let host = HostInfo {
+            index: 0,
+            name: "This computer's host".into(),
+            note: String::new(),
+            tabs: vec![HostTab { id: 7, title: "Teams".into(), sub: "personal · /tmp".into(), badge: String::new(), work: false, busy: false, session: "on-the-host".into() }],
+            away: false,
+        };
+        let mut run = Running::default();
+        let mut sb = Sidebar::new(280.0);
+        let mut draw = |sb: &mut Sidebar, run: &Running| {
+            let mut d = Desk::new(&mut f, look, 1.0);
+            sb.draw(&mut d, Rect::new(0.0, 40.0, 280.0, 700.0), &cfg, run, &[], std::slice::from_ref(&host), 0);
+        };
+        let hit = |sb: &Sidebar, a: Act| sb.hits.iter().find(|h| h.1 == a).map(|h| h.0);
+        // A host tab's engine runs here: it's that tab, not a second row.
+        run.live = vec![live("on-the-host", "teams-a6"), live("a-terminals", "in a terminal")];
+        draw(&mut sb, &run);
+        assert!(hit(&sb, Act::Here(crate::running::key("on-the-host"))).is_none());
+        let other = hit(&sb, Act::Here(crate::running::key("a-terminals"))).expect("one outside Crud-Code");
+        assert!(other.y > hit(&sb, Act::HostTab(0, 7)).unwrap().y, "after the hosts");
+        // Nothing else running: no section at all.
+        run.live = vec![live("on-the-host", "teams-a6")];
+        draw(&mut sb, &run);
+        assert!(!sb.hits.iter().any(|h| matches!(h.1, Act::Here(_))));
     }
 
     #[test]

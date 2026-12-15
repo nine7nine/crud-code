@@ -11,7 +11,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -285,28 +286,56 @@ struct Host {
     tx: Sender<In>,
     /// Past conversations, read once (a window's search).
     index: Arc<Mutex<crate::search::Index>>,
+    /// Its socket, for a host taking over to go on with (no moment without one).
+    listener: Option<UnixListener>,
+    /// When it last looked whether Crud-Code was updated here.
+    checked: Instant,
+    /// The last connection's number (a host taking over numbers on from it: a window knows its
+    /// own messages by theirs).
+    conn_last: u64,
 }
 
-/// `crud-code --host`: serve until stopped. The exit status.
-pub fn run(bin: String) -> i32 {
+/// `crud-code --host`: serve until stopped (`handover`: taking over from the host before it,
+/// its socket on stdin). The exit status.
+pub fn run(bin: String, handover: Option<String>) -> i32 {
     let path = socket_path();
-    if UnixStream::connect(&path).is_ok() {
-        eprintln!("crud-code: a host is already running ({})", path.display());
-        return 1;
-    }
-    let _ = std::fs::remove_file(&path);
-    if let Some(d) = path.parent() {
-        let _ = std::fs::create_dir_all(d);
-        let _ = std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700));
-    }
-    let listener = match UnixListener::bind(&path) {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("crud-code: can't listen at {}: {e}", path.display());
-            return 1;
+    let taken = handover.as_ref().and_then(|_| {
+        let fd = std::io::stdin().as_fd().try_clone_to_owned().ok()?;
+        // (Not passed on to what this starts.)
+        let _ = rustix::io::fcntl_setfd(std::io::stdin(), rustix::io::FdFlags::CLOEXEC);
+        let l = UnixListener::from(fd);
+        l.local_addr().ok().map(|_| l)
+    });
+    let listener = match taken {
+        Some(l) => l,
+        None => {
+            if UnixStream::connect(&path).is_ok() {
+                eprintln!("crud-code: a host is already running ({})", path.display());
+                return 1;
+            }
+            let _ = std::fs::remove_file(&path);
+            if let Some(d) = path.parent() {
+                let _ = std::fs::create_dir_all(d);
+                let _ = std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700));
+            }
+            match UnixListener::bind(&path) {
+                Ok(l) => l,
+                Err(e) => {
+                    eprintln!("crud-code: can't listen at {}: {e}", path.display());
+                    return 1;
+                }
+            }
         }
     };
     let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    let kept = listener.try_clone().ok();
+    // What the host before this one handed over.
+    let saved: Option<Value> = handover.map(|f| {
+        let v = std::fs::read_to_string(&f).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        let _ = std::fs::remove_file(&f);
+        v
+    });
+    let conn_last = saved.as_ref().and_then(|v| v["conn"].as_u64()).unwrap_or(0);
     let (tx, rx) = channel();
     let wake: Waker = {
         let tx = Mutex::new(tx.clone());
@@ -315,13 +344,38 @@ pub fn run(bin: String) -> i32 {
         })
     };
     let tx2 = tx.clone();
-    std::thread::spawn(move || accept(listener, tx2));
+    std::thread::spawn(move || accept(listener, tx2, conn_last));
+    // Looked at now and then: whether Crud-Code was updated here.
+    let tick = tx.clone();
+    std::thread::spawn(move || {
+        while tick.send(In::Wake).is_ok() {
+            std::thread::sleep(Duration::from_secs(5));
+        }
+    });
     eprintln!("crud-code: host listening at {}", path.display());
     let boot = format!("{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
     let cfg = crate::config::Config::load();
     set_own_name(&cfg);
-    let mut h =
-        Host { cfg, bin, wake, tabs: Vec::new(), next: 1, conns: HashMap::new(), boot, relayed: HashSet::new(), greeted: HashSet::new(), shown: Value::Null, tx: tx.clone(), index: Arc::default() };
+    let mut h = Host {
+        cfg,
+        bin,
+        wake,
+        tabs: Vec::new(),
+        next: 1,
+        conns: HashMap::new(),
+        boot,
+        relayed: HashSet::new(),
+        greeted: HashSet::new(),
+        shown: Value::Null,
+        tx: tx.clone(),
+        index: Arc::default(),
+        listener: kept,
+        checked: Instant::now(),
+        conn_last,
+    };
+    if let Some(v) = saved {
+        h.carry_on(&v);
+    }
     while let Ok(first) = rx.recv() {
         h.take(first);
         while let Ok(m) = rx.try_recv() {
@@ -329,14 +383,23 @@ pub fn run(bin: String) -> i32 {
         }
         h.pump();
         h.show_tabs();
+        h.hand_over();
     }
     0
 }
 
-fn accept(listener: UnixListener, tx: Sender<In>) {
+/// This host's program, if it's been replaced since it started (Crud-Code updated): the new one.
+fn replaced() -> Option<PathBuf> {
+    let p = std::fs::read_link("/proc/self/exe").ok()?;
+    let new = PathBuf::from(p.to_str()?.strip_suffix(" (deleted)")?);
+    new.is_file().then_some(new)
+}
+
+/// Connections as they come, numbered on from `last`.
+fn accept(listener: UnixListener, tx: Sender<In>, last: u64) {
     for (n, s) in listener.incoming().enumerate() {
         let Ok(s) = s else { continue };
-        let id = n as u64 + 1;
+        let id = last + n as u64 + 1;
         let Ok(r) = s.try_clone() else { continue };
         // A window that stops reading doesn't hold the others up for long.
         let _ = s.set_write_timeout(Some(Duration::from_secs(10)));
@@ -363,6 +426,7 @@ impl Host {
         match m {
             In::Wake => {}
             In::Open(id, s) => {
+                self.conn_last = self.conn_last.max(id);
                 self.conns.insert(id, s);
             }
             In::Gone(id) => self.drop_conn(id),
@@ -759,8 +823,93 @@ impl Host {
                 }
                 std::process::exit(0)
             }
-            _ => None,
+            // Asked something it doesn't know (a window from a newer Crud-Code): said at once.
+            _ => v.get("id").map(|_| json!({"ev": "error", "error": "unknown", "unknown": v["op"]})),
         }
+    }
+
+    /// Crud-Code was updated here: once no tab is in the middle of something (a turn, a question,
+    /// work in the background), the new one carries on with them: the same tabs, each resumed,
+    /// the windows following as after a dropped connection; its socket open all along.
+    fn hand_over(&mut self) {
+        if self.checked.elapsed() < Duration::from_secs(5) {
+            return;
+        }
+        self.checked = Instant::now();
+        let Some(exe) = replaced() else { return };
+        if self.tabs.iter().any(|t| t.s.busy || t.s.perm.is_some() || !t.s.tasks.is_empty()) {
+            return;
+        }
+        let Some(l) = self.listener.as_ref().and_then(|l| l.try_clone().ok()) else { return };
+        let tabs: Vec<Value> = self
+            .tabs
+            .iter()
+            .map(|t| {
+                let o = &t.s.opts;
+                json!({"id": t.id, "seq": t.seq, "account": t.s.account.name, "cwd": t.s.cwd, "session": t.s.session_id, "name": t.s.name,
+                    "scratch": t.s.scratch, "kept": t.s.kept, "scratch_name": t.s.scratch_name, "scratch_ids": t.s.scratch_ids,
+                    "model": o.model, "effort": o.effort, "add_dirs": o.add_dirs, "autocompact": o.autocompact, "mode": t.s.permission_mode})
+            })
+            .collect();
+        let file = crate::config::state_dir().join(format!("host-handover-{}.json", std::process::id()));
+        let saved = json!({"boot": self.boot, "next": self.next, "conn": self.conn_last, "tabs": tabs});
+        let wrote = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&file).and_then(|mut f| f.write_all(saved.to_string().as_bytes()));
+        if let Err(e) = wrote {
+            eprintln!("crud-code: Crud-Code was updated, but the host can't hand over ({e})");
+            return;
+        }
+        eprintln!("crud-code: Crud-Code was updated: handing over to {}", exe.display());
+        // Its engines stop first (each conversation is saved as it goes).
+        self.tabs.clear();
+        use std::os::unix::process::CommandExt;
+        let e = Command::new(&exe).arg("--host").arg("--claude-bin").arg(&self.bin).arg("--handover").arg(&file).stdin(Stdio::from(OwnedFd::from(l))).exec();
+        eprintln!("crud-code: couldn't hand over ({e}): carrying on here");
+        let _ = std::fs::remove_file(&file);
+        self.carry_on(&saved);
+    }
+
+    /// The tabs of the host before this one (`hand_over`), each resumed where it was.
+    fn carry_on(&mut self, saved: &Value) {
+        if let Some(b) = saved["boot"].as_str() {
+            self.boot = b.to_string();
+        }
+        self.next = self.next.max(saved["next"].as_u64().unwrap_or(1));
+        self.cfg = crate::config::Config::load();
+        for t in saved["tabs"].as_array().into_iter().flatten() {
+            let Some(account) = t["account"].as_str().and_then(|a| self.cfg.account(a)).cloned() else { continue };
+            let cwd = PathBuf::from(t["cwd"].as_str().unwrap_or(""));
+            if !cwd.is_dir() {
+                continue;
+            }
+            let id = t["session"].as_str().filter(|s| !s.is_empty()).map(String::from);
+            let st = id.as_deref().and_then(|i| crate::history::session(&account, &cwd, i));
+            let hist = st.as_ref().and_then(|st| Some((st.path.clone(), std::fs::metadata(&st.path).ok()?.len())));
+            let mut s = Session::new(account, cwd, self.bin.clone(), self.wake.clone());
+            s.scratch = t["scratch"] == true;
+            s.kept = t["kept"] == true;
+            s.scratch_name = t["scratch_name"].as_str().map(String::from);
+            s.scratch_ids = t["scratch_ids"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
+            s.opts.model = t["model"].as_str().map(String::from);
+            s.opts.effort = t["effort"].as_str().map(String::from);
+            s.opts.add_dirs = t["add_dirs"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
+            if let Some(m) = t["mode"].as_str() {
+                s.permission_mode = m.to_string();
+            }
+            crate::prepare(&mut s, &self.cfg);
+            s.opts.autocompact = t["autocompact"].as_str().map(String::from);
+            s.handoff_tool = false;
+            s.log = Some(Vec::new());
+            match id {
+                // What it said so far (its title, for windows that open it later).
+                Some(id) => s.resume(id, false, st.map(|st| crate::history::load(&st.path)).unwrap_or_default()),
+                None => s.start(None, false),
+            }
+            s.name = t["name"].as_str().map(String::from);
+            let tab = t["id"].as_u64().unwrap_or(0);
+            self.next = self.next.max(tab + 1);
+            self.tabs.push(Tab { id: tab, s, log: Vec::new(), seq: t["seq"].as_u64().unwrap_or(0), subs: Vec::new(), hist });
+        }
+        eprintln!("crud-code: carrying on with {} tabs", self.tabs.len());
     }
 
     /// Answer `v` from a thread of its own (what takes a while shouldn't hold the tabs up).
@@ -1014,6 +1163,8 @@ struct St {
     /// What tabs sent while it was away.
     queued: Vec<Value>,
     wanted: bool,
+    /// Its tabs ended there (End, here or anywhere): the window closes them.
+    gone: Vec<u64>,
 }
 
 /// A host a window knows: this computer's (`ssh` None), or one reached with `ssh <address>`.
@@ -1032,6 +1183,11 @@ impl Remote {
 
     pub fn local(&self) -> bool {
         self.ssh.is_none()
+    }
+
+    /// Its tabs ended since last asked.
+    pub fn take_gone(&self) -> Vec<u64> {
+        std::mem::take(&mut lock(&self.st).gone)
     }
 
     /// What it's called: this computer's own name; another's name once it said it (unless it's
@@ -1326,6 +1482,7 @@ impl Remote {
                 Some("log") => self.log(&v),
                 Some("gone") => {
                     let tab = v["tab"].as_u64().unwrap_or(0);
+                    lock(&self.st).gone.push(tab);
                     if let Some(r) = lock(&self.routes).remove(&tab) {
                         *lock(&r.ended) = Some((0, vec!["it was stopped on the host".into()]));
                         let _ = r.tx.send(Ev::Closed);
@@ -1434,6 +1591,8 @@ impl Remote {
     pub fn ask_now(&self, v: Value) -> Result<Value, String> {
         let c = self.client().ok_or_else(|| format!("{} isn't connected", self.name()))?;
         match c.ask(v, 20) {
+            // (Its host is from an older Crud-Code: updated there, it carries on in the new one.)
+            Some(r) if r["unknown"].is_string() => Err(format!("{} has an older Crud-Code: update it there", self.name())),
             Some(r) if r["ev"] == "error" => Err(r["error"].as_str().unwrap_or("it failed").to_string()),
             Some(r) => Ok(r),
             None => Err(format!("{} didn't answer", self.name())),

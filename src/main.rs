@@ -110,6 +110,8 @@ struct Args {
     host: bool,
     /// --attach-stdio: this computer's host on stdin and stdout (SSH runs it).
     attach_stdio: bool,
+    /// --handover <file>: a host taking over from the one before it (Crud-Code was updated).
+    handover: Option<String>,
     /// Snapshot test hook: send this message first and snapshot once the turn ends or asks.
     send: Option<String>,
     /// -c: continue the most recent session here.
@@ -152,6 +154,7 @@ fn args() -> Args {
         claude_bin: None,
         host: false,
         attach_stdio: false,
+        handover: None,
         send: None,
         cont: false,
         type_: None,
@@ -190,6 +193,7 @@ fn args() -> Args {
             "--claude-bin" | "--bin" => a.claude_bin = it.next(),
             "--host" => a.host = true,
             "--attach-stdio" => a.attach_stdio = true,
+            "--handover" => a.handover = it.next(),
             "--send" => a.send = it.next(),
             "--type" => a.type_ = it.next(),
             "--pick" => a.pick = true,
@@ -310,12 +314,15 @@ fn themed(name: &str, opacity: Option<u8>, cfg: &Config) -> (theme::Palette, The
 fn main() {
     let mut a = args();
     config::migrate();
-    // Scratch sessions left by a run that didn't get to clean up.
-    std::thread::spawn(scratch::sweep);
+    // Scratch sessions left by a run that didn't get to clean up. (Not by a host taking over:
+    // it's the same process, and the scratch chats it's carrying on are its own.)
+    if a.handover.is_none() {
+        std::thread::spawn(scratch::sweep);
+    }
     let cfg = Config::load();
     if a.host || a.attach_stdio {
         let bin = a.claude_bin.clone().or_else(|| std::env::var("CRUD_CLAUDE_BIN").ok()).or_else(|| cfg.claude_bin.clone()).unwrap_or_else(|| "claude".into());
-        std::process::exit(if a.host { host::run(bin) } else { host::attach_stdio(&bin) });
+        std::process::exit(if a.host { host::run(bin, a.handover.clone()) } else { host::attach_stdio(&bin) });
     }
     // The command line wins; else config.json (the settings page); else Crud-Code's own.
     if a.theme.is_empty() {
@@ -521,6 +528,7 @@ fn main() {
         host_tx,
         host_rx,
         moving: Vec::new(),
+        copied: std::collections::HashMap::new(),
         here: (None, host::Here::default()),
         hidden: false,
         reshadow: false,
@@ -1299,6 +1307,9 @@ struct App {
     host_rx: std::sync::mpsc::Receiver<HostDone>,
     /// Tabs to move onto this computer's host (true) or back (false) once their turn ends.
     moving: Vec<(u64, bool)>,
+    /// Sessions running elsewhere here, copied into a tab from the sidebar: their tabs (clicked
+    /// again, that tab).
+    copied: std::collections::HashMap<String, u64>,
     /// How other computers reach this one, and when that was looked at (while Settings › Hosts
     /// is open).
     here: (Option<Instant>, host::Here),
@@ -2707,6 +2718,7 @@ impl App {
                             badge: badge.into(),
                             work: t["work"].as_bool() == Some(true),
                             busy: t["busy"].as_bool() == Some(true),
+                            session: s("session"),
                         }
                     })
                     .collect();
@@ -2750,6 +2762,15 @@ impl App {
         for r in &self.hosts {
             r.tick();
             changed |= r.take_changed();
+        }
+        // A host's tabs ended (End, in this window or any other): gone from here too, as a tab
+        // closed here is.
+        let gone: Vec<(Arc<host::Remote>, u64)> = self.hosts.iter().flat_map(|r| r.take_gone().into_iter().map(move |t| (r.clone(), t))).collect();
+        for (r, tab) in gone {
+            if let Some(i) = self.panes.iter().position(|p| p.s.link().is_some_and(|l| Arc::ptr_eq(&l.remote, &r) && l.tab == tab)) {
+                self.close_tab_now(i);
+                self.dirty = true;
+            }
         }
         if changed {
             let v = self.host_view();
@@ -3662,7 +3683,16 @@ impl App {
                     && let Some(account) = self.cfg.accounts.get(a).cloned()
                 {
                     self.page = None;
-                    self.open_copy(account, cwd, &id);
+                    match self.copied.get(&id).and_then(|t| self.panes.iter().position(|p| p.id == *t)) {
+                        Some(i) => self.switch(i),
+                        None => {
+                            let n = self.panes.len();
+                            self.open_copy(account, cwd, &id);
+                            if let Some(p) = self.panes.get(n) {
+                                self.copied.insert(id, p.id);
+                            }
+                        }
+                    }
                 }
             }
         }
