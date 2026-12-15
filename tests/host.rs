@@ -268,6 +268,13 @@ fn a_panel_typed_in_a_window_is_worked_out_by_the_host() {
     assert_eq!((ran["ev"].as_str(), ran["ok"].as_bool(), ran["out"].as_str()), (Some("bang"), Some(true), Some(format!("{}\nshape.json\n", rig.proj.display()).as_str())));
     assert_eq!(w.ask(json!({"op": "memory", "tab": tab, "note": "run the tests first"}))["ev"], "ok");
     assert_eq!(std::fs::read_to_string(rig.proj.join("CLAUDE.md")).unwrap(), "- run the tests first\n");
+    // /hooks in a window: the account's settings.json here, saved here.
+    let set = w.ask(json!({"op": "settings", "tab": tab}));
+    assert!(set["path"].as_str().is_some_and(|p| p.ends_with("/settings.json")), "{set}");
+    let f = rig.proj.join("settings.json");
+    let saved = w.ask(json!({"op": "save", "tab": tab, "path": f, "text": "{}", "was": null}));
+    assert_eq!((saved["ev"].as_str(), std::fs::read_to_string(&f).unwrap().as_str()), (Some("saved"), "{}"));
+    assert_eq!(w.ask(json!({"op": "save", "tab": tab, "path": f, "text": "{\"a\":1}", "was": null}))["changed"], true);
 }
 
 #[test]

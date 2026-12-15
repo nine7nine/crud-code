@@ -577,7 +577,7 @@ impl Host {
             // A file for a window's viewer, from no tab: from home.
             "read" if t.is_none() => Some(crate::place::read_answer(&crate::config::home(), v)),
             // The rest of a tab's questions, answered as a window here answers them itself.
-            "history" | "sessions" | "prompts" | "notes" | "export" | "mcp" | "logout" | "read" | "bang" | "memory" | "worktrees" => {
+            "history" | "sessions" | "prompts" | "notes" | "export" | "mcp" | "logout" | "read" | "bang" | "memory" | "worktrees" | "settings" | "save" => {
                 let Some(t) = t else { return Some(json!({"ev": "error", "error": "that tab is gone"})) };
                 let (here, q) = (crate::place::Here::of(&t.s), v.clone());
                 self.later(c, v, move || crate::place::serve(&here, &q).unwrap_or_default());

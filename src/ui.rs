@@ -276,6 +276,9 @@ pub struct Fx {
     pub worktree: Option<String>,
     /// /worktree remove <name> [--force].
     pub worktree_remove: Option<(String, bool)>,
+    /// Another computer's tab's /hooks or /permissions: its account's settings.json there, in
+    /// the editor at that key.
+    pub edit_there: Option<&'static str>,
 }
 
 /// Mouse events in cell coordinates.
@@ -5004,9 +5007,11 @@ impl Pane {
             }
             "/theme" => fx.settings_at = Some("appearance"),
             "/hooks" | "/permissions" if self.s.elsewhere() => {
+                // Its account's settings.json there, open in the editor here, saved there.
+                fx.edit_there = Some(if cmd == "/hooks" { "hooks" } else { "permissions" });
                 let what = if cmd == "/hooks" { "Hooks" } else { "Permission rules" };
                 let on = self.s.remote_name.clone().unwrap_or_default();
-                self.note(Kind::Sys, format!("{what} for {} on {on} are in its settings.json there: change them in Crud-Code on {on}.", self.s.account.name));
+                self.note(Kind::Sys, format!("{what} for every project on {} on {on} are in its settings.json there, open in the editor (it checks them with Claude Code as you type). A project's own are in its .claude/settings.json and .claude/settings.local.json.", self.s.account.name));
             }
             "/hooks" | "/permissions" => {
                 fx.edit = Some(self.s.account.dir().join("settings.json"));

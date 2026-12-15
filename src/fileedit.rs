@@ -244,6 +244,8 @@ pub struct FileEditor {
     centre: bool,
     /// Where the version before a save is kept, for files opened to look at.
     keep_in: PathBuf,
+    /// Another computer's file, changed there: saved through its tab's host.
+    there: Option<crate::place::Place>,
     ta: TextArea,
     /// The file as last read or written (None: it isn't there).
     disk: Option<String>,
@@ -301,6 +303,16 @@ impl FileEditor {
         fe
     }
 
+    /// Another computer's file (`text`, read there; None: not there yet), to change there:
+    /// saved through `there`, its tab's place.
+    pub fn edit_away(path: &Path, text: Option<String>, computer: &str, claude_bin: &str, wake: Waker, there: crate::place::Place) -> FileEditor {
+        let who = format!("{} on {computer}", path.parent().map(|p| p.display().to_string()).unwrap_or_default());
+        let read = text.ok_or_else(|| std::io::Error::from(ErrorKind::NotFound));
+        let mut fe = FileEditor::build(path, name(path), who, Kind::of(path, Path::new("")), claude_bin, wake, read, true);
+        fe.there = Some(there);
+        fe
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn build(path: &Path, title: String, who: String, kind: Kind, claude_bin: &str, wake: Waker, read: std::io::Result<String>, away: bool) -> FileEditor {
         let (tx, rx) = channel();
@@ -327,6 +339,7 @@ impl FileEditor {
             lines: (None, 0),
             centre: false,
             keep_in: crate::config::state_dir().join("saved"),
+            there: None,
             saved_rev: ta.rev,
             ta,
             disk,
@@ -962,48 +975,28 @@ impl FileEditor {
                 _ => {}
             }
         }
-        let now = fs::read_to_string(&self.path).ok();
-        if !overwrite && now != self.disk {
-            self.ask = Some(Ask::Overwrite);
-            self.status = None;
-            return Out::default();
-        }
-        let target = crate::settings::resolve(&self.path);
-        if let Some(dir) = target.parent()
-            && !dir.is_dir()
-            && let Err(e) = fs::create_dir_all(dir)
-        {
-            self.say(format!("Not saved: can't make {}: {e}", dir.display()), 2);
-            return Out::default();
-        }
-        let had = target.exists();
-        // The version before: a config's beside it (.bak); any other file's in Crud-Code's state
-        // folder, so none are left among the user's files.
-        let kept = if !had {
-            None
-        } else if self.lang.is_some() {
-            match keep_previous(&target, &self.keep_in) {
-                Ok(p) => Some(p),
-                Err(e) => {
-                    self.say(format!("Not saved: couldn't keep the version before first: {e}"), 2);
-                    return Out::default();
-                }
-            }
-        } else {
-            let bak = crate::settings::bak_of(&target);
-            if let Err(e) = fs::copy(&target, &bak) {
-                self.say(format!("Not saved: couldn't keep a backup first: {e}"), 2);
+        let (text, code) = (self.ta.text(), self.lang.is_some());
+        let r = match &self.there {
+            Some(p) => p.save(&self.path, text, self.disk.as_deref(), overwrite, code),
+            None => write_file(&self.path, text, self.disk.as_deref(), overwrite, code, &self.keep_in),
+        };
+        let kept = match r {
+            Ok(kept) => kept,
+            Err(Unsaved::Changed) => {
+                self.ask = Some(Ask::Overwrite);
+                self.status = None;
                 return Out::default();
             }
-            Some(bak)
+            Err(Unsaved::Failed(e)) => {
+                self.say(format!("Not saved: {e}"), 2);
+                return Out::default();
+            }
         };
-        if let Err(e) = crate::settings::write_atomic(&target, self.ta.text().as_bytes()) {
-            self.say(format!("Not saved: {e}"), 2);
-            return Out::default();
-        }
         self.disk = Some(self.ta.text().to_string());
         self.saved_rev = self.ta.rev;
-        self.mtime = fs::metadata(&self.path).and_then(|m| m.modified()).ok();
+        if !self.away {
+            self.mtime = fs::metadata(&self.path).and_then(|m| m.modified()).ok();
+        }
         self.say(
             match kept {
                 Some(p) => format!("Saved. The previous version is in {}.", crate::config::tilde(&p)),
@@ -1771,6 +1764,42 @@ const MOST_KEPT: usize = 100;
 
 /// A copy of `target` as it is, in `dir` (Crud-Code's state folder's "saved", only its owner
 /// can read it), the oldest let go past MOST_KEPT: where it went.
+/// Why a file wasn't saved.
+#[derive(Debug, PartialEq)]
+pub enum Unsaved {
+    /// It changed on disk since it was read.
+    Changed,
+    Failed(String),
+}
+
+/// `text` saved to `path` (a link: to what it points at), unless it's changed on disk since it
+/// was read as `was` (None: it wasn't there) and not `overwrite`. The version before is kept: a
+/// code file's in `keep_in`, so none are left among the user's files; any other's beside it
+/// (.bak). Where that is, if there was one.
+pub fn write_file(path: &Path, text: &str, was: Option<&str>, overwrite: bool, code: bool, keep_in: &Path) -> Result<Option<PathBuf>, Unsaved> {
+    if !overwrite && fs::read_to_string(path).ok().as_deref() != was {
+        return Err(Unsaved::Changed);
+    }
+    let target = crate::settings::resolve(path);
+    if let Some(dir) = target.parent()
+        && !dir.is_dir()
+        && let Err(e) = fs::create_dir_all(dir)
+    {
+        return Err(Unsaved::Failed(format!("can't make {}: {e}", dir.display())));
+    }
+    let kept = if !target.exists() {
+        None
+    } else if code {
+        Some(keep_previous(&target, keep_in).map_err(|e| Unsaved::Failed(format!("couldn't keep the version before first: {e}")))?)
+    } else {
+        let bak = crate::settings::bak_of(&target);
+        fs::copy(&target, &bak).map_err(|e| Unsaved::Failed(format!("couldn't keep a backup first: {e}")))?;
+        Some(bak)
+    };
+    crate::settings::write_atomic(&target, text.as_bytes()).map_err(|e| Unsaved::Failed(e.to_string()))?;
+    Ok(kept)
+}
+
 fn keep_previous(target: &Path, dir: &Path) -> std::io::Result<PathBuf> {
     use std::os::unix::fs::DirBuilderExt;
     fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
@@ -1898,6 +1927,41 @@ mod tests {
     fn type_at_end(fe: &mut FileEditor, s: &str) {
         fe.ta.key(Key::End, CTRL, 1);
         fe.text_input(s);
+    }
+
+    #[test]
+    fn another_computers_settings_are_changed_there() {
+        let d = temp("away");
+        let f = d.join("settings.json");
+        fs::write(&f, "{\n  \"model\": \"opus\"\n}\n").unwrap();
+        // Its host: what a window asks, answered as the host answers it (here, as text).
+        let host = crate::place::Place::There(Arc::new(|q: serde_json::Value| {
+            let account = crate::config::Account { name: "t".into(), config_dir: Some("/nonexistent".into()), work: false };
+            let here = crate::place::Here { account, cwd: "/".into(), session: String::new(), opts: Default::default() };
+            let q: serde_json::Value = serde_json::from_str(&q.to_string()).unwrap();
+            let a = crate::place::serve(&here, &q).unwrap();
+            if a["ev"] == "error" { Err(a["error"].as_str().unwrap_or("").to_string()) } else { Ok(a) }
+        }));
+        let mut fe = FileEditor::edit_away(&f, Some(fs::read_to_string(&f).unwrap()), "other", "/nonexistent/claude", Arc::new(|| {}), host.clone());
+        assert!(!fe.read_only && fe.kind == Kind::Claude);
+        fe.ta.select(1, 1);
+        fe.text_input("\n  \"effortLevel\": \"high\",");
+        assert!(save(&mut fe));
+        assert!(fs::read_to_string(&f).unwrap().contains("effortLevel"));
+        assert_eq!(fs::read_to_string(d.join("settings.json.bak")).unwrap(), "{\n  \"model\": \"opus\"\n}\n");
+        // Changed there meanwhile: asked first, as here.
+        fs::write(&f, "{}").unwrap();
+        fe.text_input(" ");
+        assert!(!save(&mut fe));
+        assert_eq!(fe.ask, Some(Ask::Overwrite));
+        assert_eq!(fs::read_to_string(&f).unwrap(), "{}");
+        // Not there yet: made.
+        let new = d.join("sub/settings.json");
+        let mut fe = FileEditor::edit_away(&new, None, "other", "/nonexistent/claude", Arc::new(|| {}), host);
+        fe.text_input("{}");
+        assert!(save(&mut fe));
+        assert_eq!(fs::read_to_string(&new).unwrap(), "{}");
+        fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

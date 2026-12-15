@@ -111,6 +111,13 @@ impl Here {
         std::fs::OpenOptions::new().create(true).append(true).open(self.cwd.join("CLAUDE.md")).and_then(|mut f| writeln!(f, "- {note}")).map_err(|e| format!("could not write ./CLAUDE.md: {e}"))
     }
 
+    /// The account's own settings.json, and what's in it (None: not there yet).
+    fn settings_file(&self) -> (PathBuf, Option<String>) {
+        let p = self.account.dir().join("settings.json");
+        let text = std::fs::read_to_string(&p).ok();
+        (p, text)
+    }
+
     fn mcp(&self, args: &[String]) -> (bool, String) {
         let mut cmd = self.opts.claude_command();
         cmd.arg("mcp").args(args);
@@ -209,6 +216,32 @@ impl Place {
         }
     }
 
+    /// The tab's account's own settings.json on its computer (/hooks, /permissions), and what's
+    /// in it (None: not there yet).
+    pub fn settings_file(&self) -> Result<(PathBuf, Option<String>), String> {
+        match self {
+            Place::Here(h) => Ok(h.settings_file()),
+            Place::There(ask) => {
+                let v = ask(json!({"op": "settings"}))?;
+                Ok((PathBuf::from(v["path"].as_str().unwrap_or("")), v["text"].as_str().map(String::from)))
+            }
+        }
+    }
+
+    /// A file on the tab's computer saved from an editor here (fileedit::write_file there):
+    /// where the version before is kept, if there was one.
+    pub fn save(&self, path: &Path, text: &str, was: Option<&str>, overwrite: bool, code: bool) -> Result<Option<PathBuf>, crate::fileedit::Unsaved> {
+        use crate::fileedit::Unsaved;
+        match self {
+            Place::Here(_) => save_here(path, text, was, overwrite, code),
+            Place::There(ask) => match ask(json!({"op": "save", "path": path, "text": text, "was": was, "overwrite": overwrite, "code": code})) {
+                Ok(v) if v["changed"] == true => Err(Unsaved::Changed),
+                Ok(v) => Ok(v["kept"].as_str().map(PathBuf::from)),
+                Err(e) => Err(Unsaved::Failed(e)),
+            },
+        }
+    }
+
     /// `#note`: a line added to the folder's CLAUDE.md, on its computer.
     pub fn memory(&self, note: &str) -> Result<(), String> {
         match self {
@@ -286,6 +319,15 @@ pub fn serve(here: &Here, v: &Value) -> Option<Value> {
         "bang" => ran("bang", here.bang(v["cmd"].as_str().unwrap_or(""))),
         "memory" => done(here.memory(v["note"].as_str().unwrap_or(""))),
         "worktrees" => json!({"ev": "worktrees", "text": crate::worktree::listing(&here.cwd)}),
+        "settings" => {
+            let (path, text) = here.settings_file();
+            json!({"ev": "settings", "path": path, "text": text})
+        }
+        "save" => match save_here(Path::new(v["path"].as_str().unwrap_or("")), v["text"].as_str().unwrap_or(""), v["was"].as_str(), v["overwrite"] == true, v["code"] == true) {
+            Ok(kept) => json!({"ev": "saved", "kept": kept}),
+            Err(crate::fileedit::Unsaved::Changed) => json!({"ev": "saved", "changed": true}),
+            Err(crate::fileedit::Unsaved::Failed(e)) => error(e),
+        },
         "mcp" => ran("mcp", here.mcp(&strings(&v["args"]))),
         "logout" => ran("logout", here.logout()),
         "notes" => json!({"ev": "notes", "text": here.release_notes()}),
@@ -293,6 +335,16 @@ pub fn serve(here: &Here, v: &Value) -> Option<Value> {
         "ls" => ls_answer(v),
         _ => return None,
     })
+}
+
+/// A file saved here from an editor (its own computer's or another's): a full path, and never a
+/// credentials file (the editor doesn't open those).
+fn save_here(path: &Path, text: &str, was: Option<&str>, overwrite: bool, code: bool) -> Result<Option<PathBuf>, crate::fileedit::Unsaved> {
+    use crate::fileedit::Unsaved;
+    if !path.is_absolute() || crate::fileedit::refused(path) {
+        return Err(Unsaved::Failed(format!("{} isn't a file to save from here", path.display())));
+    }
+    crate::fileedit::write_file(path, text, was, overwrite, code, &crate::config::state_dir().join("saved"))
 }
 
 /// `ls`: a folder's subfolders (a path typed on the New tab page), or with `files` its entries
@@ -568,6 +620,26 @@ mod tests {
             assert_eq!(a, b, "memory {note:?}");
         }
         assert_eq!(std::fs::read_to_string(h.cwd.join("CLAUDE.md")).unwrap(), "- first\n- first\n- second\n- second\n");
+        // The account's settings.json (not there yet, then there), and a file saved from an
+        // editor: new, changed meanwhile, over it, and never a credentials file or a relative path.
+        let [a, b] = both.map(|p| p.settings_file());
+        assert_eq!((&a, &b), (&Ok((h.account.dir().join("settings.json"), None)), &a));
+        std::fs::write(h.account.dir().join("settings.json"), "{}").unwrap();
+        let [a, b] = both.map(|p| p.settings_file());
+        assert_eq!((&a, &b), (&Ok((h.account.dir().join("settings.json"), Some("{}".to_string()))), &a));
+        use crate::fileedit::Unsaved;
+        for (i, p) in both.iter().enumerate() {
+            let f = h.cwd.join(format!("saved{i}.json"));
+            assert_eq!(p.save(&f, "{\"a\": 1}", None, false, false), Ok(None), "a new file");
+            assert_eq!(p.save(&f, "{\"a\": 2}", Some("{}"), false, false), Err(Unsaved::Changed), "changed since it was read");
+            assert_eq!(p.save(&f, "{\"a\": 2}", Some("{\"a\": 1}"), false, false), Ok(Some(crate::settings::bak_of(&f))));
+            assert_eq!(std::fs::read_to_string(&f).unwrap(), "{\"a\": 2}");
+            assert_eq!(std::fs::read_to_string(crate::settings::bak_of(&f)).unwrap(), "{\"a\": 1}");
+            assert_eq!(p.save(&f, "{}", Some("old"), true, false).map(|k| k.is_some()), Ok(true), "over it");
+            assert!(matches!(p.save(Path::new("rel.json"), "{}", None, false, false), Err(Unsaved::Failed(_))));
+            assert!(matches!(p.save(&h.account.dir().join(".credentials.json"), "{}", None, true, false), Err(Unsaved::Failed(_))));
+        }
+        assert!(!h.account.dir().join(".credentials.json").exists());
         let [a, b] = both.map(|p| p.mcp(&["list".into()]));
         assert_eq!((&a, &b), (&(true, "mcp list\n".to_string()), &a));
         let [a, b] = both.map(|p| p.logout());

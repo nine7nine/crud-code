@@ -1293,6 +1293,14 @@ enum HostDone {
         /// A branch from before a prompt: what came before it, the prompt, and the tab it's of.
         branch: Option<(Vec<session::Block>, String, String)>,
     },
+    /// Another computer's settings.json for tab `pane`'s editor (at `key`), read there; saved
+    /// there through `place`.
+    Edit {
+        pane: u64,
+        key: &'static str,
+        got: Result<(PathBuf, Option<String>), String>,
+        place: place::Place,
+    },
     /// A host's word for the tab you're on (a tab ended there kept its worktree).
     Note(String),
     /// A host's answer for tab `pane` to show (`dirs`: its /add-dir folders there now).
@@ -2070,6 +2078,38 @@ impl App {
         self.dirty = true;
     }
 
+    /// /hooks or /permissions in another computer's tab `tab`: its account's settings.json read
+    /// there, for the editor.
+    fn edit_there(&mut self, tab: usize, key: &'static str) {
+        let Some(p) = self.panes.get(tab) else { return };
+        let (place, pane) = (p.s.place(), p.id);
+        let (tx, wake) = (self.host_tx.clone(), self.waker.clone());
+        std::thread::spawn(move || {
+            let got = place.settings_file();
+            let _ = tx.send(HostDone::Edit { pane, key, got, place });
+            wake();
+        });
+    }
+
+    /// That file, read: in the editor, at `key`.
+    fn edit_away(&mut self, pane: u64, key: &str, got: Result<(PathBuf, Option<String>), String>, place: place::Place) {
+        let Some(i) = self.panes.iter().position(|p| p.id == pane) else { return };
+        let (path, text) = match got {
+            Ok(r) => r,
+            Err(e) => return self.panes[i].s.note(session::Kind::Error, e),
+        };
+        if self.page_kept() {
+            return;
+        }
+        let computer = self.panes[i].s.remote_name.clone().unwrap_or_default();
+        let mut fe = fileedit::FileEditor::edit_away(&path, text, &computer, &self.bin, self.waker.clone(), place);
+        fe.find_key(key);
+        self.page = Some(Page::File(Box::new(fe), pane));
+        self.keys = None;
+        self.set_pointer(ui::Pointer::Arrow);
+        self.dirty = true;
+    }
+
     /// The git page for tab `tab`'s folder (or `dir`), git run in the tab's sandbox; the changes
     /// not committed first if `changes`.
     fn open_git(&mut self, tab: usize, dir: Option<PathBuf>, changes: bool) {
@@ -2838,6 +2878,7 @@ impl App {
                 HostDone::View { pane, line, got } => self.viewed_away(pane, line, got),
                 HostDone::History { host, tab, text } => self.history_arrived(&host, tab, &text),
                 HostDone::Failed(e) => self.host_error(&e),
+                HostDone::Edit { pane, key, got, place } => self.edit_away(pane, key, got, place),
                 HostDone::Note(n) => {
                     if let Some(p) = self.panes.get_mut(self.current) {
                         p.s.note(session::Kind::Sys, n);
@@ -3214,6 +3255,9 @@ impl App {
             if let (Some(key), Some(Page::Settings(st))) = (fx.edit_at, &mut self.page) {
                 st.editor_find_key(key);
             }
+        }
+        if let Some(key) = fx.edit_there {
+            self.edit_there(tab, key);
         }
         if fx.settings {
             self.toggle_settings();
