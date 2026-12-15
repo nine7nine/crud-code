@@ -726,7 +726,7 @@ impl Host {
                 let o = &t.s.opts;
                 json!({"id": t.id, "seq": t.seq, "account": t.s.account.name, "cwd": t.s.cwd, "session": t.s.session_id, "name": t.s.name,
                     "scratch": t.s.scratch, "kept": t.s.kept, "scratch_name": t.s.scratch_name, "scratch_ids": t.s.scratch_ids,
-                    "model": o.model, "effort": o.effort, "add_dirs": o.add_dirs, "autocompact": o.autocompact, "mode": t.s.permission_mode})
+                    "model": o.model, "effort": o.effort, "add_dirs": o.add_dirs, "autocompact": o.autocompact, "mode": t.s.permission_mode, "remote": t.s.remote.kept()})
             })
             .collect();
         let file = crate::config::state_dir().join(format!("host-handover-{}.json", std::process::id()));
@@ -779,6 +779,7 @@ impl Host {
             if let Some(m) = t["mode"].as_str() {
                 s.permission_mode = m.to_string();
             }
+            s.remote.keep(t["remote"].as_bool());
             crate::prepare(&mut s, &self.cfg);
             s.opts.autocompact = t["autocompact"].as_str().map(String::from);
             s.handoff_tool = false;

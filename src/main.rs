@@ -3427,8 +3427,12 @@ impl App {
             return;
         }
         // (A host's tabs are the host's: opened here again, they'd be a second engine on them.)
-        let tabs: Vec<reopen::Saved> =
-            self.panes.iter().filter(|p| p.s.hosted.is_none()).map(|p| reopen::Saved { account: p.s.account.name.clone(), cwd: p.s.cwd.clone(), session: p.s.session_id.clone() }).collect();
+        let tabs: Vec<reopen::Saved> = self
+            .panes
+            .iter()
+            .filter(|p| p.s.hosted.is_none())
+            .map(|p| reopen::Saved { account: p.s.account.name.clone(), cwd: p.s.cwd.clone(), session: p.s.session_id.clone(), remote: p.s.remote.kept() })
+            .collect();
         let current = self.current.min(tabs.len().saturating_sub(1));
         if tabs != self.reopen.tabs || current != self.reopen.current {
             (self.reopen.tabs, self.reopen.current) = (tabs, current);
@@ -3463,10 +3467,17 @@ impl App {
             if !t.cwd.is_dir() {
                 continue;
             }
+            let had = self.panes.len();
             if t.session.is_empty() {
                 self.spawn_tab(account, t.cwd.clone());
             } else {
                 self.open_resumed(account, t.cwd.clone(), &t.session);
+            }
+            // Remote Control as it was (off, what's said here wouldn't reach the app).
+            if self.panes.len() > had
+                && let Some(p) = self.panes.last_mut()
+            {
+                p.s.remote.keep(t.remote);
             }
         }
         if !self.panes.is_empty() {

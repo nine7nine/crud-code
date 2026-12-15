@@ -325,6 +325,20 @@ pub struct Remote {
     pub url: Option<String>,
 }
 
+impl Remote {
+    /// What's kept of it when the tab is opened again or handed over: on (true), turned off in
+    /// this tab (false), or neither. (Off, nothing reaches the app: what's said meanwhile never
+    /// shows there.)
+    pub fn kept(&self) -> Option<bool> {
+        if self.on { Some(true) } else { self.declined.then_some(false) }
+    }
+
+    /// As kept (before its engine starts: it's turned on as the engine says it can be).
+    pub fn keep(&mut self, kept: Option<bool>) {
+        (self.on, self.declined) = (kept == Some(true), kept == Some(false));
+    }
+}
+
 /// A task running in the background (a shell command, a subagent, …), as the engine lists them.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Task {
@@ -747,6 +761,10 @@ impl Session {
                     self.perm = None;
                     self.status = "responding".into();
                 }
+            }
+            // (So a host turns it on again when it starts the engine again, or hands it over.)
+            Some("control_request") if v["request"]["subtype"] == "remote_control" => {
+                self.remote.keep(Some(v["request"]["enabled"] == true));
             }
             Some("control_request") if v["request"]["subtype"] == "interrupt" => {
                 self.busy = false;
@@ -1768,7 +1786,10 @@ impl Session {
                 if r.remote_available && (self.remote.on || (r.remote_auto && !self.remote.declined)) {
                     self.remote.on = true;
                     self.remote.state = "connecting".into();
-                    self.request(Req::Remote { on: true });
+                    // (A host's tab: the host turns it on, once; a window shows it.)
+                    if self.hosted.is_none() {
+                        self.request(Req::Remote { on: true });
+                    }
                 }
                 self.init = Some(r);
                 if !self.busy {
@@ -3169,6 +3190,7 @@ mod tests {
 
     #[test]
     fn remote_control_follows_the_account_and_messages_from_elsewhere_show() {
+        let asked_on = |s: &Session| s.sink.iter().flatten().filter(|v| v["request"]["subtype"] == "remote_control" && v["request"]["enabled"] == true).count();
         let mut s = session();
         let init = |auto: bool| json!({"type": "control_response", "response": {"subtype": "success", "request_id": "i", "response": {"commands": [], "claude_code_version": "x", "remote_control_available": true, "remote_control_auto_enable": auto}}});
         // The account wants it for every session: on by itself.
@@ -3187,6 +3209,22 @@ mod tests {
         s.set_remote(true);
         feed(&mut s, init(false));
         assert!(s.remote.on);
+        // Kept for the tab's next opening (or its host's successor), and as it was there: on, or
+        // turned off even though the account asks for it.
+        for (kept, auto, on) in [(Some(true), false, true), (Some(false), true, false), (None, true, true), (None, false, false)] {
+            let mut again = sinking();
+            again.remote.keep(kept);
+            feed(&mut again, init(auto));
+            assert_eq!(again.remote.on, on, "{kept:?}, the account's: {auto}");
+            assert_eq!(asked_on(&again), usize::from(on));
+        }
+        // A host's tab in a window: the host turns it on (once); the window only shows it.
+        let mut shown = sinking();
+        shown.hosted = Some(false);
+        shown.remote.keep(Some(true));
+        feed(&mut shown, init(true));
+        assert!(shown.remote.on);
+        assert_eq!(asked_on(&shown), 0);
 
         // A prompt typed in the Claude app starts a turn here: shown, and the tab is busy.
         feed(&mut s, json!({"type": "user", "isReplay": true, "origin": {"kind": "human"}, "message": {"role": "user", "content": "how far along?"}}));

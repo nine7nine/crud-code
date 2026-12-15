@@ -364,6 +364,10 @@ fn an_update_hands_the_tabs_to_the_new_host() {
     };
     a.send(json!({"op": "send", "tab": tab, "line": message("are you there?")}));
     answered(&mut a, &rig, "before the update");
+    // Remote Control turned on from the window: the host knows, and turns it on again after.
+    let bridged = |l: &Value| l["lines"].as_array().is_some_and(|l| l.iter().any(|e| e["o"]["subtype"] == "bridge_state" && e["o"]["state"] == "connected"));
+    a.send(json!({"op": "send", "tab": tab, "line": {"type": "control_request", "request_id": "rc1", "request": {"subtype": "remote_control", "enabled": true}}}));
+    a.until("Remote Control on", |v| v["ev"] == "log" && bridged(v));
     rig.update();
     // The old host lets its windows go once it hands over (its tabs idle).
     let until = Instant::now() + Duration::from_secs(30);
@@ -379,6 +383,7 @@ fn an_update_hands_the_tabs_to_the_new_host() {
     assert_eq!(t["session"], "abc");
     // And it goes on working: a message sent is answered.
     b.ask(json!({"op": "attach", "tab": tab, "from": 0}));
+    b.until("Remote Control on again", |v| v["ev"] == "log" && bridged(v));
     b.send(json!({"op": "send", "tab": tab, "line": message("still there?")}));
     answered(&mut b, &rig, "after the hand-over");
     // A newer host doesn't need a newer window's help to know it was updated: it said so.

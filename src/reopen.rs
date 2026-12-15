@@ -13,6 +13,8 @@ pub struct Saved {
     pub cwd: PathBuf,
     /// Its conversation's id (empty: none yet; it opens new).
     pub session: String,
+    /// Remote Control: on, turned off in the tab, or neither (session::Remote::kept).
+    pub remote: Option<bool>,
 }
 
 /// The switch, and the tabs as they were last (none with the switch off).
@@ -41,7 +43,12 @@ pub fn save(s: &State) {
 fn read(path: &Path) -> State {
     let Some(v) = std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else { return State::default() };
     let tab = |t: &Value| {
-        Some(Saved { account: t.get("account")?.as_str()?.to_string(), cwd: PathBuf::from(t.get("cwd")?.as_str()?), session: t.get("session").and_then(Value::as_str).unwrap_or("").to_string() })
+        Some(Saved {
+            account: t.get("account")?.as_str()?.to_string(),
+            cwd: PathBuf::from(t.get("cwd")?.as_str()?),
+            session: t.get("session").and_then(Value::as_str).unwrap_or("").to_string(),
+            remote: t.get("remote").and_then(Value::as_bool),
+        })
     };
     State {
         on: v.get("on").and_then(Value::as_bool).unwrap_or(false),
@@ -55,7 +62,20 @@ fn write(path: &Path, s: &State) {
     if let Some(d) = path.parent() {
         let _ = std::fs::create_dir_all(d);
     }
-    let tabs: Vec<Value> = if s.on { s.tabs.iter().map(|t| json!({"account": t.account, "cwd": t.cwd.to_string_lossy(), "session": t.session})).collect() } else { Vec::new() };
+    let tabs: Vec<Value> = if s.on {
+        s.tabs
+            .iter()
+            .map(|t| {
+                let mut v = json!({"account": t.account, "cwd": t.cwd.to_string_lossy(), "session": t.session});
+                if let Some(r) = t.remote {
+                    v["remote"] = json!(r);
+                }
+                v
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let v = json!({"on": s.on, "tabs": tabs, "current": if s.on { s.current } else { 0 }});
     let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
     if std::fs::write(&tmp, v.to_string()).is_ok() {
@@ -73,8 +93,9 @@ mod tests {
         let path = dir.join("tabs.json");
         assert_eq!(read(&path), State::default(), "never kept: off, none");
         let tabs = vec![
-            Saved { account: "personal".into(), cwd: "/home/u/proj".into(), session: "0b0b0b0b-1111-4222-8333-444455556666".into() },
-            Saved { account: "work".into(), cwd: "/home/u/work repo".into(), session: String::new() },
+            Saved { account: "personal".into(), cwd: "/home/u/proj".into(), session: "0b0b0b0b-1111-4222-8333-444455556666".into(), remote: Some(true) },
+            Saved { account: "work".into(), cwd: "/home/u/work repo".into(), session: String::new(), remote: None },
+            Saved { account: "work".into(), cwd: "/home/u/other".into(), session: String::new(), remote: Some(false) },
         ];
         let on = State { on: true, tabs, current: 1 };
         write(&path, &on);
