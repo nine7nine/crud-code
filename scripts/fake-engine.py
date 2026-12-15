@@ -27,7 +27,7 @@ under the config dir and the folder; they needn't exist) and a window of --autoc
 It reads and writes nothing but stdin and stdout.
 
 `fake-engine.py agents --json` lists running sessions as `claude agents --json` does: the JSON in
-FAKE_AGENTS, else made-up ones (one if CLAUDE_CONFIG_DIR's last part starts with "w", as for a
+FAKE_AGENTS, else in the file FAKE_AGENTS_FILE if it's there, else made-up ones (one if CLAUDE_CONFIG_DIR's last part starts with "w", as for a
 work account; else two). FAKE_SESSION fixes this engine's session id (so a listed session can be
 one of the tabs).
 
@@ -66,6 +66,12 @@ def agents():
     if os.environ.get("FAKE_AGENTS"):
         sys.stdout.write(os.environ["FAKE_AGENTS"] + "\n")
         return
+    try:
+        with open(os.environ.get("FAKE_AGENTS_FILE", "")) as f:
+            sys.stdout.write(f.read() + "\n")
+        return
+    except OSError:
+        pass
     now = int(time.time() * 1000)
     home = os.path.expanduser("~")
     work = os.path.basename(os.environ.get("CLAUDE_CONFIG_DIR", "").rstrip("/")).startswith("w")

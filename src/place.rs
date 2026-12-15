@@ -284,6 +284,73 @@ fn read(base: &Path, path: &Path) -> Result<Read, String> {
     Ok(Read::Text(path, String::from_utf8_lossy(&b).into_owned()))
 }
 
+// ------------------------------------------------- a computer's, for the New tab page ---
+//
+// Not a tab's: what a computer has to start tabs with. The page keeps its own state for each
+// computer while it asks; the questions and answers are these.
+
+/// What the New tab page needs to start tabs on a computer: its accounts (`default` first
+/// picked), the folder mappings, the folders worth offering (launcher.rs reads them) and its home.
+pub struct Info {
+    pub accounts: Vec<Account>,
+    pub default: String,
+    pub folders: Vec<(PathBuf, String)>,
+    pub entries: Value,
+    pub home: PathBuf,
+}
+
+/// `launcher`: this computer's.
+pub fn info_answer(cfg: &crate::config::Config) -> Value {
+    let accounts: Vec<Value> = cfg.accounts.iter().map(|a| json!({"name": a.name, "work": a.is_work()})).collect();
+    let folders: Vec<Value> = cfg.folders.iter().map(|(p, a)| json!([p, a])).collect();
+    json!({"ev": "launcher", "accounts": accounts, "default": cfg.default_account, "folders": folders, "entries": crate::launcher::gather_wire(cfg), "home": crate::config::home()})
+}
+
+/// Another computer's (its accounts' folders are there: none of them here).
+pub fn read_info(v: &Value) -> Info {
+    Info {
+        accounts: v["accounts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|a| Some(Account { name: a["name"].as_str()?.to_string(), config_dir: None, work: a["work"].as_bool() == Some(true) }))
+            .collect(),
+        default: v["default"].as_str().unwrap_or("").to_string(),
+        folders: v["folders"].as_array().into_iter().flatten().filter_map(|f| Some((PathBuf::from(f[0].as_str()?), f[1].as_str()?.to_string()))).collect(),
+        entries: v["entries"].clone(),
+        home: PathBuf::from(v["home"].as_str().unwrap_or("/")),
+    }
+}
+
+/// `running`: the sessions running there, and which of them are its host's tabs (`mine`: by
+/// either id a tab is known by; that tab's number, each in the sessions' order).
+pub fn running_answer(live: &[crate::running::Live], mine: &std::collections::HashMap<String, u64>, errors: &[String]) -> Value {
+    let tabs: Vec<Option<u64>> = live.iter().map(|l| mine.get(&l.session).copied()).collect();
+    json!({"ev": "running", "live": live, "tabs": tabs, "errors": errors})
+}
+
+pub fn read_running(v: &Value) -> (Vec<crate::running::Live>, Vec<Option<u64>>, Vec<String>) {
+    (
+        serde_json::from_value(v["live"].clone()).unwrap_or_default(),
+        v["tabs"].as_array().into_iter().flatten().map(Value::as_u64).collect(),
+        serde_json::from_value(v["errors"].clone()).unwrap_or_default(),
+    )
+}
+
+/// `search`: past conversations there with `words`.
+pub fn search_answer(words: &str, found: &[crate::search::Found]) -> Value {
+    json!({"ev": "search", "words": words, "found": found})
+}
+
+pub fn read_search(v: &Value) -> (String, Vec<crate::search::Found>) {
+    (v["words"].as_str().unwrap_or("").to_string(), serde_json::from_value(v["found"].clone()).unwrap_or_default())
+}
+
+/// `ls` without files: whether the folder is there, and its folders.
+pub fn read_dirs(v: &Value) -> (bool, Vec<String>) {
+    (v["ok"].as_bool() == Some(true), serde_json::from_value(v["names"].clone()).unwrap_or_default())
+}
+
 /// A transcript's first `len` bytes (at most its last TRANSCRIPT_MAX of them, from a line's
 /// start).
 pub fn transcript_end(path: &Path, len: u64) -> String {
@@ -411,6 +478,46 @@ mod tests {
         let none = Here { session: String::new(), ..h.clone() };
         let [a, b] = [Place::Here(Box::new(none.clone())), through_host(&none)].map(|p| p.rename("x"));
         assert!(a.is_err() && a == b);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// What the New tab page asks a computer reads back, from the host's answer sent as text, as
+    /// what the computer has.
+    #[test]
+    fn a_computers_answers_read_back_as_what_it_has() {
+        let wire = |v: Value| -> Value { serde_json::from_str(&v.to_string()).unwrap() };
+        let (root, h) = here("computer");
+        // Its accounts, folders and home.
+        let mut cfg = crate::config::Config::load_from(&root.join("none.json"));
+        cfg.accounts = vec![h.account.clone(), Account { name: "work".into(), config_dir: Some(root.join("w")), work: true }];
+        cfg.default_account = "work".into();
+        cfg.folders = vec![(h.cwd.clone(), "personal".into())];
+        let sent = info_answer(&cfg);
+        let i = read_info(&wire(sent.clone()));
+        assert_eq!(i.accounts.iter().map(|a| (a.name.as_str(), a.work)).collect::<Vec<_>>(), [("personal", false), ("work", true)]);
+        assert_eq!((i.default.as_str(), i.folders.as_slice(), i.home), ("work", cfg.folders.as_slice(), crate::config::home()));
+        assert_eq!(i.entries, sent["entries"]);
+        // What runs there, and which of them are its tabs: by conversation, or by the id one runs
+        // under before it has one.
+        let live = crate::running::parse_live(
+            1,
+            r#"[{"pid":7,"sessionId":"s-old","name":"a","cwd":"/p","kind":"interactive","status":"idle","startedAt":1},
+                {"pid":8,"sessionId":"s-new","name":"","cwd":"/q","kind":"interactive","status":"busy","startedAt":2},
+                {"pid":9,"sessionId":"s-other","name":"b","cwd":"/r","kind":"background","status":"idle","startedAt":3}]"#,
+        );
+        assert_eq!(live.len(), 3);
+        let mine = [("s-old".to_string(), 4), ("s-new".to_string(), 5)].into_iter().collect();
+        let (l, tabs, errors) = read_running(&wire(running_answer(&live, &mine, &["work: not logged in".into()])));
+        assert_eq!((l, tabs, errors), (live, vec![Some(4), Some(5), None], vec!["work: not logged in".to_string()]));
+        // Past conversations with the words.
+        let found = crate::search::Index::default().search(std::slice::from_ref(&h.account), "second", 10);
+        assert_eq!(found.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(), ["def"]);
+        assert_eq!(read_search(&wire(search_answer("second", &found))), ("second".to_string(), found));
+        // A folder's folders (a host answers `ls` for both pages).
+        let (ok, names) = read_dirs(&wire(ls_answer(&json!({"path": h.cwd}))));
+        assert!(ok);
+        assert!(names.contains(&"sub".to_string()) && !names.contains(&"notes.txt".to_string()), "{names:?}");
+        assert!(!read_dirs(&wire(ls_answer(&json!({"path": root.join("gone")})))).0);
         std::fs::remove_dir_all(&root).unwrap();
     }
 

@@ -455,17 +455,9 @@ impl Launcher {
                 ready: false,
                 error: None,
             });
-            self.ask_away(json!({"op": "launcher"}), |v| Said::Info {
-                accounts: v["accounts"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|a| Some(Account { name: a["name"].as_str()?.to_string(), config_dir: None, work: a["work"].as_bool() == Some(true) }))
-                    .collect(),
-                default: v["default"].as_str().unwrap_or("").to_string(),
-                folders: v["folders"].as_array().into_iter().flatten().filter_map(|f| Some((PathBuf::from(f[0].as_str()?), f[1].as_str()?.to_string()))).collect(),
-                entries: entries_from_wire(&v["entries"]),
-                home: PathBuf::from(v["home"].as_str().unwrap_or("/")),
+            self.ask_away(json!({"op": "launcher"}), |v| {
+                let i = crate::place::read_info(&v);
+                Said::Info { accounts: i.accounts, default: i.default, folders: i.folders, entries: entries_from_wire(&i.entries), home: i.home }
             });
             if self.view == View::Usage {
                 self.view = View::Folders;
@@ -600,9 +592,7 @@ impl Launcher {
         if let Some(a) = &mut self.away {
             a.live_asked = Some(Instant::now());
             self.ask_away(json!({"op": "running"}), |v| {
-                let live = serde_json::from_value(v["live"].clone()).unwrap_or_default();
-                let tabs = v["tabs"].as_array().into_iter().flatten().map(Value::as_u64).collect();
-                let errors = serde_json::from_value(v["errors"].clone()).unwrap_or_default();
+                let (live, tabs, errors) = crate::place::read_running(&v);
                 Said::Live { live, tabs, errors }
             });
             return;
@@ -658,9 +648,9 @@ impl Launcher {
         if let Some(a) = &mut self.away {
             a.searching = !q.trim().is_empty();
             if a.searching {
-                self.ask_away(json!({"op": "search", "words": q}), |v| Said::Found {
-                    words: v["words"].as_str().unwrap_or("").to_string(),
-                    found: serde_json::from_value(v["found"].clone()).unwrap_or_default(),
+                self.ask_away(json!({"op": "search", "words": q}), |v| {
+                    let (words, found) = crate::place::read_search(&v);
+                    Said::Found { words, found }
                 });
             }
         } else {
@@ -807,10 +797,9 @@ impl Launcher {
                     a.dirs_asked = Some(dir.clone());
                 }
                 let asked = dir.clone();
-                self.ask_away(json!({"op": "ls", "path": dir}), move |v| Said::Dirs {
-                    dir: asked,
-                    ok: v["ok"].as_bool() == Some(true),
-                    names: serde_json::from_value(v["names"].clone()).unwrap_or_default(),
+                self.ask_away(json!({"op": "ls", "path": dir}), move |v| {
+                    let (ok, names) = crate::place::read_dirs(&v);
+                    Said::Dirs { dir: asked, ok, names }
                 });
             }
             if let Some((_, ok, names)) = listed {

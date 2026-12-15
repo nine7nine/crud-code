@@ -69,6 +69,7 @@ impl Rig {
             .env("XDG_RUNTIME_DIR", self.root.join("run"))
             .env("CRUD_CLAUDE_BIN", fake)
             .env("FAKE_LATE_INIT", "1")
+            .env("FAKE_AGENTS_FILE", self.root.join("agents.json"))
             .env_remove("CLAUDE_CONFIG_DIR")
     }
 
@@ -237,6 +238,22 @@ fn a_new_tab_and_a_copy_run_under_ids_known_at_once() {
     // Resumed as itself: under its own.
     w.send(json!({"op": "restart", "tab": tab, "resume": "def"}));
     assert_eq!(listed(&mut w)["runs_as"], "def");
+}
+
+#[test]
+fn running_sessions_that_are_tabs_are_known_before_their_first_message() {
+    let Some(mut rig) = Rig::new("running") else { return };
+    rig.start();
+    let (mut w, _) = rig.window();
+    let tab = w.ask(json!({"op": "new", "account": "", "cwd": rig.proj}))["tab"].as_u64().unwrap();
+    let runs_as = w.tabs().into_iter().find(|t| t["tab"] == tab).unwrap()["runs_as"].as_str().unwrap_or("").to_string();
+    assert_eq!(runs_as.len(), 36);
+    // What `claude agents` lists: this tab, by the id it runs under, and another session.
+    let live = |id: &str, pid: u32| json!({"pid": pid, "sessionId": id, "name": "", "cwd": rig.proj, "kind": "interactive", "status": "idle", "startedAt": 1});
+    std::fs::write(rig.root.join("agents.json"), json!([live(&runs_as, 7), live("someone-else", 8)]).to_string()).unwrap();
+    let r = w.ask(json!({"op": "running"}));
+    let said: Vec<(&str, Option<u64>)> = r["live"].as_array().unwrap().iter().zip(r["tabs"].as_array().unwrap()).map(|(l, t)| (l["session"].as_str().unwrap_or(""), t.as_u64())).collect();
+    assert!(!said.is_empty() && said.iter().all(|&(s, t)| t == (s == runs_as).then_some(tab)), "{r}");
 }
 
 #[test]

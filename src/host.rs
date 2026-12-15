@@ -509,11 +509,7 @@ impl Host {
             "launcher" => {
                 self.cfg = crate::config::Config::load();
                 let cfg = self.cfg.clone();
-                self.later(c, v, move || {
-                    let accounts: Vec<Value> = cfg.accounts.iter().map(|a| json!({"name": a.name, "work": a.is_work()})).collect();
-                    let folders: Vec<Value> = cfg.folders.iter().map(|(p, a)| json!([p, a])).collect();
-                    json!({"ev": "launcher", "accounts": accounts, "default": cfg.default_account, "folders": folders, "entries": crate::launcher::gather_wire(&cfg), "home": crate::config::home()})
-                });
+                self.later(c, v, move || crate::place::info_answer(&cfg));
                 None
             }
             // The git page of a window on another computer: git run here, in the tab's sandbox.
@@ -533,22 +529,20 @@ impl Host {
             "ls" => Some(crate::place::ls_answer(v)),
             // The Claude sessions running here, on each account (this host's tabs said so).
             "running" => {
-                let mine: HashMap<String, u64> = self.tabs.iter().filter(|t| !t.s.session_id.is_empty()).map(|t| (t.s.session_id.clone(), t.id)).collect();
+                // (A tab is known by its conversation, and by the id its engine runs under before
+                // it has one.)
+                let mine: HashMap<String, u64> = self.tabs.iter().flat_map(|t| [&t.s.session_id, &t.s.engine_id].into_iter().filter(|s| !s.is_empty()).map(move |s| (s.clone(), t.id))).collect();
                 let (bin, accounts) = (self.bin.clone(), self.cfg.accounts.clone());
                 self.later(c, v, move || {
                     let (live, errors) = crate::running::list_running(&bin, &accounts);
-                    let tabs: Vec<Value> = live.iter().map(|l| mine.get(&l.session).map_or(Value::Null, |t| json!(t))).collect();
-                    json!({"ev": "running", "live": live, "tabs": tabs, "errors": errors})
+                    crate::place::running_answer(&live, &mine, &errors)
                 });
                 None
             }
             // Past conversations here with these words, on any account.
             "search" => {
                 let (index, accounts, words) = (self.index.clone(), self.cfg.accounts.clone(), v["words"].as_str().unwrap_or("").to_string());
-                self.later(c, v, move || {
-                    let found = lock(&index).search(&accounts, &words, 200);
-                    json!({"ev": "search", "words": words, "found": found})
-                });
+                self.later(c, v, move || crate::place::search_answer(&words, &lock(&index).search(&accounts, &words, 200)));
                 None
             }
             // A live panel's figures now (a window on another computer showing it asks each second).
