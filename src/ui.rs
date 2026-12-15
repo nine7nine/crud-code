@@ -1159,7 +1159,8 @@ impl Pane {
                 if !self.ed.is_empty() {
                     self.ed.paste("\n");
                 }
-                self.ed.paste(&text);
+                let after = self.images.len();
+                self.ed.paste(&map_chips(&text, |n| Some(n + after)));
                 self.images.extend(images);
             }
             self.toast("Not sent: it's back in the input box".to_string());
@@ -3089,8 +3090,9 @@ impl Pane {
             g.set_fg(0xc792ea);
             g.put_str_yx(row, 0, &format!("-- {m} --"));
         }
-        if !self.images.is_empty() {
-            let note = format!("[{} image{}]", self.images.len(), if self.images.len() > 1 { "s" } else { "" });
+        let pics = (1..=self.images.len()).filter(|n| self.ed.text().contains(&format!("[Image #{n}]"))).count();
+        if pics > 0 {
+            let note = format!("[{pics} image{}]", if pics > 1 { "s" } else { "" });
             let x = room_x - str_width(&note) - 2;
             if x > fx {
                 g.set_fg(COL_BRAND);
@@ -3533,6 +3535,13 @@ impl Pane {
     }
 
     fn attach_image(&mut self, media_type: &str, data: &[u8]) -> bool {
+        if self.images.len() >= 8 {
+            let (text, kept) = kept_images(self.ed.text(), std::mem::take(&mut self.images));
+            if kept.len() < 8 {
+                self.ed.set(&text);
+            }
+            self.images = kept;
+        }
         if self.images.len() >= 8 || self.s.perm.is_some() {
             return false;
         }
@@ -4458,9 +4467,10 @@ impl Pane {
         if text.starts_with('/') && self.command(&text, fx) {
             return;
         }
+        // Only the images still in the text (one whose placeholder was deleted isn't sent).
+        let (text, images) = kept_images(&text, std::mem::take(&mut self.images));
         // Pending `!` output rides along with the message.
         let send = if self.bash_ctx.is_empty() { text.clone() } else { format!("{}{text}", std::mem::take(&mut self.bash_ctx)) };
-        let images = std::mem::take(&mut self.images);
         self.s.submit(&send, images);
         if send != text
             && let Some(b) = self.s.blocks.iter_mut().rev().find(|b| b.kind == Kind::User)
@@ -5508,6 +5518,38 @@ fn panel_command(cmd: &str, arg: &str) -> Option<(&'static str, Value)> {
 /// bigger ones go in as @ mentions, which Claude Code reads and scales itself.
 const MAX_IMAGE_BYTES: u64 = 3_750_000;
 
+/// `text` with each `[Image #n]` placeholder renumbered by `f` (None: left as it is).
+fn map_chips(text: &str, f: impl Fn(usize) -> Option<usize>) -> String {
+    let (mut out, mut rest) = (String::with_capacity(text.len()), text);
+    while let Some(at) = rest.find("[Image #") {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 8..];
+        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+        let to = after[digits..].starts_with(']').then(|| after[..digits].parse().ok()).flatten().and_then(&f);
+        match to {
+            Some(m) => {
+                out.push_str(&format!("[Image #{m}]"));
+                rest = &after[digits + 1..];
+            }
+            None => {
+                out.push_str("[Image #");
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The images whose placeholders are still in `text` (one deleted from the prompt goes with
+/// it), and the text with them numbered 1, 2… in their order.
+fn kept_images(text: &str, images: Vec<Image>) -> (String, Vec<Image>) {
+    let shown: Vec<usize> = (1..=images.len()).filter(|n| text.contains(&format!("[Image #{n}]"))).collect();
+    let text = map_chips(text, |n| shown.iter().position(|&s| s == n).map(|i| i + 1));
+    let images = images.into_iter().enumerate().filter(|(i, _)| shown.contains(&(i + 1))).map(|(_, im)| im).collect();
+    (text, images)
+}
+
 /// An image too big for Claude, as a PNG it takes: at most 1568 px a side (what Claude scales a
 /// bigger one to), smaller again while that's still too big.
 fn shrink_image(data: &[u8]) -> Option<Vec<u8>> {
@@ -5649,6 +5691,22 @@ mod tests {
         enc.set_depth(png::BitDepth::Eight);
         enc.write_header().unwrap().write_image_data(&px).unwrap();
         png
+    }
+
+    #[test]
+    fn an_image_deleted_from_the_prompt_isnt_sent() {
+        let im = |d: &str| Image { media_type: "image/png".into(), data: d.into() };
+        let data = |v: &[Image]| v.iter().map(|i| i.data.clone()).collect::<Vec<_>>();
+        // The first dropped, then deleted, and another put in: only that one, as #1.
+        let (text, kept) = kept_images("look at [Image #2] please", vec![im("a"), im("b")]);
+        assert_eq!((text.as_str(), data(&kept)), ("look at [Image #1] please", vec!["b".to_string()]));
+        // Three, the middle one deleted; one typed by hand past them is left alone.
+        let (text, kept) = kept_images("[Image #1] and [Image #3], not [Image #9] or [Image #x]", vec![im("a"), im("b"), im("c")]);
+        assert_eq!((text.as_str(), data(&kept)), ("[Image #1] and [Image #2], not [Image #9] or [Image #x]", vec!["a".to_string(), "c".to_string()]));
+        // None left: none sent.
+        assert!(kept_images("just text", vec![im("a")]).1.is_empty());
+        // Put back after two others: numbered after them.
+        assert_eq!(map_chips("[Image #1] [Image #2]", |n| Some(n + 2)), "[Image #3] [Image #4]");
     }
 
     #[test]

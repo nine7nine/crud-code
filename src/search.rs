@@ -104,8 +104,9 @@ impl Index {
         }
     }
 
-    /// Sessions whose prompts and replies have every word of `query` (any case), newest first.
-    /// Reads what's new first. An empty query just reads.
+    /// Sessions with every word of `query` (any case) in their name, prompts and replies: those
+    /// whose name has them all first, then the rest, each newest first. Reads what's new first.
+    /// An empty query just reads.
     pub fn search(&mut self, accounts: &[Account], query: &str, max: usize) -> Vec<Found> {
         let files = Self::files(accounts);
         for (_, p) in &files {
@@ -119,32 +120,39 @@ impl Index {
         let mut out = Vec::new();
         for (account, path) in files {
             let Some(d) = self.docs.get(&path) else { continue };
-            if d.texts.is_empty() || !words.iter().all(|w| d.lower.contains(w.as_str())) {
+            if d.texts.is_empty() {
                 continue;
             }
             let Some(id) = path.file_stem().map(|s| s.to_string_lossy().into_owned()) else { continue };
             let dir = path.parent().unwrap_or(Path::new("/")).to_path_buf();
-            let named = names.entry(dir.clone()).or_insert_with(|| history::read_names(&dir)).get(&id).cloned();
-            let label = d.title.clone().or(named).or_else(|| d.first_prompt.clone()).unwrap_or_else(|| "(no prompt)".into());
+            let named = d.title.clone().or_else(|| names.entry(dir.clone()).or_insert_with(|| history::read_names(&dir)).get(&id).cloned());
+            let name = named.as_deref().unwrap_or("").to_lowercase();
+            if !words.iter().all(|w| d.lower.contains(w.as_str()) || name.contains(w.as_str())) {
+                continue;
+            }
+            let by_name = words.iter().all(|w| name.contains(w.as_str()));
+            let label = named.or_else(|| d.first_prompt.clone()).unwrap_or_else(|| "(no prompt)".into());
             let all: Vec<&String> = d.texts.iter().filter(|t| words.iter().all(|w| t.to_lowercase().contains(w.as_str()))).collect();
             // The snippet: from a message with every word if there is one, else the first word's.
             let first = &words[0];
             let msg = all.first().copied().or_else(|| d.texts.iter().find(|t| t.to_lowercase().contains(first.as_str())));
             let (snippet, at) = msg.map(|m| snippet(m, first)).unwrap_or_default();
-            out.push(Found {
-                account,
-                id,
-                cwd: d.cwd.clone().unwrap_or_default(),
-                label: history::one_line(&label, 200),
-                modified: d.modified.unwrap_or(SystemTime::UNIX_EPOCH),
-                snippet,
-                at,
-                hits: all.len(),
-            });
+            out.push((
+                by_name,
+                Found {
+                    account,
+                    id,
+                    cwd: d.cwd.clone().unwrap_or_default(),
+                    label: history::one_line(&label, 200),
+                    modified: d.modified.unwrap_or(SystemTime::UNIX_EPOCH),
+                    snippet,
+                    at,
+                    hits: all.len(),
+                },
+            ));
         }
-        out.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.id.cmp(&b.id)));
-        out.truncate(max);
-        out
+        out.sort_by(|(an, a), (bn, b)| bn.cmp(an).then_with(|| b.modified.cmp(&a.modified)).then_with(|| a.id.cmp(&b.id)));
+        out.into_iter().take(max).map(|(_, f)| f).collect()
     }
 }
 
@@ -272,6 +280,17 @@ mod tests {
             .unwrap();
         let f = ix.search(&acc, "logo", 10);
         assert_eq!(f.iter().map(|f| (f.id.as_str(), f.hits)).collect::<Vec<_>>(), [("s2", 2)]);
+        // Its name counts: one named with the words is found by them (words from both its name
+        // and its messages too), and comes before a newer one that only says them.
+        std::fs::write(
+            dir.join("s3.jsonl"),
+            r#"{"parentUuid":null,"isSidechain":false,"type":"user","message":{"role":"user","content":"Back on the hunt for that bug"},"uuid":"w1","cwd":"/p/site"}"#.to_string() + "\n",
+        )
+        .unwrap();
+        let mut ids = |q: &str| ix.search(&acc, q, 10).into_iter().map(|f| f.id).collect::<Vec<_>>();
+        assert_eq!(ids("hunt"), ["s1", "s3"]);
+        assert_eq!(ids("hunt TTL"), ["s1"]);
+        assert!(ids("cache hunt bug").is_empty());
         std::fs::remove_dir_all(&home).unwrap();
     }
 

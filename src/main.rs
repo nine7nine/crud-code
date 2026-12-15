@@ -3235,11 +3235,16 @@ impl App {
                         self.panes[tab].drop_path(&f);
                     }
                 }
-                None => {
-                    if let Ok(t) = self.clipboard.clipboard_text() {
-                        self.panes[tab].paste_text(&t);
+                // Its text; with none (nor anything above), what it has, said.
+                None => match self.clipboard.clipboard_text() {
+                    Ok(t) if !t.is_empty() => self.panes[tab].paste_text(&t),
+                    _ => {
+                        let types = clipboard_types();
+                        if !types.is_empty() {
+                            self.panes[tab].s.note(session::Kind::Error, format!("Nothing on the clipboard that can be pasted here: it has {}.", types.join(", ")));
+                        }
                     }
-                }
+                },
             }
         }
         if fx.paste_text
@@ -4502,6 +4507,22 @@ fn clipboard_paste() -> Option<Clip> {
     }
     let files = clipboard_data(c"text/uri-list").map(|l| file_uris(&String::from_utf8_lossy(&l))).unwrap_or_default();
     (!files.is_empty()).then_some(Clip::Files(files))
+}
+
+/// The kinds of data the clipboard has, as what's on it offers them.
+fn clipboard_types() -> Vec<String> {
+    use sdl3::sys::clipboard::SDL_GetClipboardMimeTypes;
+    // SAFETY: SDL returns `n` C strings (or null) in one allocation, read before SDL_free.
+    unsafe {
+        let mut n: usize = 0;
+        let p = SDL_GetClipboardMimeTypes(&mut n);
+        if p.is_null() {
+            return Vec::new();
+        }
+        let v = (0..n).map(|i| *p.add(i)).filter(|s| !s.is_null()).map(|s| std::ffi::CStr::from_ptr(s).to_string_lossy().into_owned()).collect();
+        sdl3::sys::stdinc::SDL_free(p.cast());
+        v
+    }
 }
 
 /// The clipboard's data as `mime`, if it has it, straight from SDL.
