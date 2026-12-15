@@ -59,7 +59,7 @@ comes from Anthropic's own installer.
 
 ```sh
 cargo build --release     # target/release/crud-code
-scripts/check.sh          # rustfmt, clippy, the tests, then the tests under ASan and TSan
+scripts/check.sh          # rustfmt, clippy, the tests (--sanitizers: again under ASan and TSan)
 ```
 
 SDL3 comes with the source (`third_party/SDL`, with the patches in `patches/`) and is linked
