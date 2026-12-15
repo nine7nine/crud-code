@@ -442,6 +442,10 @@ pub struct Terminals {
     selecting: bool,
     /// The last cell a held or moving pointer was reported at.
     last_cell: Option<(usize, usize)>,
+    /// The scrollback's length when there is one (its scrollbar shown), and whether that's
+    /// being dragged.
+    history: usize,
+    sb_drag: bool,
     /// Where the pointer last was (window pixels): what the strip lights under it.
     pub pointer: (f32, f32),
     /// The usual sixteen colours rather than Crud-Code's (config: terminal_colours).
@@ -471,6 +475,8 @@ impl Terminals {
             held: None,
             selecting: false,
             last_cell: None,
+            history: 0,
+            sb_drag: false,
             pointer: (-1.0, -1.0),
             standard: false,
             group: None,
@@ -634,7 +640,8 @@ impl Terminals {
     /// reversed cells); `focused`: the window has the keyboard (a solid cursor, else hollow).
     pub fn draw(&mut self, g: &mut Grid, at: (f32, f32), cell: (f32, f32), ink: (u32, u32), focused: bool) {
         let (rows, cols) = g.dim();
-        let size = (cols.max(2) as usize, (rows - STRIP).max(2) as usize);
+        // (Its last column is the scrollbar's.)
+        let size = ((cols - 1).max(2) as usize, (rows - STRIP).max(2) as usize);
         self.at = (at.0, at.1 + STRIP as f32 * cell.1);
         self.cell = cell;
         self.size = size;
@@ -643,6 +650,7 @@ impl Terminals {
         let Some(sh) = self.tabs.get_mut(self.current).filter(|t| t.owner == group) else { return };
         sh.resize(size, px);
         let term = sh.term.lock();
+        let history = term.grid().history_size();
         let c = term.renderable_content();
         let colors = c.colors;
         let pal = palette(self.standard);
@@ -690,6 +698,16 @@ impl Terminals {
             g.set_styles(st);
             let ch = if cell.c == '\0' || cell.c == '\t' { ' ' } else { cell.c };
             g.put_char_yx(y, x, ch);
+        }
+        // A slim scrollbar when there's scrollback, as the chat's; wider while it's dragged.
+        self.history = history;
+        if history > 0 {
+            let n = size.1 as f32;
+            let thumb = (n * n / (history as f32 + n)).max(1.5);
+            let top = STRIP as f32 + (n - thumb) * (1.0 - off as f32 / history as f32);
+            let w = cols as f32;
+            let (x0, x1) = if self.sb_drag { (w - 0.75, w - 0.1) } else { (w - 0.55, w - 0.25) };
+            g.panel(Panel { y0: top + 0.1, x0, y1: top + thumb - 0.1, x1, fill: if self.sb_drag { 0x7d8aa6 } else { 0x4a5570 }, border: None, shadow: false, radius: 0.2 });
         }
         // The cursor, where the screen is at its bottom.
         let cur = c.cursor;
@@ -861,6 +879,21 @@ impl Terminals {
         }
     }
 
+    /// Scroll so the scrollbar's thumb is centred at window pixel `y`.
+    fn scroll_to(&mut self, y: f32) {
+        let rows = self.size.1 as f32;
+        let frac = ((y - self.at.1) / self.cell.1 / rows).clamp(0.0, 1.0);
+        let Some(sh) = self.cur() else { return };
+        let mut t = sh.term.lock();
+        let history = t.grid().history_size() as f32;
+        let first = (frac * (history + rows) - rows / 2.0).clamp(0.0, history);
+        let want = (history - first).round() as i32;
+        let now = t.grid().display_offset() as i32;
+        if want != now {
+            t.scroll_display(Scroll::Delta(want - now));
+        }
+    }
+
     /// Shift+PageUp/PageDown: a screen of scrollback.
     pub fn page(&mut self, up: bool) {
         if let Some(sh) = self.cur() {
@@ -872,6 +905,12 @@ impl Terminals {
     /// held), else selecting (a word on a double click, a line on a triple). True if it was on
     /// the screen.
     pub fn press(&mut self, x: f32, y: f32, button: u8, clicks: u8, mods: Mods) -> bool {
+        // The scrollbar: dragged through the scrollback.
+        if button == 1 && self.history > 0 && x >= self.at.0 + self.size.0 as f32 * self.cell.0 && self.cell_at(self.at.0, y).is_some() {
+            self.sb_drag = true;
+            self.scroll_to(y);
+            return true;
+        }
         let Some((row, col, side)) = self.cell_at(x, y) else { return false };
         let g = self.group;
         let Some(sh) = self.tabs.get_mut(self.current).filter(|t| t.owner == g) else { return false };
@@ -903,6 +942,10 @@ impl Terminals {
     /// The pointer moved (`held`: with the left button down).
     pub fn motion(&mut self, x: f32, y: f32, held: bool) {
         self.pointer = (x, y);
+        if self.sb_drag && held {
+            self.scroll_to(y);
+            return;
+        }
         let cell = self.cell_at(x, y);
         let (selecting, last, button) = (self.selecting, self.last_cell, self.held);
         let g = self.group;
@@ -939,6 +982,9 @@ impl Terminals {
     /// A mouse button up: a report's release, or the end of a selection (its text, for the
     /// primary selection).
     pub fn release(&mut self, x: f32, y: f32) -> Option<String> {
+        if std::mem::take(&mut self.sb_drag) {
+            return None;
+        }
         let cell = self.cell_at(x, y);
         let held = self.held.take();
         self.last_cell = None;
