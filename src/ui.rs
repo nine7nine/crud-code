@@ -1027,15 +1027,9 @@ pub(crate) fn overlay_rowbg(g: &mut Grid, row: i32, mx: i32, mw: i32, sel: bool)
 
 impl Pane {
     pub fn new(s: Session, wake: Waker) -> Pane {
-        let (account, cwd, there) = (s.account.clone(), s.cwd.clone(), s.asker());
+        let place = s.place();
         let mut p = Pane::bare(s, wake);
-        p.spawn_job(move || {
-            Job::Prompts(match there {
-                // A host's tab: the prompts typed in its folder there.
-                Some(a) => a.ask(json!({"op": "prompts"})).ok().map(|v| v["prompts"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect()).unwrap_or_default(),
-                None => history::prompt_history(&account, &cwd, 1000),
-            })
-        });
+        p.spawn_job(move || Job::Prompts(place.prompts()));
         p
     }
 
@@ -3359,7 +3353,7 @@ impl Pane {
         if tok.is_empty() || tok.len() > 1023 {
             return;
         }
-        let mut items: Vec<(String, String)> = Vec::new();
+        let items: Vec<(String, String)>;
         let kind;
         if tok.starts_with('/') && ts == 0 {
             kind = '/';
@@ -3394,32 +3388,16 @@ impl Pane {
                 Some(i) => (&path[..i], &path[i + 1..]),
                 None => ("", path),
             };
-            let away = self.s.hosted == Some(false);
-            let abs = if dir.starts_with('/') {
-                PathBuf::from(if dir.is_empty() { "/" } else { dir })
-            } else if (dir.starts_with("~/") || dir == "~") && !away {
-                crate::config::expand(dir)
-            } else if dir.starts_with("~/") || dir == "~" {
-                PathBuf::from(dir)
+            // (~ is the home where the tab's files are.)
+            let abs = if dir.starts_with('/') || dir.starts_with("~/") || dir == "~" { PathBuf::from(dir) } else { self.s.cwd.join(dir) };
+            let place = self.s.place();
+            if let crate::place::Place::Here(_) = place {
+                items = mention_items(place.entries(&abs), dir, path, base);
             } else {
-                self.s.cwd.join(dir)
-            };
-            // Another computer's tab: its files there, when they come.
-            if away {
-                let Some(a) = self.s.asker() else { return };
+                // A host's tab: its files, when they come.
                 let (dir, path, base, tok) = (dir.to_string(), path.to_string(), base.to_string(), tok.to_string());
-                self.spawn_job(move || {
-                    let names = a
-                        .ask(json!({"op": "ls", "path": abs, "files": true}))
-                        .map(|v| v["entries"].as_array().into_iter().flatten().filter_map(|e| Some((e[0].as_str()?.to_string(), e[1] == true))).collect())
-                        .unwrap_or_default();
-                    Job::Mentions { at: ts, tok, items: mention_items(names, &dir, &path, &base) }
-                });
+                self.spawn_job(move || Job::Mentions { at: ts, tok, items: mention_items(place.entries(&abs), &dir, &path, &base) });
                 return;
-            }
-            if let Ok(rd) = std::fs::read_dir(&abs) {
-                let names = rd.filter_map(|e| e.ok()).map(|e| (e.file_name().to_string_lossy().into_owned(), e.file_type().map(|t| t.is_dir()).unwrap_or(false))).collect();
-                items = mention_items(names, dir, path, base);
             }
         } else {
             return;
@@ -4676,26 +4654,15 @@ impl Pane {
                 self.note(Kind::Sys, "✦ started a fresh session");
             }
             "/resume" | "/sessions" | "/continue" => {
-                let (account, cwd) = (self.s.account.clone(), self.s.cwd.clone());
                 let pick = (!arg.is_empty()).then(|| arg.to_string());
                 let cont = cmd == "/continue";
                 self.status_line = Some("Reading sessions".into());
                 // A whole session id (a search's find, -r <id>): just that one, not the folder.
                 let one = pick.clone().filter(|a| history::is_session_id(a));
-                let there = self.s.asker();
-                self.spawn_job(move || {
-                    // A host's tab: the conversations saved where it runs.
-                    if let Some(a) = there {
-                        return match a.ask(json!({"op": "sessions", "id": one})) {
-                            Ok(v) => Job::Listed { list: v["list"].as_array().into_iter().flatten().filter_map(StoredSession::from_wire).collect(), pick, cont, fork: false },
-                            Err(e) => Job::Said(Kind::Error, format!("Its sessions couldn't be listed: {e}")),
-                        };
-                    }
-                    let list = match one.and_then(|id| history::session(&account, &cwd, &id)) {
-                        Some(st) => vec![st],
-                        None => history::list(&account, &cwd, 200),
-                    };
-                    Job::Listed { list, pick, cont, fork: false }
+                let place = self.s.place();
+                self.spawn_job(move || match place.sessions(one.as_deref()) {
+                    Ok(list) => Job::Listed { list, pick, cont, fork: false },
+                    Err(e) => Job::Said(Kind::Error, format!("Its sessions couldn't be listed: {e}")),
                 });
             }
             "/rename" if self.engine_has("/rename") && !self.s.session_id.is_empty() => return false,
@@ -4704,21 +4671,12 @@ impl Pane {
                     self.note(Kind::Sys, "no active session yet — send a message first, then /rename <name>");
                 } else if arg.is_empty() {
                     self.note(Kind::Sys, "usage: /rename <name>");
-                } else if let Some(a) = self.s.asker() {
-                    // A host's tab: its conversation is saved where it runs.
-                    let name = arg.to_string();
-                    self.spawn_job(move || match a.ask(json!({"op": "rename", "name": name})) {
-                        Ok(_) => Job::Renamed(name),
+                } else {
+                    let (place, name) = (self.s.place(), arg.trim().to_string());
+                    self.spawn_job(move || match place.rename(&name) {
+                        Ok(()) => Job::Renamed(name),
                         Err(e) => Job::Said(Kind::Error, e),
                     });
-                } else {
-                    match history::set_name(&self.s.account, &self.s.cwd, &self.s.session_id.clone(), arg) {
-                        Ok(()) => {
-                            self.s.renamed(arg);
-                            self.note(Kind::Sys, format!("✦ renamed this session to “{arg}”"));
-                        }
-                        Err(e) => self.note(Kind::Error, format!("couldn't rename: {e}")),
-                    }
                 }
             }
             "/copy" => match self.s.blocks.iter().rev().find(|b| b.kind == Kind::Assistant) {
@@ -5021,18 +4979,11 @@ impl Pane {
             "/export" => {
                 let name = history::export_file_name();
                 let md = history::export_markdown_with(&self.s.blocks, &self.s.model, &self.s.session_id);
-                // A host's tab: into its folder where it runs.
-                if let Some(a) = self.s.asker() {
-                    self.spawn_job(move || match a.ask(json!({"op": "export", "name": name, "text": md})) {
-                        Ok(_) => Job::Said(Kind::Sys, format!("✦ exported to ./{name}")),
-                        Err(e) => Job::Said(Kind::Error, e),
-                    });
-                    return true;
-                }
-                match std::fs::write(self.s.cwd.join(&name), md) {
-                    Ok(()) => self.note(Kind::Sys, format!("✦ exported to ./{name}")),
-                    Err(e) => self.note(Kind::Error, format!("could not write export file: {e}")),
-                }
+                let place = self.s.place();
+                self.spawn_job(move || match place.export(&name, &md) {
+                    Ok(()) => Job::Said(Kind::Sys, format!("✦ exported to ./{name}")),
+                    Err(e) => Job::Said(Kind::Error, e),
+                });
             }
             "/plan" => {
                 self.s.set_mode("plan");
@@ -5204,21 +5155,9 @@ impl Pane {
             );
         }
         self.note(Kind::Sys, format!("⎿ claude mcp {arg}"));
-        // A host's tab: its account's servers where it runs.
-        if let Some(a) = self.s.asker() {
-            self.spawn_job(move || match a.ask(json!({"op": "mcp", "args": args})) {
-                Ok(v) => Job::Mcp(sub, changes, v["ok"] == true, v["out"].as_str().unwrap_or("").to_string()),
-                Err(e) => Job::Mcp(sub, changes, false, e),
-            });
-            return;
-        }
-        let mut cmd = self.s.opts.claude_command();
-        cmd.arg("mcp").args(&args);
+        let place = self.s.place();
         self.spawn_job(move || {
-            let (ok, out) = match cmd.output() {
-                Ok(o) => (o.status.success(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))),
-                Err(e) => (false, e.to_string()),
-            };
+            let (ok, out) = place.mcp(&args);
             Job::Mcp(sub, changes, ok, out)
         });
     }
@@ -5328,18 +5267,9 @@ impl Pane {
 
     /// /logout, confirmed: the official `claude auth logout`, on this account's config folder.
     fn logout(&mut self) {
-        // Another computer's tab: its account there.
-        if let Some(a) = self.s.asker() {
-            self.spawn_job(move || match a.ask(json!({"op": "logout"})) {
-                Ok(v) => Job::LoggedOut(v["ok"] == true, v["out"].as_str().unwrap_or("").to_string()),
-                Err(e) => Job::LoggedOut(false, e),
-            });
-            return;
-        }
-        let bin = self.s.opts.bin.clone();
-        let dir = self.s.opts.config_dir.clone();
+        let place = self.s.place();
         self.spawn_job(move || {
-            let (ok, out) = logout_run(&bin, dir.as_deref());
+            let (ok, out) = place.logout();
             Job::LoggedOut(ok, out)
         });
     }
@@ -5347,30 +5277,15 @@ impl Pane {
     /// /release-notes: Claude Code's own notes, from the copy it keeps (cache/changelog.md): the
     /// version this tab runs, and which newer ones are out.
     fn release_notes(&mut self) {
-        // A host's tab: as its account there saved them.
-        if let Some(a) = self.s.asker() {
-            let running = self.s.init.as_ref().map(|r| r.version.clone()).unwrap_or_default();
-            self.spawn_job(move || match a.ask(json!({"op": "notes"})).ok().and_then(|v| v["text"].as_str().map(String::from)) {
-                Some(text) => Job::Said(Kind::Sys, release_notes_for(&text, &running)),
-                None => Job::Said(Kind::Sys, "Claude Code hasn't saved its release notes there yet. They're also at https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md".into()),
-            });
-            return;
-        }
-        let path = self.s.account.dir().join("cache").join("changelog.md");
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            self.note(
-                Kind::Sys,
-                format!(
-                    "Claude Code hasn't saved its release notes for {} yet ({} appears once it updates). They're also at https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md",
-                    self.s.account.name,
-                    tilde(&path)
-                ),
-            );
-            return;
-        };
+        let (place, account) = (self.s.place(), self.s.account.name.clone());
         let running = self.s.init.as_ref().map(|r| r.version.clone()).unwrap_or_default();
-        let msg = release_notes_for(&text, &running);
-        self.note(Kind::Sys, msg);
+        self.spawn_job(move || match place.release_notes() {
+            Some(text) => Job::Said(Kind::Sys, release_notes_for(&text, &running)),
+            None => Job::Said(
+                Kind::Sys,
+                format!("Claude Code hasn't saved its release notes for {account} yet (they appear once it updates). They're also at https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md"),
+            ),
+        });
     }
 
     /// Rewind's choices, with what putting the files back would do once the engine has said.
@@ -5429,25 +5344,22 @@ impl Pane {
         self.front = None;
         self.load_gen += 1;
         let ask = self.load_gen;
-        // A host's tab: the transcript is read there, and kept here in a file of its own while
-        // it's shown (pictures in it are read from there).
-        if let Some(a) = self.s.asker() {
-            let name = format!("resume-{}-{}-{}.jsonl", std::process::id(), self.s.link().map(|l| l.tab).unwrap_or(0), st.id);
-            self.spawn_job(move || {
-                let text = a.ask(json!({"op": "history", "id": st.id})).ok().and_then(|v| v["text"].as_str().map(String::from)).unwrap_or_default();
-                let dir = crate::config::cache_dir().join("remote");
-                let path = dir.join(name.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.')).collect::<String>());
-                let blocks = if std::fs::create_dir_all(&dir).is_ok() && std::fs::write(&path, text).is_ok() { history::load(&path) } else { Vec::new() };
-                Job::Loaded { blocks, what, fork, more: false, ask }
-            });
-            return;
-        }
+        // The transcript as a file here: its own, or a host's tab's (read there) in a file of its
+        // own while it's shown (pictures in it are read from there).
+        let place = self.s.place();
+        let name: String =
+            format!("resume-{}-{}-{}.jsonl", std::process::id(), self.s.link().map_or(0, |l| l.tab), st.id).chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.')).collect();
+        let into = crate::config::cache_dir().join("remote").join(name);
         // A long one: its end first, to read and carry on from while the rest comes.
         self.spawn_stream(move |say| {
-            if let Some(end) = history::load_tail(&st.path, history::TAIL) {
+            let path = match place.transcript(&st, &into) {
+                Ok(p) => p,
+                Err(_) => return say(Job::Loaded { blocks: Vec::new(), what, fork, more: false, ask }),
+            };
+            if let Some(end) = history::load_tail(&path, history::TAIL) {
                 say(Job::Loaded { blocks: end, what: what.clone(), fork, more: true, ask });
             }
-            say(Job::Loaded { blocks: history::load(&st.path), what, fork, more: false, ask });
+            say(Job::Loaded { blocks: history::load(&path), what, fork, more: false, ask });
         });
     }
 

@@ -2549,6 +2549,14 @@ impl Session {
         self.link().map(crate::host::Link::asker)
     }
 
+    /// Where its commands do what they do: this computer, or its host's.
+    pub fn place(&self) -> crate::place::Place {
+        match self.asker() {
+            Some(a) => crate::place::Place::There(std::sync::Arc::new(move |v| a.ask(v))),
+            None => crate::place::Place::Here(Box::new(crate::place::Here::of(self))),
+        }
+    }
+
     /// A short title for the tab: the folder's name.
     pub fn title(&self) -> String {
         match &self.remote_name {

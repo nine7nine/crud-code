@@ -44,6 +44,7 @@ mod network;
 mod packages;
 mod panel;
 mod pics;
+mod place;
 mod platform;
 mod problems;
 mod procs;
@@ -1287,7 +1288,7 @@ enum HostDone {
     View {
         pane: u64,
         line: Option<u32>,
-        got: Result<serde_json::Value, String>,
+        got: Result<place::Read, String>,
     },
     History {
         host: Option<String>,
@@ -1988,9 +1989,9 @@ impl App {
         }
         // Another computer's tab: its file, from there.
         if let Some(p) = self.panes.get(tab)
-            && let Some(l) = p.s.link().filter(|l| !l.local())
+            && p.s.link().is_some_and(|l| !l.local())
         {
-            let (r, t, pane) = (l.remote.clone(), l.tab, p.id);
+            let pane = p.id;
             // A picture: made there, shown here.
             if let Some(a) = p.s.asker() {
                 let away = pics::Away::new(Box::new(move |v| a.ask(v)), self.waker.clone());
@@ -2001,8 +2002,9 @@ impl App {
                     return;
                 }
             }
-            let (tx, wake) = (self.host_tx.clone(), self.waker.clone());
-            r.ask(serde_json::json!({"op": "read", "tab": t, "path": path}), move |got| {
+            let (tx, wake, place, path) = (self.host_tx.clone(), self.waker.clone(), p.s.place(), path.to_path_buf());
+            std::thread::spawn(move || {
+                let got = place.read(&path);
                 let _ = tx.send(HostDone::View { pane, line, got });
                 wake();
             });
@@ -2031,22 +2033,18 @@ impl App {
 
     /// Another computer's file, read there for tab `pane`: in the viewer (a folder: listed in
     /// the tab).
-    fn viewed_away(&mut self, pane: u64, line: Option<u32>, got: Result<serde_json::Value, String>) {
+    fn viewed_away(&mut self, pane: u64, line: Option<u32>, got: Result<place::Read, String>) {
         let Some(i) = self.panes.iter().position(|p| p.id == pane) else { return };
-        let v = match got {
-            Ok(v) => v,
+        let (path, text) = match got {
+            Ok(place::Read::Text(path, text)) => (path, text),
+            Ok(place::Read::Folder(path)) => return self.panes[i].show_files(&path.to_string_lossy()),
             Err(e) => return self.panes[i].s.note(session::Kind::Error, e),
         };
-        let path = PathBuf::from(v["path"].as_str().unwrap_or(""));
-        if v["folder"] == true {
-            self.panes[i].show_files(&path.to_string_lossy());
-            return;
-        }
         if self.page_kept() {
             return;
         }
         let computer = self.panes[i].s.remote_name.clone().unwrap_or_default();
-        let fe = fileedit::FileEditor::view_away(&path, v["text"].as_str().unwrap_or("").to_string(), line, &computer, &self.bin, self.waker.clone());
+        let fe = fileedit::FileEditor::view_away(&path, text, line, &computer, &self.bin, self.waker.clone());
         self.page = Some(Page::File(Box::new(fe), pane));
         self.keys = None;
         self.set_pointer(ui::Pointer::Arrow);

@@ -29,9 +29,6 @@ use crate::session::Session;
 /// The protocol's version: a window and a host that say different ones don't talk.
 pub const VERSION: u64 = 1;
 
-/// How much of a resumed conversation a window is sent to show (its end).
-const HISTORY_MAX: u64 = 8 << 20;
-
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
@@ -564,24 +561,8 @@ impl Host {
                 });
                 None
             }
-            // A folder's subfolders (a path typed on the New tab page).
-            "ls" => {
-                let dir = crate::config::expand(v["path"].as_str().unwrap_or("~"));
-                // (`files`: files too, each with whether it's a folder: @ completing a path.)
-                let files = v["files"] == true;
-                let mut names: Vec<(String, bool)> = std::fs::read_dir(&dir)
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .map(|e| (e.file_name().to_string_lossy().into_owned(), e.file_type().is_ok_and(|t| t.is_dir())))
-                    .filter(|(_, d)| files || *d)
-                    .collect();
-                names.sort();
-                names.truncate(2000);
-                let entries: Vec<Value> = if files { names.iter().map(|(n, d)| json!([n, d])).collect() } else { Vec::new() };
-                let names: Vec<String> = names.into_iter().map(|(n, _)| n).collect();
-                Some(json!({"ev": "ls", "dir": dir, "ok": dir.is_dir(), "names": names, "entries": entries}))
-            }
+            // A folder's subfolders (a path typed on the New tab page), or its entries (@ there).
+            "ls" => Some(crate::place::ls_answer(v)),
             // The Claude sessions running here, on each account (this host's tabs said so).
             "running" => {
                 let mine: HashMap<String, u64> = self.tabs.iter().filter(|t| !t.s.session_id.is_empty()).map(|t| (t.s.session_id.clone(), t.id)).collect();
@@ -607,61 +588,30 @@ impl Host {
                 let now = t.and_then(|t| t.s.shared.get(v["key"].as_str().unwrap_or(""))).and_then(|p| p.now());
                 Some(json!({"ev": "panel", "tab": tab, "view": now}))
             }
-            "history" => {
+            // What the tab resumed (only its host knows); with `session`, a saved conversation
+            // (below).
+            "history" if v["session"].is_null() => {
                 let Some(t) = t else { return Some(json!({"ev": "error", "error": "that tab is gone"})) };
-                // (`id`: that stored conversation of the tab's folder, as /resume picked it.)
-                if let Some(id) = v["id"].as_str() {
-                    let st = crate::history::session(&t.s.account, &t.s.cwd, id);
-                    self.later(c, v, move || {
-                        let text = st.and_then(|st| Some(history_text(&st.path, std::fs::metadata(&st.path).ok()?.len()))).unwrap_or_default();
-                        json!({"ev": "history", "tab": tab, "text": text})
-                    });
-                    return None;
-                }
-                let text = t.hist.as_ref().map(|(p, len)| history_text(p, *len)).unwrap_or_default();
+                let text = t.hist.as_ref().map(|(p, len)| crate::place::transcript_end(p, *len)).unwrap_or_default();
                 Some(json!({"ev": "history", "tab": tab, "text": text}))
             }
-            // /resume in a window: the stored conversations of the tab's folder here, newest first
-            // (`id`: only that one).
-            "sessions" => {
-                let Some(t) = t else { return Some(json!({"ev": "error", "error": "that tab is gone"})) };
-                let (account, cwd, id) = (t.s.account.clone(), t.s.cwd.clone(), v["id"].as_str().map(String::from));
-                self.later(c, v, move || {
-                    let list: Vec<crate::history::StoredSession> = match id {
-                        Some(i) => crate::history::session(&account, &cwd, &i).into_iter().collect(),
-                        None => crate::history::list(&account, &cwd, 200),
-                    };
-                    json!({"ev": "sessions", "list": list.iter().map(crate::history::StoredSession::wire).collect::<Vec<_>>()})
-                });
-                None
-            }
-            // ↑ in a window: the prompts typed in the tab's folder here.
-            "prompts" => {
-                let Some(t) = t else { return Some(json!({"ev": "error", "error": "that tab is gone"})) };
-                let (account, cwd) = (t.s.account.clone(), t.s.cwd.clone());
-                self.later(c, v, move || json!({"ev": "prompts", "prompts": crate::history::prompt_history(&account, &cwd, 1000)}));
-                None
-            }
-            // /release-notes: what Claude Code saved of them for the tab's account here.
-            "notes" => {
-                let Some(t) = t else { return Some(json!({"ev": "error", "error": "that tab is gone"})) };
-                let text = std::fs::read_to_string(t.s.account.dir().join("cache").join("changelog.md")).ok();
-                Some(json!({"ev": "notes", "text": text}))
-            }
-            // /rename (an engine without its own): the stored conversation named here.
+            // /rename: saved here, and the tab takes the name.
             "rename" => {
                 let Some(t) = t else { return Some(json!({"ev": "error", "error": "that tab is gone"})) };
-                let name = v["name"].as_str().unwrap_or("").trim().to_string();
-                if t.s.session_id.is_empty() || name.is_empty() {
-                    return Some(json!({"ev": "error", "error": "no active session yet: send a message first, then /rename <name>"}));
+                let r = crate::place::serve(&crate::place::Here::of(&t.s), v);
+                if r.as_ref().is_some_and(|r| r["ev"] == "ok") {
+                    t.s.renamed(v["name"].as_str().unwrap_or("").trim());
                 }
-                Some(match crate::history::set_name(&t.s.account, &t.s.cwd, &t.s.session_id.clone(), &name) {
-                    Ok(()) => {
-                        t.s.renamed(&name);
-                        json!({"ev": "ok"})
-                    }
-                    Err(e) => json!({"ev": "error", "error": format!("couldn't rename: {e}")}),
-                })
+                r
+            }
+            // A file for a window's viewer, from no tab: from home.
+            "read" if t.is_none() => Some(crate::place::read_answer(&crate::config::home(), v)),
+            // The rest of a tab's questions, answered as a window here answers them itself.
+            "history" | "sessions" | "prompts" | "notes" | "export" | "mcp" | "logout" | "read" => {
+                let Some(t) = t else { return Some(json!({"ev": "error", "error": "that tab is gone"})) };
+                let (here, q) = (crate::place::Here::of(&t.s), v.clone());
+                self.later(c, v, move || crate::place::serve(&here, &q).unwrap_or_default());
+                None
             }
             // How the engine runs, changed in a window (/model, /effort, /context): kept here, and
             // the engine started again on the same conversation if it has to be.
@@ -689,51 +639,6 @@ impl Host {
                 let Some(t) = t else { return Some(json!({"ev": "error", "error": "that tab is gone"})) };
                 let (error, note) = crate::add_dir_to(&self.cfg, &mut t.s, v["path"].as_str().unwrap_or(""));
                 Some(json!({"ev": "added", "error": error, "note": note, "dirs": t.s.opts.add_dirs}))
-            }
-            // /mcp add|remove|list…: `claude mcp` run here, on the tab's account.
-            "mcp" => {
-                let Some(t) = t else { return Some(json!({"ev": "error", "error": "that tab is gone"})) };
-                let mut cmd = t.s.opts.claude_command();
-                cmd.arg("mcp").args(v["args"].as_array().into_iter().flatten().filter_map(Value::as_str));
-                self.later(c, v, move || match cmd.output() {
-                    Ok(o) => json!({"ev": "mcp", "ok": o.status.success(), "out": format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))}),
-                    Err(e) => json!({"ev": "mcp", "ok": false, "out": e.to_string()}),
-                });
-                None
-            }
-            // /logout: the tab's account logged out here.
-            "logout" => {
-                let Some(t) = t else { return Some(json!({"ev": "error", "error": "that tab is gone"})) };
-                let (bin, dir) = (t.s.opts.bin.clone(), t.s.opts.config_dir.clone());
-                self.later(c, v, move || {
-                    let (ok, out) = crate::ui::logout_run(&bin, dir.as_deref());
-                    json!({"ev": "logout", "ok": ok, "out": out})
-                });
-                None
-            }
-            // /export: the conversation (as the window has it) written into the tab's folder here.
-            "export" => {
-                let Some(t) = t else { return Some(json!({"ev": "error", "error": "that tab is gone"})) };
-                let name = v["name"].as_str().unwrap_or("");
-                if name.is_empty() || Path::new(name).file_name().and_then(|n| n.to_str()) != Some(name) {
-                    return Some(json!({"ev": "error", "error": "not a file name"}));
-                }
-                Some(match std::fs::write(t.s.cwd.join(name), v["text"].as_str().unwrap_or("")) {
-                    Ok(()) => json!({"ev": "ok"}),
-                    Err(e) => json!({"ev": "error", "error": format!("could not write export file: {e}")}),
-                })
-            }
-            // A file here, for a window's viewer (its links, /open, the memory files): its text.
-            "read" => {
-                let base = t.map(|t| t.s.cwd.clone()).unwrap_or_else(crate::config::home);
-                let p = crate::config::expand(v["path"].as_str().unwrap_or(""));
-                let path = if p.is_absolute() { p } else { base.join(p) };
-                self.later(c, v, move || match read_text(&path) {
-                    _ if path.is_dir() => json!({"ev": "read", "path": path, "folder": true}),
-                    Ok(text) => json!({"ev": "read", "path": path, "text": text}),
-                    Err(e) => json!({"ev": "error", "error": e}),
-                });
-                None
             }
             // The tab's status line (its settings' statusLine command), run here.
             "statusline" => {
@@ -1056,40 +961,6 @@ impl Host {
             }
         }
     }
-}
-
-/// A transcript's first `len` bytes (at most its last HISTORY_MAX of them, from a line's start).
-/// A text file's contents for a window's viewer: not too big, not binary, not one that's kept
-/// from being shown.
-fn read_text(path: &Path) -> Result<String, String> {
-    const MOST: u64 = 16 << 20;
-    let m = std::fs::metadata(path).map_err(|e| format!("{}: {e}", crate::config::tilde(path)))?;
-    if m.is_dir() {
-        return Err(format!("{} is a folder", crate::config::tilde(path)));
-    }
-    if m.len() > MOST || crate::fileedit::refused(path) {
-        return Err(format!("{} isn't shown here", crate::config::tilde(path)));
-    }
-    let b = std::fs::read(path).map_err(|e| format!("{}: {e}", crate::config::tilde(path)))?;
-    if b.contains(&0) {
-        return Err(format!("{} isn't text", crate::config::tilde(path)));
-    }
-    Ok(String::from_utf8_lossy(&b).into_owned())
-}
-
-fn history_text(path: &Path, len: u64) -> String {
-    use std::io::{Seek, SeekFrom};
-    let Ok(mut f) = std::fs::File::open(path) else { return String::new() };
-    let from = len.saturating_sub(HISTORY_MAX);
-    if f.seek(SeekFrom::Start(from)).is_err() {
-        return String::new();
-    }
-    let mut buf = Vec::new();
-    if f.take(len - from).read_to_end(&mut buf).is_err() {
-        return String::new();
-    }
-    let start = if from > 0 { buf.iter().position(|&b| b == b'\n').map_or(buf.len(), |i| i + 1) } else { 0 };
-    String::from_utf8_lossy(&buf[start..]).into_owned()
 }
 
 // ----------------------------------------------------------------------------- a window's ---
@@ -1993,16 +1864,5 @@ mod tests {
         assert!(out.status.success());
         assert_eq!(std::fs::read_to_string(home.join(".ssh/authorized_keys")).unwrap(), format!("ssh-rsa other me\n{line}"));
         std::fs::remove_dir_all(&home).unwrap();
-    }
-
-    #[test]
-    fn history_starts_at_a_whole_line() {
-        let dir = std::env::temp_dir().join(format!("crud-hist-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let p = dir.join("t.jsonl");
-        std::fs::write(&p, "{\"a\":1}\n{\"b\":2}\n{\"c\":3}\n").unwrap();
-        assert_eq!(history_text(&p, 16), "{\"a\":1}\n{\"b\":2}\n");
-        std::fs::remove_file(&p).unwrap();
-        std::fs::remove_dir(&dir).unwrap();
     }
 }

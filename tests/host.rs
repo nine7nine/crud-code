@@ -274,6 +274,36 @@ fn a_tab_resumed_in_one_window_is_switched_in_every_window() {
 }
 
 #[test]
+fn every_question_about_a_tab_is_answered_by_its_host() {
+    let Some(mut rig) = Rig::new("place") else { return };
+    rig.start();
+    let (mut w, _) = rig.window();
+    let tab = w.ask(json!({"op": "new", "account": "", "cwd": rig.proj, "resume": "abc"}))["tab"].as_u64().unwrap();
+    // (Each as place.rs asks it; what the answers hold is tested there, both ways.)
+    let mut ask = |q: Value| {
+        let mut q = q;
+        q["tab"] = json!(tab);
+        let a = w.ask(q.clone());
+        assert!(a["unknown"].is_null() && a["ev"] != "error", "{q} → {a}");
+        a
+    };
+    assert_eq!(ask(json!({"op": "sessions"}))["list"].as_array().map(Vec::len), Some(2));
+    assert_eq!(ask(json!({"op": "sessions", "session": "def"}))["list"].as_array().map(|l| (l.len(), l[0]["name"].clone())), Some((1, json!("The second one"))));
+    assert!(ask(json!({"op": "history", "session": "def"}))["text"].as_str().is_some_and(|t| t.contains("the second")));
+    assert_eq!(ask(json!({"op": "prompts"}))["ev"], "prompts");
+    assert_eq!(ask(json!({"op": "notes"}))["ev"], "notes");
+    assert_eq!(ask(json!({"op": "export", "name": "out.md", "text": "# out"}))["ev"], "ok");
+    assert_eq!(ask(json!({"op": "read", "path": "out.md"}))["text"], "# out");
+    assert_eq!(ask(json!({"op": "read", "path": "."}))["folder"], true);
+    assert!(ask(json!({"op": "ls", "path": rig.proj, "files": true}))["entries"].as_array().is_some_and(|e| e.iter().any(|e| e[0] == "out.md")));
+    assert_eq!(ask(json!({"op": "mcp", "args": ["list"]}))["ev"], "mcp");
+    assert_eq!(ask(json!({"op": "logout"}))["ev"], "logout");
+    assert_eq!(ask(json!({"op": "rename", "name": "Renamed there"}))["ev"], "ok");
+    let t = w.tabs().into_iter().find(|t| t["tab"] == tab).unwrap();
+    assert_eq!(t["named"], "Renamed there", "the tab takes the name");
+}
+
+#[test]
 fn what_a_host_doesnt_know_is_answered_at_once() {
     let Some(mut rig) = Rig::new("unknown") else { return };
     rig.start();
