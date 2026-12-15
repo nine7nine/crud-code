@@ -255,7 +255,7 @@ pub struct Run {
     pub cols: i32,
     pub lines: i32,
     /// Another computer's tab: run there, by its host.
-    pub away: Option<crate::host::Asker>,
+    pub away: Option<crate::place::Ask>,
 }
 
 /// What a run gave: its stdout if it exited 0 (else None: the line goes blank, as in the CLI).
@@ -377,7 +377,7 @@ impl StatusLine {
             let every = spec.refresh;
             std::thread::spawn(move || {
                 let out = match &r.away {
-                    Some(a) => a.ask(serde_json::json!({"op": "statusline", "input": r.input, "cols": r.cols, "lines": r.lines})).ok().and_then(|v| v["out"].as_str().map(String::from)),
+                    Some(ask) => ask(serde_json::json!({"op": "statusline", "input": r.input, "cols": r.cols, "lines": r.lines})).ok().and_then(|v| v["out"].as_str().map(String::from)),
                     None => exec(&r, &ctl),
                 };
                 let _ = tx.send((g, out));

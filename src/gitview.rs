@@ -120,12 +120,18 @@ pub struct Git {
 
 /// A question to the computer a tab runs on, and its answer (or why there's none).
 #[derive(Clone)]
-pub struct Away(pub std::sync::Arc<dyn Fn(serde_json::Value) -> Result<serde_json::Value, String> + Send + Sync>);
+pub struct Away(pub crate::place::Ask);
 
 impl std::fmt::Debug for Away {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         f.write_str("Away")
     }
+}
+
+/// A window on another computer's question about git here (op `git`): asked in its `dir`, in
+/// the tab's sandbox.
+pub fn serve(v: &serde_json::Value, sandbox: Option<Vec<String>>) -> serde_json::Value {
+    Git { dir: crate::config::expand(v["dir"].as_str().unwrap_or("")), sandbox, away: None }.answer(v)
 }
 
 impl Git {
@@ -1517,6 +1523,46 @@ Binary files /dev/null and b/logo.png differ",
             .status()
             .is_ok_and(|s| s.success());
         assert!(ok, "git {args:?}");
+    }
+
+    #[test]
+    fn git_answers_the_same_here_and_through_a_host() {
+        if Command::new("git").arg("--version").output().is_err() {
+            return;
+        }
+        let d = std::env::temp_dir().join(format!("crud-gitview-place-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        git_in(&d, &["init", "-q"]);
+        std::fs::write(d.join("a.rs"), "fn a() {}\n").unwrap();
+        git_in(&d, &["add", "."]);
+        git_in(&d, &["commit", "-q", "-m", "First\n\nThe body."]);
+        std::fs::write(d.join("a.rs"), "fn a() {}\nfn b() {}\n").unwrap();
+        std::fs::write(d.join("new.txt"), "hello\n").unwrap();
+        let here = Git { dir: d.clone(), sandbox: None, away: None };
+        // Asked as a window asks its host (numbered, as text), answered as the host answers.
+        let n = std::sync::atomic::AtomicU64::new(0);
+        let there = Git {
+            away: Some(Away(std::sync::Arc::new(move |mut q: serde_json::Value| {
+                q["id"] = (1000 + n.fetch_add(1, std::sync::atomic::Ordering::Relaxed)).into();
+                let q: serde_json::Value = serde_json::from_str(&q.to_string()).unwrap();
+                let a: serde_json::Value = serde_json::from_str(&serve(&q, None).to_string()).unwrap();
+                if a["ev"] == "error" { Err(a["error"].as_str().unwrap_or("").to_string()) } else { Ok(a) }
+            }))),
+            ..here.clone()
+        };
+        fn j<T: serde::Serialize>(r: Result<T, String>) -> Result<serde_json::Value, String> {
+            r.map(|x| serde_json::to_value(x).unwrap())
+        }
+        assert_eq!(here.head(), there.head());
+        assert_eq!(here.changes(), there.changes());
+        assert_eq!(j(here.log(0)), j(there.log(0)));
+        let first = here.log(0).unwrap().0.remove(0).hash;
+        for hash in [None, Some(first.as_str()), Some("not-a-commit")] {
+            assert_eq!(j(here.show(hash)), j(there.show(hash)), "show {hash:?}");
+        }
+        assert!(here.head().is_ok() && here.changes() == 2);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

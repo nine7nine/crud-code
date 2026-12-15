@@ -104,6 +104,14 @@ impl Here {
 }
 
 impl Place {
+    /// Its host's questions (None: this computer's own tab).
+    pub fn ask(&self) -> Option<Ask> {
+        match self {
+            Place::Here(_) => None,
+            Place::There(a) => Some(a.clone()),
+        }
+    }
+
     /// The folder's saved conversations, newest first; `id`: that one (the folder's, if it
     /// isn't there).
     pub fn sessions(&self, id: Option<&str>) -> Result<Vec<StoredSession>, String> {

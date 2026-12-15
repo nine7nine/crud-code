@@ -50,7 +50,7 @@ pub type Listing = (PathBuf, Vec<Arc<Path>>, Vec<Pic>);
 /// Files on another computer (a tab running there): its host lists its folders and makes their
 /// previews, asked for as they're wanted.
 pub struct Away {
-    ask: Box<dyn Fn(serde_json::Value) -> Result<serde_json::Value, String> + Send + Sync>,
+    ask: crate::place::Ask,
     wake: Waker,
     /// A folder's listing that's come, for its browser to show.
     arrived: Mutex<Option<Listing>>,
@@ -75,7 +75,7 @@ pub struct AwayFile {
 
 impl Away {
     /// `ask`: a question to that computer's host, and its answer.
-    pub fn new(ask: Box<dyn Fn(serde_json::Value) -> Result<serde_json::Value, String> + Send + Sync>, wake: Waker) -> Arc<Away> {
+    pub fn new(ask: crate::place::Ask, wake: Waker) -> Arc<Away> {
         Arc::new(Away { ask, wake, arrived: Mutex::new(None) })
     }
 
@@ -116,6 +116,45 @@ impl Away {
     pub fn take(&self) -> Option<Listing> {
         self.arrived.lock().unwrap_or_else(|p| p.into_inner()).take()
     }
+}
+
+/// The answers `Away`'s questions get, from this computer's files (a host answers its windows on
+/// other computers with these). None: not one of them.
+pub fn serve(v: &serde_json::Value) -> Option<serde_json::Value> {
+    use serde_json::json;
+    Some(match v["op"].as_str()? {
+        // A file's preview `px` big (0: a picture itself).
+        "picture" => {
+            let (path, px) = (PathBuf::from(v["path"].as_str().unwrap_or("")), v["px"].as_u64().unwrap_or(0) as u32);
+            let got = if px > 0 {
+                crate::thumbs::thumbnail(&path, px)
+            } else if crate::thumbs::whole(&crate::thumbs::pic(&path)).is_some() {
+                crate::thumbs::read_picture(&path)
+            } else {
+                Err("it isn't a picture".into())
+            };
+            match got {
+                Ok(b) => json!({"ev": "picture", "data": crate::ui::base64_of(&b)}),
+                Err(e) => json!({"ev": "error", "error": e}),
+            }
+        }
+        // A folder's folders and files (a file browser going into it), each file `[path, what, size]`.
+        "files" => {
+            let (folders, files) = crate::browse::list(&crate::config::expand(v["path"].as_str().unwrap_or("")));
+            let files: Vec<serde_json::Value> = files
+                .iter()
+                .filter_map(|p| match &p.src {
+                    Src::Thumb(path) => {
+                        let (what, size) = crate::thumbs::card(path);
+                        Some(json!([path.to_string_lossy(), what, size]))
+                    }
+                    _ => None,
+                })
+                .collect();
+            json!({"ev": "files", "folders": folders.iter().map(|f| f.to_string_lossy()).collect::<Vec<_>>(), "files": files})
+        }
+        _ => return None,
+    })
 }
 
 /// A picture, and what it's known by (the same picture read twice is known the same).
@@ -912,6 +951,51 @@ impl Viewer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn files_and_pictures_are_the_same_here_and_through_a_host() {
+        let d = std::env::temp_dir().join(format!("crud-pics-place-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        let png = d.join("dot.png");
+        std::fs::write(&png, png_bytes(2, 2, &[200; 16])).unwrap();
+        std::fs::write(d.join("notes.txt"), "notes").unwrap();
+        // Asked as a window asks its host (numbered, as text), answered as the host answers.
+        let n = AtomicU64::new(0);
+        let ask: crate::place::Ask = Arc::new(move |mut q: serde_json::Value| {
+            q["id"] = (1000 + n.fetch_add(1, Ordering::Relaxed)).into();
+            let q: serde_json::Value = serde_json::from_str(&q.to_string()).unwrap();
+            let a: serde_json::Value = serde_json::from_str(&serve(&q).expect("a question the host answers").to_string()).unwrap();
+            if a["ev"] == "error" { Err(a["error"].as_str().unwrap_or("").to_string()) } else { Ok(a) }
+        });
+        let away = Away::new(ask, Arc::new(|| {}));
+        let paths = |v: &[Pic]| -> Vec<PathBuf> {
+            v.iter()
+                .filter_map(|p| match &p.src {
+                    Src::Thumb(p) => Some(p.to_path_buf()),
+                    Src::Away(a) => Some(a.path.to_path_buf()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let (folders, files) = crate::browse::list(&d);
+        away.list(&d);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let (dir, folders_there, files_there) = loop {
+            if let Some(l) = away.take() {
+                break l;
+            }
+            assert!(std::time::Instant::now() < until, "the listing never came");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert_eq!((dir, folders_there), (d.clone(), folders));
+        assert_eq!(paths(&files_there), paths(&files));
+        assert!(paths(&files).contains(&png));
+        assert_eq!(away.picture(&png, 0), crate::thumbs::read_picture(&png));
+        assert_eq!(away.picture(&png, 16), crate::thumbs::thumbnail(&png, 16));
+        assert!(away.picture(&d.join("notes.txt"), 0).is_err());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     fn png_bytes(w: u32, h: u32, px: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();

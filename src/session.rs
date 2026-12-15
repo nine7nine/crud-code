@@ -1463,7 +1463,7 @@ impl Session {
     /// Work for a display tool's call, off the window's thread; Claude's answer waits for it.
     fn start_job(&mut self, request_id: String, rpc_id: Value, tool: &str, args: &Value, work: impl FnOnce() -> crate::panel::Done + Send + 'static) {
         // Another computer's tab: its tools run there, not here.
-        if self.hosted == Some(false) {
+        if self.elsewhere() {
             return;
         }
         let (tx, rx) = std::sync::mpsc::channel();
@@ -2547,6 +2547,17 @@ impl Session {
     /// Questions about this tab for the computer it runs on (a host's tab).
     pub fn asker(&self) -> Option<crate::host::Asker> {
         self.link().map(crate::host::Link::asker)
+    }
+
+    /// It runs on another computer (a host's there): its files, git, settings and shells are
+    /// there. (A host's tab on this computer has them here.)
+    pub fn elsewhere(&self) -> bool {
+        self.hosted == Some(false)
+    }
+
+    /// Questions for the computer it runs on, if that isn't this one.
+    pub fn away(&self) -> Option<crate::place::Ask> {
+        if self.elsewhere() { self.place().ask() } else { None }
     }
 
     /// Where its commands do what they do: this computer, or its host's.

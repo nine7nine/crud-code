@@ -519,46 +519,14 @@ impl Host {
             // The git page of a window on another computer: git run here, in the tab's sandbox.
             "git" => {
                 let Some(t) = t else { return Some(json!({"ev": "error", "error": "that tab is gone"})) };
-                let git = crate::gitview::Git { dir: crate::config::expand(v["dir"].as_str().unwrap_or("")), sandbox: t.s.opts.sandbox.clone(), away: None };
+                let (q, sandbox) = (v.clone(), t.s.opts.sandbox.clone());
+                self.later(c, v, move || crate::gitview::serve(&q, sandbox));
+                None
+            }
+            // A file browser's folder, or a file's preview, for a window on another computer.
+            "picture" | "files" => {
                 let q = v.clone();
-                self.later(c, v, move || git.answer(&q));
-                None
-            }
-            // A file's preview made here (px 0: a picture itself), for a window on another computer.
-            "picture" => {
-                let (path, px) = (PathBuf::from(v["path"].as_str().unwrap_or("")), v["px"].as_u64().unwrap_or(0) as u32);
-                self.later(c, v, move || {
-                    let got = if px > 0 {
-                        crate::thumbs::thumbnail(&path, px)
-                    } else if crate::thumbs::whole(&crate::thumbs::pic(&path)).is_some() {
-                        crate::thumbs::read_picture(&path)
-                    } else {
-                        Err("it isn't a picture".into())
-                    };
-                    match got {
-                        Ok(b) => json!({"ev": "picture", "data": crate::ui::base64_of(&b)}),
-                        Err(e) => json!({"ev": "error", "error": e}),
-                    }
-                });
-                None
-            }
-            // A folder's folders and files (a file browser going into it there).
-            "files" => {
-                let dir = crate::config::expand(v["path"].as_str().unwrap_or(""));
-                self.later(c, v, move || {
-                    let (folders, files) = crate::browse::list(&dir);
-                    let files: Vec<Value> = files
-                        .iter()
-                        .filter_map(|p| match &p.src {
-                            crate::pics::Src::Thumb(path) => {
-                                let (what, size) = crate::thumbs::card(path);
-                                Some(json!([path.to_string_lossy(), what, size]))
-                            }
-                            _ => None,
-                        })
-                        .collect();
-                    json!({"ev": "files", "folders": folders.iter().map(|f| f.to_string_lossy()).collect::<Vec<_>>(), "files": files})
-                });
+                self.later(c, v, move || crate::pics::serve(&q).unwrap_or_default());
                 None
             }
             // A folder's subfolders (a path typed on the New tab page), or its entries (@ there).
@@ -1439,7 +1407,7 @@ impl Remote {
                 Ev::Git(PathBuf::from(dir), e["changes"] == true)
             } else if let Some(id) = e["files_for"].as_str() {
                 let me = Arc::downgrade(self);
-                let away = crate::pics::Away::new(Box::new(move |v| me.upgrade().ok_or_else(|| "it's gone".to_string())?.ask_now(v)), self.wake.clone());
+                let away = crate::pics::Away::new(Arc::new(move |v| me.upgrade().ok_or_else(|| "it's gone".to_string())?.ask_now(v)), self.wake.clone());
                 let browse = e["browse"].as_object().map(|b| crate::browse::Browse {
                     dir: b.get("dir").and_then(Value::as_str).map(|d| Arc::from(Path::new(d))),
                     whole: b.get("whole").and_then(Value::as_bool) == Some(true),

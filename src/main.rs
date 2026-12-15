@@ -1961,15 +1961,18 @@ impl App {
                 }
             }
             browse::Act::Open(k) => {
-                // Pictures shown whole, ← → through the others; text to look at here.
+                // Pictures shown whole, ← → through the others; text to look at here (another
+                // computer's: read there, to look at only).
                 match b.pics.get(k - folders) {
                     Some(q) if crate::thumbs::whole(q).is_some() => self.show_picture(tab, h.block, k - folders, false),
                     Some(pics::Pic { src: pics::Src::Thumb(path), .. }) => {
                         let path = path.to_path_buf();
                         self.view_file(tab, &path, None, true);
                     }
-                    // (Another computer's file that isn't a picture: nothing here opens it.)
-                    Some(pics::Pic { src: pics::Src::Away(_), .. }) => {}
+                    Some(pics::Pic { src: pics::Src::Away(a), .. }) => {
+                        let path = a.path.to_path_buf();
+                        self.view_file(tab, &path, None, true);
+                    }
                     _ => self.show_picture(tab, h.block, k - folders, false),
                 }
             }
@@ -1989,18 +1992,16 @@ impl App {
         }
         // Another computer's tab: its file, from there.
         if let Some(p) = self.panes.get(tab)
-            && p.s.link().is_some_and(|l| !l.local())
+            && let Some(ask) = p.s.away()
         {
             let pane = p.id;
             // A picture: made there, shown here.
-            if let Some(a) = p.s.asker() {
-                let away = pics::Away::new(Box::new(move |v| a.ask(v)), self.waker.clone());
-                let pic = pics::Pic::away(pics::AwayFile { path: Arc::from(path), what: String::new(), size: String::new(), whole: true, away });
-                if let Some(w) = crate::thumbs::whole(&pic) {
-                    self.viewer = Some(pics::Viewer::new(vec![(w, path.display().to_string())], 0));
-                    self.set_pointer(ui::Pointer::Arrow);
-                    return;
-                }
+            let away = pics::Away::new(ask, self.waker.clone());
+            let pic = pics::Pic::away(pics::AwayFile { path: Arc::from(path), what: String::new(), size: String::new(), whole: true, away });
+            if let Some(w) = crate::thumbs::whole(&pic) {
+                self.viewer = Some(pics::Viewer::new(vec![(w, path.display().to_string())], 0));
+                self.set_pointer(ui::Pointer::Arrow);
+                return;
             }
             let (tx, wake, place, path) = (self.host_tx.clone(), self.waker.clone(), p.s.place(), path.to_path_buf());
             std::thread::spawn(move || {
@@ -2059,13 +2060,7 @@ impl App {
         }
         let Some(p) = self.panes.get(tab) else { return };
         // Another computer's tab: git runs there, on its files.
-        let away = p.s.link().filter(|l| !l.remote.local()).map(|l| {
-            let (r, tab) = (Arc::downgrade(&l.remote), l.tab);
-            gitview::Away(Arc::new(move |mut v: serde_json::Value| {
-                v["tab"] = tab.into();
-                r.upgrade().ok_or_else(|| "it's gone".to_string())?.ask_now(v)
-            }))
-        });
+        let away = p.s.away().map(gitview::Away);
         let git = gitview::Git { dir: dir.unwrap_or_else(|| p.s.cwd.clone()), sandbox: p.s.opts.sandbox.clone(), away };
         self.page = Some(Page::Git(Box::new(gitview::GitPage::open(git, changes, self.waker.clone()))));
         self.keys = None;
@@ -3187,7 +3182,7 @@ impl App {
         }
         // (Another computer's tab: its files are looked at from here, not changed.)
         if let Some(p) = &fx.edit
-            && self.panes.get(tab).and_then(|p| p.s.link()).is_some_and(|l| !l.local())
+            && self.panes.get(tab).is_some_and(|p| p.s.elsewhere())
         {
             self.view_file(tab, p, None, false);
         } else if let Some(p) = &fx.edit {

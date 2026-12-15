@@ -1252,7 +1252,7 @@ impl Pane {
             input: crate::statusline::input(s).to_string(),
             cols,
             lines,
-            away: s.asker(),
+            away: s.place().ask(),
         })
     }
 
@@ -3549,7 +3549,7 @@ impl Pane {
         }
         // Another computer's tab: Claude there can't read this computer's files (a picture goes
         // with the message).
-        if self.s.hosted == Some(false) {
+        if self.s.elsewhere() {
             self.note(Kind::Sys, format!("{} is on this computer; this tab runs on {}.", tilde(&path), self.s.remote_name.clone().unwrap_or_default()));
             return;
         }
@@ -4089,7 +4089,7 @@ impl Pane {
                         // A click on a link opens it (a drag from one still selects).
                         match self.link_at(row, col) {
                             // (Another computer's tab: its file there, read from there.)
-                            Some((_, _, _, crate::links::Target::File(p, n))) if p.is_file() || self.s.hosted == Some(false) => return Fx { view: Some((p, n)), ..fx },
+                            Some((_, _, _, crate::links::Target::File(p, n))) if p.is_file() || self.s.elsewhere() => return Fx { view: Some((p, n)), ..fx },
                             Some((_, _, _, t)) => return Fx { open_link: Some(t.open_arg()), ..fx },
                             None => {}
                         }
@@ -4140,7 +4140,7 @@ impl Pane {
         let sp = spans(&text).into_iter().find(|s| col >= s.c0 && col < s.c1)?;
         let target = match sp.kind {
             L::Url(u) => Target::Url(u),
-            L::Path(p, n) if self.s.hosted == Some(false) => Target::File(self.there(p.strip_prefix("./").unwrap_or(&p)), n),
+            L::Path(p, n) if self.s.elsewhere() => Target::File(self.there(p.strip_prefix("./").unwrap_or(&p)), n),
             L::Path(p, n) => Target::File(resolve(&p, &self.s.cwd, &crate::config::home())?, n),
         };
         Some((li, sp.c0, sp.c1, target))
@@ -4462,7 +4462,7 @@ impl Pane {
             _ => (arg, None),
         };
         // Another computer's tab: its file there (the window reads it from there).
-        if self.s.hosted == Some(false) {
+        if self.s.elsewhere() {
             fx.view = Some((self.there(name), line));
             return;
         }
@@ -4507,7 +4507,7 @@ impl Pane {
             return;
         }
         // Another computer's tab: that folder there.
-        if self.s.hosted == Some(false) {
+        if self.s.elsewhere() {
             fx.git = Some((Some(self.there(arg)), changes));
             return;
         }
@@ -4521,9 +4521,9 @@ impl Pane {
     pub fn show_files(&mut self, arg: &str) {
         let arg = arg.trim().trim_matches(|c| c == '"' || c == '\'');
         // Another computer's tab: its folder there, listed there.
-        if let Some(a) = self.s.asker().filter(|_| self.s.hosted == Some(false)) {
+        if let Some(ask) = self.s.away() {
             let path = self.there(arg);
-            let away = crate::pics::Away::new(Box::new(move |v| a.ask(v)), self.wake.clone());
+            let away = crate::pics::Away::new(ask, self.wake.clone());
             let input = json!({ "paths": [path.to_string_lossy()] });
             let id = format!("crud-files-{}", self.s.blocks.len());
             let mut tool = Block::new(Kind::Tool, crate::thumbs::SHOW_TOOL);
@@ -4743,7 +4743,7 @@ impl Pane {
                     self.overlay = Some(Overlay::Choice { kind: ChoiceKind::Effort, title: "effort".into(), items, sel });
                 }
             }
-            "/worktree" | "/worktrees" if self.s.hosted == Some(false) => {
+            "/worktree" | "/worktrees" if self.s.elsewhere() => {
                 self.note(Kind::Sys, format!("Worktrees are made on this computer: /worktree in a tab here, or in Crud-Code on {}.", self.s.remote_name.clone().unwrap_or_default()));
             }
             "/worktree" | "/worktrees" => {
@@ -4817,7 +4817,7 @@ impl Pane {
             }
             "/login" => {
                 let a = &self.s.account;
-                let away = self.s.remote_name.clone().filter(|_| self.s.hosted == Some(false));
+                let away = self.s.remote_name.clone().filter(|_| self.s.elsewhere());
                 let mut m = match &away {
                     Some(on) => format!("Account: {} on {on}", a.name),
                     None => format!("Account: {}  ({})", a.name, tilde(&a.dir())),
@@ -4996,7 +4996,7 @@ impl Pane {
                 self.note(Kind::Sys, "These are Crud-Code's own keys (F1 or Ctrl+/ shows them anywhere). Claude Code's keybindings.json is for the claude terminal app; Crud-Code doesn't read it.");
             }
             "/theme" => fx.settings_at = Some("appearance"),
-            "/hooks" | "/permissions" if self.s.hosted == Some(false) => {
+            "/hooks" | "/permissions" if self.s.elsewhere() => {
                 let what = if cmd == "/hooks" { "Hooks" } else { "Permission rules" };
                 let on = self.s.remote_name.clone().unwrap_or_default();
                 self.note(Kind::Sys, format!("{what} for {} on {on} are in its settings.json there: change them in Crud-Code on {on}.", self.s.account.name));
