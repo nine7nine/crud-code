@@ -48,7 +48,7 @@ def arg(name):
 
 
 # As Claude Code: a resumed conversation goes on under its own id (a fork gets a new one).
-SESSION = os.environ.get("FAKE_SESSION") or ("--fork-session" not in sys.argv and arg("--resume")) or str(uuid.uuid4())
+SESSION = os.environ.get("FAKE_SESSION") or ("--fork-session" not in sys.argv and arg("--resume")) or arg("--session-id") or str(uuid.uuid4())
 LATE_INIT = bool(os.environ.get("FAKE_LATE_INIT"))
 
 

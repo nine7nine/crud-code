@@ -2719,6 +2719,7 @@ impl App {
                             work: t["work"].as_bool() == Some(true),
                             busy: t["busy"].as_bool() == Some(true),
                             session: s("session"),
+                            runs_as: t["runs_as"].as_str().unwrap_or("").to_string(),
                             pid: t["pid"].as_u64().unwrap_or(0) as u32,
                         }
                     })
@@ -3250,8 +3251,10 @@ impl App {
         {
             let mut run = self.running.borrow_mut();
             for p in &self.panes {
-                if !p.s.session_id.is_empty() && !run.own.contains(&p.s.session_id) {
-                    run.own.insert(p.s.session_id.clone());
+                for id in [&p.s.session_id, &p.s.engine_id] {
+                    if !id.is_empty() && !run.own.contains(id) {
+                        run.own.insert(id.clone());
+                    }
                 }
             }
             run.own_pids.clear();

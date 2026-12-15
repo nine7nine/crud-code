@@ -507,6 +507,10 @@ pub struct Session {
     pub git_wanted: Option<(PathBuf, bool)>,
     /// A host tab another window put on another conversation: its history to be read again.
     pub reload_history: bool,
+    /// The id its engine runs under, known from its start (what `claude agents` lists it by): the
+    /// conversation resumed, or the one given a new conversation or a copy. (`session_id` is
+    /// the conversation there is to resume, once there is one.)
+    pub engine_id: String,
     /// Display tools' calls being worked on, and what they'll show, waiting for their results.
     jobs: Vec<ToolJob>,
     panels: HashMap<String, std::sync::Arc<crate::panel::Panel>>,
@@ -617,6 +621,7 @@ impl Session {
             mcp_calls: Vec::new(),
             git_wanted: None,
             reload_history: false,
+            engine_id: String::new(),
             jobs: Vec::new(),
             panels: HashMap::new(),
             shared: HashMap::new(),
@@ -1200,6 +1205,9 @@ impl Session {
             self.note(Kind::Sys, format!("⛉ {d}"));
         }
         self.opts.suggestions = self.suggestions;
+        let resumed = resume.as_deref().filter(|id| !id.is_empty() && !fork);
+        self.engine_id = resumed.map_or_else(crate::protocol::new_uuid, String::from);
+        self.opts.session_id = resumed.is_none().then(|| self.engine_id.clone());
         self.opts.resume = resume;
         self.opts.fork = fork;
         self.opts.resume_at = self.resume_at.take().filter(|_| self.opts.resume.is_some());

@@ -32,6 +32,9 @@ pub struct SpawnOpts {
     pub fork: bool,
     /// With `resume`: only the conversation up to this message (`--resume-session-at`).
     pub resume_at: Option<String>,
+    /// `--session-id`: the id a new conversation or a copy runs under, so it's known before the
+    /// engine says it (Claude Code refuses it for a conversation resumed as itself).
+    pub session_id: Option<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
     pub agent: Option<String>,
@@ -110,6 +113,11 @@ impl SpawnOpts {
                 a.push("--resume-session-at".into());
                 a.push(at.into());
             }
+        }
+        let resumed = self.resume.as_deref().is_some_and(|s| !s.is_empty()) && !self.fork;
+        if let Some(id) = self.session_id.as_deref().filter(|s| !s.is_empty() && !resumed) {
+            a.push("--session-id".into());
+            a.push(id.into());
         }
         for (flag, v) in [("--model", &self.model), ("--effort", &self.effort), ("--agent", &self.agent), ("--autocompact", &self.autocompact)] {
             if let Some(v) = v.as_deref().filter(|s| !s.is_empty()) {
@@ -388,6 +396,10 @@ mod tests {
         assert!(SpawnOpts { suggestions: true, ..o.clone() }.args().join(" ").contains("--prompt-suggestions true"));
         let at = SpawnOpts { resume_at: Some("m7".into()), ..o.clone() }.args().join(" ");
         assert!(at.contains("--resume abc --fork-session --resume-session-at m7"));
+        // A copy, and a new conversation, run under the id given; one resumed as itself under its own.
+        assert!(SpawnOpts { session_id: Some("u2".into()), ..o.clone() }.args().join(" ").contains("--fork-session --session-id u2"));
+        assert!(SpawnOpts { session_id: Some("u1".into()), ..Default::default() }.args().join(" ").contains("--session-id u1"));
+        assert!(!SpawnOpts { session_id: Some("u3".into()), fork: false, ..o.clone() }.args().iter().any(|a| a == "--session-id"));
         assert!(a.ends_with("--add-dir /a --add-dir /b"));
     }
 

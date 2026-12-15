@@ -200,6 +200,37 @@ fn a_resumed_tab_is_on_its_conversation_at_once() {
 }
 
 #[test]
+fn a_new_tab_and_a_copy_run_under_ids_known_at_once() {
+    let Some(mut rig) = Rig::new("ids") else { return };
+    rig.start();
+    let (mut w, _) = rig.window();
+    let tab = w.ask(json!({"op": "new", "account": "", "cwd": rig.proj}))["tab"].as_u64().unwrap();
+    w.ask(json!({"op": "attach", "tab": tab, "from": 0}));
+    let listed = |w: &mut Conn| w.tabs().into_iter().find(|t| t["tab"] == tab).unwrap();
+    let answered = |w: &mut Conn| {
+        w.send(json!({"op": "send", "tab": tab, "line": message("hello")}));
+        w.until("an answer", |v| v["ev"] == "log" && v["lines"].as_array().is_some_and(|l| l.iter().any(|e| e["o"]["type"] == "result")));
+    };
+    // Before its first message: no conversation to resume yet, but the id it runs under (what
+    // "Running on this computer" knows it by) is there.
+    let t = listed(&mut w);
+    let runs_as = t["runs_as"].as_str().unwrap_or("").to_string();
+    assert_eq!((t["session"].as_str(), runs_as.len()), (Some(""), 36), "{t}");
+    answered(&mut w);
+    assert_eq!(listed(&mut w)["session"], runs_as.as_str(), "the engine runs under the id it was given");
+    // A copy: an id of its own, known at once too.
+    w.send(json!({"op": "restart", "tab": tab, "resume": "def", "fork": true}));
+    let t = listed(&mut w);
+    let copy = t["runs_as"].as_str().unwrap_or("").to_string();
+    assert!(copy.len() == 36 && copy != runs_as, "{t}");
+    answered(&mut w);
+    assert_eq!(listed(&mut w)["session"], copy.as_str());
+    // Resumed as itself: under its own.
+    w.send(json!({"op": "restart", "tab": tab, "resume": "def"}));
+    assert_eq!(listed(&mut w)["runs_as"], "def");
+}
+
+#[test]
 fn a_tab_resumed_in_one_window_is_switched_in_every_window() {
     let Some(mut rig) = Rig::new("switch") else { return };
     rig.start();

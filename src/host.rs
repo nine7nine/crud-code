@@ -941,7 +941,7 @@ impl Host {
             .iter()
             .map(|t| {
                 json!({"tab": t.id, "account": t.s.account.name, "work": t.s.account.is_work(), "cwd": t.s.cwd, "title": t.s.title(), "busy": t.s.busy,
-                    "status": t.s.status, "asks": t.s.perm.is_some(), "alive": t.s.alive, "resumed": t.hist.is_some(), "session": t.s.session_id, "pid": t.s.engine_pid(), "named": t.s.name,
+                    "status": t.s.status, "asks": t.s.perm.is_some(), "alive": t.s.alive, "resumed": t.hist.is_some(), "session": t.s.session_id, "runs_as": t.s.engine_id, "pid": t.s.engine_pid(), "named": t.s.name,
                     "scratch": t.s.scratch, "kept": t.s.kept, "name": t.s.scratch_name})
             })
             .collect()

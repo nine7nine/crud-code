@@ -65,9 +65,10 @@ pub struct HostTab {
     pub badge: String,
     pub work: bool,
     pub busy: bool,
-    /// Its Claude Code session and engine's process (this computer's host's: running here,
-    /// listed once, as its tab).
+    /// Its Claude Code session, the id its engine runs under and its process (this computer's
+    /// host's: running here, listed once, as its tab).
     pub session: String,
+    pub runs_as: String,
     pub pid: u32,
 }
 
@@ -568,7 +569,8 @@ impl Sidebar {
         let mut others = Vec::new();
         for s in &run.live {
             // This window's own are its tabs, listed above; this computer's host's, below.
-            let host_tab = hosts.iter().filter(|h| !h.away).flat_map(|h| &h.tabs).any(|t| (!t.session.is_empty() && t.session == s.session) || (t.pid != 0 && t.pid == s.pid));
+            let host_tab =
+                hosts.iter().filter(|h| !h.away).flat_map(|h| &h.tabs).any(|t| [&t.session, &t.runs_as].iter().any(|id| !id.is_empty() && **id == s.session) || (t.pid != 0 && t.pid == s.pid));
             if run.is_ours(s) || host_tab || tabs.iter().any(|t| !t.session.is_empty() && t.session == s.session) {
                 continue;
             }
@@ -730,7 +732,17 @@ mod tests {
             index: 0,
             name: "This computer's host".into(),
             note: String::new(),
-            tabs: vec![HostTab { id: 7, title: "Teams".into(), sub: "personal · /tmp".into(), badge: String::new(), work: false, busy: false, session: "on-the-host".into(), pid: 0 }],
+            tabs: vec![HostTab {
+                id: 7,
+                title: "Teams".into(),
+                sub: "personal · /tmp".into(),
+                badge: String::new(),
+                work: false,
+                busy: false,
+                session: String::new(),
+                runs_as: "on-the-host".into(),
+                pid: 0,
+            }],
             away: false,
         };
         let mut run = Running::default();
