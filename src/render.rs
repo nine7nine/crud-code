@@ -82,6 +82,8 @@ pub struct Renderer {
 enum Back {
     Gl(Box<gl::Gl>),
     Gpu(Box<gpu::Gpu>),
+    /// Between a lost Vulkan device and the next (nothing drawn).
+    Lost,
     /// None: tests looking at the quads a frame makes.
     #[cfg(test)]
     Quads,
@@ -258,6 +260,34 @@ impl Renderer {
         Ok(Renderer::with(Back::Gpu(Box::new(gpu::Gpu::new(dev, window)?)), "Vulkan".to_string()))
     }
 
+    /// Whether the GPU was reset under it (its Vulkan device lost): `recover` makes it again.
+    pub fn lost(&self) -> bool {
+        matches!(&self.back, Back::Lost) || matches!(&self.back, Back::Gpu(g) if g.lost)
+    }
+
+    /// After the GPU was reset: a new Vulkan device for `window` (None: offscreen, for snapshots),
+    /// everything on it uploaded again as it's drawn. Err: not yet (tried again later).
+    pub fn recover(&mut self, window: Option<&sdl3::video::Window>) -> Result<(), String> {
+        // The old device goes first: it has the window.
+        if matches!(self.back, Back::Gpu(_)) {
+            self.back = Back::Lost;
+            self.pics.clear();
+        }
+        self.back = Back::Gpu(Box::new(gpu::Gpu::new(gpu::device()?, window)?));
+        Ok(())
+    }
+
+    /// CRUD_LOSE_GPU=<frame>: as if the GPU were reset after that frame (to try `recover`).
+    fn lose_for_testing(&mut self) {
+        static AT: OnceLock<Option<u64>> = OnceLock::new();
+        if *AT.get_or_init(|| std::env::var("CRUD_LOSE_GPU").ok().and_then(|v| v.parse().ok())) == Some(self.frame)
+            && let Back::Gpu(g) = &mut self.back
+        {
+            eprintln!("crud-code: CRUD_LOSE_GPU: the GPU is lost after frame {}", self.frame);
+            g.lost = true;
+        }
+    }
+
     /// Show the frame drawn (OpenGL swaps; Vulkan's shows by itself once the GPU is done).
     pub fn present(&self, window: &sdl3::video::Window) {
         if let Back::Gl(_) = self.back {
@@ -307,6 +337,7 @@ impl Renderer {
         let made = match &mut self.back {
             Back::Gl(g) => g.add_pic(key, w, h, px),
             Back::Gpu(g) => g.add_pic(key, w, h, px),
+            Back::Lost => false,
             #[cfg(test)]
             Back::Quads => false,
         };
@@ -346,6 +377,7 @@ impl Renderer {
                 match &mut self.back {
                     Back::Gl(g) => g.drop_pic(k),
                     Back::Gpu(g) => g.drop_pic(k),
+                    Back::Lost => {}
                     #[cfg(test)]
                     Back::Quads => {}
                 }
@@ -809,9 +841,11 @@ impl Renderer {
         match &mut self.back {
             Back::Gl(g) => g.draw(&f),
             Back::Gpu(g) => g.draw(&f),
+            Back::Lost => {}
             #[cfg(test)]
             Back::Quads => {}
         }
+        self.lose_for_testing();
     }
 
     /// The last frame's pixels, RGBA top row first (for --snapshot).
@@ -820,6 +854,7 @@ impl Renderer {
         let px = match &self.back {
             Back::Gl(g) => g.read_pixels((w, h)),
             Back::Gpu(g) => g.read_pixels().unwrap_or_else(|| vec![0; (w * h * 4) as usize]),
+            Back::Lost => vec![0; (w * h * 4) as usize],
             #[cfg(test)]
             Back::Quads => vec![0; (w * h * 4) as usize],
         };
@@ -831,6 +866,7 @@ impl Renderer {
         match &mut self.back {
             Back::Gl(g) => g.offscreen(w, h),
             Back::Gpu(g) => g.offscreen(w, h),
+            Back::Lost => {}
             #[cfg(test)]
             Back::Quads => {}
         }

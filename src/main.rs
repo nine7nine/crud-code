@@ -662,6 +662,8 @@ fn main() {
     let mut pump = sdl.event_pump().expect("event pump");
     // The animations' clock starts with the window.
     chrome::clock();
+    // When a new Vulkan device was last tried for, after the GPU was reset under the old one.
+    let mut gpu_tried: Option<Instant> = None;
     let snap_deadline = Instant::now() + Duration::from_secs(if a.send.is_some() { 120 } else { 8 });
     let mut sent: Option<Instant> = None;
     // CRUD_SNAP_AFTER=<ms>: with --send, the snapshot that long after sending, turn over or not
@@ -700,6 +702,19 @@ fn main() {
             }
             // (And the terminals: one started now starts at its screen's size.)
             app.terms.set_size(cols, rows, (app.fonts.m.cw as f32, app.fonts.m.ch as f32));
+        }
+        // The GPU reset under Vulkan (a hang, the driver's reset): a new device, tried every second
+        // until there is one, and drawn again.
+        if r.lost() && gpu_tried.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+            gpu_tried = Some(Instant::now());
+            match r.recover(a.snapshot.is_none().then_some(&window)) {
+                Ok(()) => {
+                    eprintln!("crud-code: drawing with Vulkan again");
+                    gpu_tried = None;
+                    app.dirty = true;
+                }
+                Err(e) => eprintln!("crud-code: Vulkan isn't back yet: {e}"),
+            }
         }
         // Spinners tick while a turn runs; otherwise sleep until something happens.
         // The bar's animations (and the sidebar waiting on the window) draw every frame.

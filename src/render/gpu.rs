@@ -46,6 +46,9 @@ pub(super) struct Gpu {
     verts: Option<(Buffer, TransferBuffer)>,
     pics: HashMap<u64, Texture<'static>>,
     offscreen: Option<Texture<'static>>,
+    /// The GPU was reset under it (a hang, the driver's reset): nothing more can be drawn with it,
+    /// and it's made again (Renderer::recover).
+    pub(super) lost: bool,
     /// Last: fields are dropped in order, and what's made on the device is released through it
     /// (gone first, they'd be left behind).
     dev: Device,
@@ -90,7 +93,8 @@ impl Gpu {
             .map_err(err)
         };
         let (nearest, linear) = (sampler(Filter::Nearest)?, sampler(Filter::Linear)?);
-        let mut g = Gpu { window: window.cloned(), vert, frag, pipes: Vec::new(), atlas, atlas_whole: false, nearest, linear, blank, verts: None, pics: HashMap::new(), offscreen: None, dev };
+        let mut g =
+            Gpu { window: window.cloned(), vert, frag, pipes: Vec::new(), atlas, atlas_whole: false, nearest, linear, blank, verts: None, pics: HashMap::new(), offscreen: None, lost: false, dev };
         // The window's pipeline now, so a device that can't make one is found out at the start.
         let format = match &g.window {
             Some(w) => g.dev.get_swapchain_texture_format(w),
@@ -182,8 +186,16 @@ impl Gpu {
     /// Upload what changed and draw the frame, cleared to transparent, into the window (it shows
     /// once the GPU is done) or offscreen.
     pub(super) fn draw(&mut self, f: &Frame) {
+        if self.lost {
+            return;
+        }
         if let Err(e) = self.try_draw(f) {
-            eprintln!("crud-code: drawing with Vulkan: {e}");
+            if e.contains("DEVICE_LOST") {
+                eprintln!("crud-code: the GPU was reset ({e}): starting Vulkan again");
+                self.lost = true;
+            } else {
+                eprintln!("crud-code: drawing with Vulkan: {e}");
+            }
         }
     }
 
