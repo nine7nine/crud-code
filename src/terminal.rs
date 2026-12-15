@@ -494,8 +494,8 @@ impl Terminals {
     /// A new terminal for tab `owner` (its `account`, in `cwd`), in front.
     /// A terminal for a tab on another computer: a login shell in its folder there, over your own
     /// ssh login to it (Crud-Code's own key only runs Crud-Code there).
-    pub fn open_ssh(&mut self, account: &Account, addr: &str, cwd: &Path, owner: Option<u64>) -> Result<(), String> {
-        let args = crate::host::terminal_ssh(addr, &account.name, cwd)?;
+    pub fn open_ssh(&mut self, account: &Account, r: &crate::host::Remote, cwd: &Path, owner: Option<u64>) -> Result<(), String> {
+        let args = crate::host::terminal_ssh(r, &account.name, cwd)?;
         let l = Launch { program: "ssh".into(), args, sandboxed: false, dir: Some(crate::config::home()), remote: true };
         let cell = (self.cell.0.round().max(1.0) as u16, self.cell.1.round().max(1.0) as u16);
         let sh = Shell::start(owner, account.clone(), cwd.to_path_buf(), l, self.size, cell, self.wake.clone()).map_err(|e| format!("ssh didn't start: {e}"))?;

@@ -26,6 +26,7 @@ mod editor;
 mod engine;
 mod filecheck;
 mod fileedit;
+mod find;
 mod fonts;
 mod github;
 mod gitview;
@@ -325,6 +326,11 @@ fn main() {
     if a.host || a.attach_stdio {
         let bin = a.claude_bin.clone().or_else(|| std::env::var("CRUD_CLAUDE_BIN").ok()).or_else(|| cfg.claude_bin.clone()).unwrap_or_else(|| "claude".into());
         std::process::exit(if a.host { host::run(bin, a.handover.clone()) } else { host::attach_stdio(&bin) });
+    }
+    // A window answers for this computer too (found again by its id when its address changes),
+    // with no host running.
+    if a.snapshot.is_none() {
+        find::answer();
     }
     // The command line wins; else config.json (the settings page); else Crud-Code's own.
     if a.theme.is_empty() {
@@ -2524,9 +2530,9 @@ impl App {
 
     /// A new terminal for tab `i`: in its folder here, or (a tab on another computer) there.
     fn open_tab_terminal(&mut self, i: usize, a: &config::Account, cwd: &Path, owner: Option<u64>) -> bool {
-        let ssh = self.panes.get(i).and_then(|p| p.s.link()).filter(|l| !l.local()).and_then(|l| l.remote.ssh.clone());
-        let Some(addr) = ssh else { return self.open_terminal(a, cwd, owner) };
-        match self.terms.open_ssh(a, &addr, cwd, owner) {
+        let away = self.panes.get(i).and_then(|p| p.s.link()).filter(|l| !l.local()).map(|l| l.remote.clone());
+        let Some(r) = away else { return self.open_terminal(a, cwd, owner) };
+        match self.terms.open_ssh(a, &r, cwd, owner) {
             Ok(()) => true,
             Err(e) => {
                 if let Some(p) = self.panes.get_mut(self.current) {
@@ -2802,7 +2808,10 @@ impl App {
 
     /// The hosts and their tabs, for Settings.
     fn host_view(&self) -> settings::HostView {
-        settings::HostView { hosts: self.hosts.iter().map(|r| settings::HostEntry { ssh: r.ssh.clone(), name: r.name(), standing: r.standing(), tabs: r.tabs() }).collect(), here: self.here.1.clone() }
+        settings::HostView {
+            hosts: self.hosts.iter().map(|r| settings::HostEntry { ssh: r.ssh.clone(), found: r.found_at(), name: r.name(), standing: r.standing(), tabs: r.tabs() }).collect(),
+            here: self.here.1.clone(),
+        }
     }
 
     /// Every frame: connections that dropped come back, Settings follows the hosts, answers

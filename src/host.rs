@@ -135,7 +135,7 @@ pub fn here() -> Here {
 }
 
 /// What a network interface is on (None: containers' and VMs' own).
-fn net_kind(ifname: &str) -> Option<&'static str> {
+pub(crate) fn net_kind(ifname: &str) -> Option<&'static str> {
     let is = |p: &[&str]| p.iter().any(|p| ifname.starts_with(p));
     if is(&["tailscale"]) {
         Some("Tailscale")
@@ -151,7 +151,7 @@ fn net_kind(ifname: &str) -> Option<&'static str> {
 }
 
 /// The port this computer's sshd takes (its config's first Port, includes too; else 22).
-fn sshd_port() -> u16 {
+pub(crate) fn sshd_port() -> u16 {
     fn scan(path: &Path, depth: u32) -> Option<u16> {
         let text = std::fs::read_to_string(path).ok()?;
         for line in text.lines() {
@@ -295,6 +295,8 @@ struct Host {
 /// `crud-code --host`: serve until stopped (`handover`: taking over from the host before it,
 /// its socket on stdin). The exit status.
 pub fn run(bin: String, handover: Option<String>) -> i32 {
+    // Found again by its id when its address changes (another network, DHCP).
+    crate::find::answer();
     let path = socket_path();
     let taken = handover.as_ref().and_then(|_| {
         let fd = std::io::stdin().as_fd().try_clone_to_owned().ok()?;
@@ -1061,7 +1063,17 @@ struct St {
     wanted: bool,
     /// Its tabs ended there (End, here or anywhere): the window closes them.
     gone: Vec<u64>,
+    /// Where it's connected: the address it was added with, or one it was found at (with its id,
+    /// whose kept key that address is checked by).
+    via: Option<Via>,
 }
+
+/// Where a computer is connected: an address, and the id whose kept key it's checked by (None:
+/// the address it was added with, checked as ssh always does).
+type Via = (String, Option<String>);
+
+/// A connection made: it, its hello, and where.
+type Reached = (Arc<Client>, Value, Option<Via>);
 
 /// A host a window knows: this computer's (`ssh` None), or one reached with `ssh <address>`.
 pub struct Remote {
@@ -1204,11 +1216,12 @@ impl Remote {
     }
 
     fn connect(self: &Arc<Self>) {
-        let r = self.open();
+        let r = self.reach();
         let mut st = lock(&self.st);
         st.connecting = false;
         match r {
-            Ok((client, hello)) => {
+            Ok((client, hello, via)) => {
+                st.via = via;
                 let boot = hello["boot"].as_str().unwrap_or("").to_string();
                 let again = !st.boot.is_empty() && st.boot != boot;
                 st.name = hello["name"].as_str().unwrap_or("").to_string();
@@ -1255,8 +1268,8 @@ impl Remote {
         }
     }
 
-    fn pipes(&self, child: &Arc<Mutex<Option<Child>>>) -> Result<Pipes, (String, bool)> {
-        match &self.ssh {
+    fn pipes(&self, child: &Arc<Mutex<Option<Child>>>, to: Option<(&str, Option<&str>)>) -> Result<Pipes, (String, bool)> {
+        match to {
             None => {
                 let s = UnixStream::connect(socket_path()).map_err(|e| (format!("no host running ({e})"), false))?;
                 // A limit for the hello only (taken off through the third handle).
@@ -1265,16 +1278,18 @@ impl Remote {
                 let t = s.try_clone().map_err(|e| (e.to_string(), false))?;
                 Ok((Box::new(r), Box::new(s), None, Some(t)))
             }
-            Some(addr) => {
+            Some((addr, id)) => {
                 if !valid_address(addr) {
                     return Err(("that address has characters ssh wouldn't take".into(), false));
                 }
-                if let Some(t) = names_this_computer(addr, &[]) {
+                if id.is_none()
+                    && let Some(t) = names_this_computer(addr, &[])
+                {
                     return Err((format!("{t} is this computer: add the other one by an address from its Settings › Hosts"), false));
                 }
                 let key = ensure_key().map_err(|e| (e, false))?;
                 let mut c = Command::new("ssh");
-                c.args(ssh_args(&key)).arg("--").arg(addr).args(["crud-code", "--attach-stdio"]);
+                c.args(ssh_args(&key)).args(id.map(crate::find::found_opts).unwrap_or_default()).arg("--").arg(addr).args(["crud-code", "--attach-stdio"]);
                 let mut ch = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| (format!("can't run ssh: {e}"), false))?;
                 let (Some(i), Some(o), Some(e)) = (ch.stdin.take(), ch.stdout.take(), ch.stderr.take()) else { return Err(("ssh gave no pipes".into(), false)) };
                 let err: Arc<Mutex<String>> = Arc::default();
@@ -1298,10 +1313,90 @@ impl Remote {
         }
     }
 
-    /// A connection and its hello; else why not (true: it needs setting up).
-    fn open(self: &Arc<Self>) -> Result<(Arc<Client>, Value), (String, bool)> {
+    /// A connection and its hello, where it was added, else where it was found last, else
+    /// wherever it's found on the networks this computer is on now (by its id, its key checked
+    /// as kept); and where that was. Else why not (true: it needs setting up).
+    fn reach(self: &Arc<Self>) -> Result<Reached, (String, bool)> {
+        let Some(addr) = self.ssh.clone() else { return self.open(None).map(|(c, h)| (c, h, None)) };
+        let Some(mut seen) = crate::find::seen(&addr) else {
+            // Not connected to yet: as added. Connected, its id and key are kept.
+            let (c, h) = self.open(Some((&addr, None)))?;
+            if let Some(id) = h["id"].as_str().filter(|i| crate::find::valid_id(i)) {
+                let _ = crate::find::keep_key(&addr, id);
+                crate::find::note(&addr, &crate::find::Seen { id: id.to_string(), ..Default::default() });
+            }
+            return Ok((c, h, Some((addr, None))));
+        };
+        let target = crate::find::target(&addr).unwrap_or_default();
+        let id = seen.id.clone();
+        let at_found = |me: &Arc<Self>, ip: &str, port: u16| {
+            let to = crate::find::address(&target.user, ip, port);
+            if !target.proxied && !crate::find::answers(ip, port) {
+                return None;
+            }
+            match me.open(Some((&to, Some(&id)))) {
+                Ok((c, h)) if h["id"] == id.as_str() => Some((c, h, to)),
+                _ => None,
+            }
+        };
+        // Where it was reached last first: no waiting on an address that's gone.
+        if seen.there_last
+            && let Some((ip, port)) = seen.at.clone()
+            && let Some((c, h, to)) = at_found(self, &ip, port)
+        {
+            return Ok((c, h, Some((to, Some(id)))));
+        }
+        let first = if target.proxied || crate::find::answers(&target.host, target.port) {
+            match self.open(Some((&addr, None))) {
+                // It, there: its key kept again (it may have been set up anew).
+                Ok((c, h)) if h["id"] == id.as_str() => {
+                    let _ = crate::find::keep_key(&addr, &id);
+                    seen.there_last = false;
+                    crate::find::note(&addr, &seen);
+                    return Ok((c, h, Some((addr, None))));
+                }
+                Ok(_) => ("another computer is at that address now".to_string(), false),
+                Err(e) => e,
+            }
+        } else {
+            ("it can't be reached from here".to_string(), false)
+        };
+        // Not there: where it was found last, then wherever it answers now.
+        let mut tried = Vec::new();
+        for (ip, port) in seen.at.clone().into_iter().filter(|_| !seen.there_last).chain(crate::find::ask(&id)) {
+            if ip == target.host || tried.contains(&(ip.clone(), port)) {
+                continue;
+            }
+            tried.push((ip.clone(), port));
+            if let Some((c, h, to)) = at_found(self, &ip, port) {
+                seen.at = Some((ip, port));
+                seen.there_last = true;
+                crate::find::note(&addr, &seen);
+                return Ok((c, h, Some((to, Some(id)))));
+            }
+        }
+        Err(first)
+    }
+
+    /// Where it was found, when that isn't the address it was added with.
+    pub fn found_at(&self) -> Option<String> {
+        lock(&self.st).via.clone().and_then(|(to, id)| id.map(|_| to))
+    }
+
+    /// Where ssh reaches it now (and the options that check its key there), for its terminals.
+    pub fn ssh_to(&self) -> Option<(String, Vec<String>)> {
+        let addr = self.ssh.clone()?;
+        Some(match lock(&self.st).via.clone() {
+            Some((to, Some(id))) => (to, crate::find::found_opts(&id)),
+            _ => (addr, Vec::new()),
+        })
+    }
+
+    /// A connection and its hello (`to`: over ssh, to that address, maybe checked by an id's kept
+    /// key; None: this computer's host); else why not (true: it needs setting up).
+    fn open(self: &Arc<Self>, to: Option<(&str, Option<&str>)>) -> Result<(Arc<Client>, Value), (String, bool)> {
         let child: Arc<Mutex<Option<Child>>> = Arc::default();
-        let (r, mut w, err, socket) = self.pipes(&child)?;
+        let (r, mut w, err, socket) = self.pipes(&child, to)?;
         // Over SSH, the hello has a limit too: ssh goes if it hasn't come.
         let greeted = Arc::new(AtomicBool::new(false));
         if self.ssh.is_some() {
@@ -1693,15 +1788,18 @@ fn setup_script(kind: &str, data: &str, label: &str) -> String {
 /// ssh's arguments for a terminal of `account`'s tab in `dir` on the computer at `addr`: through
 /// Crud-Code's key (nothing to type), opened there by Crud-Code (`terminal_there`), so in that
 /// account's sandbox there.
-pub fn terminal_ssh(addr: &str, account: &str, dir: &Path) -> Result<Vec<String>, String> {
-    if !valid_address(addr) {
+pub fn terminal_ssh(r: &Remote, account: &str, dir: &Path) -> Result<Vec<String>, String> {
+    // (Where its host is reached now: it may have been found at another address.)
+    let (addr, opts) = r.ssh_to().ok_or("not another computer")?;
+    if !valid_address(&addr) {
         return Err("that address has characters ssh wouldn't take".into());
     }
     let key = ensure_key()?;
     let what = json!({"account": account, "dir": dir.to_string_lossy()}).to_string();
     let hex: String = what.bytes().map(|b| format!("{b:02x}")).collect();
     let mut a: Vec<String> = ssh_args(&key).into_iter().map(|x| if x == "-T" { "-t".into() } else { x }).collect();
-    a.extend(["--".into(), addr.into(), "crud-code".into(), "--term".into(), hex]);
+    a.extend(opts);
+    a.extend(["--".into(), addr, "crud-code".into(), "--term".into(), hex]);
     Ok(a)
 }
 

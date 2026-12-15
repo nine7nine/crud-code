@@ -98,6 +98,8 @@ pub struct HostView {
 pub struct HostEntry {
     /// None: this computer.
     pub ssh: Option<String>,
+    /// Where it was found, when that isn't the address it was added with.
+    pub found: Option<String>,
     pub name: String,
     pub standing: crate::host::Standing,
     /// The host's list of its tabs.
@@ -1503,7 +1505,7 @@ impl Settings {
         let mut v = Vec::new();
         let hosts = self.host.as_ref().map(|h| h.hosts.as_slice()).unwrap_or(&[]);
         for (hi, h) in hosts.iter().enumerate() {
-            v.push(Row::heading(match &h.ssh {
+            v.push(Row::heading(match h.found.as_ref().or(h.ssh.as_ref()) {
                 None => format!("This computer · {}", h.name),
                 Some(a) if *a != h.name => format!("{} · {a}", h.name),
                 Some(a) => a.clone(),
