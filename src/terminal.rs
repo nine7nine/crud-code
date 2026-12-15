@@ -113,6 +113,10 @@ pub struct Launch {
     pub program: String,
     pub args: Vec<String>,
     pub sandboxed: bool,
+    /// Where it runs here (None: the folder it's for).
+    pub dir: Option<PathBuf>,
+    /// A shell on another computer (ssh): a command waits for its prompt there, however long.
+    pub remote: bool,
 }
 
 /// How `account`'s shell starts in `cwd`: in its sandbox if `policy` says it has one (bwrap, as
@@ -144,7 +148,7 @@ pub fn launch(cfg: &Config, account: &Account, cwd: &Path, policy: Option<&Polic
             a.extend(["--setenv", "DISABLE_AUTOUPDATER", "1", "--chdir"].map(String::from));
             a.push(s(cwd));
             a.push(shell.to_string());
-            Launch { program: "bwrap".into(), args: a, sandboxed: true }
+            Launch { program: "bwrap".into(), args: a, sandboxed: true, dir: None, remote: false }
         }
         None => {
             // env(1): the variables gone first, then those set, then the shell.
@@ -159,13 +163,13 @@ pub fn launch(cfg: &Config, account: &Account, cwd: &Path, policy: Option<&Polic
                 a.push(format!("GH_CONFIG_DIR={g}"));
             }
             a.push(shell.to_string());
-            Launch { program: "env".into(), args: a, sandboxed: false }
+            Launch { program: "env".into(), args: a, sandboxed: false, dir: None, remote: false }
         }
     }
 }
 
 /// The user's shell.
-fn user_shell() -> String {
+pub fn user_shell() -> String {
     std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/bash".into())
 }
 
@@ -196,6 +200,8 @@ pub struct Shell {
     /// A command to put at its prompt once it's ready (Terminals::put).
     queued: Option<String>,
     born: Instant,
+    /// On another computer (ssh): see Launch::remote.
+    remote: bool,
 }
 
 /// How long a new shell gets to come up before a command is put at its prompt, if it doesn't say
@@ -255,7 +261,8 @@ impl Shell {
         let env = HashMap::from([("TERM".to_string(), "xterm-256color".to_string()), ("COLORTERM".to_string(), "truecolor".to_string())]);
         let base = |p: &str| Path::new(p).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let idle = [base(&launch.program)].into_iter().chain(launch.args.last().map(|a| base(a))).collect();
-        let opts = tty::Options { shell: Some(tty::Shell::new(launch.program, launch.args)), working_directory: Some(cwd.clone()), drain_on_exit: false, env };
+        let remote = launch.remote;
+        let opts = tty::Options { shell: Some(tty::Shell::new(launch.program, launch.args)), working_directory: Some(launch.dir.unwrap_or_else(|| cwd.clone())), drain_on_exit: false, env };
         let pty = tty::new(&opts, window_size(size, cell), 0)?;
         let master = pty.file().try_clone().ok();
         let (etx, rx) = mpsc::channel();
@@ -267,7 +274,26 @@ impl Shell {
         // Its thread ends when the shell does, or when this is dropped (Shutdown).
         let _ = ev.spawn();
         let id = SHELL_IDS.fetch_add(1, Ordering::Relaxed);
-        Ok(Shell { id, owner, account, cwd, title: String::new(), sandboxed: launch.sandboxed, term, tx, rx, size, cell, exited: false, used: 0, master, idle, queued: None, born: Instant::now() })
+        Ok(Shell {
+            id,
+            owner,
+            account,
+            cwd,
+            title: String::new(),
+            sandboxed: launch.sandboxed,
+            term,
+            tx,
+            rx,
+            size,
+            cell,
+            exited: false,
+            used: 0,
+            master,
+            idle,
+            queued: None,
+            born: Instant::now(),
+            remote,
+        })
     }
 
     fn send(&self, bytes: Vec<u8>) {
@@ -358,7 +384,9 @@ impl Shell {
     fn deliver(&mut self) -> Option<Result<(), String>> {
         self.queued.as_ref()?;
         let whole = self.mode().contains(TermMode::BRACKETED_PASTE);
-        if !whole && self.born.elapsed() < READY {
+        // (Another computer's: its prompt may be a while, and a password prompt before it isn't
+        // one to type into.)
+        if !whole && (self.remote || self.born.elapsed() < READY) {
             return None;
         }
         let t = self.queued.take()?;
@@ -458,6 +486,19 @@ impl Terminals {
     }
 
     /// A new terminal for tab `owner` (its `account`, in `cwd`), in front.
+    /// A terminal for a tab on another computer: a login shell in its folder there, over your own
+    /// ssh login to it (Crud-Code's own key only runs Crud-Code there).
+    pub fn open_ssh(&mut self, account: &Account, addr: &str, cwd: &Path, owner: Option<u64>) -> Result<(), String> {
+        let args = crate::host::terminal_ssh(addr, &account.name, cwd)?;
+        let l = Launch { program: "ssh".into(), args, sandboxed: false, dir: Some(crate::config::home()), remote: true };
+        let cell = (self.cell.0.round().max(1.0) as u16, self.cell.1.round().max(1.0) as u16);
+        let sh = Shell::start(owner, account.clone(), cwd.to_path_buf(), l, self.size, cell, self.wake.clone()).map_err(|e| format!("ssh didn't start: {e}"))?;
+        self.tabs.push(sh);
+        self.group = owner;
+        self.focus(self.tabs.len() - 1);
+        Ok(())
+    }
+
     pub fn open(&mut self, cfg: &Config, account: &Account, cwd: &Path, owner: Option<u64>) -> Result<(), String> {
         let policy = sandbox::policy(cfg, account, cwd, &[]);
         if policy.is_some() && !sandbox::available() {
@@ -1188,7 +1229,7 @@ mod tests {
         let (personal, _) = accounts();
         let mut t = Terminals::new(Arc::new(|| {}));
         let dir = std::env::temp_dir();
-        let l = Launch { program: "/bin/sh".into(), args: vec![], sandboxed: false };
+        let l = Launch { program: "/bin/sh".into(), args: vec![], sandboxed: false, dir: None, remote: false };
         let sh = Shell::start(Some(7), personal.clone(), dir.clone(), l, (60, 10), (10, 20), Arc::new(|| {})).expect("a shell");
         t.tabs.push(sh);
         assert!(t.show(Some(7)) && t.has(Some(7)) && !t.has(Some(8)) && !t.has(None));
@@ -1222,7 +1263,7 @@ mod tests {
     /// A shell of `sh` for tab `owner`, in Terminals `t`.
     fn shell(t: &mut Terminals, owner: Option<u64>) -> u64 {
         let (personal, _) = accounts();
-        let l = Launch { program: "/bin/sh".into(), args: vec![], sandboxed: false };
+        let l = Launch { program: "/bin/sh".into(), args: vec![], sandboxed: false, dir: None, remote: false };
         let sh = Shell::start(owner, personal, std::env::temp_dir(), l, (60, 10), (10, 20), Arc::new(|| {})).expect("a shell");
         let id = sh.id;
         t.tabs.push(sh);
@@ -1294,7 +1335,7 @@ mod tests {
         let mut t = Terminals::new(Arc::new(|| {}));
         let (personal, _) = accounts();
         let dir = std::env::temp_dir();
-        let l = Launch { program: "/bin/bash".into(), args: vec!["--norc".into(), "--noprofile".into(), "-i".into()], sandboxed: false };
+        let l = Launch { program: "/bin/bash".into(), args: vec!["--norc".into(), "--noprofile".into(), "-i".into()], sandboxed: false, dir: None, remote: false };
         let mut sh = Shell::start(Some(5), personal.clone(), dir.clone(), l, (60, 12), (10, 20), Arc::new(|| {})).expect("a shell");
         sh.idle = vec!["bash".into()];
         t.tabs.push(sh);
@@ -1324,7 +1365,7 @@ mod tests {
         t.key(Key::Char('c'), ctrl());
         // A program that doesn't take pastes whole: one line is typed in (no Enter); several
         // aren't, and the strip says why.
-        let l = Launch { program: "/bin/cat".into(), args: vec![], sandboxed: false };
+        let l = Launch { program: "/bin/cat".into(), args: vec![], sandboxed: false, dir: None, remote: false };
         let mut cat = Shell::start(Some(8), personal, dir, l, (60, 12), (10, 20), Arc::new(|| {})).expect("cat");
         cat.born -= READY;
         t.tabs.push(cat);
@@ -1341,7 +1382,7 @@ mod tests {
         let mut t = Terminals::new(Arc::new(|| {}));
         let (personal, _) = accounts();
         // An interactive shell (job control: the program it runs gets the terminal).
-        let l = Launch { program: "/bin/bash".into(), args: vec!["--norc".into(), "--noprofile".into(), "-i".into()], sandboxed: false };
+        let l = Launch { program: "/bin/bash".into(), args: vec!["--norc".into(), "--noprofile".into(), "-i".into()], sandboxed: false, dir: None, remote: false };
         let mut sh = Shell::start(Some(3), personal, std::env::temp_dir(), l, (60, 10), (10, 20), Arc::new(|| {})).expect("a shell");
         // Started as "bash … -i": the shell is named by its program.
         sh.idle = vec!["bash".into()];

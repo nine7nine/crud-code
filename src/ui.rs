@@ -306,6 +306,13 @@ enum Job {
     Worktree(String),
     /// /worktree's list of this repository's worktrees.
     Worktrees(String),
+    /// Something to say in the tab (an answer from the computer a host's tab runs on).
+    Said(Kind, String),
+    /// /rename done where the tab runs.
+    Renamed(String),
+    /// @ completions from the computer the tab runs on: for the token at `at` (if it's still
+    /// what's typed there).
+    Mentions { at: usize, tok: String, items: Vec<(String, String)> },
 }
 
 /// Which way a handoff prompt is asking about.
@@ -1020,9 +1027,15 @@ pub(crate) fn overlay_rowbg(g: &mut Grid, row: i32, mx: i32, mw: i32, sel: bool)
 
 impl Pane {
     pub fn new(s: Session, wake: Waker) -> Pane {
-        let (account, cwd) = (s.account.clone(), s.cwd.clone());
+        let (account, cwd, there) = (s.account.clone(), s.cwd.clone(), s.asker());
         let mut p = Pane::bare(s, wake);
-        p.spawn_job(move || Job::Prompts(history::prompt_history(&account, &cwd, 1000)));
+        p.spawn_job(move || {
+            Job::Prompts(match there {
+                // A host's tab: the prompts typed in its folder there.
+                Some(a) => a.ask(json!({"op": "prompts"})).ok().map(|v| v["prompts"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect()).unwrap_or_default(),
+                None => history::prompt_history(&account, &cwd, 1000),
+            })
+        });
         p
     }
 
@@ -1245,6 +1258,7 @@ impl Pane {
             input: crate::statusline::input(s).to_string(),
             cols,
             lines,
+            away: s.asker(),
         })
     }
 
@@ -1315,6 +1329,17 @@ impl Pane {
             }
             Job::Worktree(line) => self.wt_line = Some(line),
             Job::Worktrees(text) => self.note(Kind::Sys, text),
+            Job::Said(kind, text) => self.note(kind, text),
+            Job::Renamed(name) => {
+                self.s.renamed(&name);
+                self.note(Kind::Sys, format!("✦ renamed this session to “{name}”"));
+            }
+            Job::Mentions { at, tok, items } => {
+                let (text, cur) = (self.ed.text(), self.ed.cursor());
+                if self.menu.is_none() && !items.is_empty() && cur >= at && text.get(at..cur) == Some(tok.as_str()) {
+                    self.menu = Some(Menu { kind: '@', items, sel: 0, tok_start: at });
+                }
+            }
             Job::Prompts(p) => {
                 // Anything typed since the tab opened stays newest.
                 let mut all = p;
@@ -3369,24 +3394,32 @@ impl Pane {
                 Some(i) => (&path[..i], &path[i + 1..]),
                 None => ("", path),
             };
+            let away = self.s.hosted == Some(false);
             let abs = if dir.starts_with('/') {
                 PathBuf::from(if dir.is_empty() { "/" } else { dir })
-            } else if dir.starts_with("~/") || dir == "~" {
+            } else if (dir.starts_with("~/") || dir == "~") && !away {
                 crate::config::expand(dir)
+            } else if dir.starts_with("~/") || dir == "~" {
+                PathBuf::from(dir)
             } else {
                 self.s.cwd.join(dir)
             };
+            // Another computer's tab: its files there, when they come.
+            if away {
+                let Some(a) = self.s.asker() else { return };
+                let (dir, path, base, tok) = (dir.to_string(), path.to_string(), base.to_string(), tok.to_string());
+                self.spawn_job(move || {
+                    let names = a
+                        .ask(json!({"op": "ls", "path": abs, "files": true}))
+                        .map(|v| v["entries"].as_array().into_iter().flatten().filter_map(|e| Some((e[0].as_str()?.to_string(), e[1] == true))).collect())
+                        .unwrap_or_default();
+                    Job::Mentions { at: ts, tok, items: mention_items(names, &dir, &path, &base) }
+                });
+                return;
+            }
             if let Ok(rd) = std::fs::read_dir(&abs) {
-                let mut names: Vec<(String, bool)> = rd
-                    .filter_map(|e| e.ok())
-                    .map(|e| (e.file_name().to_string_lossy().into_owned(), e.file_type().map(|t| t.is_dir()).unwrap_or(false)))
-                    .filter(|(n, _)| (!n.starts_with('.') || base.starts_with('.')) && n.starts_with(base))
-                    .collect();
-                names.sort();
-                for (n, is_dir) in names.into_iter().take(256) {
-                    let full = if dir.is_empty() && !path.starts_with('/') { n } else { format!("{dir}/{n}") };
-                    items.push((format!("@{full}{}", if is_dir { "/" } else { "" }), String::new()));
-                }
+                let names = rd.filter_map(|e| e.ok()).map(|e| (e.file_name().to_string_lossy().into_owned(), e.file_type().map(|t| t.is_dir()).unwrap_or(false))).collect();
+                items = mention_items(names, dir, path, base);
             }
         } else {
             return;
@@ -3534,6 +3567,12 @@ impl Pane {
             if self.attach_image(mt, &data) {
                 self.ed.paste(" ");
             }
+            return;
+        }
+        // Another computer's tab: Claude there can't read this computer's files (a picture goes
+        // with the message).
+        if self.s.hosted == Some(false) {
+            self.note(Kind::Sys, format!("{} is on this computer; this tab runs on {}.", tilde(&path), self.s.remote_name.clone().unwrap_or_default()));
             return;
         }
         if let Some(p) = &self.s.sandbox
@@ -4071,7 +4110,8 @@ impl Pane {
                         self.sel.on = false;
                         // A click on a link opens it (a drag from one still selects).
                         match self.link_at(row, col) {
-                            Some((_, _, _, crate::links::Target::File(p, n))) if p.is_file() => return Fx { view: Some((p, n)), ..fx },
+                            // (Another computer's tab: its file there, read from there.)
+                            Some((_, _, _, crate::links::Target::File(p, n))) if p.is_file() || self.s.hosted == Some(false) => return Fx { view: Some((p, n)), ..fx },
                             Some((_, _, _, t)) => return Fx { open_link: Some(t.open_arg()), ..fx },
                             None => {}
                         }
@@ -4122,6 +4162,7 @@ impl Pane {
         let sp = spans(&text).into_iter().find(|s| col >= s.c0 && col < s.c1)?;
         let target = match sp.kind {
             L::Url(u) => Target::Url(u),
+            L::Path(p, n) if self.s.hosted == Some(false) => Target::File(self.there(p.strip_prefix("./").unwrap_or(&p)), n),
             L::Path(p, n) => Target::File(resolve(&p, &self.s.cwd, &crate::config::home())?, n),
         };
         Some((li, sp.c0, sp.c1, target))
@@ -4442,6 +4483,11 @@ impl Pane {
             Some((p, n)) if !p.is_empty() && n.parse::<u32>().is_ok() => (p, n.parse().ok()),
             _ => (arg, None),
         };
+        // Another computer's tab: its file there (the window reads it from there).
+        if self.s.hosted == Some(false) {
+            fx.view = Some((self.there(name), line));
+            return;
+        }
         let found = match crate::browse::find(name, &self.s.cwd) {
             Some(p) if p.is_file() => Ok(p),
             Some(p) if p.is_dir() => {
@@ -4461,12 +4507,30 @@ impl Pane {
         }
     }
 
+    /// A path typed in another computer's tab, as it is there: absolute and ~ as they are (~ is
+    /// its home, made out there), anything else in the tab's folder; nothing: the folder.
+    fn there(&self, arg: &str) -> PathBuf {
+        let arg = arg.trim();
+        if arg.is_empty() {
+            self.s.cwd.clone()
+        } else if arg.starts_with('/') || arg == "~" || arg.starts_with("~/") {
+            PathBuf::from(arg)
+        } else {
+            self.s.cwd.join(arg)
+        }
+    }
+
     /// `/git [folder]`, `/diff [folder]`: the git page for the tab's folder, or one named (a path,
     /// or a name in this tab's folder or home, as /files finds them).
     fn git_page(&mut self, arg: &str, changes: bool, fx: &mut Fx) {
         let arg = arg.trim().trim_matches(|c| c == '"' || c == '\'');
         if arg.is_empty() {
             fx.git = Some((None, changes));
+            return;
+        }
+        // Another computer's tab: that folder there.
+        if self.s.hosted == Some(false) {
+            fx.git = Some((Some(self.there(arg)), changes));
             return;
         }
         match crate::browse::find(arg, &self.s.cwd) {
@@ -4476,8 +4540,29 @@ impl Pane {
         }
     }
 
-    fn show_files(&mut self, arg: &str) {
+    pub fn show_files(&mut self, arg: &str) {
         let arg = arg.trim().trim_matches(|c| c == '"' || c == '\'');
+        // Another computer's tab: its folder there, listed there.
+        if let Some(a) = self.s.asker().filter(|_| self.s.hosted == Some(false)) {
+            let path = self.there(arg);
+            let away = crate::pics::Away::new(Box::new(move |v| a.ask(v)), self.wake.clone());
+            let input = json!({ "paths": [path.to_string_lossy()] });
+            let id = format!("crud-files-{}", self.s.blocks.len());
+            let mut tool = Block::new(Kind::Tool, crate::thumbs::SHOW_TOOL);
+            tool.tool = Some(crate::thumbs::SHOW_TOOL.into());
+            tool.input = Some(input);
+            tool.tool_use_id = Some(id.clone());
+            let mut shown = Block::new(Kind::Result, "");
+            shown.tool = Some(crate::thumbs::SHOW_TOOL.into());
+            shown.tool_use_id = Some(id);
+            shown.browse = Some(Box::new(crate::browse::Browse { dir: Some(Arc::from(path.as_path())), whole: true, away: Some(away), ..Default::default() }));
+            crate::browse::go(&mut shown, &path);
+            self.s.blocks.push(tool);
+            self.s.blocks.push(shown);
+            self.s.version += 1;
+            self.scroll = 0;
+            return;
+        }
         let Some(path) = crate::browse::find(arg, &self.s.cwd) else {
             self.s.submit(&format!("Find {arg} and show it to me with the show_files tool. No need to describe what's there."), Vec::new());
             return;
@@ -4597,7 +4682,15 @@ impl Pane {
                 self.status_line = Some("Reading sessions".into());
                 // A whole session id (a search's find, -r <id>): just that one, not the folder.
                 let one = pick.clone().filter(|a| history::is_session_id(a));
+                let there = self.s.asker();
                 self.spawn_job(move || {
+                    // A host's tab: the conversations saved where it runs.
+                    if let Some(a) = there {
+                        return match a.ask(json!({"op": "sessions", "id": one})) {
+                            Ok(v) => Job::Listed { list: v["list"].as_array().into_iter().flatten().filter_map(StoredSession::from_wire).collect(), pick, cont, fork: false },
+                            Err(e) => Job::Said(Kind::Error, format!("Its sessions couldn't be listed: {e}")),
+                        };
+                    }
                     let list = match one.and_then(|id| history::session(&account, &cwd, &id)) {
                         Some(st) => vec![st],
                         None => history::list(&account, &cwd, 200),
@@ -4611,6 +4704,13 @@ impl Pane {
                     self.note(Kind::Sys, "no active session yet — send a message first, then /rename <name>");
                 } else if arg.is_empty() {
                     self.note(Kind::Sys, "usage: /rename <name>");
+                } else if let Some(a) = self.s.asker() {
+                    // A host's tab: its conversation is saved where it runs.
+                    let name = arg.to_string();
+                    self.spawn_job(move || match a.ask(json!({"op": "rename", "name": name})) {
+                        Ok(_) => Job::Renamed(name),
+                        Err(e) => Job::Said(Kind::Error, e),
+                    });
                 } else {
                     match history::set_name(&self.s.account, &self.s.cwd, &self.s.session_id.clone(), arg) {
                         Ok(()) => {
@@ -4685,6 +4785,9 @@ impl Pane {
                     self.overlay = Some(Overlay::Choice { kind: ChoiceKind::Effort, title: "effort".into(), items, sel });
                 }
             }
+            "/worktree" | "/worktrees" if self.s.hosted == Some(false) => {
+                self.note(Kind::Sys, format!("Worktrees are made on this computer: /worktree in a tab here, or in Crud-Code on {}.", self.s.remote_name.clone().unwrap_or_default()));
+            }
             "/worktree" | "/worktrees" => {
                 let words: Vec<&str> = arg.split_whitespace().collect();
                 match words.as_slice() {
@@ -4756,7 +4859,11 @@ impl Pane {
             }
             "/login" => {
                 let a = &self.s.account;
-                let mut m = format!("Account: {}  ({})", a.name, tilde(&a.dir()));
+                let away = self.s.remote_name.clone().filter(|_| self.s.hosted == Some(false));
+                let mut m = match &away {
+                    Some(on) => format!("Account: {} on {on}", a.name),
+                    None => format!("Account: {}  ({})", a.name, tilde(&a.dir())),
+                };
                 match self.s.init.as_ref().map(|r| &r.account) {
                     Some(acc) if !acc.plan.is_empty() || !acc.email.is_empty() => {
                         m.push_str(&format!("\n  logged in as {}", if acc.email.is_empty() { "?" } else { &acc.email }));
@@ -4769,8 +4876,9 @@ impl Pane {
                     }
                     _ => m.push_str("\n  not logged in (or the engine hasn't said yet)"),
                 }
-                let dir = a.config_dir.as_ref().map(|d| format!("CLAUDE_CONFIG_DIR={} ", tilde(d))).unwrap_or_default();
-                m.push_str(&format!("\n  to log in: run `{dir}claude auth login` in a terminal, then Ctrl+Shift+R here"));
+                let dir = a.config_dir.as_ref().filter(|_| away.is_none()).map(|d| format!("CLAUDE_CONFIG_DIR={} ", tilde(d))).unwrap_or_default();
+                let term = if away.is_some() { "this tab's terminal" } else { "a terminal" };
+                m.push_str(&format!("\n  to log in: run `{dir}claude auth login` in {term}, then Ctrl+Shift+R here"));
                 self.note(Kind::Sys, m);
             }
             "/vim" => {
@@ -4913,6 +5021,14 @@ impl Pane {
             "/export" => {
                 let name = history::export_file_name();
                 let md = history::export_markdown_with(&self.s.blocks, &self.s.model, &self.s.session_id);
+                // A host's tab: into its folder where it runs.
+                if let Some(a) = self.s.asker() {
+                    self.spawn_job(move || match a.ask(json!({"op": "export", "name": name, "text": md})) {
+                        Ok(_) => Job::Said(Kind::Sys, format!("✦ exported to ./{name}")),
+                        Err(e) => Job::Said(Kind::Error, e),
+                    });
+                    return true;
+                }
                 match std::fs::write(self.s.cwd.join(&name), md) {
                     Ok(()) => self.note(Kind::Sys, format!("✦ exported to ./{name}")),
                     Err(e) => self.note(Kind::Error, format!("could not write export file: {e}")),
@@ -4929,6 +5045,11 @@ impl Pane {
                 self.note(Kind::Sys, "These are Crud-Code's own keys (F1 or Ctrl+/ shows them anywhere). Claude Code's keybindings.json is for the claude terminal app; Crud-Code doesn't read it.");
             }
             "/theme" => fx.settings_at = Some("appearance"),
+            "/hooks" | "/permissions" if self.s.hosted == Some(false) => {
+                let what = if cmd == "/hooks" { "Hooks" } else { "Permission rules" };
+                let on = self.s.remote_name.clone().unwrap_or_default();
+                self.note(Kind::Sys, format!("{what} for {} on {on} are in its settings.json there: change them in Crud-Code on {on}.", self.s.account.name));
+            }
             "/hooks" | "/permissions" => {
                 fx.edit = Some(self.s.account.dir().join("settings.json"));
                 fx.edit_at = Some(if cmd == "/hooks" { "hooks" } else { "permissions" });
@@ -5082,9 +5203,17 @@ impl Pane {
                 "/mcp add|add-json|remove|get|list|logout|reset-project-choices … runs Claude Code's `claude mcp`; /mcp alone shows the servers. (To sign in to a server, pick it in /mcp.)",
             );
         }
+        self.note(Kind::Sys, format!("⎿ claude mcp {arg}"));
+        // A host's tab: its account's servers where it runs.
+        if let Some(a) = self.s.asker() {
+            self.spawn_job(move || match a.ask(json!({"op": "mcp", "args": args})) {
+                Ok(v) => Job::Mcp(sub, changes, v["ok"] == true, v["out"].as_str().unwrap_or("").to_string()),
+                Err(e) => Job::Mcp(sub, changes, false, e),
+            });
+            return;
+        }
         let mut cmd = self.s.opts.claude_command();
         cmd.arg("mcp").args(&args);
-        self.note(Kind::Sys, format!("⎿ claude mcp {arg}"));
         self.spawn_job(move || {
             let (ok, out) = match cmd.output() {
                 Ok(o) => (o.status.success(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))),
@@ -5199,28 +5328,34 @@ impl Pane {
 
     /// /logout, confirmed: the official `claude auth logout`, on this account's config folder.
     fn logout(&mut self) {
+        // Another computer's tab: its account there.
+        if let Some(a) = self.s.asker() {
+            self.spawn_job(move || match a.ask(json!({"op": "logout"})) {
+                Ok(v) => Job::LoggedOut(v["ok"] == true, v["out"].as_str().unwrap_or("").to_string()),
+                Err(e) => Job::LoggedOut(false, e),
+            });
+            return;
+        }
         let bin = self.s.opts.bin.clone();
         let dir = self.s.opts.config_dir.clone();
         self.spawn_job(move || {
-            let mut cmd = std::process::Command::new(&bin);
-            cmd.args(["auth", "logout"]).stdin(std::process::Stdio::null());
-            for k in crate::engine::SCRUBBED_ENV {
-                cmd.env_remove(k);
-            }
-            match &dir {
-                Some(d) => cmd.env("CLAUDE_CONFIG_DIR", d),
-                None => cmd.env_remove("CLAUDE_CONFIG_DIR"),
-            };
-            match cmd.output() {
-                Ok(o) => Job::LoggedOut(o.status.success(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))),
-                Err(e) => Job::LoggedOut(false, e.to_string()),
-            }
+            let (ok, out) = logout_run(&bin, dir.as_deref());
+            Job::LoggedOut(ok, out)
         });
     }
 
     /// /release-notes: Claude Code's own notes, from the copy it keeps (cache/changelog.md): the
     /// version this tab runs, and which newer ones are out.
     fn release_notes(&mut self) {
+        // A host's tab: as its account there saved them.
+        if let Some(a) = self.s.asker() {
+            let running = self.s.init.as_ref().map(|r| r.version.clone()).unwrap_or_default();
+            self.spawn_job(move || match a.ask(json!({"op": "notes"})).ok().and_then(|v| v["text"].as_str().map(String::from)) {
+                Some(text) => Job::Said(Kind::Sys, release_notes_for(&text, &running)),
+                None => Job::Said(Kind::Sys, "Claude Code hasn't saved its release notes there yet. They're also at https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md".into()),
+            });
+            return;
+        }
         let path = self.s.account.dir().join("cache").join("changelog.md");
         let Ok(text) = std::fs::read_to_string(&path) else {
             self.note(
@@ -5294,6 +5429,19 @@ impl Pane {
         self.front = None;
         self.load_gen += 1;
         let ask = self.load_gen;
+        // A host's tab: the transcript is read there, and kept here in a file of its own while
+        // it's shown (pictures in it are read from there).
+        if let Some(a) = self.s.asker() {
+            let name = format!("resume-{}-{}-{}.jsonl", std::process::id(), self.s.link().map(|l| l.tab).unwrap_or(0), st.id);
+            self.spawn_job(move || {
+                let text = a.ask(json!({"op": "history", "id": st.id})).ok().and_then(|v| v["text"].as_str().map(String::from)).unwrap_or_default();
+                let dir = crate::config::cache_dir().join("remote");
+                let path = dir.join(name.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.')).collect::<String>());
+                let blocks = if std::fs::create_dir_all(&dir).is_ok() && std::fs::write(&path, text).is_ok() { history::load(&path) } else { Vec::new() };
+                Job::Loaded { blocks, what, fork, more: false, ask }
+            });
+            return;
+        }
         // A long one: its end first, to read and carry on from while the rest comes.
         self.spawn_stream(move |say| {
             if let Some(end) = history::load_tail(&st.path, history::TAIL) {
@@ -5319,6 +5467,24 @@ impl Pane {
             Some(a) => self.command(&format!("/resume {a}"), &mut fx),
             None => self.command("/continue", &mut fx),
         };
+    }
+}
+
+/// `claude auth logout` for the account in `dir` (None: the default): did it work, and what it
+/// said.
+pub fn logout_run(bin: &str, dir: Option<&Path>) -> (bool, String) {
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args(["auth", "logout"]).stdin(std::process::Stdio::null());
+    for k in crate::engine::SCRUBBED_ENV {
+        cmd.env_remove(k);
+    }
+    match dir {
+        Some(d) => cmd.env("CLAUDE_CONFIG_DIR", d),
+        None => cmd.env_remove("CLAUDE_CONFIG_DIR"),
+    };
+    match cmd.output() {
+        Ok(o) => (o.status.success(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))),
+        Err(e) => (false, e.to_string()),
     }
 }
 
@@ -5437,12 +5603,28 @@ fn split_args(s: &str) -> Result<Vec<String>, String> {
 
 /// The shell command that continues `s`'s conversation in the terminal app: its folder, its
 /// account's config dir (when not Claude Code's default), and `--resume <id>`.
+/// @ completions for `path` (typed after the @: folder `dir`, name so far `base`) from its
+/// folder's `names` (each with whether it's a folder).
+fn mention_items(mut names: Vec<(String, bool)>, dir: &str, path: &str, base: &str) -> Vec<(String, String)> {
+    names.retain(|(n, _)| (!n.starts_with('.') || base.starts_with('.')) && n.starts_with(base));
+    names.sort();
+    names
+        .into_iter()
+        .take(256)
+        .map(|(n, is_dir)| {
+            let full = if dir.is_empty() && !path.starts_with('/') { n } else { format!("{dir}/{n}") };
+            (format!("@{full}{}", if is_dir { "/" } else { "" }), String::new())
+        })
+        .collect()
+}
+
 fn terminal_command(s: &Session) -> Option<String> {
     if s.session_id.is_empty() {
         return None;
     }
     let q = |p: &Path| crate::platform::sh_quote(&p.to_string_lossy());
-    let env = s.account.config_dir.as_deref().map(|d| format!("CLAUDE_CONFIG_DIR={} ", q(d))).unwrap_or_default();
+    // (Another computer's tab: its terminal there has its account's config directory.)
+    let env = s.account.config_dir.as_deref().filter(|_| s.hosted != Some(false)).map(|d| format!("CLAUDE_CONFIG_DIR={} ", q(d))).unwrap_or_default();
     Some(format!("cd {} && {env}claude --resume {}", q(&s.cwd), s.session_id))
 }
 

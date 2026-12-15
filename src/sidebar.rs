@@ -548,7 +548,7 @@ impl Sidebar {
                     path: true,
                     activity: t.activity,
                     hue: t.hue,
-                    terminal: None,
+                    terminal: Some(t.terminal),
                 });
             }
             for t in &h.tabs {

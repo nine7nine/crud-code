@@ -879,7 +879,10 @@ impl Session {
         if engine != self.opts.autocompact {
             self.opts.autocompact = engine;
             self.compact_at = None;
-            self.restart();
+            match self.link() {
+                Some(l) => l.set(serde_json::json!({"autocompact": self.opts.autocompact}), true),
+                None => self.restart(),
+            }
         }
     }
     /// Where to warn: this tab's own limit when it's under what the engine can do, else a little
@@ -1380,6 +1383,8 @@ impl Session {
                 Ev::Restart => {
                     self.pending.clear();
                     self.reset_turns();
+                    self.alive = true;
+                    self.status = "starting".into();
                 }
                 Ev::Git(dir, changes) => {
                     self.git_wanted = Some((dir, changes));
@@ -1689,19 +1694,25 @@ impl Session {
     }
 
     fn engine_closed(&mut self) {
-        let Some(mut e) = self.engine.take() else { return };
-        self.end_tagged("the work session's engine stopped before it answered");
-        // stdout closes just before the exit; give it a moment to be reaped.
-        let mut code = e.exit_code();
-        for _ in 0..20 {
-            if code.is_some() {
-                break;
+        // A host's tab: its engine stopped there, the tab's still there (a restart asks it to
+        // start again), so the link stays.
+        let (code, tail) = if self.link().is_some() {
+            let Some(e) = self.engine.as_mut() else { return };
+            (e.exit_code(), e.stderr_tail())
+        } else {
+            let Some(mut e) = self.engine.take() else { return };
+            // stdout closes just before the exit; give it a moment to be reaped.
+            let mut code = e.exit_code();
+            for _ in 0..20 {
+                if code.is_some() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                code = e.exit_code();
             }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-            code = e.exit_code();
-        }
-        let tail = e.stderr_tail();
-        drop(e);
+            (code, e.stderr_tail())
+        };
+        self.end_tagged("the work session's engine stopped before it answered");
         if let Some(l) = self.log.as_mut() {
             l.push(serde_json::json!({"closed": code, "stderr": tail}));
         }
@@ -2493,13 +2504,25 @@ impl Session {
         self.opts.model = (value != "default").then(|| value.to_string());
         self.model = self.init.as_ref().and_then(|r| r.models.iter().find(|m| m.value == value)).map(|m| m.resolved.clone()).unwrap_or_else(|| value.to_string());
         self.request(Req::Model(value.to_string()));
+        // A host's tab: kept there too, for when its engine starts again.
+        if let Some(l) = self.link() {
+            l.set(serde_json::json!({"model": self.opts.model}), false);
+        }
         self.note(Kind::Sys, format!("✦ model → {value}"));
     }
 
     pub fn set_effort(&mut self, level: &str) {
         self.opts.effort = Some(level.to_string());
-        self.restart();
+        match self.link() {
+            Some(l) => l.set(serde_json::json!({"effort": level}), true),
+            None => self.restart(),
+        }
         self.note(Kind::Sys, format!("✦ effort → {level}"));
+    }
+
+    /// Questions about this tab for the computer it runs on (a host's tab).
+    pub fn asker(&self) -> Option<crate::host::Asker> {
+        self.link().map(crate::host::Link::asker)
     }
 
     /// A short title for the tab: the folder's name.

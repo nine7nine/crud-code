@@ -235,6 +235,8 @@ pub struct FileEditor {
     pub lang: Option<crate::markup::Lang>,
     /// Opened to look at: Edit (Ctrl+E) to change it.
     viewing: bool,
+    /// Another computer's file, read there: shown as it was read (never the one here).
+    away: bool,
     /// How many lines the text has, at which revision.
     lines: (Option<u64>, usize),
     /// The cursor's line wants to be a third of the way down (a line asked for, with what's
@@ -281,8 +283,28 @@ pub struct FileEditor {
 
 impl FileEditor {
     pub fn open(path: &Path, title: String, who: String, kind: Kind, claude_bin: &str, wake: Waker) -> FileEditor {
+        FileEditor::build(path, title, who, kind, claude_bin, wake, fs::read_to_string(path), false)
+    }
+
+    /// Another computer's file (`text`, read there): to look at, not to change.
+    pub fn view_away(path: &Path, text: String, line: Option<u32>, computer: &str, claude_bin: &str, wake: Waker) -> FileEditor {
+        let who = format!("{} on {computer}", path.parent().map(|p| p.display().to_string()).unwrap_or_default());
+        let mut fe = FileEditor::build(path, name(path), who, Kind::Text, claude_bin, wake, Ok(text), true);
+        fe.lang = Some(crate::markup::Lang::from_path(&path.to_string_lossy()));
+        fe.viewing = true;
+        fe.read_only = true;
+        fe.ta.read_only = true;
+        if let Some(n) = line.filter(|n| *n > 0) {
+            fe.goto_line(n as usize);
+            fe.centre = true;
+        }
+        fe
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build(path: &Path, title: String, who: String, kind: Kind, claude_bin: &str, wake: Waker, read: std::io::Result<String>, away: bool) -> FileEditor {
         let (tx, rx) = channel();
-        let (text, disk, mut read_only, status) = match fs::read_to_string(path) {
+        let (text, disk, mut read_only, status) = match read {
             Ok(s) => (s.clone(), Some(s), false, None),
             Err(e) if e.kind() == ErrorKind::NotFound => (String::new(), None, false, Some(("A new file: saving creates it.".to_string(), 0))),
             Err(e) => (String::new(), None, true, Some((format!("Can't read it: {e}"), 2))),
@@ -301,13 +323,14 @@ impl FileEditor {
             read_only,
             lang: None,
             viewing: false,
+            away,
             lines: (None, 0),
             centre: false,
             keep_in: crate::config::state_dir().join("saved"),
             saved_rev: ta.rev,
             ta,
             disk,
-            mtime: fs::metadata(path).and_then(|m| m.modified()).ok(),
+            mtime: if away { None } else { fs::metadata(path).and_then(|m| m.modified()).ok() },
             checked: None,
             local: Vec::new(),
             toks: Vec::new(),
@@ -519,6 +542,9 @@ impl FileEditor {
 
     /// The file changed on disk: load it if nothing's unsaved, else say so.
     fn watch(&mut self) -> bool {
+        if self.away {
+            return false;
+        }
         let m = fs::metadata(&self.path).and_then(|m| m.modified()).ok();
         if m == self.mtime {
             return false;
@@ -840,6 +866,10 @@ impl FileEditor {
     }
 
     fn reload(&mut self) -> Out {
+        // (Another computer's: as it was read there.)
+        if self.away {
+            return Out::default();
+        }
         match fs::read_to_string(&self.path) {
             Ok(s) => {
                 self.ta.set_text(&s);

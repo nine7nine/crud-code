@@ -45,6 +45,26 @@ pub struct StoredSession {
     pub messages: usize,
 }
 
+impl StoredSession {
+    /// As sent to a window on another computer (its /resume list).
+    pub fn wire(&self) -> serde_json::Value {
+        let at = self.modified.duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
+        serde_json::json!({"id": self.id, "label": self.label, "name": self.name, "path": self.path, "modified": at, "messages": self.messages})
+    }
+
+    /// One sent from another computer (its `path` is there).
+    pub fn from_wire(v: &serde_json::Value) -> Option<StoredSession> {
+        Some(StoredSession {
+            id: v["id"].as_str()?.to_string(),
+            label: v["label"].as_str().unwrap_or("").to_string(),
+            name: v["name"].as_str().map(String::from),
+            path: PathBuf::from(v["path"].as_str().unwrap_or("")),
+            modified: SystemTime::UNIX_EPOCH + std::time::Duration::from_secs_f64(v["modified"].as_f64().unwrap_or(0.0).max(0.0)),
+            messages: v["messages"].as_u64().unwrap_or(0) as usize,
+        })
+    }
+}
+
 /// `account`'s sessions in folder `cwd`, newest first (at most `max`).
 pub fn list(account: &Account, cwd: &Path, max: usize) -> Vec<StoredSession> {
     list_dir(&account.projects_dir(cwd), max)

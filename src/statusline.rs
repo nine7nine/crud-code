@@ -254,6 +254,8 @@ pub struct Run {
     pub input: String,
     pub cols: i32,
     pub lines: i32,
+    /// Another computer's tab: run there, by its host.
+    pub away: Option<crate::host::Asker>,
 }
 
 /// What a run gave: its stdout if it exited 0 (else None: the line goes blank, as in the CLI).
@@ -374,7 +376,10 @@ impl StatusLine {
             let tx = self.tx.clone();
             let every = spec.refresh;
             std::thread::spawn(move || {
-                let out = exec(&r, &ctl);
+                let out = match &r.away {
+                    Some(a) => a.ask(serde_json::json!({"op": "statusline", "input": r.input, "cols": r.cols, "lines": r.lines})).ok().and_then(|v| v["out"].as_str().map(String::from)),
+                    None => exec(&r, &ctl),
+                };
                 let _ = tx.send((g, out));
                 wake();
                 // refreshInterval: the window sleeps until woken, so wake it when the next is due.
@@ -392,6 +397,24 @@ impl Drop for StatusLine {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// Run it once and wait (stopped past the time it may take): its stdout if it exited 0. For a
+/// window on another computer.
+pub fn run_once(r: &Run) -> Option<String> {
+    let ctl = Arc::new(Ctl::default());
+    let (watch, done) = (ctl.clone(), Arc::new(AtomicBool::new(false)));
+    let over = done.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(TIMEOUT);
+        if !over.load(SeqCst) {
+            watch.stopped.store(true, SeqCst);
+            watch.kill();
+        }
+    });
+    let out = exec(r, &ctl);
+    done.store(true, SeqCst);
+    out
 }
 
 /// Run it and wait: its stdout if it exited 0.
@@ -475,8 +498,16 @@ mod tests {
 
     #[test]
     fn a_run_gets_the_json_and_a_failure_blanks_it() {
-        let run =
-            |command: &str| Run { command: command.into(), cwd: std::env::temp_dir(), config_dir: None, sandbox: None, input: r#"{"model":{"display_name":"Opus"}}"#.into(), cols: 80, lines: 24 };
+        let run = |command: &str| Run {
+            command: command.into(),
+            cwd: std::env::temp_dir(),
+            config_dir: None,
+            sandbox: None,
+            input: r#"{"model":{"display_name":"Opus"}}"#.into(),
+            cols: 80,
+            lines: 24,
+            away: None,
+        };
         let ctl = Ctl::default();
         let out = exec(&run(r#"read j; echo "$j" | tr -d '{}' ; echo "cols=$COLUMNS""#), &ctl);
         assert_eq!(out.as_deref(), Some("\"model\":\"display_name\":\"Opus\"\ncols=80\n"));
@@ -487,7 +518,7 @@ mod tests {
     fn a_newer_change_stops_the_run_in_flight() {
         let mut sl = StatusLine::default();
         sl.set_spec(Some(Spec { command: "x".into(), padding: 0, refresh: None }));
-        let mk = |cmd: &'static str| move |_: &Spec| Run { command: cmd.into(), cwd: std::env::temp_dir(), config_dir: None, sandbox: None, input: String::new(), cols: 80, lines: 24 };
+        let mk = |cmd: &'static str| move |_: &Spec| Run { command: cmd.into(), cwd: std::env::temp_dir(), config_dir: None, sandbox: None, input: String::new(), cols: 80, lines: 24, away: None };
         let wake: crate::engine::Waker = Arc::new(|| {});
         // A slow run, then a change: the slow one is killed and only the new one's rows show.
         sl.pump(wake.clone(), mk("sleep 30; echo slow"));

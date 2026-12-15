@@ -458,7 +458,7 @@ impl Host {
             // The git page of a window on another computer: git run here, in the tab's sandbox.
             "git" => {
                 let Some(t) = t else { return Some(json!({"ev": "error", "error": "that tab is gone"})) };
-                let git = crate::gitview::Git { dir: PathBuf::from(v["dir"].as_str().unwrap_or("")), sandbox: t.s.opts.sandbox.clone(), away: None };
+                let git = crate::gitview::Git { dir: crate::config::expand(v["dir"].as_str().unwrap_or("")), sandbox: t.s.opts.sandbox.clone(), away: None };
                 let q = v.clone();
                 self.later(c, v, move || git.answer(&q));
                 None
@@ -483,7 +483,7 @@ impl Host {
             }
             // A folder's folders and files (a file browser going into it there).
             "files" => {
-                let dir = PathBuf::from(v["path"].as_str().unwrap_or(""));
+                let dir = crate::config::expand(v["path"].as_str().unwrap_or(""));
                 self.later(c, v, move || {
                     let (folders, files) = crate::browse::list(&dir);
                     let files: Vec<Value> = files
@@ -503,11 +503,20 @@ impl Host {
             // A folder's subfolders (a path typed on the New tab page).
             "ls" => {
                 let dir = crate::config::expand(v["path"].as_str().unwrap_or("~"));
-                let mut names: Vec<String> =
-                    std::fs::read_dir(&dir).into_iter().flatten().flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+                // (`files`: files too, each with whether it's a folder: @ completing a path.)
+                let files = v["files"] == true;
+                let mut names: Vec<(String, bool)> = std::fs::read_dir(&dir)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| (e.file_name().to_string_lossy().into_owned(), e.file_type().is_ok_and(|t| t.is_dir())))
+                    .filter(|(_, d)| files || *d)
+                    .collect();
                 names.sort();
                 names.truncate(2000);
-                Some(json!({"ev": "ls", "dir": dir, "ok": dir.is_dir(), "names": names}))
+                let entries: Vec<Value> = if files { names.iter().map(|(n, d)| json!([n, d])).collect() } else { Vec::new() };
+                let names: Vec<String> = names.into_iter().map(|(n, _)| n).collect();
+                Some(json!({"ev": "ls", "dir": dir, "ok": dir.is_dir(), "names": names, "entries": entries}))
             }
             // The Claude sessions running here, on each account (this host's tabs said so).
             "running" => {
@@ -536,8 +545,149 @@ impl Host {
             }
             "history" => {
                 let Some(t) = t else { return Some(json!({"ev": "error", "error": "that tab is gone"})) };
+                // (`id`: that stored conversation of the tab's folder, as /resume picked it.)
+                if let Some(id) = v["id"].as_str() {
+                    let st = crate::history::session(&t.s.account, &t.s.cwd, id);
+                    self.later(c, v, move || {
+                        let text = st.and_then(|st| Some(history_text(&st.path, std::fs::metadata(&st.path).ok()?.len()))).unwrap_or_default();
+                        json!({"ev": "history", "tab": tab, "text": text})
+                    });
+                    return None;
+                }
                 let text = t.hist.as_ref().map(|(p, len)| history_text(p, *len)).unwrap_or_default();
                 Some(json!({"ev": "history", "tab": tab, "text": text}))
+            }
+            // /resume in a window: the stored conversations of the tab's folder here, newest first
+            // (`id`: only that one).
+            "sessions" => {
+                let Some(t) = t else { return Some(json!({"ev": "error", "error": "that tab is gone"})) };
+                let (account, cwd, id) = (t.s.account.clone(), t.s.cwd.clone(), v["id"].as_str().map(String::from));
+                self.later(c, v, move || {
+                    let list: Vec<crate::history::StoredSession> = match id {
+                        Some(i) => crate::history::session(&account, &cwd, &i).into_iter().collect(),
+                        None => crate::history::list(&account, &cwd, 200),
+                    };
+                    json!({"ev": "sessions", "list": list.iter().map(crate::history::StoredSession::wire).collect::<Vec<_>>()})
+                });
+                None
+            }
+            // ↑ in a window: the prompts typed in the tab's folder here.
+            "prompts" => {
+                let Some(t) = t else { return Some(json!({"ev": "error", "error": "that tab is gone"})) };
+                let (account, cwd) = (t.s.account.clone(), t.s.cwd.clone());
+                self.later(c, v, move || json!({"ev": "prompts", "prompts": crate::history::prompt_history(&account, &cwd, 1000)}));
+                None
+            }
+            // /release-notes: what Claude Code saved of them for the tab's account here.
+            "notes" => {
+                let Some(t) = t else { return Some(json!({"ev": "error", "error": "that tab is gone"})) };
+                let text = std::fs::read_to_string(t.s.account.dir().join("cache").join("changelog.md")).ok();
+                Some(json!({"ev": "notes", "text": text}))
+            }
+            // /rename (an engine without its own): the stored conversation named here.
+            "rename" => {
+                let Some(t) = t else { return Some(json!({"ev": "error", "error": "that tab is gone"})) };
+                let name = v["name"].as_str().unwrap_or("").trim().to_string();
+                if t.s.session_id.is_empty() || name.is_empty() {
+                    return Some(json!({"ev": "error", "error": "no active session yet: send a message first, then /rename <name>"}));
+                }
+                Some(match crate::history::set_name(&t.s.account, &t.s.cwd, &t.s.session_id.clone(), &name) {
+                    Ok(()) => {
+                        t.s.renamed(&name);
+                        json!({"ev": "ok"})
+                    }
+                    Err(e) => json!({"ev": "error", "error": format!("couldn't rename: {e}")}),
+                })
+            }
+            // How the engine runs, changed in a window (/model, /effort, /context): kept here, and
+            // the engine started again on the same conversation if it has to be.
+            "set" => {
+                if let Some(t) = t {
+                    let o = &v["opts"];
+                    let text = |k: &str| o[k].as_str().map(String::from);
+                    if o.get("model").is_some() {
+                        t.s.opts.model = text("model");
+                    }
+                    if o.get("effort").is_some() {
+                        t.s.opts.effort = text("effort");
+                    }
+                    if o.get("autocompact").is_some() {
+                        t.s.opts.autocompact = text("autocompact");
+                    }
+                    if v["restart"] == true {
+                        t.s.restart();
+                    }
+                }
+                None
+            }
+            // /add-dir: the folder checked here (this computer's sandbox rules) and added.
+            "add_dir" => {
+                let Some(t) = t else { return Some(json!({"ev": "error", "error": "that tab is gone"})) };
+                let (error, note) = crate::add_dir_to(&self.cfg, &mut t.s, v["path"].as_str().unwrap_or(""));
+                Some(json!({"ev": "added", "error": error, "note": note, "dirs": t.s.opts.add_dirs}))
+            }
+            // /mcp add|remove|list…: `claude mcp` run here, on the tab's account.
+            "mcp" => {
+                let Some(t) = t else { return Some(json!({"ev": "error", "error": "that tab is gone"})) };
+                let mut cmd = t.s.opts.claude_command();
+                cmd.arg("mcp").args(v["args"].as_array().into_iter().flatten().filter_map(Value::as_str));
+                self.later(c, v, move || match cmd.output() {
+                    Ok(o) => json!({"ev": "mcp", "ok": o.status.success(), "out": format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))}),
+                    Err(e) => json!({"ev": "mcp", "ok": false, "out": e.to_string()}),
+                });
+                None
+            }
+            // /logout: the tab's account logged out here.
+            "logout" => {
+                let Some(t) = t else { return Some(json!({"ev": "error", "error": "that tab is gone"})) };
+                let (bin, dir) = (t.s.opts.bin.clone(), t.s.opts.config_dir.clone());
+                self.later(c, v, move || {
+                    let (ok, out) = crate::ui::logout_run(&bin, dir.as_deref());
+                    json!({"ev": "logout", "ok": ok, "out": out})
+                });
+                None
+            }
+            // /export: the conversation (as the window has it) written into the tab's folder here.
+            "export" => {
+                let Some(t) = t else { return Some(json!({"ev": "error", "error": "that tab is gone"})) };
+                let name = v["name"].as_str().unwrap_or("");
+                if name.is_empty() || Path::new(name).file_name().and_then(|n| n.to_str()) != Some(name) {
+                    return Some(json!({"ev": "error", "error": "not a file name"}));
+                }
+                Some(match std::fs::write(t.s.cwd.join(name), v["text"].as_str().unwrap_or("")) {
+                    Ok(()) => json!({"ev": "ok"}),
+                    Err(e) => json!({"ev": "error", "error": format!("could not write export file: {e}")}),
+                })
+            }
+            // A file here, for a window's viewer (its links, /open, the memory files): its text.
+            "read" => {
+                let base = t.map(|t| t.s.cwd.clone()).unwrap_or_else(crate::config::home);
+                let p = crate::config::expand(v["path"].as_str().unwrap_or(""));
+                let path = if p.is_absolute() { p } else { base.join(p) };
+                self.later(c, v, move || match read_text(&path) {
+                    _ if path.is_dir() => json!({"ev": "read", "path": path, "folder": true}),
+                    Ok(text) => json!({"ev": "read", "path": path, "text": text}),
+                    Err(e) => json!({"ev": "error", "error": e}),
+                });
+                None
+            }
+            // The tab's status line (its settings' statusLine command), run here.
+            "statusline" => {
+                let Some(t) = t else { return Some(json!({"ev": "error", "error": "that tab is gone"})) };
+                let spec = t.s.settings_detail.as_ref().and_then(|d| d.get("effective")).and_then(crate::statusline::Spec::from_settings);
+                let Some(spec) = spec.filter(|_| t.s.blocked.is_none()) else { return Some(json!({"ev": "statusline", "out": null})) };
+                let r = crate::statusline::Run {
+                    command: spec.command,
+                    cwd: t.s.cwd.clone(),
+                    config_dir: t.s.opts.config_dir.clone(),
+                    sandbox: t.s.opts.sandbox.clone(),
+                    input: v["input"].as_str().unwrap_or("").to_string(),
+                    cols: v["cols"].as_i64().unwrap_or(80) as i32,
+                    lines: v["lines"].as_i64().unwrap_or(24) as i32,
+                    away: None,
+                };
+                self.later(c, v, move || json!({"ev": "statusline", "out": crate::statusline::run_once(&r)}));
+                None
             }
             "detach" => {
                 if let Some(t) = t {
@@ -553,7 +703,12 @@ impl Host {
             }
             "restart" => {
                 if let Some(t) = t {
-                    t.s.start(v["resume"].as_str().map(String::from), v["fork"].as_bool().unwrap_or(false));
+                    let resume = v["resume"].as_str().map(String::from);
+                    // A conversation resumed: what it said before, for windows that attach later.
+                    if let Some(id) = &resume {
+                        t.hist = crate::history::session(&t.s.account, &t.s.cwd, id).and_then(|st| Some((st.path.clone(), std::fs::metadata(&st.path).ok()?.len())));
+                    }
+                    t.s.start(resume, v["fork"].as_bool().unwrap_or(false));
                 }
                 None
             }
@@ -654,7 +809,19 @@ impl Host {
         if kept.is_some() && resume.is_none() {
             resume = crate::history::list(&account, &cwd, 1).into_iter().next().map(|st| st.id);
         }
-        let hist = resume.as_deref().and_then(|id| crate::history::session(&account, &cwd, id)).and_then(|st| Some((st.path.clone(), std::fs::metadata(&st.path).ok()?.len())));
+        let mut fork = v["fork"].as_bool() == Some(true);
+        let mut hist = resume.as_deref().and_then(|id| crate::history::session(&account, &cwd, id)).and_then(|st| Some((st.path.clone(), std::fs::metadata(&st.path).ok()?.len())));
+        // A branch from before a prompt (`before`, its message id): a copy resumed at the message
+        // before it (the window shows what came before; the first prompt: a fresh start).
+        let mut resume_at = None;
+        if let (Some(id), Some(prompt)) = (resume.clone(), v["before"].as_str()) {
+            match crate::history::message_before(&account.projects_dir(&cwd).join(format!("{id}.jsonl")), prompt) {
+                Some(Some(at)) => (resume_at, fork) = (Some(at), true),
+                Some(None) => resume = None,
+                None => return Err("that prompt isn't in the conversation saved there, so there's nothing to branch from".into()),
+            }
+            hist = None;
+        }
         if scratch {
             if kept.is_none() {
                 crate::scratch::adopt(&cwd);
@@ -666,11 +833,20 @@ impl Host {
         s.scratch = scratch;
         s.kept = kept.is_some();
         s.scratch_name = kept.map(|c| c.name).filter(|n| !n.is_empty());
+        // As the tab it branches from ran (its model, effort and folders).
+        let o = &v["opts"];
+        s.opts.model = o["model"].as_str().map(String::from);
+        s.opts.effort = o["effort"].as_str().map(String::from);
+        s.opts.add_dirs = o["add_dirs"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
+        if let Some(m) = o["mode"].as_str() {
+            s.permission_mode = m.to_string();
+        }
         crate::prepare(&mut s, &self.cfg);
         // Handoffs are a window's business.
         s.handoff_tool = false;
         s.log = Some(Vec::new());
-        s.start(resume, v["fork"].as_bool() == Some(true));
+        s.resume_at = resume_at;
+        s.start(resume, fork);
         let id = self.next;
         self.next += 1;
         self.tabs.push(Tab { id, s, log: Vec::new(), seq: 0, subs: Vec::new(), hist });
@@ -717,6 +893,24 @@ impl Host {
 }
 
 /// A transcript's first `len` bytes (at most its last HISTORY_MAX of them, from a line's start).
+/// A text file's contents for a window's viewer: not too big, not binary, not one that's kept
+/// from being shown.
+fn read_text(path: &Path) -> Result<String, String> {
+    const MOST: u64 = 16 << 20;
+    let m = std::fs::metadata(path).map_err(|e| format!("{}: {e}", crate::config::tilde(path)))?;
+    if m.is_dir() {
+        return Err(format!("{} is a folder", crate::config::tilde(path)));
+    }
+    if m.len() > MOST || crate::fileedit::refused(path) {
+        return Err(format!("{} isn't shown here", crate::config::tilde(path)));
+    }
+    let b = std::fs::read(path).map_err(|e| format!("{}: {e}", crate::config::tilde(path)))?;
+    if b.contains(&0) {
+        return Err(format!("{} isn't text", crate::config::tilde(path)));
+    }
+    Ok(String::from_utf8_lossy(&b).into_owned())
+}
+
 fn history_text(path: &Path, len: u64) -> String {
     use std::io::{Seek, SeekFrom};
     let Ok(mut f) = std::fs::File::open(path) else { return String::new() };
@@ -1287,6 +1481,17 @@ impl Link {
         self.remote.send(json!({"op": "restart", "tab": self.tab, "resume": resume, "fork": fork}), true);
     }
 
+    /// How its engine runs, changed (`opts`: model, effort, autocompact), kept where it runs;
+    /// `restart`: the engine started again on its conversation there.
+    pub fn set(&self, opts: Value, restart: bool) {
+        self.remote.send(json!({"op": "set", "tab": self.tab, "opts": opts, "restart": restart}), true);
+    }
+
+    /// For a tab's work off the window's thread: questions about it to its host.
+    pub fn asker(&self) -> Asker {
+        Asker { remote: Arc::downgrade(&self.remote), tab: self.tab }
+    }
+
     /// /keep in a scratch tab: kept where it runs, as `name` (`named`: the tab's name too).
     pub fn keep(&self, name: &str, named: bool) {
         self.remote.send(json!({"op": "keep", "tab": self.tab, "name": name, "named": named}), true);
@@ -1300,6 +1505,20 @@ impl Link {
     /// What this window's request ids start with (unique among the host's windows).
     pub fn tag(&self) -> String {
         format!("w{}.{}-", safe_name(&hostname()), std::process::id())
+    }
+}
+
+/// Questions about a host's tab, from any thread: each asked with its tab, answered or why not.
+#[derive(Clone)]
+pub struct Asker {
+    remote: std::sync::Weak<Remote>,
+    tab: u64,
+}
+
+impl Asker {
+    pub fn ask(&self, mut v: Value) -> Result<Value, String> {
+        v["tab"] = json!(self.tab);
+        self.remote.upgrade().ok_or_else(|| "it's gone".to_string())?.ask_now(v)
     }
 }
 
@@ -1398,12 +1617,60 @@ pub fn setup_command(addr: &str) -> Result<String, String> {
     Ok(format!("ssh {addr} '{}'", setup_script(kind, data, &format!("crud-code@{}", safe_name(&own_name())))))
 }
 
-/// What the setup runs on the other computer: the key added once, able to run Crud-Code only.
+/// What the setup runs on the other computer: the key added once, able to run Crud-Code only
+/// (with a terminal, for the terminals of its tabs; one added before that gets it).
 /// (Single-quoted for the shell here: it has no single quotes of its own.)
 fn setup_script(kind: &str, data: &str, label: &str) -> String {
     format!(
-        "umask 077; mkdir -p ~/.ssh && (grep -qsF {data} ~/.ssh/authorized_keys || echo \"restrict,command=\\\"crud-code --attach-stdio\\\" {kind} {data} {label}\" >> ~/.ssh/authorized_keys) && echo Crud-Code can reach this computer now."
+        "umask 077; mkdir -p ~/.ssh && (sed -i \"\\|{data}|s|^restrict,command=|restrict,pty,command=|\" ~/.ssh/authorized_keys 2>/dev/null; grep -qsF {data} ~/.ssh/authorized_keys || echo \"restrict,pty,command=\\\"crud-code --attach-stdio\\\" {kind} {data} {label}\" >> ~/.ssh/authorized_keys) && echo Crud-Code can reach this computer now."
     )
+}
+
+/// ssh's arguments for a terminal of `account`'s tab in `dir` on the computer at `addr`: through
+/// Crud-Code's key (nothing to type), opened there by Crud-Code (`terminal_there`), so in that
+/// account's sandbox there.
+pub fn terminal_ssh(addr: &str, account: &str, dir: &Path) -> Result<Vec<String>, String> {
+    if !valid_address(addr) {
+        return Err("that address has characters ssh wouldn't take".into());
+    }
+    let key = ensure_key()?;
+    let what = json!({"account": account, "dir": dir.to_string_lossy()}).to_string();
+    let hex: String = what.bytes().map(|b| format!("{b:02x}")).collect();
+    let mut a: Vec<String> = ssh_args(&key).into_iter().map(|x| if x == "-T" { "-t".into() } else { x }).collect();
+    a.extend(["--".into(), addr.into(), "crud-code".into(), "--term".into(), hex]);
+    Ok(a)
+}
+
+/// What a window on another computer asked ssh to run here (`--term`'s terminal), if that.
+fn asked_terminal() -> Option<(String, PathBuf)> {
+    let asked = std::env::var("SSH_ORIGINAL_COMMAND").ok()?;
+    let hex = asked.strip_prefix("crud-code --term ")?.trim();
+    let bytes: Option<Vec<u8>> = (0..hex.len()).step_by(2).map(|i| hex.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok())).collect();
+    let v: Value = serde_json::from_slice(&bytes?).ok()?;
+    Some((v["account"].as_str()?.to_string(), crate::config::expand(v["dir"].as_str()?)))
+}
+
+/// A tab's terminal here for a window on another computer: its account's shell in its folder,
+/// sandboxed as its tabs are, on the terminal ssh made.
+fn terminal_there(account: &str, dir: &Path) -> i32 {
+    use std::os::unix::process::CommandExt;
+    let cfg = crate::config::Config::load();
+    let Some(a) = cfg.account(account) else {
+        eprintln!("crud-code: there's no account {account} here");
+        return 1;
+    };
+    let dir = if dir.is_dir() { dir.to_path_buf() } else { crate::config::home() };
+    let policy = crate::sandbox::policy(&cfg, a, &dir, &[]);
+    if policy.is_some() && !crate::sandbox::available() {
+        eprintln!("crud-code: {account}'s terminals run sandboxed, but bubblewrap (bwrap) isn't installed here");
+        return 1;
+    }
+    let mut l = crate::terminal::launch(&cfg, a, &dir, policy.as_ref(), &crate::terminal::user_shell());
+    // A login shell, as ssh's are.
+    l.args.push("-l".into());
+    let e = Command::new(&l.program).args(&l.args).current_dir(l.dir.as_deref().unwrap_or(&dir)).exec();
+    eprintln!("crud-code: the shell didn't start: {e}");
+    1
 }
 
 // ------------------------------------------------------------------------ starting one ---
@@ -1451,6 +1718,9 @@ fn relay(r: &mut dyn Read, w: &mut dyn Write) {
 /// `crud-code --attach-stdio`: this computer's host on stdin and stdout (a window on another
 /// computer reaches it over SSH this way), starting one if none is running.
 pub fn attach_stdio(bin: &str) -> i32 {
+    if let Some((account, dir)) = asked_terminal() {
+        return terminal_there(&account, &dir);
+    }
     let s = match UnixStream::connect(socket_path()) {
         Ok(s) => s,
         Err(_) if start_host(bin) => match UnixStream::connect(socket_path()) {
@@ -1532,7 +1802,13 @@ mod tests {
             assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         }
         let keys = std::fs::read_to_string(home.join(".ssh/authorized_keys")).unwrap();
-        assert_eq!(keys, "restrict,command=\"crud-code --attach-stdio\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample+/= crud-code@box\n");
+        let line = "restrict,pty,command=\"crud-code --attach-stdio\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample+/= crud-code@box\n";
+        assert_eq!(keys, line);
+        // One added before terminals gets a terminal.
+        std::fs::write(home.join(".ssh/authorized_keys"), format!("ssh-rsa other me\n{}", line.replace("restrict,pty,", "restrict,"))).unwrap();
+        let out = std::process::Command::new("sh").arg("-c").arg(&script).env("HOME", &home).output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(std::fs::read_to_string(home.join(".ssh/authorized_keys")).unwrap(), format!("ssh-rsa other me\n{line}"));
         std::fs::remove_dir_all(&home).unwrap();
     }
 

@@ -1209,6 +1209,32 @@ fn main() {
 }
 
 /// What the config says about a tab's engine: the handoff tool, and its sandbox.
+/// /add-dir in tab `s` (on the computer it runs on): the folder checked and added, the engine
+/// started again. What to say, and whether it's an error.
+fn add_dir_to(cfg: &config::Config, s: &mut Session, arg: &str) -> (bool, String) {
+    let raw = config::expand(arg);
+    let raw = if raw.is_absolute() { raw } else { s.cwd.join(raw) };
+    let path = match std::fs::canonicalize(&raw) {
+        Ok(d) if d.is_dir() => d,
+        Ok(_) => return (true, format!("{} isn't a folder", config::tilde(&raw))),
+        Err(e) => return (true, format!("can't add {}: {e}", config::tilde(&raw))),
+    };
+    let shown = config::tilde(&path);
+    if path.starts_with(&s.cwd) || s.opts.add_dirs.iter().any(|d| path.starts_with(d)) {
+        return (false, format!("Claude can already work in {shown}."));
+    }
+    if let Err(why) = sandbox::may_add(cfg, &s.account, &path) {
+        return (true, why);
+    }
+    if s.busy {
+        return (false, "Claude is still working. /add-dir again once it's done (or after Esc): adding a folder restarts the engine.".into());
+    }
+    s.opts.add_dirs.push(path.to_string_lossy().into_owned());
+    prepare(s, cfg);
+    s.restart();
+    (false, format!("✦ Claude can now read and edit {shown} too, in this tab (it's forgotten when the tab closes)."))
+}
+
 fn prepare(s: &mut Session, cfg: &config::Config) {
     // A tab opened in one of Claude Code's worktrees knows it (its header says how it stands).
     if s.worktree.is_none() && s.cwd.to_string_lossy().contains("/.claude/worktrees/") {
@@ -1239,6 +1265,21 @@ enum HostDone {
         tab: u64,
         /// What the host said of it (its account, folder, a scratch chat…).
         info: serde_json::Value,
+        /// A branch from before a prompt: what came before it, the prompt, and the tab it's of.
+        branch: Option<(Vec<session::Block>, String, String)>,
+    },
+    /// A host's answer for tab `pane` to show (`dirs`: its /add-dir folders there now).
+    Said {
+        pane: u64,
+        error: bool,
+        note: String,
+        dirs: Option<serde_json::Value>,
+    },
+    /// A file of another computer's, read there for tab `pane` (to look at, at `line`).
+    View {
+        pane: u64,
+        line: Option<u32>,
+        got: Result<serde_json::Value, String>,
     },
     History {
         host: Option<String>,
@@ -1934,6 +1975,28 @@ impl App {
         if self.page_kept() {
             return;
         }
+        // Another computer's tab: its file, from there.
+        if let Some(p) = self.panes.get(tab)
+            && let Some(l) = p.s.link().filter(|l| !l.local())
+        {
+            let (r, t, pane) = (l.remote.clone(), l.tab, p.id);
+            // A picture: made there, shown here.
+            if let Some(a) = p.s.asker() {
+                let away = pics::Away::new(Box::new(move |v| a.ask(v)), self.waker.clone());
+                let pic = pics::Pic::away(pics::AwayFile { path: Arc::from(path), what: String::new(), size: String::new(), whole: true, away });
+                if let Some(w) = crate::thumbs::whole(&pic) {
+                    self.viewer = Some(pics::Viewer::new(vec![(w, path.display().to_string())], 0));
+                    self.set_pointer(ui::Pointer::Arrow);
+                    return;
+                }
+            }
+            let (tx, wake) = (self.host_tx.clone(), self.waker.clone());
+            r.ask(serde_json::json!({"op": "read", "tab": t, "path": path}), move |got| {
+                let _ = tx.send(HostDone::View { pane, line, got });
+                wake();
+            });
+            return;
+        }
         if path.is_dir() {
             platform::open(path.as_os_str());
             return;
@@ -1950,6 +2013,30 @@ impl App {
         }
         let from = self.panes.get(tab).map_or(0, |p| p.id);
         self.page = Some(Page::File(Box::new(fileedit::FileEditor::view(path, line, &self.bin, self.waker.clone())), from));
+        self.keys = None;
+        self.set_pointer(ui::Pointer::Arrow);
+        self.dirty = true;
+    }
+
+    /// Another computer's file, read there for tab `pane`: in the viewer (a folder: listed in
+    /// the tab).
+    fn viewed_away(&mut self, pane: u64, line: Option<u32>, got: Result<serde_json::Value, String>) {
+        let Some(i) = self.panes.iter().position(|p| p.id == pane) else { return };
+        let v = match got {
+            Ok(v) => v,
+            Err(e) => return self.panes[i].s.note(session::Kind::Error, e),
+        };
+        let path = PathBuf::from(v["path"].as_str().unwrap_or(""));
+        if v["folder"] == true {
+            self.panes[i].show_files(&path.to_string_lossy());
+            return;
+        }
+        if self.page_kept() {
+            return;
+        }
+        let computer = self.panes[i].s.remote_name.clone().unwrap_or_default();
+        let fe = fileedit::FileEditor::view_away(&path, v["text"].as_str().unwrap_or("").to_string(), line, &computer, &self.bin, self.waker.clone());
+        self.page = Some(Page::File(Box::new(fe), pane));
         self.keys = None;
         self.set_pointer(ui::Pointer::Arrow);
         self.dirty = true;
@@ -2363,8 +2450,23 @@ impl App {
         if i != self.current {
             self.switch(i);
         }
-        if self.terms.show(Some(id)) || self.open_terminal(&a, &cwd, Some(id)) {
+        if self.terms.show(Some(id)) || self.open_tab_terminal(i, &a, &cwd, Some(id)) {
             self.show_terminals();
+        }
+    }
+
+    /// A new terminal for tab `i`: in its folder here, or (a tab on another computer) there.
+    fn open_tab_terminal(&mut self, i: usize, a: &config::Account, cwd: &Path, owner: Option<u64>) -> bool {
+        let ssh = self.panes.get(i).and_then(|p| p.s.link()).filter(|l| !l.local()).and_then(|l| l.remote.ssh.clone());
+        let Some(addr) = ssh else { return self.open_terminal(a, cwd, owner) };
+        match self.terms.open_ssh(a, &addr, cwd, owner) {
+            Ok(()) => true,
+            Err(e) => {
+                if let Some(p) = self.panes.get_mut(self.current) {
+                    p.toast(format!("No terminal: {e}"));
+                }
+                false
+            }
         }
     }
 
@@ -2381,7 +2483,7 @@ impl App {
         if i != self.current {
             self.switch(i);
         }
-        if self.terms.put(Some(id), &cmd) || (self.open_terminal(&a, &cwd, Some(id)) && self.terms.put(Some(id), &cmd)) {
+        if self.terms.put(Some(id), &cmd) || (self.open_tab_terminal(i, &a, &cwd, Some(id)) && self.terms.put(Some(id), &cmd)) {
             self.show_terminals();
         }
     }
@@ -2403,12 +2505,14 @@ impl App {
     /// in your home folder.
     fn new_terminal(&mut self) {
         let owner = self.terms.group;
-        let at = match owner {
-            Some(id) => self.panes.iter().find(|p| p.id == id).map(|p| (p.s.account.clone(), p.s.cwd.clone())),
-            None => self.personal_account().map(|a| (a, config::home())),
-        };
-        if let Some((a, cwd)) = at {
-            self.open_terminal(&a, &cwd, owner);
+        // (A tab's: in its folder, on the computer it runs on.)
+        if let Some(i) = owner.and_then(|id| self.panes.iter().position(|p| p.id == id)) {
+            let (a, cwd) = (self.panes[i].s.account.clone(), self.panes[i].s.cwd.clone());
+            self.open_tab_terminal(i, &a, &cwd, owner);
+            return;
+        }
+        if let Some(a) = self.personal_account() {
+            self.open_terminal(&a, &config::home(), owner);
         }
     }
 
@@ -2503,7 +2607,7 @@ impl App {
         let (tx, wake, ssh) = (self.host_tx.clone(), self.waker.clone(), r.ssh.clone());
         r.ask(serde_json::json!({"op": "new", "account": s.account, "cwd": s.cwd, "resume": s.resume, "fork": s.fork, "scratch": s.scratch}), move |a| {
             let _ = tx.send(match a {
-                Ok(v) => HostDone::Started { host: ssh, tab: v["tab"].as_u64().unwrap_or(0), info: v["info"].clone() },
+                Ok(v) => HostDone::Started { host: ssh, tab: v["tab"].as_u64().unwrap_or(0), info: v["info"].clone(), branch: None },
                 Err(e) => HostDone::Failed(e),
             });
             wake();
@@ -2656,12 +2760,31 @@ impl App {
         }
         while let Ok(d) = self.host_rx.try_recv() {
             match d {
-                HostDone::Started { host, tab, info } => {
+                HostDone::Started { host, tab, info, branch } => {
                     if let Some(r) = self.remote(&host) {
                         let info = if info.is_object() { info } else { r.tabs().into_iter().find(|t| t["tab"].as_u64() == Some(tab)).unwrap_or_else(|| serde_json::json!({"tab": tab})) };
                         self.open_host_tab(&r, tab, &info);
+                        // A branch: what came before the prompt, and the prompt in the box.
+                        if let Some((blocks, text, title)) = branch
+                            && let Some(p) = self.panes.last_mut()
+                        {
+                            p.s.blocks = blocks;
+                            p.s.reindex();
+                            let one: String = text.lines().next().unwrap_or("").chars().take(60).collect();
+                            p.s.note(session::Kind::Sys, format!("✦ A branch of “{title}” from before “{one}”. That prompt is in the box to change and send; the other tab is as it was."));
+                            p.paste_text(session::strip_image_note(&text));
+                        }
                     }
                 }
+                HostDone::Said { pane, error, note, dirs } => {
+                    if let Some(p) = self.panes.iter_mut().find(|p| p.id == pane) {
+                        if let Some(d) = dirs.as_ref().and_then(|d| d.as_array()) {
+                            p.s.opts.add_dirs = d.iter().filter_map(|x| x.as_str()).map(String::from).collect();
+                        }
+                        p.s.note(if error { session::Kind::Error } else { session::Kind::Sys }, note);
+                    }
+                }
+                HostDone::View { pane, line, got } => self.viewed_away(pane, line, got),
                 HostDone::History { host, tab, text } => self.history_arrived(&host, tab, &text),
                 HostDone::Failed(e) => self.host_error(&e),
             }
@@ -3010,7 +3133,12 @@ impl App {
         if let Some((name, force)) = fx.worktree_remove.clone() {
             self.remove_worktree(tab, &name, force);
         }
-        if let Some(p) = &fx.edit {
+        // (Another computer's tab: its files are looked at from here, not changed.)
+        if let Some(p) = &fx.edit
+            && self.panes.get(tab).and_then(|p| p.s.link()).is_some_and(|l| !l.local())
+        {
+            self.view_file(tab, p, None, false);
+        } else if let Some(p) = &fx.edit {
             self.edit_file(p);
             if let (Some(key), Some(Page::Settings(st))) = (fx.edit_at, &mut self.page) {
                 st.editor_find_key(key);
@@ -3341,28 +3469,21 @@ impl App {
     /// in the same conversation.
     fn add_dir(&mut self, tab: usize, arg: &str) {
         let Some(p) = self.panes.get_mut(tab) else { return };
-        let s = &mut p.s;
-        let raw = config::expand(arg);
-        let raw = if raw.is_absolute() { raw } else { s.cwd.join(raw) };
-        let path = match std::fs::canonicalize(&raw) {
-            Ok(d) if d.is_dir() => d,
-            Ok(_) => return s.note(session::Kind::Error, format!("{} isn't a folder", config::tilde(&raw))),
-            Err(e) => return s.note(session::Kind::Error, format!("can't add {}: {e}", config::tilde(&raw))),
-        };
-        let shown = config::tilde(&path);
-        if path.starts_with(&s.cwd) || s.opts.add_dirs.iter().any(|d| path.starts_with(d)) {
-            return s.note(session::Kind::Sys, format!("Claude can already work in {shown}."));
+        // A host's tab: checked and added there (its folders, its sandbox rules).
+        if let Some(l) = p.s.link() {
+            let (r, t, id) = (l.remote.clone(), l.tab, p.id);
+            let (tx, wake) = (self.host_tx.clone(), self.waker.clone());
+            r.ask(serde_json::json!({"op": "add_dir", "tab": t, "path": arg}), move |a| {
+                let _ = tx.send(match a {
+                    Ok(v) => HostDone::Said { pane: id, error: v["error"] == true, note: v["note"].as_str().unwrap_or("").to_string(), dirs: Some(v["dirs"].clone()) },
+                    Err(e) => HostDone::Said { pane: id, error: true, note: e, dirs: None },
+                });
+                wake();
+            });
+            return;
         }
-        if let Err(why) = sandbox::may_add(&self.cfg, &s.account, &path) {
-            return s.note(session::Kind::Error, why);
-        }
-        if s.busy {
-            return s.note(session::Kind::Sys, "Claude is still working. /add-dir again once it's done (or after Esc): adding a folder restarts the engine.");
-        }
-        s.opts.add_dirs.push(path.to_string_lossy().into_owned());
-        prepare(s, &self.cfg);
-        s.restart();
-        s.note(session::Kind::Sys, format!("✦ Claude can now read and edit {shown} too, in this tab (it's forgotten when the tab closes)."));
+        let (error, note) = add_dir_to(&self.cfg, &mut p.s, arg);
+        p.s.note(if error { session::Kind::Error } else { session::Kind::Sys }, note);
         self.dirty = true;
     }
 
@@ -3847,6 +3968,24 @@ impl App {
         let Some(src) = self.panes.get_mut(from) else { return };
         if src.s.scratch && !src.s.kept {
             src.s.note(session::Kind::Sys, "A scratch chat's folder goes when its tab closes: /keep it first, then branch it.");
+            return;
+        }
+        // A host's tab: the branch starts there, where its conversation is saved.
+        if let Some(l) = src.s.link() {
+            let (r, ssh) = (l.remote.clone(), l.remote.ssh.clone());
+            let blocks = src.s.blocks.iter().position(|b| b.kind == session::Kind::User && b.uuid.as_deref() == Some(prompt)).map(|at| src.s.blocks[..at].to_vec()).unwrap_or_default();
+            let o = &src.s.opts;
+            let asked = serde_json::json!({"op": "new", "account": src.s.account.name, "cwd": src.s.cwd, "resume": src.s.session_id, "before": prompt,
+                "opts": {"model": o.model, "effort": o.effort, "add_dirs": o.add_dirs, "mode": src.s.permission_mode}});
+            let branch = Some((blocks, text.to_string(), src.s.title()));
+            let (tx, wake) = (self.host_tx.clone(), self.waker.clone());
+            r.ask(asked, move |a| {
+                let _ = tx.send(match a {
+                    Ok(v) => HostDone::Started { host: ssh, tab: v["tab"].as_u64().unwrap_or(0), info: v["info"].clone(), branch },
+                    Err(e) => HostDone::Failed(e),
+                });
+                wake();
+            });
             return;
         }
         let (account, cwd, id) = (src.s.account.clone(), src.s.cwd.clone(), src.s.session_id.clone());

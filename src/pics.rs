@@ -125,6 +125,15 @@ pub struct Pic {
     pub src: Src,
 }
 
+impl Pic {
+    /// Another computer's file.
+    pub fn away(f: AwayFile) -> Pic {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        ("away", &f.path, &f.size).hash(&mut h);
+        Pic { key: h.finish(), src: Src::Away(Arc::new(f)) }
+    }
+}
+
 impl std::fmt::Debug for Pic {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match &self.src {
