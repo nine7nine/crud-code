@@ -1196,6 +1196,28 @@ impl Session {
     }
 
     /// (Re)start the engine: kills the old one, optionally resuming (or forking) a stored session.
+    /// Started (made in `top`) making worktree `name` at `path`: its engine makes it, so Claude
+    /// Code's worktree hooks and .worktreeinclude apply, and the tab works there from then on,
+    /// restarts and resumes included.
+    pub fn start_making_worktree(&mut self, top: &std::path::Path, name: &str, path: &std::path::Path) {
+        let base = crate::worktree::branch(top).unwrap_or_else(|| "HEAD".into());
+        self.opts.worktree = Some(name.to_string());
+        self.start(None, false);
+        self.opts.worktree = None;
+        self.cwd = path.to_path_buf();
+        self.opts.cwd = path.to_path_buf();
+        self.worktree =
+            Some(crate::worktree::Worktree { top: top.to_path_buf(), name: name.to_string(), path: path.to_path_buf(), branch: format!("worktree-{name}"), base: base.clone(), created: true });
+        self.note(
+            Kind::Sys,
+            format!(
+                "⑂ A worktree of {}: {}, on branch worktree-{name} from {base}. Claude works there, and the folder itself is left alone. Closing the tab removes the worktree if nothing was done in it; otherwise it's kept (/worktree lists them).",
+                crate::config::tilde(top),
+                crate::config::tilde(path)
+            ),
+        );
+    }
+
     pub fn start(&mut self, resume: Option<String>, fork: bool) {
         // The conversation it's on from now (the engine only says so when its next turn starts;
         // a copy gets an id of its own then).

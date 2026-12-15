@@ -566,10 +566,18 @@ impl Host {
                 }
                 r
             }
+            // /worktree remove in a window: removed here, unless one of this host's tabs works in it.
+            "worktree_remove" => {
+                let Some(t) = t else { return Some(json!({"ev": "error", "error": "that tab is gone"})) };
+                let (cwd, name, force) = (t.s.cwd.clone(), v["name"].as_str().unwrap_or("").to_string(), v["force"] == true);
+                let busy: Vec<PathBuf> = self.tabs.iter().map(|o| o.s.cwd.clone()).collect();
+                self.later(c, v, move || json!({"ev": "said", "note": crate::worktree::remove_named(&cwd, &name, force, |p| busy.iter().any(|b| b == p))}));
+                None
+            }
             // A file for a window's viewer, from no tab: from home.
             "read" if t.is_none() => Some(crate::place::read_answer(&crate::config::home(), v)),
             // The rest of a tab's questions, answered as a window here answers them itself.
-            "history" | "sessions" | "prompts" | "notes" | "export" | "mcp" | "logout" | "read" => {
+            "history" | "sessions" | "prompts" | "notes" | "export" | "mcp" | "logout" | "read" | "bang" | "memory" | "worktrees" => {
                 let Some(t) = t else { return Some(json!({"ev": "error", "error": "that tab is gone"})) };
                 let (here, q) = (crate::place::Here::of(&t.s), v.clone());
                 self.later(c, v, move || crate::place::serve(&here, &q).unwrap_or_default());
@@ -677,15 +685,20 @@ impl Host {
                 for &s in &t.subs {
                     self.say(s, &json!({"ev": "gone", "tab": tab}));
                 }
-                // (A scratch chat not kept goes once its engine has stopped.)
-                if t.s.scratch && !t.s.kept {
-                    let folder = t.s.cwd.clone();
-                    std::thread::spawn(move || {
-                        drop(t);
+                // Once its engine has stopped: a scratch chat not kept goes, and a worktree it made
+                // goes if nothing was done in it (else kept, and said). Not a tab going on in a
+                // window here, in the same folder.
+                let moving = v["moving"] == true;
+                let scratch = (t.s.scratch && !t.s.kept && !moving).then(|| t.s.cwd.clone());
+                let wt = t.s.worktree.clone().filter(|w| w.created && !moving && w.path.is_dir() && !self.tabs.iter().any(|o| o.s.cwd == w.path));
+                self.later(c, v, move || {
+                    drop(t);
+                    if let Some(folder) = scratch {
                         crate::scratch::discard(&folder);
-                    });
-                }
-                Some(json!({"ev": "closed", "tab": tab}))
+                    }
+                    json!({"ev": "closed", "tab": tab, "note": wt.as_ref().and_then(crate::worktree::tidy)})
+                });
+                None
             }
             // /keep in a scratch tab: kept here, under `name`.
             "keep" => {
@@ -844,13 +857,25 @@ impl Host {
         let name = v["account"].as_str().unwrap_or("");
         let account = if name.is_empty() { self.cfg.account(&self.cfg.default_account) } else { self.cfg.account(name) };
         let account = account.cloned().ok_or_else(|| format!("there's no account {name} here"))?;
-        let cwd = match v["cwd"].as_str().filter(|c| !c.is_empty()) {
+        let mut cwd = match v["cwd"].as_str().filter(|c| !c.is_empty()) {
             Some(c) => crate::config::expand(c),
             None if v["scratch"] == true => crate::scratch::open(&account).map_err(|e| format!("couldn't make a scratch folder: {e}"))?,
             None => crate::config::home(),
         };
         if !cwd.is_dir() {
             return Err(format!("{} isn't a folder here", crate::config::tilde(&cwd)));
+        }
+        // /worktree in a window: a tab in one of the folder's repository's worktrees, the one
+        // there or one its engine makes (as a window makes it for a tab of its own).
+        let mut making = None;
+        if let Some(n) = v["worktree"].as_str() {
+            let (top, name, path) = crate::worktree::plan(&cwd, n)?;
+            if path.is_dir() {
+                cwd = path;
+            } else {
+                cwd = top.clone();
+                making = Some((top, name, path));
+            }
         }
         // A scratch chat: deleted when its tab closes here, unless kept (a kept one goes on where
         // it left off).
@@ -897,7 +922,10 @@ impl Host {
         s.handoff_tool = false;
         s.log = Some(Vec::new());
         s.resume_at = resume_at;
-        s.start(resume, fork);
+        match making {
+            Some((top, name, path)) => s.start_making_worktree(&top, &name, &path),
+            None => s.start(resume, fork),
+        }
         let id = self.next;
         self.next += 1;
         self.tabs.push(Tab { id, s, log: Vec::new(), seq: 0, subs: Vec::new(), hist });
@@ -1463,9 +1491,11 @@ impl Remote {
     }
 
     /// Ask and wait.
-    pub fn ask_now(&self, v: Value) -> Result<Value, String> {
+    pub fn ask_now(&self, mut v: Value) -> Result<Value, String> {
         let c = self.client().ok_or_else(|| format!("{} isn't connected", self.name()))?;
-        match c.ask(v, 20) {
+        // (`wait`: seconds for one that takes longer, like a `!` command; not sent.)
+        let secs = v.as_object_mut().and_then(|o| o.remove("wait")).and_then(|w| w.as_u64()).unwrap_or(20);
+        match c.ask(v, secs) {
             // (Its host is from an older Crud-Code: updated there, it carries on in the new one.)
             Some(r) if r["unknown"].is_string() => Err(format!("{} has an older Crud-Code: update it there", self.name())),
             Some(r) if r["ev"] == "error" => Err(r["error"].as_str().unwrap_or("it failed").to_string()),

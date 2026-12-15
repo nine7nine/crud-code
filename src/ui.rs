@@ -4422,12 +4422,6 @@ impl Pane {
             self.send_to(m.only, &m.dest, text.trim(), fx);
             return;
         }
-        // Another computer's tab: what runs or writes here would do it on this one.
-        if self.s.remote_name.is_some() && (text.starts_with('!') || text.starts_with('#')) {
-            let host = self.s.remote_name.clone().unwrap_or_default();
-            self.note(Kind::Sys, format!("This tab runs on {host}: ! and # would act on this computer. Ask Claude to do it there."));
-            return;
-        }
         if let Some(cmd) = text.strip_prefix('!').filter(|c| !c.trim().is_empty()) {
             // One that asks for a password or takes the screen goes to the tab's terminal, at its
             // prompt; the rest run here, their output going with your next message.
@@ -4583,27 +4577,11 @@ impl Pane {
         self.s.version += 1;
         self.scroll = 0;
         let (tx, rx) = channel();
-        let (cwd, sandbox) = (self.s.cwd.clone(), self.s.opts.sandbox.clone());
+        // On the tab's computer, in its folder and sandbox, like everything else the tab runs.
+        let place = self.s.place();
         let wake = self.wake.clone();
         std::thread::spawn(move || {
-            // In the tab's sandbox, if any, like everything else its tab runs.
-            let mut c = match &sandbox {
-                Some(sb) => {
-                    let mut c = std::process::Command::new("bwrap");
-                    c.args(sb).arg("--chdir").arg(&cwd).arg("--").arg("sh");
-                    c
-                }
-                None => {
-                    let mut c = std::process::Command::new("sh");
-                    c.current_dir(&cwd);
-                    c
-                }
-            };
-            let r = c.arg("-c").arg(format!("{cmd} 2>&1")).stdin(std::process::Stdio::null()).output();
-            let (out, ok) = match r {
-                Ok(o) => (String::from_utf8_lossy(&o.stdout).into_owned(), o.status.success()),
-                Err(e) => (format!("failed to run: {e}"), false),
-            };
+            let (ok, out) = place.bang(&cmd);
             let _ = tx.send(BashDone { cmd, out, ok });
             wake();
         });
@@ -4631,17 +4609,13 @@ impl Pane {
         self.note(Kind::Sys, "↳ included with your next message to Claude");
     }
 
-    /// `#note`: a bullet appended to ./CLAUDE.md (the tab's folder).
+    /// `#note`: a bullet appended to ./CLAUDE.md (the tab's folder, on its computer).
     fn add_memory(&mut self, note: &str) {
-        let path = self.s.cwd.join("CLAUDE.md");
-        let r = std::fs::OpenOptions::new().create(true).append(true).open(&path).and_then(|mut f| {
-            use std::io::Write;
-            writeln!(f, "- {note}")
+        let (place, note) = (self.s.place(), note.to_string());
+        self.spawn_job(move || match place.memory(&note) {
+            Ok(()) => Job::Said(Kind::Sys, format!("✎ added to ./CLAUDE.md: {note}")),
+            Err(e) => Job::Said(Kind::Error, format!("✎ {e}")),
         });
-        match r {
-            Ok(()) => self.note(Kind::Sys, format!("✎ added to ./CLAUDE.md: {note}")),
-            Err(e) => self.note(Kind::Error, format!("✎ could not write ./CLAUDE.md: {e}")),
-        }
     }
 
     // --------------------------------------------------------------------------- commands ---
@@ -4755,9 +4729,6 @@ impl Pane {
                     let items = levels.iter().map(|l| (l.clone(), l.clone())).collect();
                     self.overlay = Some(Overlay::Choice { kind: ChoiceKind::Effort, title: "effort".into(), items, sel });
                 }
-            }
-            "/worktree" | "/worktrees" if self.s.elsewhere() => {
-                self.note(Kind::Sys, format!("Worktrees are made on this computer: /worktree in a tab here, or in Crud-Code on {}.", self.s.remote_name.clone().unwrap_or_default()));
             }
             "/worktree" | "/worktrees" => {
                 let words: Vec<&str> = arg.split_whitespace().collect();
@@ -5103,20 +5074,10 @@ impl Pane {
 
     /// /worktree: this repository's worktrees (Claude Code's), and how each stands.
     fn list_worktrees(&mut self) {
-        let cwd = self.s.cwd.clone();
-        self.spawn_job(move || {
-            let Some(top) = crate::worktree::main_top(&cwd) else { return Job::Worktrees("This folder isn't in a git repository.".into()) };
-            let all = crate::worktree::list(&top);
-            let mut m = format!("Worktrees of {} (in .claude/worktrees)", tilde(&top));
-            if all.is_empty() {
-                m.push_str("\n  none yet");
-            }
-            for w in &all {
-                let d = crate::worktree::describe(w, crate::worktree::state(w));
-                m.push_str(&format!("\n  {}  ({})", d, w.branch));
-            }
-            m.push_str("\n/worktree <name> opens a new tab in one (making it if it isn't there); /worktree remove <name> removes one and its branch.");
-            Job::Worktrees(m)
+        let place = self.s.place();
+        self.spawn_job(move || match place.worktrees() {
+            Ok(m) => Job::Worktrees(m),
+            Err(e) => Job::Said(Kind::Error, e),
         });
     }
 

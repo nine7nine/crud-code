@@ -263,6 +263,50 @@ fn a_panel_typed_in_a_window_is_worked_out_by_the_host() {
     assert!(wire.contains("expected one thing"), "{wire}");
     let no = w.ask(json!({"op": "tool", "tab": tab, "name": "rm", "args": {}}));
     assert_eq!((no["ev"].as_str(), no["error"].as_str()), (Some("error"), Some("no tool \"rm\"")));
+    // `!` and `#`: in the tab's folder, where it runs.
+    let ran = w.ask(json!({"op": "bang", "tab": tab, "cmd": "pwd; ls shape.json"}));
+    assert_eq!((ran["ev"].as_str(), ran["ok"].as_bool(), ran["out"].as_str()), (Some("bang"), Some(true), Some(format!("{}\nshape.json\n", rig.proj.display()).as_str())));
+    assert_eq!(w.ask(json!({"op": "memory", "tab": tab, "note": "run the tests first"}))["ev"], "ok");
+    assert_eq!(std::fs::read_to_string(rig.proj.join("CLAUDE.md")).unwrap(), "- run the tests first\n");
+}
+
+#[test]
+fn a_windows_worktree_tab_is_made_listed_and_tidied_by_the_host() {
+    let Some(mut rig) = Rig::new("worktree") else { return };
+    let git = |dir: &Path, args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(dir).args(args).output().unwrap().status.success(), "git {args:?}");
+    git(&rig.proj, &["init", "-q", "-b", "main"]);
+    git(&rig.proj, &["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "one"]);
+    rig.start();
+    let (mut w, _) = rig.window();
+    let tab = w.ask(json!({"op": "new", "account": "", "cwd": rig.proj}))["tab"].as_u64().unwrap();
+    // Each made by its tab's engine (`claude --worktree`; made here as Claude Code makes it), the
+    // tab working in it; one left as it was, one with work in it.
+    let mut made = Vec::new();
+    for name in ["quiet", "busy"] {
+        let new = w.ask(json!({"op": "new", "account": "", "cwd": rig.proj, "worktree": name}));
+        let path = rig.proj.join(".claude/worktrees").join(name);
+        assert_eq!(new["info"]["cwd"].as_str(), Some(path.to_string_lossy().as_ref()), "{new}");
+        git(&rig.proj, &["worktree", "add", "-q", "-b", &format!("worktree-{name}"), &path.to_string_lossy()]);
+        made.push((new["tab"].as_u64().unwrap(), path));
+    }
+    std::fs::write(made[1].1.join("new.txt"), "work").unwrap();
+    let listed = w.ask(json!({"op": "worktrees", "tab": tab}));
+    assert!(listed["text"].as_str().is_some_and(|t| t.contains("⑂ quiet · even with main") && t.contains("⑂ busy")), "{listed}");
+    let busy = w.ask(json!({"op": "worktree_remove", "tab": tab, "name": "quiet"}));
+    assert_eq!(busy["note"].as_str(), Some("A tab is working in “quiet”: close it first."));
+    // Ended: the one left as it was goes; the other's kept, and said.
+    let closed = w.ask(json!({"op": "close", "tab": made[0].0}));
+    assert_eq!((closed["ev"].as_str(), closed["note"].is_null()), (Some("closed"), true), "{closed}");
+    assert!(!made[0].1.exists());
+    let closed = w.ask(json!({"op": "close", "tab": made[1].0}));
+    assert!(closed["note"].as_str().is_some_and(|n| n.starts_with("⑂ Kept the worktree “busy”")), "{closed}");
+    assert!(made[1].1.exists());
+    let gone = w.ask(json!({"op": "worktree_remove", "tab": tab, "name": "busy", "force": true}));
+    assert_eq!(gone["note"].as_str(), Some("⑂ Removed the worktree “busy” and its branch worktree-busy."));
+    assert!(!made[1].1.exists());
+    // Not a repository: said so.
+    let no = w.ask(json!({"op": "new", "account": "", "cwd": rig.root, "worktree": "x"}));
+    assert_eq!(no["ev"], "error");
 }
 
 #[test]

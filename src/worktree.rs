@@ -145,6 +145,66 @@ pub fn remove(w: &Worktree, force: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// What `/worktree [name]` in `cwd` opens: the repository's own folder, the worktree's name (a
+/// fresh one if none was given) and its folder.
+pub fn plan(cwd: &Path, name: &str) -> Result<(PathBuf, String, PathBuf), String> {
+    let top = main_top(cwd).ok_or("This folder isn't in a git repository, so there's no worktree to make.")?;
+    let name = if name.is_empty() { fresh_name(&top) } else { name.to_string() };
+    if !valid_name(&name) {
+        return Err(format!("“{name}” can't name a worktree: letters, digits, . _ and - only."));
+    }
+    let path = path_for(&top, &name);
+    Ok((top, name, path))
+}
+
+/// `/worktree list` in `cwd`: its repository's worktrees and how each stands.
+pub fn listing(cwd: &Path) -> String {
+    let Some(top) = main_top(cwd) else { return "This folder isn't in a git repository.".into() };
+    let all = list(&top);
+    let mut m = format!("Worktrees of {} (in .claude/worktrees)", crate::config::tilde(&top));
+    if all.is_empty() {
+        m.push_str("\n  none yet");
+    }
+    for w in &all {
+        m.push_str(&format!("\n  {}  ({})", describe(w, state(w)), w.branch));
+    }
+    m.push_str("\n/worktree <name> opens a new tab in one (making it if it isn't there); /worktree remove <name> removes one and its branch.");
+    m
+}
+
+/// `/worktree remove <name> [--force]` in `cwd`: what was done. `busy`: a tab works in that folder.
+pub fn remove_named(cwd: &Path, name: &str, force: bool, busy: impl Fn(&Path) -> bool) -> String {
+    let Some(top) = main_top(cwd) else { return "This folder isn't in a git repository.".into() };
+    match list(&top).into_iter().find(|w| w.name == name) {
+        None => format!("There's no worktree “{name}” in {} (/worktree lists them).", crate::config::tilde(&top)),
+        Some(w) if busy(&w.path) => format!("A tab is working in “{name}”: close it first."),
+        Some(w) => match state(&w) {
+            Some(st) if !force && !empty(&st) => {
+                format!("“{name}” has work in it ({}). /worktree remove {name} --force removes it anyway, and that work with it.", describe(&w, Some(st)).trim_start_matches(&format!("⑂ {name} · ")))
+            }
+            _ => match remove(&w, force) {
+                Ok(()) => format!("⑂ Removed the worktree “{name}” and its branch {}.", w.branch),
+                Err(e) => format!("“{name}” couldn't be removed: {e}"),
+            },
+        },
+    }
+}
+
+/// The tab that made `w` has ended: it's removed if nothing was done in it; otherwise kept, and
+/// what to say about it.
+pub fn tidy(w: &Worktree) -> Option<String> {
+    match state(w) {
+        Some(st) if empty(&st) => remove(w, false).err().map(|e| format!("⑂ The worktree “{}” couldn't be removed: {e}", w.name)),
+        st => Some(format!(
+            "⑂ Kept the worktree “{}” ({}): /worktree {} opens it again; /worktree remove {} removes it.",
+            w.name,
+            describe(w, st).trim_start_matches(&format!("⑂ {} · ", w.name)),
+            w.name,
+            w.name
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -201,6 +261,31 @@ mod tests {
         remove(&w, true).unwrap();
         assert!(!w.path.exists());
         assert_eq!(git(&r.0, &["branch", "--list", "worktree-feat"]).as_deref(), Some(""));
+    }
+
+    #[test]
+    fn a_worktree_tab_is_planned_listed_tidied_and_removed_by_name() {
+        let r = Repo::new("c");
+        let sub = r.0.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        assert_eq!(plan(&sub, "feat"), Ok((r.0.clone(), "feat".into(), path_for(&r.0, "feat"))));
+        assert!(plan(&r.0, "").unwrap().1.starts_with("wt-"));
+        assert!(plan(&r.0, "../up").is_err());
+        let w = make(&r, "feat");
+        assert!(listing(&sub).contains("⑂ feat · even with main  (worktree-feat)"), "{}", listing(&sub));
+        assert_eq!(remove_named(&r.0, "feat", false, |p| p == w.path), "A tab is working in “feat”: close it first.");
+        assert!(remove_named(&r.0, "nope", false, |_| false).starts_with("There's no worktree “nope”"));
+        // Its tab ended with nothing done in it: gone, and nothing to say.
+        assert_eq!(tidy(&w), None);
+        assert!(!w.path.exists());
+        // With work in it: kept, and said; removed by name only with --force.
+        let w = make(&r, "kept");
+        std::fs::write(w.path.join("new.txt"), "x").unwrap();
+        assert!(tidy(&w).is_some_and(|m| m.starts_with("⑂ Kept the worktree “kept”")));
+        assert!(w.path.exists());
+        assert!(remove_named(&r.0, "kept", false, |_| false).contains("has work in it"));
+        assert_eq!(remove_named(&r.0, "kept", true, |_| false), "⑂ Removed the worktree “kept” and its branch worktree-kept.");
+        assert!(!w.path.exists());
     }
 
     #[test]

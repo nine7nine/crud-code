@@ -80,6 +80,37 @@ impl Here {
         std::fs::write(self.cwd.join(name), text).map_err(|e| format!("could not write export file: {e}"))
     }
 
+    /// `!command`: run in the tab's folder and sandbox, its output and errors together.
+    fn bang(&self, cmd: &str) -> (bool, String) {
+        let mut c = match &self.opts.sandbox {
+            Some(sb) => {
+                let mut c = std::process::Command::new("bwrap");
+                c.args(sb).arg("--chdir").arg(&self.cwd).arg("--").arg("sh");
+                c
+            }
+            None => {
+                let mut c = std::process::Command::new("sh");
+                c.current_dir(&self.cwd);
+                c
+            }
+        };
+        // (Errors with the output, for every command in it, not only the last.)
+        match c.arg("-c").arg(format!("exec 2>&1\n{cmd}")).stdin(std::process::Stdio::null()).output() {
+            Ok(o) => (o.status.success(), String::from_utf8_lossy(&o.stdout).into_owned()),
+            Err(e) => (false, format!("failed to run: {e}")),
+        }
+    }
+
+    /// `#note`: a line added to the folder's CLAUDE.md.
+    fn memory(&self, note: &str) -> Result<(), String> {
+        use std::io::Write;
+        let note = note.trim();
+        if note.is_empty() {
+            return Err("nothing to add".into());
+        }
+        std::fs::OpenOptions::new().create(true).append(true).open(self.cwd.join("CLAUDE.md")).and_then(|mut f| writeln!(f, "- {note}")).map_err(|e| format!("could not write ./CLAUDE.md: {e}"))
+    }
+
     fn mcp(&self, args: &[String]) -> (bool, String) {
         let mut cmd = self.opts.claude_command();
         cmd.arg("mcp").args(args);
@@ -161,6 +192,31 @@ impl Place {
         }
     }
 
+    /// `!command` in the tab's folder (and sandbox), on its computer: whether it worked, and
+    /// what it said (an hour at most from another computer).
+    pub fn bang(&self, cmd: &str) -> (bool, String) {
+        match self {
+            Place::Here(h) => h.bang(cmd),
+            Place::There(ask) => outcome(ask(json!({"op": "bang", "cmd": cmd, "wait": 3600}))),
+        }
+    }
+
+    /// `/worktree list`: the worktrees of the folder's repository, on its computer.
+    pub fn worktrees(&self) -> Result<String, String> {
+        match self {
+            Place::Here(h) => Ok(crate::worktree::listing(&h.cwd)),
+            Place::There(ask) => Ok(ask(json!({"op": "worktrees"}))?["text"].as_str().unwrap_or("").to_string()),
+        }
+    }
+
+    /// `#note`: a line added to the folder's CLAUDE.md, on its computer.
+    pub fn memory(&self, note: &str) -> Result<(), String> {
+        match self {
+            Place::Here(h) => h.memory(note),
+            Place::There(ask) => ask(json!({"op": "memory", "note": note})).map(drop),
+        }
+    }
+
     /// `claude mcp <args>` on the tab's account: whether it worked, and what it said.
     pub fn mcp(&self, args: &[String]) -> (bool, String) {
         match self {
@@ -227,6 +283,9 @@ pub fn serve(here: &Here, v: &Value) -> Option<Value> {
         "prompts" => json!({"ev": "prompts", "prompts": here.prompts()}),
         "rename" => done(here.rename(v["name"].as_str().unwrap_or(""))),
         "export" => done(here.export(v["name"].as_str().unwrap_or(""), v["text"].as_str().unwrap_or(""))),
+        "bang" => ran("bang", here.bang(v["cmd"].as_str().unwrap_or(""))),
+        "memory" => done(here.memory(v["note"].as_str().unwrap_or(""))),
+        "worktrees" => json!({"ev": "worktrees", "text": crate::worktree::listing(&here.cwd)}),
         "mcp" => ran("mcp", here.mcp(&strings(&v["args"]))),
         "logout" => ran("logout", here.logout()),
         "notes" => json!({"ev": "notes", "text": here.release_notes()}),
@@ -499,6 +558,16 @@ mod tests {
             assert_eq!(a, b, "export {name:?}");
         }
         assert_eq!(std::fs::read_to_string(h.cwd.join("out.md")).unwrap(), "# exported");
+        // `!` in the tab's folder, what it said and whether it worked; `#` in its CLAUDE.md.
+        let [a, b] = both.map(|p| p.bang("pwd; echo oops >&2; false"));
+        assert_eq!((&a, &b), (&(false, format!("{}\noops\n", h.cwd.display())), &a));
+        let [a, b] = both.map(|p| p.bang("cat notes.txt"));
+        assert_eq!((&a, &b), (&(true, "notes here".to_string()), &a));
+        for note in ["first", "  second  ", " "] {
+            let [a, b] = both.map(|p| p.memory(note));
+            assert_eq!(a, b, "memory {note:?}");
+        }
+        assert_eq!(std::fs::read_to_string(h.cwd.join("CLAUDE.md")).unwrap(), "- first\n- first\n- second\n- second\n");
         let [a, b] = both.map(|p| p.mcp(&["list".into()]));
         assert_eq!((&a, &b), (&(true, "mcp list\n".to_string()), &a));
         let [a, b] = both.map(|p| p.logout());

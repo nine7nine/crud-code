@@ -1293,6 +1293,8 @@ enum HostDone {
         /// A branch from before a prompt: what came before it, the prompt, and the tab it's of.
         branch: Option<(Vec<session::Block>, String, String)>,
     },
+    /// A host's word for the tab you're on (a tab ended there kept its worktree).
+    Note(String),
     /// A host's answer for tab `pane` to show (`dirs`: its /add-dir folders there now).
     Said {
         pane: u64,
@@ -2836,6 +2838,11 @@ impl App {
                 HostDone::View { pane, line, got } => self.viewed_away(pane, line, got),
                 HostDone::History { host, tab, text } => self.history_arrived(&host, tab, &text),
                 HostDone::Failed(e) => self.host_error(&e),
+                HostDone::Note(n) => {
+                    if let Some(p) = self.panes.get_mut(self.current) {
+                        p.s.note(session::Kind::Sys, n);
+                    }
+                }
             }
             self.dirty = true;
         }
@@ -3052,7 +3059,8 @@ impl App {
             let tab = p.s.host_tab();
             p.s.unhost();
             if let Some(tab) = tab {
-                let _ = r.ask_now(serde_json::json!({"op": "close", "tab": tab}));
+                // (Going on here, in the same folder: a worktree the host made stays.)
+                let _ = r.ask_now(serde_json::json!({"op": "close", "tab": tab, "moving": true}));
             }
             prepare(&mut p.s, &self.cfg);
             p.s.start(sid, false);
@@ -3969,17 +3977,27 @@ impl App {
     /// made by Claude Code (`--worktree`), or the one there already.
     fn open_worktree(&mut self, from: usize, name: &str) {
         let Some(src) = self.panes.get_mut(from) else { return };
-        let Some(top) = worktree::main_top(&src.s.cwd) else {
-            src.s.note(session::Kind::Error, "This folder isn't in a git repository, so there's no worktree to make.");
-            return;
-        };
-        let name = if name.is_empty() { worktree::fresh_name(&top) } else { name.to_string() };
-        if !worktree::valid_name(&name) {
-            src.s.note(session::Kind::Error, format!("“{name}” can't name a worktree: letters, digits, . _ and - only."));
+        // A host's tab: the worktree tab starts there, in its repository.
+        if let Some(l) = src.s.link() {
+            let (r, ssh, pane) = (l.remote.clone(), l.remote.ssh.clone(), src.id);
+            let o = &src.s.opts;
+            let asked = serde_json::json!({"op": "new", "account": src.s.account.name, "cwd": src.s.cwd, "worktree": name,
+                "opts": {"model": o.model, "effort": o.effort, "add_dirs": o.add_dirs, "mode": src.s.permission_mode}});
+            let (tx, wake) = (self.host_tx.clone(), self.waker.clone());
+            r.ask(asked, move |a| {
+                let _ = tx.send(match a {
+                    Ok(v) => HostDone::Started { host: ssh, tab: v["tab"].as_u64().unwrap_or(0), info: v["info"].clone(), branch: None },
+                    Err(e) => HostDone::Said { pane, error: true, note: e, dirs: None },
+                });
+                wake();
+            });
             return;
         }
+        let (top, name, path) = match worktree::plan(&src.s.cwd, name) {
+            Ok(p) => p,
+            Err(e) => return src.s.note(session::Kind::Error, e),
+        };
         let account = src.s.account.clone();
-        let path = worktree::path_for(&top, &name);
         let mut s = Session::new(account, top.clone(), self.bin.clone(), self.waker.clone());
         if path.is_dir() {
             // There already: a tab in it, as in any folder.
@@ -3988,24 +4006,8 @@ impl App {
             prepare(&mut s, &self.cfg);
             s.start(None, false);
         } else {
-            let base = worktree::branch(&top).unwrap_or_else(|| "HEAD".into());
             prepare(&mut s, &self.cfg);
-            // This engine makes it (Claude Code's worktree hooks and .worktreeinclude apply);
-            // the tab works there from now on, restarts and resumes included.
-            s.opts.worktree = Some(name.clone());
-            s.start(None, false);
-            s.opts.worktree = None;
-            s.cwd = path.clone();
-            s.opts.cwd = path.clone();
-            s.worktree = Some(worktree::Worktree { top: top.clone(), name: name.clone(), path: path.clone(), branch: format!("worktree-{name}"), base: base.clone(), created: true });
-            s.note(
-                session::Kind::Sys,
-                format!(
-                    "⑂ A worktree of {}: {}, on branch worktree-{name} from {base}. Claude works there, and the folder itself is left alone. Closing the tab removes the worktree if nothing was done in it; otherwise it's kept (/worktree lists them).",
-                    config::tilde(&top),
-                    config::tilde(&path)
-                ),
-            );
+            s.start_making_worktree(&top, &name, &path);
         }
         let p = Pane::new(s, self.waker.clone());
         self.panes.push(p);
@@ -4013,23 +4015,23 @@ impl App {
         self.dirty = true;
     }
 
-    /// /worktree remove <name> [--force] in tab `from`.
+    /// /worktree remove <name> [--force] in tab `from` (a host's tab: removed there).
     fn remove_worktree(&mut self, from: usize, name: &str, force: bool) {
-        let Some(top) = self.panes.get(from).and_then(|p| worktree::main_top(&p.s.cwd)) else { return };
-        let say = match worktree::list(&top).into_iter().find(|w| w.name == name) {
-            None => format!("There's no worktree “{name}” in {} (/worktree lists them).", config::tilde(&top)),
-            Some(w) if self.panes.iter().any(|p| p.s.cwd == w.path) => format!("A tab is working in “{name}”: close it first."),
-            Some(w) => match worktree::state(&w) {
-                Some(st) if !force && !worktree::empty(&st) => format!(
-                    "“{name}” has work in it ({}). /worktree remove {name} --force removes it anyway, and that work with it.",
-                    worktree::describe(&w, Some(st)).trim_start_matches(&format!("⑂ {name} · "))
-                ),
-                _ => match worktree::remove(&w, force) {
-                    Ok(()) => format!("⑂ Removed the worktree “{name}” and its branch {}.", w.branch),
-                    Err(e) => format!("“{name}” couldn't be removed: {e}"),
-                },
-            },
-        };
+        let Some(src) = self.panes.get(from) else { return };
+        if let Some(l) = src.s.link() {
+            let (r, pane, tab) = (l.remote.clone(), src.id, src.s.host_tab());
+            let (tx, wake) = (self.host_tx.clone(), self.waker.clone());
+            r.ask(serde_json::json!({"op": "worktree_remove", "tab": tab, "name": name, "force": force}), move |a| {
+                let (error, note) = match a {
+                    Ok(v) => (false, v["note"].as_str().unwrap_or("").to_string()),
+                    Err(e) => (true, e),
+                };
+                let _ = tx.send(HostDone::Said { pane, error, note, dirs: None });
+                wake();
+            });
+            return;
+        }
+        let say = worktree::remove_named(&src.s.cwd, name, force, |p| self.panes.iter().any(|q| q.s.cwd == p));
         if let Some(p) = self.panes.get_mut(from) {
             p.s.note(session::Kind::Sys, say);
         }
@@ -4265,10 +4267,16 @@ impl App {
     fn end_on_host(&self, r: &Arc<host::Remote>, tab: u64) {
         let (tx, wake) = (self.host_tx.clone(), self.waker.clone());
         r.ask(serde_json::json!({"op": "close", "tab": tab}), move |a| {
-            if let Err(e) = a {
-                let _ = tx.send(HostDone::Failed(e));
-                wake();
-            }
+            let said = match a {
+                Err(e) => HostDone::Failed(e),
+                // (A worktree it made, kept there for the work in it.)
+                Ok(v) => match v["note"].as_str() {
+                    Some(n) => HostDone::Note(n.to_string()),
+                    None => return,
+                },
+            };
+            let _ = tx.send(said);
+            wake();
         });
     }
 
@@ -4343,25 +4351,10 @@ impl App {
         platform::give_back_memory();
         // A worktree this tab made goes with it if nothing was done in it; otherwise it's kept,
         // and the tab you're on says so.
-        if let Some(w) = wt {
-            let kept = match worktree::state(&w) {
-                Some(st) if worktree::empty(&st) => match worktree::remove(&w, false) {
-                    Ok(()) => None,
-                    Err(e) => Some(format!("⑂ The worktree “{}” couldn't be removed: {e}", w.name)),
-                },
-                st => Some(format!(
-                    "⑂ Kept the worktree “{}” ({}): /worktree {} opens it again; /worktree remove {} removes it.",
-                    w.name,
-                    worktree::describe(&w, st).trim_start_matches(&format!("⑂ {} · ", w.name)),
-                    w.name,
-                    w.name
-                )),
-            };
-            if let Some(m) = kept {
-                let at = if i < self.panes.len() { i } else { self.panes.len().saturating_sub(1) };
-                if let Some(q) = self.panes.get_mut(at) {
-                    q.s.note(session::Kind::Sys, m);
-                }
+        if let Some(m) = wt.as_ref().and_then(worktree::tidy) {
+            let at = if i < self.panes.len() { i } else { self.panes.len().saturating_sub(1) };
+            if let Some(q) = self.panes.get_mut(at) {
+                q.s.note(session::Kind::Sys, m);
             }
         }
         self.mru.retain(|t| *t != gone);
