@@ -6,6 +6,8 @@
 //!   there with the next message.
 //! - **The `ask_work` tool** Claude has in personal tabs: the user approves the task (and picks
 //!   the work tab) before it goes, and work's answer before it becomes the tool's result.
+//! - **The `ask_scratch` tool**: the task goes to a new scratch tab on the asking tab's own
+//!   account (Claude Code asks for the call as for any tool), and its answer comes straight back.
 //!
 //! Only the user sends between accounts: Claude's only tool for it goes personal → work, so a
 //! work engine has no way to reach personal on its own. An answer coming into a work tab from
@@ -40,6 +42,23 @@ enum Target {
     Tab(u64, Account, PathBuf),
     /// A new work tab in a folder mapped to a work account.
     Folder(Account, PathBuf),
+    /// A new scratch tab on the asking tab's account (`ask_scratch`).
+    Scratch(Account),
+}
+
+/// A tab for main to open for a handoff, then call `started` (or `failed`): in `folder`, or
+/// (None) a new scratch chat, on `model` if one's named.
+pub struct Open {
+    pub account: Account,
+    pub folder: Option<PathBuf>,
+    pub model: Option<String>,
+    pub id: u64,
+}
+
+impl Handoff {
+    fn scratch(&self) -> bool {
+        self.call.as_ref().is_some_and(|c| c.scratch)
+    }
 }
 
 struct Handoff {
@@ -157,6 +176,7 @@ fn label(t: &Target, panes: &[Pane]) -> String {
             None => format!("a new {} tab in {}", a.name, tilde(f)),
         },
         Target::Folder(a, f) => format!("a new {} tab in {}", a.name, tilde(f)),
+        Target::Scratch(a) => format!("a new {} scratch tab", a.name),
     }
 }
 
@@ -214,6 +234,7 @@ impl Handoffs {
             let path = std::fs::canonicalize(&path).unwrap_or(path);
             let at = v.iter().position(|t| match t {
                 Target::Tab(_, _, c) | Target::Folder(_, c) => *c == path,
+                Target::Scratch(_) => false,
             });
             match at {
                 Some(i) => pick = i,
@@ -243,6 +264,7 @@ impl Handoffs {
         self.next += 1;
         let (account, folder) = match targets.get(pick) {
             Some(Target::Tab(_, a, f)) | Some(Target::Folder(a, f)) => (a.clone(), f.clone()),
+            Some(Target::Scratch(a)) => (a.clone(), PathBuf::new()),
             None => (Account { name: String::new(), config_dir: None, work: true }, PathBuf::new()),
         };
         self.list.push(Handoff { id: self.next, from: from.0, from_account: from.1, task, call, targets, pick, account, folder, to: None, answer: None, state: State::AskOut });
@@ -250,9 +272,10 @@ impl Handoffs {
     }
 
     /// Must the user approve `h`'s answer before Claude in the sending tab gets it? Always for
-    /// the user's own `/send`; for Claude's `ask_work`, as the settings say.
+    /// the user's own `/send`; for Claude's `ask_work`, as the settings say; never for a scratch
+    /// tab's (the same account's).
     fn must_ask(cfg: &Config, h: &Handoff) -> bool {
-        h.call.is_none() || cfg.handoff.approve_back
+        !h.scratch() && (h.call.is_none() || cfg.handoff.approve_back)
     }
 
     fn get(&self, id: u64) -> Option<&Handoff> {
@@ -292,7 +315,7 @@ impl Handoffs {
 
     /// `/send <message>` from tab `from` (`only`: as in `/send @only`). The user always says
     /// where (or whether) it goes, even when there's one place. Returns tabs to open (see `pump`).
-    pub fn user_task(&mut self, cfg: &Config, panes: &mut [Pane], mru: &[u64], from: u64, only: Option<&str>, task: String) -> Vec<(Account, PathBuf, u64)> {
+    pub fn user_task(&mut self, cfg: &Config, panes: &mut [Pane], mru: &[u64], from: u64, only: Option<&str>, task: String) -> Vec<Open> {
         let Some(from_account) = panes.iter().find(|p| p.id == from).map(|p| p.s.account.clone()) else { return Vec::new() };
         match Self::targets(cfg, panes, mru, Who::User { from, only }) {
             Err(why) => {
@@ -314,13 +337,21 @@ impl Handoffs {
 
     /// Take in what the tabs produced: new `ask_work` calls, cancelled ones, finished work turns.
     /// Returns tabs to open: (account, folder, handoff id) — main opens them and calls `started`.
-    pub fn pump(&mut self, cfg: &Config, panes: &mut [Pane], mru: &[u64]) -> Vec<(Account, PathBuf, u64)> {
+    pub fn pump(&mut self, cfg: &Config, panes: &mut [Pane], mru: &[u64]) -> Vec<Open> {
         let mut open = Vec::new();
         // New calls from personal tabs.
         for i in 0..panes.len() {
             let calls = std::mem::take(&mut panes[i].s.mcp_calls);
             for call in calls {
                 let from = (panes[i].id, panes[i].s.account.clone());
+                // A scratch tab: on this tab's account, sent now (Claude Code asked for the call).
+                if call.scratch {
+                    let to = vec![Target::Scratch(from.1.clone())];
+                    let id = self.add(from, call.task.clone(), Some(call), to, 0);
+                    audit("requested", self.get(id).unwrap(), Some(&panes[i].s), json!({"task": self.get(id).unwrap().task, "scratch": true}));
+                    open.extend(self.send(id, 0, panes, false));
+                    continue;
+                }
                 match Self::targets(cfg, panes, mru, Who::Tool(call.folder.as_deref())) {
                     Err(why) => {
                         panes[i].s.mcp_result(&call, &why, true);
@@ -350,7 +381,7 @@ impl Handoffs {
                     if p.handoff.as_ref().is_some_and(|a| a.id == hid) {
                         p.handoff = None;
                     }
-                    p.s.note(Kind::Sys, "⇄ handoff cancelled (the turn was interrupted); the work tab keeps what it was doing");
+                    p.s.note(Kind::Sys, "⇄ handoff cancelled (the turn was interrupted); the tab it went to keeps what it was doing");
                     audit("cancelled", self.get(hid).unwrap(), Some(&p.s), json!({}));
                 }
             }
@@ -403,8 +434,10 @@ impl Handoffs {
             p.s.attention = true;
             p.s.notice = Some((format!("{} answered", h.account.name), text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").chars().take(140).collect()));
         }
-        if !ask && !err {
-            let choice = if cfg.handoff.return_full { 0 } else { 1 };
+        // (A scratch tab's goes back whole, as it is, even when it didn't finish cleanly.)
+        let scratch = h.scratch();
+        if scratch || (!ask && !err) {
+            let choice = if scratch || cfg.handoff.return_full { 0 } else { 1 };
             self.give_back(id, choice, panes);
         }
     }
@@ -437,7 +470,7 @@ impl Handoffs {
                             .targets
                             .iter()
                             .map(|t| match t {
-                                Target::Tab(_, a, _) | Target::Folder(a, _) => Some(a.is_work()),
+                                Target::Tab(_, a, _) | Target::Folder(a, _) | Target::Scratch(a) => Some(a.is_work()),
                             })
                             .chain([None])
                             .collect(),
@@ -487,7 +520,7 @@ impl Handoffs {
     }
 
     /// The user answered a handoff prompt (`show`: and switch to the work tab).
-    pub fn answer(&mut self, cfg: &Config, panes: &mut [Pane], id: u64, choice: usize, show: bool) -> Vec<(Account, PathBuf, u64)> {
+    pub fn answer(&mut self, cfg: &Config, panes: &mut [Pane], id: u64, choice: usize, show: bool) -> Vec<Open> {
         let mut open = Vec::new();
         let Some(h) = self.get(id) else { return open };
         let (from, state, n) = (h.from, h.state, h.targets.len());
@@ -519,12 +552,15 @@ impl Handoffs {
 
     /// Send handoff `id` to its target number `choice`: an open work tab gets it now; for a folder
     /// (or a tab closed meanwhile) main opens a tab and calls `started`.
-    fn send(&mut self, id: u64, choice: usize, panes: &mut [Pane], show: bool) -> Option<(Account, PathBuf, u64)> {
+    fn send(&mut self, id: u64, choice: usize, panes: &mut [Pane], show: bool) -> Option<Open> {
         let h = self.list.iter_mut().find(|h| h.id == id)?;
         let t = h.targets.get(choice)?.clone();
-        let (Target::Tab(_, a, f) | Target::Folder(a, f)) = &t;
+        let (Target::Tab(_, a, _) | Target::Folder(a, _) | Target::Scratch(a)) = &t;
         h.account = a.clone();
-        h.folder = f.clone();
+        if let Target::Tab(_, _, f) | Target::Folder(_, f) = &t {
+            h.folder = f.clone();
+        }
+        let model = h.call.as_ref().and_then(|c| c.model.clone());
         // On its way: no more asking where (a tab being opened gets it in `started`).
         h.state = State::Running;
         let from = h.from;
@@ -545,8 +581,9 @@ impl Handoffs {
                 if show {
                     self.switch_to = Some(u64::MAX);
                 }
-                Some((a, f, id))
+                Some(Open { account: a, folder: Some(f), model: None, id })
             }
+            Target::Scratch(a) => Some(Open { account: a, folder: None, model, id }),
         }
     }
 
@@ -555,14 +592,16 @@ impl Handoffs {
         let Some(h) = self.list.iter_mut().find(|h| h.id == id) else { return };
         h.to = Some(to);
         h.state = State::Running;
-        let (from, task, tool, from_name) = (h.from, h.task.clone(), h.call.is_some(), h.from_account.name.clone());
+        let (from, task, tool, from_name, scratch) = (h.from, h.task.clone(), h.call.is_some(), h.from_account.name.clone(), h.scratch());
         let from_at = panes.iter().position(|p| p.id == from);
         let from_where = from_at.map(|i| format!("{} · {}, tab {}", from_name, panes[i].s.title(), i + 1)).unwrap_or_default();
         let to_at = panes.iter().position(|p| p.id == to);
         let to_where = to_at.map(|i| format!("{} · {}, tab {}", panes[i].s.account.name, panes[i].s.title(), i + 1)).unwrap_or_default();
         if let Some(w) = pane_by_id(panes, to) {
             w.s.note(Kind::Sys, format!("⇄ {} from your {from_where}; its answer goes back there", if tool { "task" } else { "message" }));
-            let head = if tool {
+            let head = if scratch {
+                "[A task handed over from another of my Claude Code conversations via Crud-Code. Reply with the complete answer; it is returned to that conversation.]".to_string()
+            } else if tool {
                 "[Handed over from my personal Claude Code session via Crud-Code. Reply with the complete answer; it is returned to that session.]".to_string()
             } else {
                 format!("[Sent from my {from_name} Claude Code session via Crud-Code. Reply with the complete answer; it is returned to that session.]")
@@ -582,6 +621,16 @@ impl Handoffs {
         }
     }
 
+    /// The tab for handoff `id` couldn't be opened (`why`): said back as its answer.
+    pub fn failed(&mut self, cfg: &Config, id: u64, panes: &mut [Pane], why: String) {
+        let Some(h) = self.list.iter_mut().find(|h| h.id == id) else { return };
+        h.answer = Some((why, true));
+        h.state = State::AskBack;
+        self.arrived(cfg, id, panes);
+        self.list.retain(|h| h.state != State::Done);
+        self.show_prompts(cfg, panes);
+    }
+
     /// The answer back to the tab that sent it: 0 all of it, 1 its first paragraph, 2 nothing. For
     /// Claude's `ask_work`, it's the tool's result; for `/send`, context for the next message.
     fn give_back(&mut self, id: u64, choice: usize, panes: &mut [Pane]) {
@@ -599,7 +648,8 @@ impl Handoffs {
             Some(call) => {
                 let (body, is_err) = if choice >= 2 { ("The user chose not to share the work session's answer.".to_string(), true) } else { (out.clone(), err) };
                 p.s.mcp_result(call, &body, is_err);
-                p.s.note(Kind::Sys, format!("⇄ returned {what} from work ({} chars)", if choice >= 2 { 0 } else { out.chars().count() }));
+                let whence = if call.scratch { "the scratch tab" } else { "work" };
+                p.s.note(Kind::Sys, format!("⇄ returned {what} from {whence} ({} chars)", if choice >= 2 { 0 } else { out.chars().count() }));
             }
             None if choice < 2 => {
                 p.queue_context(&format!("[The answer from my {} Claude Code session to \"{}\"]\n{out}\n\n", h.account.name, h.task));
@@ -649,6 +699,7 @@ mod tests {
             .map(|t| match t {
                 Target::Tab(id, a, _) => format!("{} tab {}", a.name, panes.iter().position(|p| p.id == *id).unwrap() + 1),
                 Target::Folder(a, f) => format!("{} in {}", a.name, f.display()),
+                Target::Scratch(a) => format!("{} scratch", a.name),
             })
             .collect()
     }
@@ -684,6 +735,35 @@ mod tests {
         let peers: Vec<String> = peers(&cfg, &panes, ids[0]).into_iter().map(|(n, _)| n).collect();
         assert_eq!(peers, vec!["@personal", "@side", "@work", "@2", "@3", "@4"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_scratch_tab_is_opened_on_the_same_account_and_its_whole_answer_comes_back() {
+        let cfg = Config::load_from(std::path::Path::new("/nonexistent/config.json"));
+        let mut panes = vec![tab("work", true, "/tmp")];
+        panes[0].s.sink = Some(Vec::new());
+        let call = McpCall { request_id: "r9".into(), rpc_id: json!(7), task: "find out".into(), folder: None, scratch: true, model: Some("haiku".into()) };
+        panes[0].s.mcp_calls.push(call);
+        let mut h = Handoffs::new();
+        // Sent now, nothing asked: a new scratch tab on the asking tab's account and its model.
+        let open = h.pump(&cfg, &mut panes, &[]);
+        assert_eq!(open.len(), 1);
+        let o = &open[0];
+        assert!(o.folder.is_none() && o.account.name == "work" && o.model.as_deref() == Some("haiku"));
+        assert!(panes[0].handoff.is_none(), "no prompt");
+        let id = o.id;
+        panes.push(tab("work", true, "/tmp/scratch"));
+        let to = panes[1].id;
+        h.started(id, &mut panes, to);
+        // It finished, not cleanly: back whole as it is, with no prompt in between.
+        panes[1].s.tagged_done.push((id, "half of it\n\nand the rest".into(), true));
+        h.pump(&cfg, &mut panes, &[]);
+        assert!(panes[0].handoff.is_none());
+        let sent = panes[0].s.sink.take().unwrap();
+        let r = &sent.last().unwrap()["response"]["response"]["mcp_response"];
+        assert_eq!((r["id"].clone(), r["result"]["isError"].clone()), (json!(7), json!(true)));
+        assert_eq!(r["result"]["content"][0]["text"], "half of it\n\nand the rest");
+        assert!(h.list.is_empty());
     }
 
     #[test]

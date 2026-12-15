@@ -815,6 +815,7 @@ impl Host {
             crate::prepare(&mut s, &self.cfg);
             s.opts.autocompact = t["autocompact"].as_str().map(String::from);
             s.handoff_tool = false;
+            s.window_tools = false;
             s.log = Some(Vec::new());
             match id {
                 // What it said so far (its title, for windows that open it later).
@@ -922,6 +923,7 @@ impl Host {
         crate::prepare(&mut s, &self.cfg);
         // Handoffs are a window's business.
         s.handoff_tool = false;
+        s.window_tools = false;
         s.log = Some(Vec::new());
         s.resume_at = resume_at;
         match making {

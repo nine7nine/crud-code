@@ -48,7 +48,7 @@ const CACHE_WORTH: u64 = 30_000;
 
 /// The commands Crud-Code runs itself, for the / palette (the engine's own are added from its
 /// init reply).
-const CLIENT_COMMANDS: &[(&str, &str)] = &[
+pub(crate) const CLIENT_COMMANDS: &[(&str, &str)] = &[
     ("clear", "Start a new session, keeping project memory"),
     ("resume", "Resume or fork an earlier conversation"),
     ("rename", "Rename the current conversation"),
@@ -5448,7 +5448,7 @@ fn parse_tokens(arg: &str) -> Result<Option<u64>, String> {
     Ok(Some(n.round() as u64))
 }
 
-const HELP: &str = "Crud-Code — keys & modes   (f1 or ctrl+/ shows every key, on any page)
+pub(crate) const HELP: &str = "Crud-Code — keys & modes   (f1 or ctrl+/ shows every key, on any page)
   enter        send (while Claude works too: it reads it at its next step; ↑ takes it back)
   shift+enter / \\+enter   newline
   esc          stop the turn / clear the draft   ·   esc esc   rewind

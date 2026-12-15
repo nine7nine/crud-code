@@ -203,6 +203,8 @@ pub const TOOLS: &[&str] = &[
     "show_system",
     "show_network",
     "show_json",
+    "crud_code",
+    "ask_scratch",
 ];
 
 /// One's own theme's colours (`custom_theme`).

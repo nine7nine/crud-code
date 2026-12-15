@@ -162,13 +162,51 @@ fn asked(a: crate::host::Asker, q: Value) -> Work {
     })
 }
 
-/// A call to the `ask_work` tool, waiting on the window: approval, then a work tab's answer.
+/// A call to the `ask_work` tool, waiting on the window: approval, then a work tab's answer; or
+/// to `ask_scratch` (`scratch`), a new scratch tab's answer.
 #[derive(Clone, Debug)]
 pub struct McpCall {
     pub request_id: String,
     pub rpc_id: Value,
     pub task: String,
     pub folder: Option<String>,
+    pub scratch: bool,
+    /// ask_scratch's model for the scratch tab (else the account's).
+    pub model: Option<String>,
+}
+
+/// Crud-Code's tools the window answers (what it can do and how it stands, a scratch tab's
+/// answer): not on a host's tabs, whose engine has no window.
+pub const ABOUT_TOOL: &str = "crud_code";
+pub const SCRATCH_TOOL: &str = "ask_scratch";
+
+fn about_tool() -> Value {
+    serde_json::json!({
+        "name": ABOUT_TOOL,
+        "description": "What Crud-Code (the app this conversation runs in) can do, or how it stands. Use it when the user asks about Crud-Code itself: how to do something in it, or why something in it isn't working (an account, a sandbox, another computer that won't connect, a tool that's off).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "view": {"type": "string", "enum": ["features", "status"], "description": "features: its keys, commands, settings pages and built-in tools; status: its version, accounts, this tab, the other computers and why one can't connect, tools switched off."}
+            },
+            "required": ["view"]
+        }
+    })
+}
+
+fn ask_scratch_tool() -> Value {
+    serde_json::json!({
+        "name": SCRATCH_TOOL,
+        "description": "Hand a task (research, a long investigation) to a new scratch tab: a fresh Claude Code conversation on this account, in a throwaway folder, that the user can watch and steer; its final answer comes back as the result. Use it instead of a sub-agent when the user asks for a scratch tab, or wants to follow the work. It can't see this conversation: put everything it needs in task.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task": {"type": "string", "description": "The complete, self-contained request."},
+                "model": {"type": "string", "description": "Its model (sonnet, haiku, opus or a full id); left out: the account's."}
+            },
+            "required": ["task"]
+        }
+    })
 }
 
 /// A tool's result that keeps its call's input: a Read's or Bash's path or command picks the
@@ -429,7 +467,7 @@ pub struct Session {
     last_images: Option<(String, Vec<Image>)>,
     /// Tests: what would have gone to the engine (when set, sending records it here).
     #[cfg(test)]
-    sink: Option<Vec<Value>>,
+    pub(crate) sink: Option<Vec<Value>>,
 
     // Turn state.
     /// A turn is running as far as the user is concerned (spinner on, new messages queue).
@@ -530,8 +568,12 @@ pub struct Session {
     /// Why the engine may not start (a work account that should be sandboxed, without bwrap).
     pub blocked: Option<String>,
     sandbox_said: bool,
-    /// `ask_work` calls for the window to handle.
+    /// `ask_work` and `ask_scratch` calls for the window to handle.
     pub mcp_calls: Vec<McpCall>,
+    /// Offer the tools the window answers (ABOUT_TOOL, SCRATCH_TOOL): a window's own tabs.
+    pub window_tools: bool,
+    /// `crud_code` calls for the window to answer: the request, the call's id, its view.
+    pub about_calls: Vec<(String, Value, String)>,
     /// The git page Claude asked to show the user (show_git): the folder, and its changes first.
     pub git_wanted: Option<(PathBuf, bool)>,
     /// A /check that went wrong: what it found, for the input box (the user sends it, or not).
@@ -650,6 +692,8 @@ impl Session {
             blocked: None,
             sandbox_said: false,
             mcp_calls: Vec::new(),
+            window_tools: false,
+            about_calls: Vec::new(),
             git_wanted: None,
             check_failed: None,
             reload_history: false,
@@ -1718,8 +1762,12 @@ impl Session {
 
     /// Answer an `ask_work` call.
     pub fn mcp_result(&mut self, call: &McpCall, text: &str, is_error: bool) {
-        let rpc = serde_json::json!({"jsonrpc": "2.0", "id": call.rpc_id, "result": {"content": [{"type": "text", "text": text}], "isError": is_error}});
-        self.answer_engine(&protocol::mcp_reply(&call.request_id, rpc));
+        self.mcp_answer(&call.request_id, &call.rpc_id, text, is_error);
+    }
+
+    pub fn mcp_answer(&mut self, request_id: &str, rpc_id: &Value, text: &str, is_error: bool) {
+        let rpc = serde_json::json!({"jsonrpc": "2.0", "id": rpc_id, "result": {"content": [{"type": "text", "text": text}], "isError": is_error}});
+        self.answer_engine(&protocol::mcp_reply(request_id, rpc));
     }
 
     fn mcp(&mut self, request_id: String, server: String, m: Value) {
@@ -1752,6 +1800,13 @@ impl Session {
                     tools.push(crate::packages::definition());
                 }
                 tools.extend([crate::system::definition(), crate::network::definition(), crate::jsonview::definition()]);
+                if self.window_tools {
+                    tools.push(about_tool());
+                    // (Not from a scratch tab: one doesn't make more.)
+                    if !self.scratch {
+                        tools.push(ask_scratch_tool());
+                    }
+                }
                 tools.retain(|t| !self.tool_off(t["name"].as_str().unwrap_or("")));
                 if self.handoff_tool {
                     tools.push(ask_work_tool());
@@ -1810,6 +1865,31 @@ impl Session {
                 }
                 return;
             }
+            // The window knows: answered from there.
+            ("tools/call", Some(rpc_id)) if m["params"]["name"] == ABOUT_TOOL && self.window_tools => {
+                let view = m["params"]["arguments"]["view"].as_str().unwrap_or("features").to_string();
+                self.about_calls.push((request_id, rpc_id.clone(), view));
+                self.version += 1;
+                return;
+            }
+            ("tools/call", Some(rpc_id)) if m["params"]["name"] == SCRATCH_TOOL && self.window_tools && !self.scratch => {
+                let args = &m["params"]["arguments"];
+                let task = args["task"].as_str().unwrap_or("").trim().to_string();
+                let model = args["model"].as_str().map(str::trim).filter(|m| !m.is_empty()).map(String::from);
+                let bad = if task.is_empty() {
+                    Some("`task` is empty".to_string())
+                } else {
+                    model.as_deref().filter(|m| m.len() > 80 || !m.chars().all(|c| c.is_ascii_alphanumeric() || "-._[]".contains(c))).map(|m| format!("`model` {m:?} isn't a model name"))
+                };
+                if let Some(why) = bad {
+                    reply(serde_json::json!({"content": [{"type": "text", "text": why}], "isError": true}))
+                } else {
+                    self.mcp_calls.push(McpCall { request_id, rpc_id: rpc_id.clone(), task, folder: None, scratch: true, model });
+                    self.status = "handoff".into();
+                    self.version += 1;
+                    return;
+                }
+            }
             // The window opens it (only for the user to see).
             ("tools/call", Some(_)) if m["params"]["name"] == "show_git" => {
                 let args = &m["params"]["arguments"];
@@ -1843,7 +1923,7 @@ impl Session {
                     reply(serde_json::json!({"content": [{"type": "text", "text": why}], "isError": true}))
                 } else {
                     let folder = args.get("folder").and_then(Value::as_str).map(str::trim).filter(|f| !f.is_empty()).map(String::from);
-                    self.mcp_calls.push(McpCall { request_id, rpc_id: rpc_id.clone(), task, folder });
+                    self.mcp_calls.push(McpCall { request_id, rpc_id: rpc_id.clone(), task, folder, scratch: false, model: None });
                     self.status = "handoff".into();
                     self.version += 1;
                     return;
@@ -2142,7 +2222,8 @@ impl Session {
             Msg::Mcp { request_id, server, message } => self.mcp(request_id, server, message),
             // Crud-Code's own tools are gated by Crud-Code (the handoff prompt), whatever the mode.
             // (show_files, show_git and the like only show the user something: nothing to ask.)
-            Msg::Permission(p) if only_shows(&p.tool) || (self.handoff_tool && p.tool.starts_with("mcp__crud__")) => {
+            // (ask_scratch starts a conversation: asked as Claude Code asks, unless allowed.)
+            Msg::Permission(p) if only_shows(&p.tool) || p.tool == format!("mcp__crud__{ABOUT_TOOL}") || (self.handoff_tool && p.tool == "mcp__crud__ask_work") => {
                 self.answer_engine(&protocol::allow(&p.request_id, &p.input, &[]));
             }
             Msg::Permission(p) => {
@@ -2896,6 +2977,7 @@ mod tests {
     #[test]
     fn a_tool_switched_off_is_left_out_refused_and_told_to_the_engine() {
         let mut s = sinking();
+        s.window_tools = true;
         let call = |s: &mut Session, method: &str, params: Value| -> Value {
             s.mcp("r1".into(), HANDOFF_SERVER.into(), serde_json::json!({"jsonrpc": "2.0", "id": 4, "method": method, "params": params}));
             s.sink.as_mut().unwrap().pop().unwrap()
@@ -2931,6 +3013,48 @@ mod tests {
         // Back on.
         s.set_tools_off(&[]);
         assert_eq!(names(&call(&mut s, "tools/list", Value::Null)).len(), crate::config::TOOLS.len());
+    }
+
+    #[test]
+    fn crud_codes_own_tools_go_to_the_window_and_a_scratch_tab_makes_no_more() {
+        let mut s = sinking();
+        let call = |s: &mut Session, method: &str, params: Value| -> Option<Value> {
+            s.mcp("r1".into(), HANDOFF_SERVER.into(), serde_json::json!({"jsonrpc": "2.0", "id": 4, "method": method, "params": params}));
+            s.sink.as_mut().unwrap().pop()
+        };
+        let names = |v: &Value| -> Vec<String> { v["response"]["response"]["mcp_response"]["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect() };
+        // A host's tab (no window): neither.
+        let all = names(&call(&mut s, "tools/list", Value::Null).unwrap());
+        assert!(!all.iter().any(|n| n == ABOUT_TOOL || n == SCRATCH_TOOL), "{all:?}");
+        s.window_tools = true;
+        let all = names(&call(&mut s, "tools/list", Value::Null).unwrap());
+        assert!(all.iter().any(|n| n == ABOUT_TOOL) && all.iter().any(|n| n == SCRATCH_TOOL), "{all:?}");
+        // Answered by the window: nothing said yet.
+        assert!(call(&mut s, "tools/call", serde_json::json!({"name": ABOUT_TOOL, "arguments": {"view": "status"}})).is_none());
+        assert_eq!(s.about_calls.len(), 1);
+        assert_eq!(s.about_calls[0].2, "status");
+        assert!(call(&mut s, "tools/call", serde_json::json!({"name": SCRATCH_TOOL, "arguments": {"task": " look into it ", "model": "sonnet"}})).is_none());
+        let c = s.mcp_calls.pop().unwrap();
+        assert!(c.scratch && c.task == "look into it" && c.model.as_deref() == Some("sonnet"), "{c:?}");
+        // Refused with why: no task, a model that isn't a name.
+        for args in [serde_json::json!({"task": " "}), serde_json::json!({"task": "x", "model": "sonnet --dangerously"})] {
+            let r = call(&mut s, "tools/call", serde_json::json!({"name": SCRATCH_TOOL, "arguments": args})).unwrap();
+            assert_eq!(r["response"]["response"]["mcp_response"]["result"]["isError"], true, "{r}");
+        }
+        assert!(s.mcp_calls.is_empty());
+        // Crud-Code's own state is read without asking; a scratch tab is asked for as Claude Code
+        // asks (it starts a conversation).
+        let ask = |s: &mut Session, tool: &str| {
+            feed(s, json!({"type": "control_request", "request_id": "p1", "request": {"subtype": "can_use_tool", "tool_name": tool, "input": {}}}));
+            s.sink.as_mut().unwrap().pop().is_none()
+        };
+        assert!(!ask(&mut s, "mcp__crud__crud_code"), "allowed");
+        s.handoff_tool = true;
+        assert!(ask(&mut s, "mcp__crud__ask_scratch"), "asked");
+        // A scratch tab doesn't make more.
+        s.scratch = true;
+        let all = names(&call(&mut s, "tools/list", Value::Null).unwrap());
+        assert!(all.iter().any(|n| n == ABOUT_TOOL) && !all.iter().any(|n| n == SCRATCH_TOOL), "{all:?}");
     }
 
     #[test]

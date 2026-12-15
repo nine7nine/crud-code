@@ -12,6 +12,7 @@
 //!            [--theme <preset>] [--font <family>] [--font-size <pt>] [--snapshot <out.png>]
 //!   CRUD_SHADOW=0: no KWin window shadow.  Accounts: ~/.config/crud-code/config.json (config.rs).
 
+mod about;
 mod ask;
 mod bars;
 mod browse;
@@ -1278,6 +1279,8 @@ fn prepare(s: &mut Session, cfg: &config::Config) {
         s.worktree = worktree::detect(&s.cwd);
     }
     s.handoff_tool = !s.account.is_work() && handoff::available(cfg);
+    // (A host's tabs have no window to answer them.)
+    s.window_tools = s.log.is_none();
     s.suggestions = cfg.prompt_suggestions;
     s.usage = cfg.usage_settings();
     s.set_tools_off(&cfg.tools_off);
@@ -3520,6 +3523,13 @@ impl App {
         // Handoffs: new asks, cancellations, finished work turns.
         let open = self.handoffs.pump(&self.cfg, &mut self.panes, &self.mru);
         self.open_for_handoffs(open);
+        // Claude asked what Crud-Code can do, or how it stands.
+        for i in 0..self.panes.len() {
+            for (req, rpc, view) in std::mem::take(&mut self.panes[i].s.about_calls) {
+                let text = if view == "status" { about::status(&self.cfg, &self.hosts, &self.panes[i].s) } else { about::features() };
+                self.panes[i].s.mcp_answer(&req, &rpc, &text, false);
+            }
+        }
         if self.panes.iter().enumerate().any(|(i, p)| p.handoff.is_some() && (i != self.current || !self.focused)) {
             wants = true;
         }
@@ -3632,9 +3642,20 @@ impl App {
 
     /// Open the tabs handoffs need (in the background unless the user asked to see them) and give
     /// each its task.
-    fn open_for_handoffs(&mut self, open: Vec<(config::Account, PathBuf, u64)>) {
-        for (account, folder, id) in open {
-            let tab = self.spawn_tab(account, folder);
+    fn open_for_handoffs(&mut self, open: Vec<handoff::Open>) {
+        for o in open {
+            let tab = match o.folder {
+                Some(folder) => self.spawn_tab(o.account, folder),
+                // (Not shown: the tab that asked stays in front.)
+                None => match self.spawn_scratch(o.account, o.model) {
+                    Ok(tab) => tab,
+                    Err(e) => {
+                        self.handoffs.failed(&self.cfg, o.id, &mut self.panes, format!("Crud-Code couldn't make a scratch folder: {e}"));
+                        continue;
+                    }
+                },
+            };
+            let id = o.id;
             self.handoffs.started(id, &mut self.panes, tab);
             if self.handoffs.switch_to == Some(u64::MAX) {
                 self.handoffs.switch_to = Some(tab);
@@ -4235,23 +4256,30 @@ impl App {
 
     /// A scratch tab: in its own folder, out of the recents, deleted when it closes (unless kept).
     fn new_scratch(&mut self, account: config::Account) {
-        let cwd = match scratch::open(&account) {
-            Ok(d) => d,
-            Err(e) => {
-                eprintln!("crud-code: couldn't make a scratch folder: {e}");
-                return;
-            }
-        };
+        if let Err(e) = self.spawn_scratch(account, None) {
+            eprintln!("crud-code: couldn't make a scratch folder: {e}");
+            return;
+        }
+        self.switch(self.panes.len() - 1);
+        self.page = None;
+    }
+
+    /// A new scratch tab (not shown), on `model` if one's named; its id.
+    fn spawn_scratch(&mut self, account: config::Account, model: Option<String>) -> Result<u64, String> {
+        let cwd = scratch::open(&account).map_err(|e| e.to_string())?;
         let mut s = Session::new(account, cwd, self.bin.clone(), self.waker.clone());
         s.scratch = true;
         prepare(&mut s, &self.cfg);
+        if model.is_some() {
+            s.opts.model = model;
+        }
         s.start(None, false);
         let mut p = Pane::new(s, self.waker.clone());
         p.s.note(session::Kind::Sys, SCRATCH_NOTE);
+        let id = p.id;
         self.panes.push(p);
-        self.switch(self.panes.len() - 1);
-        self.page = None;
         self.dirty = true;
+        Ok(id)
     }
 
     fn new_tab(&mut self, account: config::Account, cwd: PathBuf) {

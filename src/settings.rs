@@ -177,6 +177,11 @@ enum Sec {
 
 const SECS: [Sec; 10] = [Sec::Accounts, Sec::Folders, Sec::Hosts, Sec::Claude, Sec::Usage, Sec::Work, Sec::Tools, Sec::Behaviour, Sec::Appearance, Sec::Files];
 
+/// The pages' names, in order (for Claude: what's where).
+pub(crate) fn page_names() -> Vec<&'static str> {
+    SECS.iter().map(|s| s.name()).collect()
+}
+
 impl Sec {
     fn name(self) -> &'static str {
         match self {
@@ -5061,7 +5066,7 @@ fn seed_config(cfg: &Config, home: &Path) -> Value {
 /// The shape config.rs reads; a file that fails this would load as the defaults.
 /// A built-in tool's name on its switch, what it gives, and a few words that would have Claude
 /// use it.
-fn tool_about(name: &str) -> (&'static str, &'static str, &'static str) {
+pub(crate) fn tool_about(name: &str) -> (&'static str, &'static str, &'static str) {
     match name {
         "show_files" => {
             ("Files and folders", "files and folders shown in the conversation as a small browser, with thumbnails of pictures, PDFs, documents and videos.", "show me what's in ~/Downloads")
@@ -5084,6 +5089,8 @@ fn tool_about(name: &str) -> (&'static str, &'static str, &'static str) {
         "show_system" => ("System", "this computer's state answered here: uptime, memory, disks and what could go from them, failed services, the journal's errors.", "why is my disk full?"),
         "show_network" => ("Network", "addresses, the route out, what's listening and connected, and a domain's records, mail settings and certificate.", "what ports are open?"),
         "show_json" => ("JSON", "a JSON file's shape: its keys as a tree with types and sizes, and which keys a list's objects have.", "what's in this JSON file?"),
+        "crud_code" => ("Crud-Code itself", "what Crud-Code can do, and how it stands: accounts, this tab, the other computers and why one won't connect.", "why won't my other computer connect?"),
+        "ask_scratch" => ("Scratch tabs", "a task handed to a new scratch tab you can watch and steer, its answer back here, instead of a sub-agent.", "research this in a scratch tab"),
         _ => ("", "", ""),
     }
 }
