@@ -538,6 +538,7 @@ fn main() {
         moving: Vec::new(),
         copied: std::collections::HashMap::new(),
         here: (None, host::Here::default()),
+        routes: (None, String::new()),
         hidden: false,
         reshadow: false,
         dirty: true,
@@ -1351,6 +1352,9 @@ struct App {
     /// How other computers reach this one, and when that was looked at (while Settings › Hosts
     /// is open).
     here: (Option<Instant>, host::Here),
+    /// This computer's routes when last looked at (every 2 s while another computer isn't
+    /// connected): another network means trying it again now.
+    routes: (Option<Instant>, String),
     /// The window closed with tabs still working (`keep_running`): it's hidden, they carry on, and
     /// Crud-Code started again shows it.
     hidden: bool,
@@ -2750,6 +2754,13 @@ impl App {
             };
             self.hosts.push(r);
         }
+        // (One added or removed: Settings shows it now.)
+        let v = self.host_view();
+        if let Some(Page::Settings(st)) = &mut self.page
+            && st.host.is_some()
+        {
+            st.host = Some(v);
+        }
     }
 
     /// The other computers (and this one's host, when it has tabs not open here), for the
@@ -2825,6 +2836,17 @@ impl App {
             let h = host::here();
             changed |= h != self.here.1;
             self.here = (Some(Instant::now()), h);
+        }
+        // This computer is on another network now (another Wi-Fi, a hotspot, a cable): the other
+        // computers that aren't connected are tried again at once, not after their wait.
+        if self.routes.0.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) && self.hosts.iter().any(|r| !r.local() && r.standing() != host::Standing::Up) {
+            let routes = std::fs::read_to_string("/proc/net/route").unwrap_or_default();
+            if self.routes.0.is_some() && routes != self.routes.1 {
+                for r in &self.hosts {
+                    r.network_changed();
+                }
+            }
+            self.routes = (Some(Instant::now()), routes);
         }
         for r in &self.hosts {
             r.tick();

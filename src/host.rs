@@ -1154,6 +1154,23 @@ impl Remote {
         self.tick();
     }
 
+    /// This computer's network changed: if it isn't connected, it's tried again now rather than
+    /// after its wait.
+    pub fn network_changed(self: &Arc<Self>) {
+        if self.local() {
+            return;
+        }
+        {
+            let mut st = lock(&self.st);
+            if st.client.is_some() || st.connecting {
+                return;
+            }
+            st.tries = 0;
+            st.next_try = None;
+        }
+        self.tick();
+    }
+
     /// Try now, showing it's trying.
     pub fn retry(self: &Arc<Self>) {
         lock(&self.st).error = None;
