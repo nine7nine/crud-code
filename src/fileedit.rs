@@ -607,6 +607,7 @@ impl FileEditor {
                     Out { close: true, ..Out::default() }
                 }
             }
+            Act::Open if self.away => Out::default(),
             Act::Open => Out { open: Some(if self.path.exists() { self.path.clone() } else { self.path.parent().map(Path::to_path_buf).unwrap_or_default() }), ..Out::default() },
             Act::Yes => match self.ask.take() {
                 Some(Ask::Discard) => Out { close: true, ..Out::default() },
@@ -1231,7 +1232,10 @@ impl FileEditor {
         if self.kind.json() && !self.read_only {
             btns.push((Act::Format, "Format", Btn::Normal));
         }
-        btns.push((Act::Open, "Open elsewhere", Btn::Flat));
+        // (Not one on another computer: it isn't here to open.)
+        if !self.away {
+            btns.push((Act::Open, "Open elsewhere", Btn::Flat));
+        }
         let title_min = d.width(&self.title, TITLE, true) + d.u(24.0);
         for (a, label, kind) in btns {
             let w = d.button_w(label);

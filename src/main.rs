@@ -2929,11 +2929,11 @@ impl App {
         }
     }
 
-    /// /crud-remote in tab `tab`.
-    fn crud_remote(&mut self, tab: usize, on: bool) {
+    /// /crud-control in tab `tab`.
+    fn crud_control(&mut self, tab: usize, on: bool) {
         let Some(p) = self.panes.get_mut(tab) else { return };
         let say = match (on, p.s.hosted) {
-            (true, Some(true)) => Some("⇄ This tab already runs on this computer's host. /crud-remote off brings it back.".to_string()),
+            (true, Some(true)) => Some("⇄ This tab already runs on this computer's host. /crud-control off brings it back.".to_string()),
             (_, Some(false)) => Some(format!("⇄ This tab runs on {}.", p.s.remote_name.clone().unwrap_or_default())),
             (false, None) => Some("⇄ This tab runs here already.".to_string()),
             _ => None,
@@ -2977,7 +2977,7 @@ impl App {
                     p.s.attach(r.link(v["tab"].as_u64().unwrap_or(0)));
                     p.note(
                         session::Kind::Sys,
-                        "⇄ This tab runs on this computer's host now: closing the window doesn't stop it, and your other computers can open it (Settings › Hosts). /crud-remote off brings it back.",
+                        "⇄ This tab runs on this computer's host now: closing the window doesn't stop it, and your other computers can open it (Settings › Hosts). /crud-control off brings it back.",
                     );
                 }
                 Err(e) => {
@@ -3096,8 +3096,8 @@ impl App {
 
     /// Do what a tab asked of the window.
     fn effects(&mut self, fx: Fx, tab: usize) {
-        if let Some(on) = fx.crud_remote {
-            self.crud_remote(tab, on);
+        if let Some(on) = fx.crud_control {
+            self.crud_control(tab, on);
         }
         if let Some(t) = fx.copy {
             let _ = self.clipboard.set_clipboard_text(&t);
