@@ -871,12 +871,18 @@ impl Host {
         }
         eprintln!("crud-code: Crud-Code was updated: handing over to {}", exe.display());
         // Its engines stop first (each conversation is saved as it goes).
-        self.tabs.clear();
+        let subs: Vec<(u64, Vec<u64>)> = self.tabs.drain(..).map(|t| (t.id, t.subs.clone())).collect();
         use std::os::unix::process::CommandExt;
         let e = Command::new(&exe).arg("--host").arg("--claude-bin").arg(&self.bin).arg("--handover").arg(&file).stdin(Stdio::from(OwnedFd::from(l))).exec();
         eprintln!("crud-code: couldn't hand over ({e}): carrying on here");
         let _ = std::fs::remove_file(&file);
         self.carry_on(&saved);
+        // (Still shown in the same windows.)
+        for (id, s) in subs {
+            if let Some(t) = self.tabs.iter_mut().find(|t| t.id == id) {
+                t.subs = s;
+            }
+        }
     }
 
     /// The tabs of the host before this one (`hand_over`), each resumed where it was.

@@ -75,7 +75,16 @@ impl Rig {
     fn start(&mut self) {
         let mut c = Command::new(&self.exe);
         self.env(&mut c).arg("--host").stdin(Stdio::null()).stdout(Stdio::null()).stderr(std::fs::File::create(self.root.join("host.err")).unwrap());
-        self.host = Some(c.spawn().unwrap());
+        // (The copy just written can be "busy" a moment: a test running alongside may have
+        // forked while it was open, and that child holds it until it execs.)
+        let mut tries = 0;
+        self.host = Some(loop {
+            match c.spawn() {
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 100 => tries += 1,
+                r => break r.unwrap(),
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        });
         let until = Instant::now() + Duration::from_secs(20);
         while self.socket().is_none() {
             assert!(Instant::now() < until, "the host didn't start: {}", self.said());
