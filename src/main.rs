@@ -2719,6 +2719,7 @@ impl App {
                             work: t["work"].as_bool() == Some(true),
                             busy: t["busy"].as_bool() == Some(true),
                             session: s("session"),
+                            pid: t["pid"].as_u64().unwrap_or(0) as u32,
                         }
                     })
                     .collect();
@@ -2762,6 +2763,23 @@ impl App {
         for r in &self.hosts {
             r.tick();
             changed |= r.take_changed();
+        }
+        // A host's tabs open here are on the conversation it says, with its name (a resume or
+        // /rename from another window too).
+        for p in self.panes.iter_mut().filter(|_| changed) {
+            let Some(l) = p.s.link() else { continue };
+            let Some(t) = l.remote.tabs().into_iter().find(|t| t["tab"].as_u64() == Some(l.tab)) else { continue };
+            if let Some(id) = t["session"].as_str().filter(|s| !s.is_empty())
+                && id != p.s.session_id
+            {
+                p.s.session_id = id.to_string();
+            }
+            // (A host from before names were sent says nothing of it.)
+            if let Some(n) = t.get("named")
+                && n.as_str() != p.s.name.as_deref()
+            {
+                p.s.name = n.as_str().map(String::from);
+            }
         }
         // A host's tabs ended (End, in this window or any other): gone from here too, as a tab
         // closed here is.
@@ -2858,14 +2876,19 @@ impl App {
         self.page = None;
         self.switch(self.panes.len() - 1);
         if info["resumed"].as_bool() == Some(true) {
-            let (tx, wake, host) = (self.host_tx.clone(), self.waker.clone(), r.ssh.clone());
-            r.ask(serde_json::json!({"op": "history", "tab": tab}), move |a| {
-                if let Ok(v) = a {
-                    let _ = tx.send(HostDone::History { host, tab, text: v["text"].as_str().unwrap_or("").to_string() });
-                    wake();
-                }
-            });
+            self.ask_history(r, tab);
         }
+    }
+
+    /// A host tab's conversation before it was resumed there, to put in front of what it has.
+    fn ask_history(&self, r: &Arc<host::Remote>, tab: u64) {
+        let (tx, wake, host) = (self.host_tx.clone(), self.waker.clone(), r.ssh.clone());
+        r.ask(serde_json::json!({"op": "history", "tab": tab}), move |a| {
+            if let Ok(v) = a {
+                let _ = tx.send(HostDone::History { host, tab, text: v["text"].as_str().unwrap_or("").to_string() });
+                wake();
+            }
+        });
     }
 
     /// A resumed host tab's conversation before it: in front of what it has.
@@ -2914,6 +2937,15 @@ impl App {
                 }
                 if let Some(r) = at(0) {
                     r.want();
+                }
+            }
+            // Its tabs end with it: those open here close.
+            settings::HostAct::Quit => {
+                if let Some(r) = at(0) {
+                    r.ask(serde_json::json!({"op": "stop"}), |_| {});
+                    while let Some(i) = self.panes.iter().position(|p| p.s.link().is_some_and(|l| Arc::ptr_eq(&l.remote, &r))) {
+                        self.close_tab_now(i);
+                    }
                 }
             }
             settings::HostAct::Run(cmd) => self.run_in_terminal(&cmd),
@@ -3268,6 +3300,7 @@ impl App {
         let mut notes = Vec::new();
         let mut first_msgs = Vec::new();
         let mut git_wanted = None;
+        let mut reload = Vec::new();
         for (i, p) in self.panes.iter_mut().enumerate() {
             p.s.auto_continue = self.cfg.auto_continue;
             p.s.suggestions = self.cfg.prompt_suggestions;
@@ -3300,6 +3333,11 @@ impl App {
                     p.s.note(session::Kind::Sys, format!("Claude showed you the git page for {}: {cmd} {} opens it.", config::tilde(&dir), config::tilde(&dir)));
                 }
             }
+            if std::mem::take(&mut p.s.reload_history)
+                && let Some(l) = p.s.link()
+            {
+                reload.push((l.remote.clone(), l.tab));
+            }
             let notice = p.s.notice.take();
             // A sign-in page the user asked for (an MCP server's, from /mcp).
             if let Some(u) = p.s.open_url.take()
@@ -3330,6 +3368,9 @@ impl App {
         }
         if let Some((i, dir, changes)) = git_wanted {
             self.open_git(i, Some(dir), changes);
+        }
+        for (r, tab) in reload {
+            self.ask_history(&r, tab);
         }
         // Working: busy and not waiting for an answer (a question left overnight shouldn't keep
         // the computer up).

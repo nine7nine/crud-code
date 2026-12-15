@@ -505,6 +505,8 @@ pub struct Session {
     pub mcp_calls: Vec<McpCall>,
     /// The git page Claude asked to show the user (show_git): the folder, and its changes first.
     pub git_wanted: Option<(PathBuf, bool)>,
+    /// A host tab another window put on another conversation: its history to be read again.
+    pub reload_history: bool,
     /// Display tools' calls being worked on, and what they'll show, waiting for their results.
     jobs: Vec<ToolJob>,
     panels: HashMap<String, std::sync::Arc<crate::panel::Panel>>,
@@ -614,6 +616,7 @@ impl Session {
             sandbox_said: false,
             mcp_calls: Vec::new(),
             git_wanted: None,
+            reload_history: false,
             jobs: Vec::new(),
             panels: HashMap::new(),
             shared: HashMap::new(),
@@ -1153,6 +1156,11 @@ impl Session {
 
     /// (Re)start the engine: kills the old one, optionally resuming (or forking) a stored session.
     pub fn start(&mut self, resume: Option<String>, fork: bool) {
+        // The conversation it's on from now (the engine only says so when its next turn starts;
+        // a copy gets an id of its own then).
+        if let Some(id) = &resume {
+            self.session_id = if fork { String::new() } else { id.clone() };
+        }
         // A host's tab: the host starts it again, and its log says when.
         if let Some(l) = self.engine.as_ref().and_then(Engine::link) {
             l.restart(resume.as_deref(), fork);
@@ -1385,6 +1393,14 @@ impl Session {
                     self.reset_turns();
                     self.alive = true;
                     self.status = "starting".into();
+                }
+                Ev::Switched => {
+                    self.blocks.clear();
+                    self.seen_tools.clear();
+                    self.tool_names.clear();
+                    self.context_tokens = 0;
+                    self.cache_from = None;
+                    self.reload_history = true;
                 }
                 Ev::Git(dir, changes) => {
                     self.git_wanted = Some((dir, changes));

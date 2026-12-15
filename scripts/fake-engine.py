@@ -41,7 +41,15 @@ import threading
 import time
 import uuid
 
-SESSION = os.environ.get("FAKE_SESSION") or str(uuid.uuid4())
+def arg(name):
+    """The value after `name` on the command line, if it's there."""
+    a = sys.argv
+    return a[a.index(name) + 1] if name in a and a.index(name) + 1 < len(a) else None
+
+
+# As Claude Code: a resumed conversation goes on under its own id (a fork gets a new one).
+SESSION = os.environ.get("FAKE_SESSION") or ("--fork-session" not in sys.argv and arg("--resume")) or str(uuid.uuid4())
+LATE_INIT = bool(os.environ.get("FAKE_LATE_INIT"))
 
 
 def this_account(var):
@@ -336,10 +344,20 @@ def main():
     tokens = 0
     prompts = {}
     leave_files()
-    out({"type": "system", "subtype": "init", "session_id": SESSION, "model": "claude-fake-1", "cwd": ".",
-         "permissionMode": sys.argv[sys.argv.index("--permission-mode") + 1] if "--permission-mode" in sys.argv else "default", "mcp_servers": [], "tools": [], "slash_commands": [],
-         "capabilities": ["interrupt_cancel_queued_v1"]})
+
+    def init():
+        out({"type": "system", "subtype": "init", "session_id": SESSION, "model": "claude-fake-1", "cwd": ".",
+             "permissionMode": sys.argv[sys.argv.index("--permission-mode") + 1] if "--permission-mode" in sys.argv else "default", "mcp_servers": [], "tools": [], "slash_commands": [],
+             "capabilities": ["interrupt_cancel_queued_v1"]})
+
+    # FAKE_LATE_INIT: only once the first message comes, as Claude Code does (its id unknown till then).
+    late = LATE_INIT
+    if not late:
+        init()
     for line in sys.stdin:
+        if late and '"type": "user"' in line.replace('"type":"user"', '"type": "user"'):
+            late = False
+            init()
         try:
             m = json.loads(line)
         except ValueError:

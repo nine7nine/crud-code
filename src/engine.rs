@@ -144,6 +144,9 @@ pub enum Ev {
     Sent(Value),
     /// A host tab's engine started again.
     Restart,
+    /// Another window put a host tab on another conversation: what's shown goes, and the
+    /// history is read again.
+    Switched,
     /// The connection to a host tab's host went (false) or came back (true).
     Link(bool),
     /// A panel a host tab's tool made on another computer, for its result to show.

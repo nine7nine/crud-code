@@ -1,0 +1,299 @@
+//! The host's contract with windows, end to end: a real `crud-code --host` (the fake engine
+//! standing in for Claude Code, reporting a session's id only when its first message comes, as
+//! Claude Code does) spoken to over its socket, as a window does. Each test has its own home,
+//! config and runtime folders; nothing outside them is touched.
+
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+const BIN: &str = env!("CARGO_BIN_EXE_crud-code");
+
+/// A transcript of one exchange, as Claude Code saves it.
+fn transcript(said: &str) -> String {
+    format!(
+        "{}\n{}\n",
+        json!({"type": "user", "uuid": "u1", "parentUuid": null, "message": {"role": "user", "content": said}}),
+        json!({"type": "assistant", "uuid": "a1", "parentUuid": "u1", "message": {"role": "assistant", "content": [{"type": "text", "text": "noted"}]}})
+    )
+}
+
+struct Rig {
+    root: PathBuf,
+    proj: PathBuf,
+    /// The program the host runs from (a copy, for an update to replace).
+    exe: PathBuf,
+    host: Option<Child>,
+}
+
+impl Rig {
+    /// None: no python3 to run the fake engine with.
+    fn new(name: &str) -> Option<Rig> {
+        if Command::new("python3").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().map_or(true, |s| !s.success()) {
+            eprintln!("skipped: no python3 for the fake engine");
+            return None;
+        }
+        let root = std::env::temp_dir().join(format!("crud-host-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let proj = home.join("proj");
+        for d in [proj.clone(), home.join(".claude"), root.join("run")] {
+            std::fs::create_dir_all(&d).unwrap();
+        }
+        std::fs::set_permissions(root.join("run"), std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Two saved conversations in the folder.
+        let slug: String = proj.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+        let saved = home.join(".claude/projects").join(slug);
+        std::fs::create_dir_all(&saved).unwrap();
+        std::fs::write(saved.join("abc.jsonl"), transcript("the first")).unwrap();
+        let named = json!({"type": "custom-title", "customTitle": "The second one", "sessionId": "def"});
+        std::fs::write(saved.join("def.jsonl"), format!("{}{named}\n", transcript("the second"))).unwrap();
+        let exe = root.join("crud-code");
+        std::fs::copy(BIN, &exe).unwrap();
+        Some(Rig { root, proj, exe, host: None })
+    }
+
+    fn env<'a>(&self, c: &'a mut Command) -> &'a mut Command {
+        let home = self.root.join("home");
+        let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/fake-engine.py");
+        c.env("HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("XDG_STATE_HOME", home.join(".local/state"))
+            .env("XDG_CACHE_HOME", home.join(".cache"))
+            .env("XDG_DATA_HOME", home.join(".local/share"))
+            .env("XDG_RUNTIME_DIR", self.root.join("run"))
+            .env("CRUD_CLAUDE_BIN", fake)
+            .env("FAKE_LATE_INIT", "1")
+            .env_remove("CLAUDE_CONFIG_DIR")
+    }
+
+    fn start(&mut self) {
+        let mut c = Command::new(&self.exe);
+        self.env(&mut c).arg("--host").stdin(Stdio::null()).stdout(Stdio::null()).stderr(std::fs::File::create(self.root.join("host.err")).unwrap());
+        self.host = Some(c.spawn().unwrap());
+        let until = Instant::now() + Duration::from_secs(20);
+        while self.socket().is_none() {
+            assert!(Instant::now() < until, "the host didn't start: {}", self.said());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn socket(&self) -> Option<PathBuf> {
+        std::fs::read_dir(self.root.join("run/crud-code")).ok()?.flatten().map(|e| e.path()).find(|p| p.to_string_lossy().ends_with(".host.sock") && UnixStream::connect(p).is_ok())
+    }
+
+    /// What the host said on stderr.
+    fn said(&self) -> String {
+        std::fs::read_to_string(self.root.join("host.err")).unwrap_or_default()
+    }
+
+    /// A window's connection, greeted.
+    fn window(&self) -> (Conn, Value) {
+        let s = UnixStream::connect(self.socket().expect("the host's socket")).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let mut c = Conn { r: BufReader::new(s.try_clone().unwrap()), w: s, n: 0 };
+        let hello = c.ask(json!({"op": "hello"}));
+        (c, hello)
+    }
+
+    /// Crud-Code updated here: the host's program replaced, as a package manager does.
+    fn update(&self) {
+        let new = self.root.join("crud-code.new");
+        std::fs::copy(BIN, &new).unwrap();
+        std::fs::rename(&new, &self.exe).unwrap();
+    }
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        if let Some(p) = self.socket()
+            && let Ok(mut s) = UnixStream::connect(p)
+        {
+            let _ = s.write_all(b"{\"op\":\"stop\"}\n");
+        }
+        if let Some(mut h) = self.host.take() {
+            let until = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < until && h.try_wait().ok().flatten().is_none() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let _ = h.kill();
+            let _ = h.wait();
+        }
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+struct Conn {
+    r: BufReader<UnixStream>,
+    w: UnixStream,
+    n: u64,
+}
+
+impl Conn {
+    fn send(&mut self, v: Value) {
+        self.w.write_all(format!("{v}\n").as_bytes()).unwrap();
+    }
+
+    /// The next line, or None once the host has gone.
+    fn next(&mut self) -> Option<Value> {
+        let mut line = String::new();
+        match self.r.read_line(&mut line) {
+            Ok(0) | Err(_) => None,
+            Ok(_) => Some(serde_json::from_str(&line).unwrap()),
+        }
+    }
+
+    /// The first line `f` takes (what came before it let go).
+    fn until(&mut self, what: &str, f: impl Fn(&Value) -> bool) -> Value {
+        loop {
+            match self.next() {
+                Some(v) if f(&v) => return v,
+                Some(_) => {}
+                None => panic!("the host went before {what}"),
+            }
+        }
+    }
+
+    fn ask(&mut self, mut v: Value) -> Value {
+        self.n += 1;
+        let id = 1000 + self.n;
+        v["id"] = json!(id);
+        let op = v["op"].as_str().unwrap_or("").to_string();
+        self.send(v);
+        self.until(&format!("its answer to {op}"), |r| r["re"] == id)
+    }
+
+    /// Its tabs, as the host lists them.
+    fn tabs(&mut self) -> Vec<Value> {
+        self.ask(json!({"op": "list"}))["tabs"].as_array().cloned().unwrap_or_default()
+    }
+}
+
+/// A user's message, as a window sends it.
+fn message(text: &str) -> Value {
+    json!({"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": text}]}})
+}
+
+#[test]
+fn a_resumed_tab_is_on_its_conversation_at_once() {
+    let Some(mut rig) = Rig::new("resume") else { return };
+    rig.start();
+    let (mut w, _) = rig.window();
+    let made = w.ask(json!({"op": "new", "account": "", "cwd": rig.proj, "resume": "abc"}));
+    let tab = made["tab"].as_u64().expect("a tab");
+    assert_eq!(made["info"]["session"], "abc", "its conversation before the engine says so");
+    // /resume in a window: the conversation it's on now, before its first message (what
+    // "Running on this computer" is matched with).
+    w.send(json!({"op": "restart", "tab": tab, "resume": "def"}));
+    let t = w.tabs().into_iter().find(|t| t["tab"] == tab).unwrap();
+    assert_eq!(t["session"], "def");
+    assert!(t["pid"].as_u64().is_some_and(|p| p > 0), "its engine's process: {t}");
+    // A copy has an id of its own, said when its first message comes.
+    w.send(json!({"op": "restart", "tab": tab, "resume": "def", "fork": true}));
+    let t = w.tabs().into_iter().find(|t| t["tab"] == tab).unwrap();
+    assert_eq!(t["session"], "", "not the conversation it was copied from");
+}
+
+#[test]
+fn a_tab_resumed_in_one_window_is_switched_in_every_window() {
+    let Some(mut rig) = Rig::new("switch") else { return };
+    rig.start();
+    let (mut a, _) = rig.window();
+    let (mut b, _) = rig.window();
+    let tab = a.ask(json!({"op": "new", "account": "", "cwd": rig.proj, "resume": "abc"}))["tab"].as_u64().unwrap();
+    a.ask(json!({"op": "attach", "tab": tab, "from": 0}));
+    b.ask(json!({"op": "attach", "tab": tab, "from": 0}));
+    a.send(json!({"op": "send", "tab": tab, "line": message("are you there?")}));
+    a.until("an answer", |v| v["ev"] == "log" && v["lines"].as_array().is_some_and(|l| l.iter().any(|e| e["o"]["type"] == "result")));
+    // /resume in the first window: the other one is told to show the conversation resumed
+    // (the first shows it already).
+    a.send(json!({"op": "restart", "tab": tab, "resume": "def"}));
+    b.until("the switch", |v| v["ev"] == "switched" && v["tab"] == tab);
+    a.send(json!({"op": "list", "id": 1}));
+    let before = std::iter::from_fn(|| a.next()).take_while(|v| v["re"] != 1).find(|v| v["ev"] == "switched");
+    assert_eq!(before, None, "the window that resumed isn't told to read it again");
+    let t = b.tabs().into_iter().find(|t| t["tab"] == tab).unwrap();
+    assert_eq!((t["session"].as_str(), t["named"].as_str()), (Some("def"), Some("The second one")));
+    // A window opening the tab now: the conversation resumed, not the last one's lines.
+    let (mut c, _) = rig.window();
+    let hist = c.ask(json!({"op": "history", "tab": tab}));
+    assert!(hist["text"].as_str().is_some_and(|t| t.contains("the second")), "{hist}");
+    let log = c.ask(json!({"op": "attach", "tab": tab, "from": 0}));
+    assert!(!log.to_string().contains("are you there?"), "{log}");
+    // /clear: a new conversation, with nothing before it.
+    a.send(json!({"op": "restart", "tab": tab, "resume": null}));
+    b.until("the switch to a new one", |v| v["ev"] == "switched" && v["tab"] == tab);
+    let t = b.tabs().into_iter().find(|t| t["tab"] == tab).unwrap();
+    assert_eq!((t["resumed"].as_bool(), t["named"].as_str()), (Some(false), None), "{t}");
+    assert_eq!(c.ask(json!({"op": "history", "tab": tab}))["text"], "");
+}
+
+#[test]
+fn what_a_host_doesnt_know_is_answered_at_once() {
+    let Some(mut rig) = Rig::new("unknown") else { return };
+    rig.start();
+    let (mut w, _) = rig.window();
+    let asked = Instant::now();
+    let r = w.ask(json!({"op": "something-newer"}));
+    assert_eq!((r["ev"].as_str(), r["unknown"].as_str()), (Some("error"), Some("something-newer")));
+    assert!(asked.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn a_tab_ended_is_gone_for_every_window() {
+    let Some(mut rig) = Rig::new("end") else { return };
+    rig.start();
+    let (mut a, _) = rig.window();
+    let (mut b, _) = rig.window();
+    let tab = a.ask(json!({"op": "new", "account": "", "cwd": rig.proj}))["tab"].as_u64().unwrap();
+    a.ask(json!({"op": "attach", "tab": tab, "from": 0}));
+    // Ended from the other window: this one is told.
+    let closed = b.ask(json!({"op": "close", "tab": tab}));
+    assert_eq!(closed["ev"], "closed");
+    a.until("the tab's end", |v| v["ev"] == "gone" && v["tab"] == tab);
+    assert!(b.tabs().iter().all(|t| t["tab"] != tab));
+}
+
+#[test]
+fn an_update_hands_the_tabs_to_the_new_host() {
+    let Some(mut rig) = Rig::new("update") else { return };
+    rig.start();
+    let (mut a, hello) = rig.window();
+    let made = a.ask(json!({"op": "new", "account": "", "cwd": rig.proj, "resume": "abc"}));
+    let tab = made["tab"].as_u64().unwrap();
+    a.ask(json!({"op": "attach", "tab": tab, "from": 0}));
+    let a_conn = hello["conn"].as_u64().unwrap();
+    let answered = |c: &mut Conn, rig: &Rig, when: &str| loop {
+        match c.next() {
+            Some(v) if v["ev"] == "log" && v["lines"].as_array().is_some_and(|l| l.iter().any(|e| e["o"]["type"] == "result")) => break,
+            Some(_) => {}
+            None => panic!("no answer {when}: {}", rig.said()),
+        }
+    };
+    a.send(json!({"op": "send", "tab": tab, "line": message("are you there?")}));
+    answered(&mut a, &rig, "before the update");
+    rig.update();
+    // The old host lets its windows go once it hands over (its tabs idle).
+    let until = Instant::now() + Duration::from_secs(30);
+    while a.next().is_some() {
+        assert!(Instant::now() < until, "no hand-over: {}", rig.said());
+    }
+    assert!(rig.said().contains("handing over"), "{}", rig.said());
+    // A window coming back finds the same host: its tabs, numbers and conversations.
+    let (mut b, again) = rig.window();
+    assert_eq!(again["boot"], hello["boot"], "the same host to the windows (they re-attach)");
+    assert!(again["conn"].as_u64().unwrap() > a_conn, "connections numbered on (a window knows its own by theirs)");
+    let t = b.tabs().into_iter().find(|t| t["tab"] == tab).expect("its tab carried on");
+    assert_eq!(t["session"], "abc");
+    // And it goes on working: a message sent is answered.
+    b.ask(json!({"op": "attach", "tab": tab, "from": 0}));
+    b.send(json!({"op": "send", "tab": tab, "line": message("still there?")}));
+    answered(&mut b, &rig, "after the hand-over");
+    // A newer host doesn't need a newer window's help to know it was updated: it said so.
+    assert!(rig.said().contains("carrying on with 1 tabs"), "{}", rig.said());
+}

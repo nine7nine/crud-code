@@ -69,8 +69,9 @@ pub struct SetFx {
 /// What the Hosts page asks of the host.
 #[derive(Clone, Debug)]
 pub enum HostAct {
-    /// This computer's host.
+    /// This computer's host, started or stopped (its tabs end).
     Start,
+    Quit,
     Open {
         host: usize,
         tab: u64,
@@ -406,6 +407,7 @@ enum Act {
     NewRole,
     AddAccount,
     HostStart,
+    HostQuit,
     HostOpen(usize, u64),
     HostStop(usize, u64),
     HostAddr,
@@ -1519,6 +1521,7 @@ impl Settings {
                 ),
                 (Standing::Failed(e), true) => v.push(Row::control("Can't connect", "", vec![retry(), remove()]).note(e.clone(), COL_ERR).after()),
                 (Standing::Up, true) => v.push(Row::control("Connected", "", vec![remove()])),
+                (Standing::Up, false) => v.push(Row::control("Host", "", vec![Widget::Button { label: "Stop".into(), act: Act::HostQuit, tone: Tone::Danger }]).note("running", COL_DIM).after()),
                 _ => {}
             }
             if h.standing == Standing::Up && h.tabs.is_empty() {
@@ -3153,6 +3156,7 @@ impl Settings {
             }
             Act::AddAccount => self.add_account(),
             Act::HostStart => SetFx { host: Some(HostAct::Start), ..SetFx::default() },
+            Act::HostQuit => SetFx { host: Some(HostAct::Quit), ..SetFx::default() },
             Act::HostOpen(host, tab) => SetFx { host: Some(HostAct::Open { host, tab }), ..SetFx::default() },
             Act::HostStop(host, tab) => SetFx { host: Some(HostAct::Stop { host, tab }), ..SetFx::default() },
             Act::HostSetup(i) => SetFx { host: Some(HostAct::Setup(i)), ..SetFx::default() },

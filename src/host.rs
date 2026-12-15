@@ -766,13 +766,24 @@ impl Host {
                 None
             }
             "restart" => {
-                if let Some(t) = t {
-                    let resume = v["resume"].as_str().map(String::from);
-                    // A conversation resumed: what it said before, for windows that attach later.
-                    if let Some(id) = &resume {
-                        t.hist = crate::history::session(&t.s.account, &t.s.cwd, id).and_then(|st| Some((st.path.clone(), std::fs::metadata(&st.path).ok()?.len())));
-                    }
-                    t.s.start(resume, v["fork"].as_bool().unwrap_or(false));
+                let t = t?;
+                let resume = v["resume"].as_str().map(String::from);
+                let fork = v["fork"].as_bool().unwrap_or(false);
+                // Another conversation (one resumed, a copy, a new one): what it said before, for
+                // windows that attach later, instead of the last one's lines; the other windows
+                // showing the tab read it again.
+                let mut others = Vec::new();
+                if fork || resume.as_deref() != Some(t.s.session_id.as_str()) {
+                    let st = resume.as_deref().and_then(|id| crate::history::session(&t.s.account, &t.s.cwd, id));
+                    t.hist = st.as_ref().and_then(|st| Some((st.path.clone(), std::fs::metadata(&st.path).ok()?.len())));
+                    // (Its saved name; a copy has none yet.)
+                    t.s.name = st.and_then(|st| st.name).filter(|_| !fork);
+                    t.log.clear();
+                    others = t.subs.iter().copied().filter(|&s| s != c).collect();
+                }
+                t.s.start(resume, fork);
+                for s in others {
+                    self.say(s, &json!({"ev": "switched", "tab": tab}));
                 }
                 None
             }
@@ -930,7 +941,7 @@ impl Host {
             .iter()
             .map(|t| {
                 json!({"tab": t.id, "account": t.s.account.name, "work": t.s.account.is_work(), "cwd": t.s.cwd, "title": t.s.title(), "busy": t.s.busy,
-                    "status": t.s.status, "asks": t.s.perm.is_some(), "alive": t.s.alive, "resumed": t.hist.is_some(), "session": t.s.session_id,
+                    "status": t.s.status, "asks": t.s.perm.is_some(), "alive": t.s.alive, "resumed": t.hist.is_some(), "session": t.s.session_id, "pid": t.s.engine_pid(), "named": t.s.name,
                     "scratch": t.s.scratch, "kept": t.s.kept, "name": t.s.scratch_name})
             })
             .collect()
@@ -1486,6 +1497,13 @@ impl Remote {
                     if let Some(r) = lock(&self.routes).remove(&tab) {
                         *lock(&r.ended) = Some((0, vec!["it was stopped on the host".into()]));
                         let _ = r.tx.send(Ev::Closed);
+                    }
+                    (self.wake)();
+                }
+                // Another window put the tab on another conversation: in order with its lines.
+                Some("switched") => {
+                    if let Some(r) = lock(&self.routes).get(&v["tab"].as_u64().unwrap_or(0)) {
+                        let _ = r.tx.send(Ev::Switched);
                     }
                     (self.wake)();
                 }
