@@ -1334,7 +1334,11 @@ impl Session {
         // What the engine this replaces was asked, it can't answer now.
         self.pending.clear();
         self.end_tagged("the work session's engine restarted before it answered");
-        (self.map_due, self.compacted_at) = (true, self.blocks.len());
+        // Project memory's card: at a new conversation's first prompt (one resumed, or its engine
+        // started again, has had its bearings).
+        if resume.is_none() {
+            (self.map_due, self.compacted_at) = (true, self.blocks.len());
+        }
         // Crud-Code's own tools: show_files in every tab; ask_work in personal ones, with handoffs on.
         // Its tools always in Claude's list, not behind tool search: asked to show files in any
         // words, Claude knows it can.
@@ -1817,6 +1821,14 @@ impl Session {
             // names looked up as Claude would be told.
             crate::codemap::MAP_COMMAND => {
                 let mut scope = self.map_scope();
+                // How this conversation found its way about, for the map to say.
+                let back: HashMap<&str, &str> = self.blocks.iter().filter(|b| b.kind == Kind::Result).filter_map(|b| Some((b.tool_use_id.as_deref()?, b.text.as_str()))).collect();
+                let used = crate::codemap::used(
+                    self.blocks
+                        .iter()
+                        .filter(|b| b.kind == Kind::Tool)
+                        .filter_map(|b| Some((b.tool.as_deref()?, b.input.as_ref()?, b.tool_use_id.as_deref().and_then(|id| back.get(id).copied()).unwrap_or("")))),
+                );
                 Box::new(move || {
                     let names: Vec<&str> = input["names"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
                     let one = (names.len() == 1).then(|| names[0]).filter(|n| crate::codemap::folder(n, &scope.cwd).is_some());
@@ -1831,7 +1843,7 @@ impl Session {
                         }
                         None => {}
                     }
-                    let spec = crate::codemap::report(&scope);
+                    let spec = crate::codemap::report(&scope, Some(&used));
                     let text = format!("{}: {}", spec["title"].as_str().unwrap_or(""), spec["summary"].as_str().unwrap_or(""));
                     Done { text, is_error: false, panel: Some(Panel::Report(crate::report::Report::new(&spec))) }
                 })

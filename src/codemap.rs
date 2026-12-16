@@ -34,6 +34,8 @@ const RELIST: Duration = Duration::from_secs(20);
 const REREAD_LOG: Duration = Duration::from_secs(300);
 /// An answer's size at most, and a definition's lines shown whole at most.
 const MOST_ANSWER: usize = 14_000;
+/// A pattern's answer at most (about two thousand tokens): past that, it says to narrow it.
+const MOST_PATTERN: usize = 8_000;
 const MOST_BODY: usize = 80;
 /// The card's size at most (about a thousand tokens), and with what was worked on.
 const MOST_CARD: usize = 4_000;
@@ -42,10 +44,10 @@ const MOST_WORKED: usize = 2_400;
 pub fn definition() -> Value {
     serde_json::json!({
         "name": NAME,
-        "description": "Where things are in this project and their code, from Crud-Code's map of it (kept on this computer, current as files change). Several names in one call: a symbol (Session::mcp, mcp, MAX_ROWS) gets its file, lines and code; a file (src/ui.rs) gets its size, what it's for and its outline. Use it before grep or sed to find or read a definition.",
+        "description": "Where things are in this project and their code, from Crud-Code's map of it (kept on this computer, current as files change). Several names in one call: a symbol (Session::mcp, mcp, MAX_ROWS) gets its file, lines and code; a file (src/ui.rs) gets its size, what it's for and its outline; a pattern with * (*midi*, jack_port_*, src/net/*) gets every file and definition it names, file by file, for finding the code on a subject. Use it before grep, sed or find to find or read definitions.",
         "inputSchema": {
             "type": "object",
-            "properties": {"names": {"type": "array", "items": {"type": "string"}, "description": "Symbols or files."}},
+            "properties": {"names": {"type": "array", "items": {"type": "string"}, "description": "Symbols, files or patterns."}},
             "required": ["names"]
         }
     })
@@ -86,12 +88,15 @@ pub struct Scope {
     pub sees: Arc<dyn Fn(&Path) -> bool + Send + Sync>,
 }
 
-/// What a conversation worked on since its last compaction: files (as its tools named them),
-/// and names it looked for.
+/// What a conversation worked on since its last compaction: files (as its tools named them, the
+/// latest first), names it looked for, what it changed (a file and a line of the new text) and
+/// where it read (a file and a line).
 #[derive(Clone, Debug, Default)]
 pub struct Worked {
     pub files: Vec<String>,
     pub words: Vec<String>,
+    pub edits: Vec<(String, String)>,
+    pub reads: Vec<(String, u32)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -181,6 +186,10 @@ struct Map {
     /// Source files left out: others' (vendored), and hidden (secrets, deny rules, the sandbox).
     vendored: usize,
     hidden: usize,
+    /// Vendored folders mapped all the same: those the project's own commits change (a fork it
+    /// keeps), and those a map was asked for from inside.
+    forks: Vec<String>,
+    asked: Vec<String>,
 }
 
 type Shared = Arc<Mutex<Map>>;
@@ -229,6 +238,8 @@ fn get(scope: &Scope) -> Shared {
                 took: None,
                 vendored: 0,
                 hidden: 0,
+                forks: Vec::new(),
+                asked: Vec::new(),
             };
             (Arc::new(Mutex::new(m)), Instant::now())
         });
@@ -237,6 +248,12 @@ fn get(scope: &Scope) -> Shared {
     };
     if let Ok(mut m) = shared.lock() {
         let t = Instant::now();
+        // Asked from inside a vendored folder: that one is mapped too.
+        let inside = scope.cwd.strip_prefix(&m.root).ok().and_then(|r| vendored_root(&format!("{}/-", r.display())));
+        if let Some(v) = inside.filter(|v| !m.asked.contains(v)) {
+            m.asked.push(v);
+            m.listed = None;
+        }
         m.refresh(scope);
         m.took.get_or_insert(t.elapsed());
     }
@@ -252,6 +269,7 @@ pub fn warm(scope: Scope) {
 
 impl Map {
     fn refresh(&mut self, scope: &Scope) {
+        self.read_log(scope);
         if self.listed.is_none_or(|t| t.elapsed() > RELIST) {
             self.list(scope);
         }
@@ -291,7 +309,6 @@ impl Map {
                 }
             }
         }
-        self.read_log(scope);
     }
 
     /// The project's source files: git's (tracked, and new ones it doesn't ignore), else a walk.
@@ -304,7 +321,7 @@ impl Map {
         };
         all.retain(|p| Lang::of(p).is_some());
         let n = all.len();
-        all.retain(|p| !p.split('/').any(|c| VENDORED.contains(&c)));
+        all.retain(|p| vendored_root(p).is_none_or(|v| self.forks.contains(&v) || self.asked.contains(&v)));
         self.vendored = n - all.len();
         let n = all.len();
         all.retain(|p| !secret(p) && !denied(&self.deny, &self.root, p) && (scope.sees)(&self.root.join(p)));
@@ -333,15 +350,28 @@ impl Map {
             return;
         };
         self.activity.clear();
+        let mut forks: HashMap<String, u32> = HashMap::new();
         for (k, commit) in out.split('\u{1}').filter(|c| !c.trim().is_empty()).enumerate() {
             let files: Vec<&str> = commit.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-            // (One touching half the tree says nothing about what goes together.)
+            // (One touching half the tree says nothing about what goes together; it's mostly an
+            // import.)
             if files.len() > 30 {
                 continue;
+            }
+            let mut touched: Vec<String> = files.iter().filter_map(|f| vendored_root(f)).collect();
+            touched.dedup();
+            for v in touched {
+                *forks.entry(v).or_default() += 1;
             }
             for f in files {
                 *self.activity.entry(f.to_string()).or_default() += 1.0 / (1.0 + k as f32 / 20.0);
             }
+        }
+        let mut forks: Vec<String> = forks.into_iter().filter(|f| f.1 >= FORK_COMMITS).map(|f| f.0).collect();
+        forks.sort();
+        if forks != self.forks {
+            self.forks = forks;
+            self.listed = None;
         }
     }
 
@@ -374,15 +404,24 @@ fn read_file(path: &Path, rel: &str, size: u64, mtime: Option<SystemTime>) -> Op
     let syms = match lang {
         Lang::Rust => rust(&lex),
         Lang::Py => python(&lex),
-        _ => clike(&lex, lang),
+        _ => clike(&lex, lang, matches!(rel.rsplit_once('.').map(|e| e.1), Some("h" | "hpp" | "hh" | "hxx"))),
     };
     Some(File { size, mtime, lang, lines: lex.clean.len() as u32, doc: doc_line(&text), syms })
 }
 
 /// Folders a walk (a project without git) leaves out: built and installed things.
 const SKIP: [&str; 6] = ["target", "build", "dist", "out", "venv", "__pycache__"];
-/// Others' code kept in a project (in git too): not the project's own, so not mapped.
+/// Others' code kept in a project (in git too): not the project's own, so not mapped, unless
+/// this many of its recent commits change it (it's a fork the project keeps).
 const VENDORED: [&str; 8] = ["third_party", "thirdparty", "3rdparty", "vendor", "vendored", "external", "node_modules", "deps"];
+const FORK_COMMITS: u32 = 3;
+
+/// The vendored folder a path is in (`third_party/cranelift`), if it's in one.
+fn vendored_root(rel: &str) -> Option<String> {
+    let parts: Vec<&str> = rel.split('/').collect();
+    let k = parts.iter().take(parts.len().saturating_sub(1)).position(|c| VENDORED.contains(c))?;
+    Some(parts[..(k + 2).min(parts.len())].join("/"))
+}
 
 fn walk(root: &Path) -> Vec<String> {
     let mut out = Vec::new();
@@ -692,9 +731,10 @@ fn strip_words<'a>(mut t: &'a str, words: &[&str]) -> &'a str {
 
 fn rust(x: &Lexed) -> Vec<Sym> {
     let mut out = Vec::new();
-    let mut stack: Vec<(Option<String>, i32)> = Vec::new();
+    // What it's inside (an impl's type, a trait, a module), the depth in it, and its last line.
+    let mut stack: Vec<(Option<String>, i32, usize)> = Vec::new();
     for i in 0..x.clean.len() {
-        while stack.last().is_some_and(|c| x.d0[i] < c.1) {
+        while stack.last().is_some_and(|c| i > c.2) {
             stack.pop();
         }
         if x.d0[i] != stack.last().map_or(0, |c| c.1) {
@@ -718,9 +758,9 @@ fn rust(x: &Lexed) -> Vec<Sym> {
             "const" | "static" => (ident(rest.trim_start().strip_prefix("mut ").unwrap_or(rest)).filter(|_| rest.contains(':')), if kw == "const" { "const" } else { "static" }),
             "macro_rules" => (ident(rest.trim_start().trim_start_matches('!')), "macro"),
             "impl" => {
-                let (_, body) = body_end(x, i);
+                let (end, body) = body_end(x, i);
                 if body {
-                    stack.push((Some(impl_type(rest)), x.d0[i] + 1));
+                    stack.push((Some(impl_type(rest)), x.d0[i] + 1, end));
                 }
                 continue;
             }
@@ -732,7 +772,7 @@ fn rust(x: &Lexed) -> Vec<Sym> {
             continue;
         }
         if body && matches!(kind, "trait" | "mod") {
-            stack.push((Some(name.to_string()), x.d0[i] + 1));
+            stack.push((Some(name.to_string()), x.d0[i] + 1, end));
         }
         let end = if body || kind != "fn" { end } else { i };
         out.push(Sym { name: name.to_string(), parent, kind, start: i as u32, end: end as u32 });
@@ -831,33 +871,49 @@ const C_WORDS: [&str; 27] = [
 
 const NOT_NAMES: [&str; 16] = ["if", "for", "while", "switch", "catch", "return", "sizeof", "new", "delete", "else", "do", "case", "throw", "foreach", "using", "lock"];
 
-fn clike(x: &Lexed, lang: Lang) -> Vec<Sym> {
+fn clike(x: &Lexed, lang: Lang, header: bool) -> Vec<Sym> {
     let mut out = Vec::new();
-    let mut stack: Vec<(Option<String>, i32)> = Vec::new();
+    // What it's inside: a class's name (none for a namespace or extern "C"), the depth in it, and
+    // its last line.
+    let mut stack: Vec<(Option<String>, i32, usize)> = Vec::new();
     let n = x.clean.len();
     let mut i = 0;
     while i < n {
-        while stack.last().is_some_and(|c| x.d0[i] < c.1) {
+        while stack.last().is_some_and(|c| i > c.2) {
             stack.pop();
         }
         let inner = stack.last().map_or(0, |c| c.1);
         let raw = x.clean[i].trim();
         let parent = stack.iter().rev().find_map(|c| c.0.clone());
-        // C's macros, at any depth.
+        // C's macros, at any depth (a header's include guard isn't one).
         if lang == Lang::C
             && let Some(r) = raw.strip_prefix('#').map(str::trim_start).and_then(|r| r.strip_prefix("define"))
         {
             if let Some(name) = ident(r) {
+                let bare = r.trim_start()[name.len()..].trim().is_empty();
+                let before = (0..i).rev().map(|k| x.clean[k].trim()).find(|l| !l.is_empty());
+                let guard = bare && before.and_then(|l| l.strip_prefix('#')).and_then(|l| l.trim_start().strip_prefix("ifndef")).is_some_and(|l| l.trim() == name);
                 let mut end = i;
                 while end + 1 < n && x.clean[end].trim_end().ends_with('\\') {
                     end += 1;
                 }
-                out.push(Sym { name: name.to_string(), parent: None, kind: "macro", start: i as u32, end: end as u32 });
+                if !guard {
+                    out.push(Sym { name: name.to_string(), parent: None, kind: "macro", start: i as u32, end: end as u32 });
+                }
             }
             i += 1;
             continue;
         }
         if x.d0[i] != inner || raw.is_empty() || raw.starts_with(['}', '#', '@', '[']) {
+            i += 1;
+            continue;
+        }
+        // extern "C" { … }: what's in it is as if it weren't.
+        if lang == Lang::C && raw.starts_with("extern \"\"") {
+            let (end, body) = body_end(x, i);
+            if body {
+                stack.push((None, x.d0[i] + 1, end));
+            }
             i += 1;
             continue;
         }
@@ -872,10 +928,15 @@ fn clike(x: &Lexed, lang: Lang) -> Vec<Sym> {
         };
         let rest = t[kw.len()..].trim_start();
         let sh_fn = matches!(lang, Lang::Sh | Lang::Ps) && (raw.starts_with("function ") || raw.starts_with("filter ") || rest.starts_with("()"));
+        // typedef … name;  (a typedef with a body is named after its closing brace)
+        let typedef_name = || {
+            let (end, body) = body_end(x, i);
+            let tail = if body { x.clean[end].rsplit('}').next().unwrap_or("") } else { x.clean[end].as_str() };
+            let nm = tail.split(|c: char| !(c.is_alphanumeric() || c == '_')).rfind(|w| !w.is_empty() && ident(w).is_some());
+            nm.map(|nm| (nm.to_string(), "type", None, false))
+        };
         let found: Option<(String, &'static str, Option<String>, bool)> = match kw {
             "class" | "struct" | "union" | "enum" | "interface" | "namespace" | "record" | "trait" | "object" if !sh_fn => {
-                let r = strip_words(rest, &["class", "struct"]);
-                let name = ident(r).map(String::from);
                 let kind = match kw {
                     "namespace" => "namespace",
                     "class" | "record" | "object" => "class",
@@ -884,7 +945,13 @@ fn clike(x: &Lexed, lang: Lang) -> Vec<Sym> {
                     "enum" => "enum",
                     _ => "interface",
                 };
-                Some((name.unwrap_or_default(), kind, None, true))
+                match head(strip_words(rest, &["class", "struct"])) {
+                    Head::Named(name) => Some((name, kind, None, true)),
+                    // struct foo *make(void) { … }: a function.
+                    Head::Function => function_name(t).map(|(nm, owner)| (nm, "fn", owner, false)),
+                    Head::Variable if typedef => typedef_name(),
+                    Head::Variable => None,
+                }
             }
             "type" if lang == Lang::Go || lang == Lang::Js => ident(rest).map(|nm| (nm.to_string(), "type", None, false)),
             "func" if lang == Lang::Go => {
@@ -908,13 +975,7 @@ fn clike(x: &Lexed, lang: Lang) -> Vec<Sym> {
                 let nm = if raw.starts_with("function ") || raw.starts_with("filter ") { ident(raw.split_once(' ').map_or("", |(_, a)| a)) } else { Some(kw) };
                 nm.map(|nm| (nm.to_string(), "fn", None, false))
             }
-            _ if typedef => {
-                // typedef … name;  (a typedef with a body is named after its closing brace)
-                let (end, body) = body_end(x, i);
-                let tail = if body { x.clean[end].rsplit('}').next().unwrap_or("") } else { x.clean[end].as_str() };
-                let nm = tail.split(|c: char| !(c.is_alphanumeric() || c == '_')).rfind(|w| !w.is_empty() && ident(w).is_some());
-                nm.map(|nm| (nm.to_string(), "type", None, false))
-            }
+            _ if typedef => typedef_name(),
             _ => function_name(t).map(|(nm, owner)| (nm, "fn", owner, false)),
         };
         let Some((name, kind, owner, container)) = found else {
@@ -922,31 +983,113 @@ fn clike(x: &Lexed, lang: Lang) -> Vec<Sym> {
             continue;
         };
         let (end, body) = body_end(x, i);
-        // A function or class without a body is a declaration (or a variable): not a definition.
-        if !body && (kind == "fn" && lang != Lang::Go || container) && !(kind == "fn" && lang == Lang::Js) {
+        // A function or class without a body is a declaration (or a variable): not a definition,
+        // but a header's functions are its API.
+        let decl = !body && kind == "fn" && header && !macro_like(&name);
+        if !decl && !body && (kind == "fn" && lang != Lang::Go || container) && !(kind == "fn" && lang == Lang::Js) {
             i += 1;
             continue;
         }
         if container {
-            stack.push(((kind != "namespace").then(|| name.clone()).filter(|n| !n.is_empty()), x.d0[i] + 1));
+            stack.push(((kind != "namespace").then(|| name.clone()).filter(|n| !n.is_empty()), x.d0[i] + 1, end));
         }
         // typedef struct tag { … } name;  is known by its name.
         let after = if typedef && body { x.clean[end].rsplit('}').next().and_then(|t| t.split(|c: char| !(c.is_alphanumeric() || c == '_')).find(|w| !w.is_empty())) } else { None };
         let (name, kind) = match after {
             Some(a) => (a.to_string(), "type"),
+            None if decl => (name, "decl"),
             None => (name, kind),
         };
+        // A return type (or `Class::`) on a line of its own above the name is part of it.
+        let above = (i > 0 && x.d0[i - 1] == inner && matches!(kind, "fn" | "decl")).then(|| x.clean[i - 1].trim());
+        let class = above.and_then(|p| p.strip_suffix("::")).and_then(|p| p.rsplit(|c: char| !(c.is_alphanumeric() || c == '_')).next()).filter(|w| !w.is_empty() && owner.is_none());
+        let start = i - usize::from(class.is_some() || above.is_some_and(type_line));
         if !name.is_empty() && kind != "namespace" {
-            out.push(Sym { name, parent: owner.or(parent), kind, start: i as u32, end: end as u32 });
+            out.push(Sym { name, parent: owner.or(class.map(String::from)).or(parent), kind, start: start as u32, end: end as u32 });
         }
-        i += 1;
+        // (A function's head can go on over lines, a base class's constructor called on one.)
+        i = if container { i + 1 } else { end.max(i) + 1 };
     }
     out
+}
+
+/// What a class-like keyword is followed by: a name, or (it's a type in front of one) a function
+/// or a variable.
+enum Head {
+    Named(String),
+    Function,
+    Variable,
+}
+
+fn head(r: &str) -> Head {
+    let mut chain: Vec<&str> = Vec::new();
+    let mut r = r.trim_start();
+    loop {
+        // Attributes: passed over.
+        if let Some(a) = ["__attribute__", "__declspec", "alignas"].iter().find_map(|w| r.strip_prefix(w)) {
+            r = past_parens(a);
+            continue;
+        }
+        if let Some(a) = r.strip_prefix("[[") {
+            r = a.split_once("]]").map_or("", |(_, b)| b).trim_start();
+            continue;
+        }
+        let Some(w) = ident(r) else { break };
+        if !chain.is_empty() && matches!(w, "extends" | "implements" | "where" | "final" | "sealed") {
+            break;
+        }
+        chain.push(w);
+        r = r[w.len()..].trim_start();
+    }
+    // (struct SERVER_EXPORT Buffer: the last word before what follows is its name.)
+    match r.chars().next() {
+        Some('*' | '&') => Head::Function,
+        Some('(') if chain.len() >= 2 => Head::Function,
+        Some('=' | '[') => Head::Variable,
+        Some(';' | ',') if chain.len() >= 2 => Head::Variable,
+        _ => Head::Named(chain.last().map_or_else(String::new, |s| s.to_string())),
+    }
+}
+
+fn past_parens(s: &str) -> &str {
+    let s = s.trim_start();
+    if !s.starts_with('(') {
+        return s;
+    }
+    let mut d = 0;
+    for (k, ch) in s.char_indices() {
+        match ch {
+            '(' => d += 1,
+            ')' => {
+                d -= 1;
+                if d == 0 {
+                    return s[k + 1..].trim_start();
+                }
+            }
+            _ => {}
+        }
+    }
+    ""
+}
+
+/// A macro's name (all capitals): a call of one isn't a declaration.
+fn macro_like(name: &str) -> bool {
+    name.len() > 1 && name.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// A line that's only a type (or words in front of one): `static int`, `SERVER_EXPORT void*`.
+fn type_line(l: &str) -> bool {
+    let t = l.trim();
+    !t.is_empty() && !t.ends_with(':') && t.chars().all(|c| c.is_alphanumeric() || " _*&:<>".contains(c)) && !NOT_NAMES.iter().any(|w| t.split_whitespace().any(|x| x == *w))
 }
 
 /// A C-like function definition's name (and its class, for `Class::name`), from its line.
 fn function_name(t: &str) -> Option<(String, Option<String>)> {
     let open = t.find('(')?;
+    // void (*callback)(int): a pointer to one.
+    if t[open + 1..].trim_start().starts_with(['*', '^']) {
+        return None;
+    }
     let head = t[..open].trim_end();
     if head.contains('=') && !head.contains("operator") {
         return None;
@@ -979,8 +1122,12 @@ pub fn lookup(input: &Value, scope: &Scope) -> (String, bool) {
     }
     let shared = get(scope);
     let Ok(m) = shared.lock() else { return ("The map is unavailable.".into(), true) };
+    // Names and files first: a pattern's answer can be long.
+    let mut names = names;
+    names.truncate(20);
+    names.sort_by_key(|n| n.contains(['*', '?']));
     let mut out = String::new();
-    for name in names.iter().take(20) {
+    for name in &names {
         if out.len() > MOST_ANSWER {
             out.push_str(&format!("… ({name} and the rest: ask again)\n"));
             break;
@@ -997,6 +1144,9 @@ fn answer(m: &Map, name: &str, out: &mut String) {
     if let Some(rel) = m.rel(name) {
         return outline(m, &rel, out);
     }
+    if name.contains(['*', '?']) {
+        return matching(m, name, out);
+    }
     let (parent, leaf) = match name.rsplit_once("::").or_else(|| name.rsplit_once('.')) {
         Some((p, l)) if !p.is_empty() => (Some(p.rsplit("::").next().unwrap_or(p)), l),
         _ => (None, name),
@@ -1009,8 +1159,9 @@ fn answer(m: &Map, name: &str, out: &mut String) {
         .filter_map(|(rel, i)| Some((rel.as_str(), m.sym(rel, *i)?)))
         .filter(|(_, s)| parent.is_none_or(|p| s.parent.as_deref().is_some_and(|q| q.eq_ignore_ascii_case(p))))
         .collect();
-    // The exact case first, then not tests, then the shorter path.
-    hits.sort_by_key(|(rel, s)| (s.name != leaf, s.test(), rel.len(), s.start));
+    // The exact case first, then not tests, definitions before declarations, then the shorter
+    // path.
+    hits.sort_by_key(|(rel, s)| (s.name != leaf, s.test(), s.kind == "decl", rel.len(), s.start));
     if hits.iter().any(|(_, s)| s.name == leaf) {
         hits.retain(|(_, s)| s.name == leaf);
     }
@@ -1034,6 +1185,61 @@ fn answer(m: &Map, name: &str, out: &mut String) {
                 out.push_str(&format!("  … {} more\n", k - 15));
             }
         }
+    }
+}
+
+/// A pattern's matches (any case): the files it names (with what each is for), and the
+/// definitions it names, file by file. With a `/`, it's matched against files' paths only.
+fn matching(m: &Map, pat: &str, out: &mut String) {
+    let p = pat.to_lowercase();
+    let paths = p.contains('/');
+    let mut by_file: std::collections::BTreeMap<&str, Vec<&Sym>> = std::collections::BTreeMap::new();
+    for (rel, f) in &m.files {
+        let r = rel.to_lowercase();
+        if glob(&p, if paths { &r } else { r.rsplit('/').next().unwrap_or(&r) }) || paths && glob(&format!("{p}/**"), &r) {
+            by_file.entry(rel).or_default();
+        }
+        if !paths {
+            let syms: Vec<&Sym> = f.syms.iter().filter(|s| glob(&p, &s.name.to_lowercase())).collect();
+            if !syms.is_empty() {
+                by_file.entry(rel).or_default().extend(syms);
+            }
+        }
+    }
+    if by_file.is_empty() {
+        out.push_str(&format!("{pat}: no file or definition in this project's source matches it.\n"));
+        return;
+    }
+    let defs: usize = by_file.values().map(Vec::len).sum();
+    // Not tests first, then by path.
+    let mut files: Vec<(&str, Vec<&Sym>)> = by_file.into_iter().collect();
+    files.sort_by_key(|(rel, _)| (rel.contains("test"), *rel));
+    out.push_str(&format!("{pat}: {} files, {} definitions\n", thousands(files.len()), thousands(defs)));
+    let room = out.len() + MOST_PATTERN;
+    for (k, (rel, syms)) in files.iter().enumerate() {
+        let Some(f) = m.files.get(*rel) else { continue };
+        let mut line = format!("{rel} ({} lines)", thousands(f.lines as usize));
+        if !f.doc.is_empty() {
+            line.push_str(&format!(": {}", f.doc));
+        }
+        line.push('\n');
+        if !syms.is_empty() {
+            let each: Vec<String> = syms
+                .iter()
+                .take(40)
+                .map(|s| if matches!(s.kind, "fn" | "def" | "decl") { format!("{} {}", s.full(), s.start + 1) } else { format!("{} {} {}", s.kind, s.full(), s.start + 1) })
+                .collect();
+            line.push_str(&format!("  {}", each.join(" · ")));
+            if syms.len() > 40 {
+                line.push_str(&format!(" · … {} more", syms.len() - 40));
+            }
+            line.push('\n');
+        }
+        if out.len() + line.len() > room {
+            out.push_str(&format!("… {} more files: narrow the pattern\n", files.len() - k));
+            break;
+        }
+        out.push_str(&line);
     }
 }
 
@@ -1120,16 +1326,35 @@ pub fn card(scope: &Scope, worked: Option<&Worked>, check: Option<&str>) -> Opti
         }
         if !touched.is_empty() {
             let mut part = String::from("\nBefore the compaction you worked in (where things are now):\n");
+            let mut shown = Vec::new();
             for rel in touched.iter().take(14) {
                 let f = &m.files[rel];
-                let syms: Vec<String> =
-                    f.syms.iter().filter(|s| w.words.iter().any(|wd| wd == &s.name || *wd == s.full())).take(8).map(|s| format!("{} {}-{}", s.full(), s.start + 1, s.end + 1)).collect();
+                // What it changed and read there (found where it is now), and what it looked for.
+                let text = if w.edits.iter().any(|e| m.rel(&e.0).as_ref() == Some(rel)) { std::fs::read_to_string(m.root.join(rel)).unwrap_or_default() } else { String::new() };
+                let mut found: Vec<&Sym> = Vec::new();
+                for (_, l) in w.edits.iter().filter(|e| m.rel(&e.0).as_ref() == Some(rel)) {
+                    found.extend(text.lines().position(|t| t.contains(l.as_str())).and_then(|k| around(f, k as u32)));
+                }
+                for (_, o) in w.reads.iter().filter(|r| m.rel(&r.0).as_ref() == Some(rel)) {
+                    found.extend(around(f, o.saturating_sub(1)));
+                }
+                found.extend(f.syms.iter().filter(|s| w.words.iter().any(|wd| wd == &s.name || *wd == s.full())));
+                let mut picked: Vec<&Sym> = Vec::new();
+                for s in found {
+                    if picked.len() < 8 && !picked.iter().any(|p| std::ptr::eq(*p, s)) {
+                        picked.push(s);
+                    }
+                }
+                picked.sort_by_key(|s| s.start);
+                let syms: Vec<String> = picked.iter().map(|s| format!("{} {}-{}", s.full(), s.start + 1, s.end + 1)).collect();
                 let line = if syms.is_empty() { format!("{rel} ({} lines)\n", f.lines) } else { format!("{rel}: {}\n", syms.join(" · ")) };
                 if part.len() + line.len() > MOST_WORKED {
                     break;
                 }
                 part.push_str(&line);
+                shown.push(rel.clone());
             }
+            touched = shown;
             out.push_str(&part);
         }
     }
@@ -1154,53 +1379,142 @@ pub fn card(scope: &Scope, worked: Option<&Worked>, check: Option<&str>) -> Opti
     Some(out.trim_end().to_string())
 }
 
-/// `/map`: the map as a report (what it holds, what it left out, and the card exactly as Claude
-/// is given it).
-pub fn report(scope: &Scope) -> Value {
+/// `/map`: the map as a report (what it holds, what it left out, the card exactly as Claude is
+/// given it, and how this conversation found its way). Asked for a folder inside the project,
+/// that folder's files.
+pub fn report(scope: &Scope, used: Option<&Used>) -> Value {
     let card = card(scope, None, crate::checks::get("", &scope.cwd).as_deref());
     let shared = get(scope);
     let Ok(m) = shared.lock() else { return serde_json::json!({"title": "Project map", "status": "failed", "summary": "The map is unavailable."}) };
-    let name = m.root.file_name().map_or_else(|| m.root.display().to_string(), |n| n.to_string_lossy().into_owned());
-    let defs: usize = m.files.values().map(|f| f.syms.len()).sum();
+    let mut name = m.root.file_name().map_or_else(|| m.root.display().to_string(), |n| n.to_string_lossy().into_owned());
+    let focus = scope.cwd.strip_prefix(&m.root).ok().map(|r| r.to_string_lossy().into_owned()).filter(|r| !r.is_empty());
+    let mut files: Vec<(&String, &File)> = m.files.iter().filter(|(rel, _)| focus.as_ref().is_none_or(|f| rel.starts_with(&format!("{f}/")))).collect();
+    let defs: usize = files.iter().map(|(_, f)| f.syms.len()).sum();
     let took = m.took.map_or(String::new(), |t| format!(", made in {:.1} s", t.as_secs_f32()));
-    let mut summary = format!("{} source files and {} definitions{took}; kept in memory, nothing on disk.", thousands(m.files.len()), thousands(defs));
+    let mut summary = format!("{} source files and {} definitions{took}; kept in memory, nothing on disk.", thousands(files.len()), thousands(defs));
     let mut out = Vec::new();
-    if m.vendored + m.hidden > 0 || m.capped {
-        let mut parts = Vec::new();
-        if m.vendored > 0 {
-            parts.push(format!("{} vendored", thousands(m.vendored)));
+    match &focus {
+        Some(f) => name = format!("{name}/{f}"),
+        None => {
+            let mine: Vec<&String> = m.forks.iter().chain(&m.asked).collect();
+            if !mine.is_empty() {
+                summary.push_str(&format!(" Vendored but in it: {} (this project's commits change it).", mine.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")));
+            }
+            let mut parts = Vec::new();
+            if m.vendored > 0 {
+                parts.push(format!("{} vendored", thousands(m.vendored)));
+            }
+            if m.hidden > 0 {
+                parts.push(format!("{} hidden (secrets, deny rules or the sandbox)", thousands(m.hidden)));
+            }
+            if m.capped {
+                parts.push(format!("all past the first {}", thousands(MOST_FILES)));
+            }
+            if !parts.is_empty() {
+                summary.push_str(&format!(" Left out: {}.", parts.join(", ")));
+            }
         }
-        if m.hidden > 0 {
-            parts.push(format!("{} hidden (secrets, deny rules or the sandbox)", thousands(m.hidden)));
-        }
-        if m.capped {
-            parts.push(format!("all past the first {}", thousands(MOST_FILES)));
-        }
-        summary.push_str(&format!(" Left out: {}.", parts.join(", ")));
     }
-    if let Some(c) = &card {
+    if let Some(u) = used.filter(|u| u.lookups + u.searches + u.reads > 0) {
+        let tokens = |chars: usize| serde_json::json!((chars / 4) as u64);
+        let mut sec = serde_json::json!({
+            "title": format!("This conversation · {} lookup{}, {} search{}", u.lookups, if u.lookups == 1 { "" } else { "s" }, u.searches, if u.searches == 1 { "" } else { "es" }),
+            "columns": ["", "Calls", "Names", "Tokens back"],
+            "rows": [
+                ["lookup", u.lookups, u.names, tokens(u.lookup_chars)],
+                ["grep, sed, find…", u.searches, "", tokens(u.search_chars)],
+                ["Read", u.reads, "", tokens(u.read_chars)],
+            ],
+            "open": true
+        });
+        if !u.missed.is_empty() {
+            sec["text"] = Value::from(format!("Not found by lookup: {}", u.missed.join(", ")));
+        }
+        out.push(sec);
+    }
+    if let Some(c) = card.as_ref().filter(|_| focus.is_none()) {
         out.push(serde_json::json!({"title": format!("What Claude is given · about {} tokens", thousands(c.len() / 4)), "text": c}));
     }
-    let mut files: Vec<(&String, &File)> = m.files.iter().collect();
     files.sort_by(|a, b| m.activity.get(b.0).copied().unwrap_or(0.0).total_cmp(&m.activity.get(a.0).copied().unwrap_or(0.0)).then(a.0.cmp(b.0)));
-    let rows: Vec<Value> = files.iter().map(|(rel, f)| serde_json::json!([rel, f.lines, f.syms.len(), f.lang.word(), f.doc])).collect();
-    out.push(serde_json::json!({"title": "Files, most active first", "columns": ["File", "Lines", "Definitions", "Language", "What it's for"], "rows": rows}));
+    let cut = |r: &str| focus.as_ref().and_then(|f| r.strip_prefix(&format!("{f}/"))).unwrap_or(r).to_string();
+    let rows: Vec<Value> = files.iter().map(|(rel, f)| serde_json::json!([cut(rel), f.lines, f.syms.len(), f.doc])).collect();
+    out.push(serde_json::json!({"title": "Files, most active first", "columns": ["File", "Lines", "Definitions", "What it's for"], "rows": rows}));
     serde_json::json!({"title": format!("Project map · {name}"), "status": "info", "summary": summary, "sections": out})
 }
 
-/// What a conversation's tool calls worked on (`calls`: each tool's name and input).
+/// How a conversation found its way about: its lookups (names asked, those not found) and the
+/// other ways (searches in the shell or with Grep, Reads), with how much each brought back.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Used {
+    pub lookups: usize,
+    pub names: usize,
+    pub missed: Vec<String>,
+    pub lookup_chars: usize,
+    pub searches: usize,
+    pub search_chars: usize,
+    pub reads: usize,
+    pub read_chars: usize,
+}
+
+/// `calls`: each tool's name, input and what came back.
+pub fn used<'a>(calls: impl Iterator<Item = (&'a str, &'a Value, &'a str)>) -> Used {
+    const SEARCHERS: [&str; 10] = ["grep", "rg", "ag", "ack", "find", "fd", "sed", "awk", "ls-files", "git-grep"];
+    let mut u = Used::default();
+    for (tool, input, back) in calls {
+        match tool {
+            TOOL => {
+                u.lookups += 1;
+                u.names += input["names"].as_array().map_or(0, Vec::len);
+                u.lookup_chars += back.len();
+                for l in back.lines() {
+                    if let Some((n, _)) = l.split_once(": no definition of it").or_else(|| l.split_once(": no file or definition")) {
+                        u.missed.push(n.to_string());
+                    }
+                }
+            }
+            "Grep" | "Glob" => (u.searches, u.search_chars) = (u.searches + 1, u.search_chars + back.len()),
+            "Read" => (u.reads, u.read_chars) = (u.reads + 1, u.read_chars + back.len()),
+            "Bash" => {
+                let cmd = input["command"].as_str().unwrap_or("");
+                let cmd = cmd.split_once("<<").map_or(cmd, |c| c.0);
+                if cmd.split(|c: char| c.is_whitespace() || "|;&()$`".contains(c)).any(|w| SEARCHERS.contains(&w)) {
+                    (u.searches, u.search_chars) = (u.searches + 1, u.search_chars + back.len());
+                }
+            }
+            _ => {}
+        }
+    }
+    u
+}
+
+/// What a conversation's tool calls worked on (`calls`: each tool's name and input, oldest first).
 pub fn worked<'a>(calls: impl Iterator<Item = (&'a str, &'a Value)>) -> Worked {
+    let calls: Vec<(&str, &Value)> = calls.collect();
     let mut w = Worked::default();
     let add = |v: &mut Vec<String>, s: &str| {
         if !s.is_empty() && !v.iter().any(|x| x == s) {
             v.push(s.to_string());
         }
     };
-    let words = |s: &str| s.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':')).filter(|w| w.len() >= 3).map(|w| w.trim_matches(':').to_string()).collect::<Vec<_>>();
-    for (tool, input) in calls {
+    let words = |s: &str| s.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':')).map(|w| w.trim_matches(':').to_string()).filter(|w| w.len() >= 4).collect::<Vec<_>>();
+    // In a shell command, only what reads as code (snake_case, CamelCase, Type::name).
+    let code = |w: &String| w.contains('_') || w.contains("::") || w.chars().skip(1).any(|c| c.is_ascii_uppercase()) && w.chars().any(|c| c.is_ascii_lowercase());
+    for (tool, input) in calls.into_iter().rev() {
         let s = |k: &str| input.get(k).and_then(Value::as_str).unwrap_or("");
         match tool {
-            "Read" | "Edit" | "Write" | "MultiEdit" => add(&mut w.files, s("file_path")),
+            "Edit" | "MultiEdit" | "Write" => {
+                add(&mut w.files, s("file_path"));
+                let new = input["new_string"].as_str().or_else(|| input["edits"][0]["new_string"].as_str()).unwrap_or("");
+                if let Some(l) = new.lines().map(str::trim).find(|l| l.len() >= 8) {
+                    w.edits.push((s("file_path").to_string(), l.to_string()));
+                }
+            }
+            "Read" => {
+                add(&mut w.files, s("file_path"));
+                if let Some(o) = input["offset"].as_u64() {
+                    w.reads.push((s("file_path").to_string(), o as u32));
+                }
+            }
             "NotebookEdit" => add(&mut w.files, s("notebook_path")),
             "Grep" => {
                 add(&mut w.files, s("path"));
@@ -1209,13 +1523,15 @@ pub fn worked<'a>(calls: impl Iterator<Item = (&'a str, &'a Value)>) -> Worked {
                 }
             }
             "Bash" => {
-                for tok in s("command").split_whitespace() {
+                let cmd = s("command");
+                let cmd = cmd.split_once("<<").map_or(cmd, |c| c.0);
+                for tok in cmd.split_whitespace() {
                     if tok.contains('.') && tok.contains(|c: char| c.is_alphabetic()) && !tok.starts_with('-') {
                         add(&mut w.files, tok);
                     }
                 }
-                for wd in words(s("command")) {
-                    add(&mut w.words, &wd);
+                for wd in words(cmd).iter().filter(|w| code(w)) {
+                    add(&mut w.words, wd);
                 }
             }
             TOOL => {
@@ -1233,6 +1549,11 @@ pub fn worked<'a>(calls: impl Iterator<Item = (&'a str, &'a Value)>) -> Worked {
     w
 }
 
+/// The innermost definition line `l` (from 0) is in.
+fn around(f: &File, l: u32) -> Option<&Sym> {
+    f.syms.iter().filter(|s| s.start <= l && l <= s.end).min_by_key(|s| s.end - s.start)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1242,7 +1563,7 @@ mod tests {
         let s = match lang {
             Lang::Rust => rust(&x),
             Lang::Py => python(&x),
-            _ => clike(&x, lang),
+            _ => clike(&x, lang, true),
         };
         s.into_iter().map(|s| (s.full(), s.kind, s.start + 1, s.end + 1)).collect()
     }
@@ -1294,7 +1615,10 @@ mod tests {
     #[test]
     fn c_go_js_python_and_shell_definitions() {
         let c = "#define MAX(a, b) \\\n  ((a) > (b) ? (a) : (b))\ntypedef struct node {\n  int v;\n} node_t;\nstatic int\nadd(int a,\n    int b)\n{\n  if (a) { return a; }\n  return b;\n}\nint proto(int);\nnamespace ns {\nclass Box {\n  int get() const { return 1; }\n};\nint Box::size() { return 2; }\n}\n";
-        assert_eq!(syms(c, Lang::C), t(&[("MAX", "macro", 1, 2), ("node_t", "type", 3, 5), ("add", "fn", 7, 12), ("Box", "class", 15, 17), ("Box::get", "fn", 16, 16), ("Box::size", "fn", 18, 18)]));
+        assert_eq!(
+            syms(c, Lang::C),
+            t(&[("MAX", "macro", 1, 2), ("node_t", "type", 3, 5), ("add", "fn", 6, 12), ("proto", "decl", 13, 13), ("Box", "class", 15, 17), ("Box::get", "fn", 16, 16), ("Box::size", "fn", 18, 18)])
+        );
         let go = "package x\ntype Server struct {\n\tn int\n}\nfunc (s *Server) Serve(addr string) error {\n\treturn nil\n}\nfunc main() {\n}\n";
         assert_eq!(syms(go, Lang::Go), t(&[("Server", "type", 2, 4), ("Server::Serve", "fn", 5, 7), ("main", "fn", 8, 9)]));
         let js = "export class View {\n  render(x) {\n    if (x) { draw(`${x}}`); }\n  }\n}\nconst go = async (a) => {\n  a.then(function() {});\n};\nexport default function main() {}\n";
@@ -1303,6 +1627,17 @@ mod tests {
         assert_eq!(syms(py, Lang::Py), t(&[("Shop", "class", 1, 7), ("Shop::buy", "def", 3, 4), ("Shop::sell", "def", 6, 7), ("main", "def", 8, 9)]));
         let sh = "# x {\nbuild() {\n  echo \"}\"\n}\nfunction clean {\n  rm -f x\n}\n";
         assert_eq!(syms(sh, Lang::Sh), t(&[("build", "fn", 2, 4), ("clean", "fn", 5, 7)]));
+    }
+
+    #[test]
+    fn c_and_cpp_as_libraries_write_them() {
+        // A header: its guard isn't a macro, extern "C" hides nothing, prototypes are its API,
+        // exported classes are known by their names, and a pointer to a function isn't one.
+        let h = "#ifndef __port_h__\n#define __port_h__\n#ifdef __cplusplus\nextern \"C\" {\n#endif\nuint32_t\nport_count(void* buf) WEAK_EXPORT;\nDECLARE_THING(x);\n#ifdef __cplusplus\n}\n#endif\nnamespace Jack\n{\nclass SERVER_EXPORT Driver : public Base\n{\n  protected:\n    virtual int Read();\n    void (*callback)(int);\n    int count;\n};\nstruct __attribute__((packed)) Event { int t; };\nstruct Event *make_event(void) { return 0; }\n}\n#endif\n";
+        assert_eq!(syms(h, Lang::C), t(&[("port_count", "decl", 6, 7), ("Driver", "class", 14, 20), ("Driver::Read", "decl", 17, 17), ("Event", "struct", 21, 21), ("make_event", "fn", 22, 22)]));
+        // A constructor whose class is on the line above, its head over lines, a base's called.
+        let cpp = "Queue::\nQueue(size_t a,\n      size_t b):\n    Base(a, b)\n{\n}\nstatic struct option opts[] = {\n  {0}\n};\n";
+        assert_eq!(syms(cpp, Lang::C), t(&[("Queue::Queue", "fn", 1, 6)]));
     }
 
     #[test]
@@ -1334,13 +1669,40 @@ mod tests {
         std::fs::write(dir.join("src/lib.rs"), "//! The library.\n\nfn helper() {}\n").unwrap();
         let (a, _) = lookup(&serde_json::json!({"names": ["helper"]}), &scope);
         assert!(a.contains("src/lib.rs:3-3"), "{a}");
-        let calls = [("Read", serde_json::json!({"file_path": dir.join("src/other.rs").to_string_lossy()})), ("Bash", serde_json::json!({"command": "grep -n 'fn new' src/other.rs"}))];
+        let calls = [
+            ("Read", serde_json::json!({"file_path": dir.join("src/other.rs").to_string_lossy()})),
+            ("Bash", serde_json::json!({"command": "grep -n 'fn new' src/other.rs; cat <<EOF\nlib.rs Pane helper\nEOF"})),
+            ("Edit", serde_json::json!({"file_path": dir.join("src/other.rs").to_string_lossy(), "old_string": "x", "new_string": "    fn new() -> Tab { Tab }"})),
+        ];
         let w = worked(calls.iter().map(|(t, v)| (*t, v)));
         let c = card(&scope, Some(&w), Some("cargo test")).unwrap();
         assert!(c.contains("2 source files: Rust 2"), "{c}");
         assert!(c.contains("Before the compaction you worked in (where things are now):\nsrc/other.rs: Tab::new 3-3\n"), "{c}");
         assert!(c.contains("Most active files:\nsrc/lib.rs (3 lines): The library.\n"), "{c}");
         assert!(c.ends_with("Its checks: cargo test") && !c.contains(".env"), "{c}");
+        // A pattern: the files and definitions it names, file by file.
+        let (a, _) = lookup(&serde_json::json!({"names": ["*ELP*", "src/oth*", "*zzz*"]}), &scope);
+        assert!(a.contains("*ELP*: 1 files, 1 definitions\nsrc/lib.rs (3 lines): The library.\n  helper 3\n"), "{a}");
+        assert!(a.contains("src/oth*: 1 files, 0 definitions\nsrc/other.rs (4 lines)\n"), "{a}");
+        // What the conversation did, for /map to say.
+        let back = format!("{a}\nnothing: no definition of it in this project's source; grep finds its uses.");
+        let calls = [
+            ("mcp__crud__lookup", serde_json::json!({"names": ["*ELP*", "nothing"]}), back.as_str()),
+            ("Bash", serde_json::json!({"command": "cd x && git ls-files | grep -i midi"}), "a\nb"),
+            ("Bash", serde_json::json!({"command": "cargo test 2>&1 | tail -3"}), "ok"),
+            ("Read", serde_json::json!({"file_path": "src/lib.rs"}), "12345678"),
+        ];
+        let u = used(calls.iter().map(|(t, v, b)| (*t, v, *b)));
+        assert_eq!((u.lookups, u.names, u.searches, u.search_chars, u.reads, u.read_chars), (1, 2, 1, 3, 1, 8));
+        assert_eq!(u.missed, ["*zzz*", "nothing"]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn vendored_folders_are_known_by_their_top() {
+        assert_eq!(vendored_root("third_party/cranelift/codegen/src/lib.rs").as_deref(), Some("third_party/cranelift"));
+        assert_eq!(vendored_root("a/vendor/x.c").as_deref(), Some("a/vendor/x.c"));
+        assert_eq!(vendored_root("src/vendor.rs"), None);
+        assert_eq!(vendored_root("src/main.rs"), None);
     }
 }

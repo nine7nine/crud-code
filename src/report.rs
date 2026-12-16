@@ -1509,7 +1509,8 @@ fn line_chart(d: &mut Desk, c: &Chart, x: f32, y: f32, w: f32) -> f32 {
 /// wrap), and as wide as their widest cell or name.
 fn col_widths(d: &mut Desk, s: &Section) -> Vec<(f32, f32)> {
     let n = s.right.len().max(s.columns.len()).max(1);
-    let mut cw: Vec<(f32, f32)> = (0..n).map(|c| (0.0, s.columns.get(c).map_or(0.0, |h| d.width(&plain(h), desk::SMALL, true)))).collect();
+    // (A column's name is never cut.)
+    let mut cw: Vec<(f32, f32)> = (0..n).map(|c| s.columns.get(c).map_or(0.0, |h| d.width(&plain(h), desk::SMALL, true))).map(|h| (h, h)).collect();
     for row in &s.rows {
         for (c, v) in row.iter().enumerate().take(n) {
             let hi = val_w(d, v);
@@ -1521,16 +1522,19 @@ fn col_widths(d: &mut Desk, s: &Section) -> Vec<(f32, f32)> {
 }
 
 /// Columns fitted to `room`: as wide as they'd be if that fits, else each as narrow as it goes
-/// and what's left shared by how much more each would take.
+/// and what's left shared by how much more each would take. Narrower still, figures (and other
+/// columns that don't wrap) keep their width and the rest share what's left.
 fn fit_columns(cols: &[(f32, f32)], room: f32) -> Vec<f32> {
     let (lo, hi): (f32, f32) = cols.iter().fold((0.0, 0.0), |(a, b), (l, h)| (a + l, b + h));
     if hi <= room {
-        cols.iter().map(|c| c.1).collect()
-    } else if lo <= room && hi > lo {
-        cols.iter().map(|(l, h)| l + (room - lo) * (h - l) / (hi - lo)).collect()
-    } else {
-        cols.iter().map(|(l, _)| l * room / lo.max(1.0)).collect()
+        return cols.iter().map(|c| c.1).collect();
     }
+    if lo <= room && hi > lo {
+        return cols.iter().map(|(l, h)| l + (room - lo) * (h - l) / (hi - lo)).collect();
+    }
+    let fixed: f32 = cols.iter().filter(|(l, h)| l >= h).map(|c| c.0).sum();
+    let rest = lo - fixed;
+    if fixed < room && rest > 0.0 { cols.iter().map(|&(l, h)| if l >= h { l } else { l * (room - fixed) / rest }).collect() } else { cols.iter().map(|(l, _)| l * room / lo.max(1.0)).collect() }
 }
 
 /// A section's table in its card at `x`, `w` wide, from `y`: its names (if `names`) and its rows
