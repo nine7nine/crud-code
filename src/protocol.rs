@@ -15,12 +15,23 @@ pub fn control(id: &str, request: Value) -> Value {
 
 /// The handshake, naming the MCP servers Crud-Code serves in-process (`--mcp-config` declares them
 /// as `{"type": "sdk"}`); their JSON-RPC arrives as `mcp_message` control requests.
-pub fn initialize_with(id: &str, sdk_servers: &[&str]) -> Value {
-    let mut r = json!({"subtype": "initialize", "hooks": {}});
+/// `hooks`: the hook events Crud-Code answers itself (`hook_callback` requests).
+pub fn initialize_with(id: &str, sdk_servers: &[&str], hooks: Value) -> Value {
+    let mut r = json!({"subtype": "initialize", "hooks": hooks});
     if !sdk_servers.is_empty() {
         r["sdkMcpServers"] = json!(sdk_servers);
     }
     control(id, r)
+}
+
+/// Answer a `hook_callback` request: `context` added to what Claude reads for `event` (none:
+/// nothing to add).
+pub fn hook_reply(request_id: &str, event: &str, context: Option<&str>) -> Value {
+    let body = match context {
+        Some(c) => json!({"hookSpecificOutput": {"hookEventName": event, "additionalContext": c}}),
+        None => json!({}),
+    };
+    respond(request_id, body)
 }
 
 /// Answer an `mcp_message` control request with a JSON-RPC message (or `{}` for a notification).
@@ -232,6 +243,12 @@ pub enum Msg {
     ControlError {
         request_id: String,
         error: String,
+    },
+    /// A hook Crud-Code registered at initialize, run: answer it (protocol::hook_reply).
+    Hook {
+        request_id: String,
+        callback_id: String,
+        input: Value,
     },
     /// A reply to one of our control requests (other than initialize).
     ControlReply {
@@ -476,6 +493,9 @@ pub fn parse(v: Value) -> Msg {
             if r.get("subtype").and_then(Value::as_str) == Some("mcp_message") {
                 return Msg::Mcp { request_id: s(&v, "request_id").unwrap_or_default(), server: s(r, "server_name").unwrap_or_default(), message: r.get("message").cloned().unwrap_or(Value::Null) };
             }
+            if r.get("subtype").and_then(Value::as_str) == Some("hook_callback") {
+                return Msg::Hook { request_id: s(&v, "request_id").unwrap_or_default(), callback_id: s(r, "callback_id").unwrap_or_default(), input: r.get("input").cloned().unwrap_or(Value::Null) };
+            }
             if r.get("subtype").and_then(Value::as_str) != Some("can_use_tool") {
                 return Msg::Other;
             }
@@ -661,7 +681,7 @@ mod tests {
         let r = mcp_reply("m7", json!({"jsonrpc": "2.0", "id": 3, "result": {}}));
         assert_eq!(r["response"]["request_id"], "m7");
         assert_eq!(r["response"]["response"]["mcp_response"]["id"], 3);
-        assert_eq!(initialize_with("i", &["crud"])["request"]["sdkMcpServers"][0], "crud");
-        assert!(initialize_with("i", &[])["request"].get("sdkMcpServers").is_none());
+        assert_eq!(initialize_with("i", &["crud"], json!({}))["request"]["sdkMcpServers"][0], "crud");
+        assert!(initialize_with("i", &[], json!({}))["request"].get("sdkMcpServers").is_none());
     }
 }

@@ -150,8 +150,21 @@ struct ToolJob {
 }
 
 /// The display tools whose panels are worked out (off the window's thread).
-const PANEL_TOOLS: [&str; 12] =
-    ["show_sanitizer", "show_problems", "show_processes", "show_table", "show_github", "show_packages", "show_system", "show_network", "show_json", "show_profile", "local_docs", crate::manpage::TOOL];
+const PANEL_TOOLS: [&str; 13] = [
+    "show_sanitizer",
+    "show_problems",
+    "show_processes",
+    "show_table",
+    "show_github",
+    "show_packages",
+    "show_system",
+    "show_network",
+    "show_json",
+    "show_profile",
+    "local_docs",
+    crate::manpage::TOOL,
+    crate::codemap::NAME,
+];
 
 type Work = Box<dyn FnOnce() -> crate::panel::Done + Send>;
 
@@ -226,6 +239,13 @@ const INSTRUCTIONS: &str = "Crud-Code is the app this conversation runs in. Its 
 const DOCS_FIRST: &str =
     "Before searching online for a man page, a C or C++ header's API (the kernel's too) or a PowerShell command's help, look it up with local_docs: it's for the versions installed here.";
 
+/// Said when project memory is on.
+const MAP_FIRST: &str = "For where a definition is and its code, use lookup (several names in one call) before grep or sed.";
+
+/// The hooks Crud-Code answers for project memory (its card, at the first prompt and after a
+/// compaction), as registered at initialize.
+const MAP_HOOK: &str = "crud-map";
+
 /// Crud-Code's tools that only show the user something, asking nothing of them.
 pub fn only_shows(tool: &str) -> bool {
     matches!(
@@ -244,6 +264,7 @@ pub fn only_shows(tool: &str) -> bool {
             | crate::network::TOOL
             | crate::jsonview::TOOL
             | crate::docs::TOOL
+            | crate::codemap::TOOL
     )
 }
 
@@ -609,6 +630,12 @@ pub struct Session {
     held_tag: u64,
     /// A scratch tab's topic, as ask_scratch named it: its title (its icon says it's a scratch tab).
     pub topic: Option<String>,
+    /// Project memory's card is due at the next prompt (a conversation's start, or a /clear).
+    map_due: bool,
+    /// Where the context's current part starts (its last compaction): what was worked on since.
+    compacted_at: usize,
+    /// Project memory's answers to hooks being worked out: (request id, event, the card).
+    hook_jobs: Vec<(String, String, std::sync::mpsc::Receiver<Option<String>>)>,
     /// Tagged turns that ended: (tag, final answer, is_error).
     pub tagged_done: Vec<(u64, String, bool)>,
 }
@@ -722,6 +749,9 @@ impl Session {
             cur_tag: 0,
             held_tag: 0,
             topic: None,
+            map_due: true,
+            compacted_at: 0,
+            hook_jobs: Vec::new(),
             tagged_done: Vec::new(),
         }
     }
@@ -1296,6 +1326,7 @@ impl Session {
         // What the engine this replaces was asked, it can't answer now.
         self.pending.clear();
         self.end_tagged("the work session's engine restarted before it answered");
+        (self.map_due, self.compacted_at) = (true, self.blocks.len());
         // Crud-Code's own tools: show_files in every tab; ask_work in personal ones, with handoffs on.
         // Its tools always in Claude's list, not behind tool search: asked to show files in any
         // words, Claude knows it can.
@@ -1343,7 +1374,12 @@ impl Session {
                 self.alive = true;
                 self.status = "starting".into();
                 let id = self.id("init");
-                self.send(&protocol::initialize_with(&id, &[HANDOFF_SERVER]));
+                let hooks = if self.tool_off(crate::codemap::NAME) {
+                    serde_json::json!({})
+                } else {
+                    serde_json::json!({"UserPromptSubmit": [{"hookCallbackIds": [MAP_HOOK]}], "SessionStart": [{"hookCallbackIds": [MAP_HOOK]}]})
+                };
+                self.send(&protocol::initialize_with(&id, &[HANDOFF_SERVER], hooks));
                 // Usage and context before the first message, not after it.
                 self.request(Req::Usage { show: false });
                 self.request(Req::Context { show: false, memory: false });
@@ -1564,6 +1600,50 @@ impl Session {
         true
     }
 
+    /// What project memory may see of this tab's project: its account, folder and sandbox.
+    fn map_scope(&self) -> crate::codemap::Scope {
+        let policy = self.sandbox.clone();
+        let (home, uid) = (crate::config::home(), crate::sandbox::uid());
+        crate::codemap::Scope {
+            account: self.account.name.clone(),
+            config_dir: self.account.dir(),
+            cwd: self.cwd.clone(),
+            sandbox: self.opts.sandbox.clone(),
+            sees: std::sync::Arc::new(move |p: &std::path::Path| policy.as_ref().is_none_or(|x| x.sees(p, &home, uid))),
+        }
+    }
+
+    /// A hook Crud-Code registered, run: project memory's card at the conversation's first
+    /// prompt (or after a /clear), and after a compaction with where what was worked on is now.
+    /// Anything else, or with project memory off: nothing added.
+    fn hook(&mut self, request_id: &str, callback_id: &str, input: &Value) {
+        let event = input["hook_event_name"].as_str().unwrap_or("").to_string();
+        let source = input["source"].as_str().unwrap_or("");
+        if event == "SessionStart" && matches!(source, "compact" | "clear") {
+            self.map_due = true;
+            if source == "clear" {
+                self.compacted_at = self.blocks.len();
+            }
+        }
+        if callback_id != MAP_HOOK || self.tool_off(crate::codemap::NAME) || !self.map_due {
+            self.send(&protocol::hook_reply(request_id, &event, None));
+            return;
+        }
+        self.map_due = false;
+        let worked = (source == "compact").then(|| {
+            let from = self.compacted_at.min(self.blocks.len());
+            crate::codemap::worked(self.blocks[from..].iter().filter(|b| b.kind == Kind::Tool).filter_map(|b| Some((b.tool.as_deref()?, b.input.as_ref()?))))
+        });
+        let (scope, check) = (self.map_scope(), crate::checks::get("", &self.cwd));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wake = self.wake.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::codemap::card(&scope, worked.as_ref(), check.as_deref()));
+            wake();
+        });
+        self.hook_jobs.push((request_id.to_string(), event, rx));
+    }
+
     /// Whether a display tool's work is still going (a snapshot waits for it).
     pub fn working(&self) -> bool {
         !self.jobs.is_empty()
@@ -1572,6 +1652,22 @@ impl Session {
     /// Display tools' work that's done: Claude answered, what it shows kept for its result.
     fn finish_jobs(&mut self) -> bool {
         use std::sync::mpsc::TryRecvError;
+        // Project memory's cards: the hooks that asked for them answered.
+        let mut cards = Vec::new();
+        self.hook_jobs.retain(|(rid, event, rx)| match rx.try_recv() {
+            Ok(card) => {
+                cards.push((rid.clone(), event.clone(), card));
+                false
+            }
+            Err(TryRecvError::Empty) => true,
+            Err(TryRecvError::Disconnected) => {
+                cards.push((rid.clone(), event.clone(), None));
+                false
+            }
+        });
+        for (rid, event, card) in cards {
+            self.send(&protocol::hook_reply(&rid, &event, card.as_deref()));
+        }
         let mut done = Vec::new();
         self.jobs.retain(|j| match j.rx.try_recv() {
             Ok(d) => {
@@ -1694,6 +1790,13 @@ impl Session {
             }),
             // Only words for Claude; a path it names must be in the tab's sandbox.
             crate::manpage::TOOL => Box::new(move || crate::manpage::run(&input, sandbox.as_deref())),
+            crate::codemap::NAME => {
+                let scope = self.map_scope();
+                Box::new(move || {
+                    let (text, is_error) = crate::codemap::lookup(&input, &scope);
+                    Done { text, is_error, panel: None }
+                })
+            }
             "local_docs" => {
                 let policy = self.sandbox.clone();
                 Box::new(move || {
@@ -1814,12 +1917,16 @@ impl Session {
             _ if server != HANDOFF_SERVER => {
                 serde_json::json!({"jsonrpc": "2.0", "id": id.clone().unwrap_or(Value::Null), "error": {"code": -32601, "message": "unknown server"}})
             }
-            ("initialize", _) => reply(serde_json::json!({
-                "protocolVersion": m["params"].get("protocolVersion").cloned().unwrap_or_else(|| "2025-06-18".into()),
-                "capabilities": {"tools": {"listChanged": true}},
-                "serverInfo": {"name": "crud-code", "version": env!("CARGO_PKG_VERSION")},
-                "instructions": if self.tool_off("local_docs") { INSTRUCTIONS.to_string() } else { format!("{INSTRUCTIONS} {DOCS_FIRST}") }
-            })),
+            ("initialize", _) => {
+                let said = [Some(INSTRUCTIONS), (!self.tool_off("local_docs")).then_some(DOCS_FIRST), (!self.tool_off(crate::codemap::NAME)).then_some(MAP_FIRST)];
+                let instructions = said.into_iter().flatten().collect::<Vec<_>>().join(" ");
+                reply(serde_json::json!({
+                    "protocolVersion": m["params"].get("protocolVersion").cloned().unwrap_or_else(|| "2025-06-18".into()),
+                    "capabilities": {"tools": {"listChanged": true}},
+                    "serverInfo": {"name": "crud-code", "version": env!("CARGO_PKG_VERSION")},
+                    "instructions": instructions
+                }))
+            }
             ("tools/list", _) => {
                 let mut tools = vec![
                     show_files_tool(),
@@ -1835,7 +1942,7 @@ impl Session {
                 if crate::packages::available() {
                     tools.push(crate::packages::definition());
                 }
-                tools.extend([crate::system::definition(), crate::network::definition(), crate::jsonview::definition(), crate::docs::definition()]);
+                tools.extend([crate::system::definition(), crate::network::definition(), crate::jsonview::definition(), crate::docs::definition(), crate::codemap::definition()]);
                 if self.about_tool {
                     tools.push(about_tool());
                 }
@@ -2018,6 +2125,10 @@ impl Session {
     fn apply(&mut self, m: Msg) {
         match m {
             Msg::InitReply(r) => {
+                // Project memory's map, ready before the first prompt asks for it.
+                if !self.tool_off(crate::codemap::NAME) && !self.elsewhere() {
+                    crate::codemap::warm(self.map_scope());
+                }
                 if let Some(pm) = &r.permission_mode {
                     self.permission_mode = pm.clone();
                 }
@@ -2262,6 +2373,7 @@ impl Session {
                 }
             }
             Msg::Mcp { request_id, server, message } => self.mcp(request_id, server, message),
+            Msg::Hook { request_id, callback_id, input } => self.hook(&request_id, &callback_id, &input),
             // Crud-Code's own tools are gated by Crud-Code (the handoff prompt), whatever the mode.
             // (show_files, show_git and the like only show the user something: nothing to ask.)
             // (ask_scratch starts a conversation: asked as Claude Code asks, unless allowed.)
@@ -2379,7 +2491,10 @@ impl Session {
             }
             Msg::ThinkingTokens(t) => self.think_est = t,
             Msg::System { subtype, raw } => match subtype.as_str() {
-                "compact_boundary" => self.note(Kind::Sys, "↯ context compacted"),
+                "compact_boundary" => {
+                    self.note(Kind::Sys, "↯ context compacted");
+                    self.compacted_at = self.blocks.len();
+                }
                 "background_tasks_changed" => {
                     let s = |t: &Value, k: &str| t.get(k).and_then(Value::as_str).unwrap_or("").to_string();
                     self.tasks = raw
@@ -3709,6 +3824,51 @@ mod tests {
         feed(&mut s, json!({"type":"system","subtype":"hook_response","hook_name":"PreToolUse:Bash","output":"blocked rm -rf\n","exit_code":2,"outcome":"error"}));
         assert_eq!(s.blocks.last().unwrap().text, "PreToolUse:Bash hook failed (exit 2): blocked rm -rf");
         assert_eq!(human_secs(185.0), "3m 5s");
+    }
+
+    #[test]
+    fn project_memorys_card_comes_at_the_first_prompt_and_after_a_compaction() {
+        let dir = std::env::temp_dir().join(format!("crud-map-hook-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/main.rs"), "//! The app.\nfn main() {}\nfn helper() {}\n").unwrap();
+        let mut s = sinking();
+        (s.cwd, s.account.config_dir) = (dir.clone(), Some(dir.join("account")));
+        let hook = |id: &str, input: Value| json!({"type":"control_request","request_id":id,"request":{"subtype":"hook_callback","callback_id":MAP_HOOK,"input":input}});
+        let answer = |s: &mut Session| -> Value {
+            let t0 = std::time::Instant::now();
+            while !s.hook_jobs.is_empty() {
+                assert!(t0.elapsed() < std::time::Duration::from_secs(10), "the card comes");
+                s.finish_jobs();
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let sent = std::mem::take(s.sink.as_mut().unwrap());
+            sent.into_iter().rfind(|m| m["type"] == "control_response").unwrap()["response"].clone()
+        };
+        let prompt = json!({"hook_event_name":"UserPromptSubmit","prompt":"hi"});
+        feed(&mut s, hook("h1", prompt.clone()));
+        let a = answer(&mut s);
+        assert_eq!(a["request_id"], "h1");
+        let card = a["response"]["hookSpecificOutput"]["additionalContext"].as_str().unwrap().to_string();
+        assert!(card.contains("Most active files:\nsrc/main.rs (3 lines): The app."), "{card}");
+        // Not again while the context still has it.
+        feed(&mut s, hook("h2", prompt.clone()));
+        assert_eq!(answer(&mut s)["response"], json!({}));
+        // After a compaction: again, with where what was worked on is now.
+        for (tool, input) in [("Read", json!({"file_path": dir.join("src/main.rs")})), ("Grep", json!({"pattern": "fn helper"}))] {
+            let mut b = Block::new(Kind::Tool, tool);
+            (b.tool, b.input) = (Some(tool.into()), Some(input));
+            s.push(b);
+        }
+        feed(&mut s, hook("h3", json!({"hook_event_name":"SessionStart","source":"compact"})));
+        let card = answer(&mut s)["response"]["hookSpecificOutput"]["additionalContext"].as_str().unwrap().to_string();
+        assert!(card.contains("Before the compaction you worked in (where things are now):\nsrc/main.rs: helper 3-3\n"), "{card}");
+        feed(&mut s, json!({"type":"system","subtype":"compact_boundary"}));
+        assert_eq!(s.compacted_at, s.blocks.len());
+        // Switched off: nothing added.
+        s.set_tools_off(&["lookup".into()]);
+        feed(&mut s, hook("h4", json!({"hook_event_name":"SessionStart","source":"clear"})));
+        assert_eq!(answer(&mut s)["response"], json!({}));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

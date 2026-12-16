@@ -5145,6 +5145,11 @@ pub(crate) fn tool_about(name: &str) -> (&'static str, &'static str, &'static st
             "man pages, C and C++ declarations from the installed headers (or the running kernel's), and PowerShell help, looked up here before Claude goes online: for the versions installed.",
             "what does O_NONBLOCK do here?",
         ),
+        "lookup" => (
+            "Project memory",
+            "a map of the project's code kept on this computer as files change: Claude finds several definitions in one call, and gets its bearings at the start and after each compaction.",
+            "where is Session::mcp?",
+        ),
         "crud_code" => ("Crud-Code itself", "what Crud-Code can do, and how it stands: accounts, this tab, the other computers and why one won't connect.", "why won't my other computer connect?"),
         "ask_scratch" => ("Scratch tabs", "a task handed to a new scratch tab you can watch and steer, its answer back here, instead of a sub-agent.", "research this in a scratch tab"),
         _ => ("", "", ""),

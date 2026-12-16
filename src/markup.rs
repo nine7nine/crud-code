@@ -936,6 +936,7 @@ fn tool(o: &mut Out, b: &Block, expand: bool) {
         crate::network::TOOL => named(&mut head, "Network", &sanitize(&crate::network::summary(&input))),
         crate::jsonview::TOOL => named(&mut head, "JSON", &sanitize(&crate::jsonview::summary(&input))),
         crate::docs::TOOL => named(&mut head, "Docs", &sanitize(&crate::docs::summary(&input))),
+        crate::codemap::TOOL => named(&mut head, "Lookup", &sanitize(&crate::codemap::summary(&input))),
         "mcp__crud__man_page" => named(&mut head, "Man", &s("name")),
         crate::table::TOOL => {
             let what = [s("title"), s("path")].into_iter().find(|v| !v.is_empty()).unwrap_or_else(|| "a table".into());

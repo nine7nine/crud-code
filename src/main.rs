@@ -20,6 +20,7 @@ mod browser;
 mod checks;
 mod chrome;
 mod closing;
+mod codemap;
 mod config;
 mod copy;
 mod desk;

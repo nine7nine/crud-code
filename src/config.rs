@@ -204,6 +204,7 @@ pub const TOOLS: &[&str] = &[
     "show_network",
     "show_json",
     "local_docs",
+    "lookup",
     "crud_code",
     "ask_scratch",
 ];

@@ -74,7 +74,7 @@ pub fn ask(account: usize, o: &SpawnOpts) -> Plan {
             return plan;
         }
     };
-    e.send(&crate::protocol::initialize_with("usage-init", &[]));
+    e.send(&crate::protocol::initialize_with("usage-init", &[], serde_json::json!({})));
     e.send(&json!({"type": "control_request", "request_id": "usage", "request": {"subtype": "get_usage"}}));
     let end = Instant::now() + Duration::from_secs(30);
     while Instant::now() < end {
