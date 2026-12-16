@@ -2823,6 +2823,11 @@ impl App {
                     let tabs: Vec<sidebar::HostTab> = tabs.into_iter().filter(|t| !open(r, t.id)).collect();
                     return (!tabs.is_empty()).then(|| sidebar::HostInfo { index, name: "This computer's host".into(), note: String::new(), tabs, away: false });
                 }
+                // Another computer only while it's connected (or a tab here is on it).
+                let used = self.panes.iter().any(|p| p.s.link().is_some_and(|l| Arc::ptr_eq(&l.remote, r)));
+                if r.standing() != host::Standing::Up && !used {
+                    return None;
+                }
                 let note = match r.standing() {
                     host::Standing::Up | host::Standing::Off => String::new(),
                     host::Standing::Connecting => "Connecting…".into(),
