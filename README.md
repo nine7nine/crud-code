@@ -12,7 +12,10 @@ desktop app. Written in Rust on SDL3, with OpenGL (or Vulkan), on Wayland.
 - **Two accounts, one window:** personal (`~/.claude`) and work (`~/.claude-work`) tabs, each
   with its own login.
 - **Sandboxes:** each account sees as much of the computer as you choose (bubblewrap): only its
-  own folders, everything but the other accounts, or everything.
+  own folders, everything but the other accounts, or everything. Kept to its own folders, an
+  account has a home of its own, so what it logs into stays logged in, apart from yours; the links
+  its programs open (`az login`, `gcloud auth login`…) and their windows come out through
+  Crud-Code, asked about in the tab or terminal first.
 - **Handoffs:** `/send` passes a message to another tab, across accounts, and you see it before
   it goes.
 - **Launcher and sessions:**

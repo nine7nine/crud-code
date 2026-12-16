@@ -32,10 +32,13 @@ pub fn features() -> String {
 /// How it stands, as tab `s` sees it: a window's tab (`hosts`: its computers), or a host's (None).
 pub fn status(cfg: &Config, hosts: Option<&[Arc<Remote>]>, s: &Session) -> String {
     let mut t = format!("Crud-Code {}. Its settings: {}; its state: {}.\n", env!("CARGO_PKG_VERSION"), tilde(&config::config_path()), tilde(&config::state_dir()));
-    let sandbox = |a: &config::Account| match cfg.sandbox_for(a).mode {
-        SandboxMode::Off => "not sandboxed",
-        SandboxMode::HideOthers => "sandboxed: everything but the other accounts' folders",
-        SandboxMode::OwnFolders => "sandboxed: only its own folders",
+    let sandbox = |a: &config::Account| {
+        let sb = cfg.sandbox_for(a);
+        match sb.mode {
+            SandboxMode::Off => "not sandboxed".to_string(),
+            SandboxMode::HideOthers => "sandboxed: everything but the other accounts' folders".to_string(),
+            SandboxMode::OwnFolders => format!("sandboxed: only its own folders, its home its own ({}); links to the browser: {}, windows: {}", tilde(&a.home_dir()), sb.links.key(), sb.windows.key()),
+        }
     };
     // This tab.
     let mut tab = format!("\nThis tab: the {} account ({}), in {}", s.account.name, tilde(&s.account.dir()), tilde(&s.cwd));
@@ -45,7 +48,7 @@ pub fn status(cfg: &Config, hosts: Option<&[Arc<Remote>]>, s: &Session) -> Strin
     if let Some(w) = &s.worktree {
         let _ = write!(tab, ", in a git worktree of {}", tilde(&w.top));
     }
-    let _ = write!(tab, "; {}", if s.sandbox.is_some() { sandbox(&s.account) } else { "not sandboxed" });
+    let _ = write!(tab, "; {}", if s.sandbox.is_some() { sandbox(&s.account) } else { "not sandboxed".into() });
     if !s.model.is_empty() {
         let _ = write!(tab, "; model {}", s.model);
     }

@@ -1912,7 +1912,7 @@ fn terminal_there(account: &str, dir: &Path) -> i32 {
         eprintln!("crud-code: {account}'s terminals run sandboxed, but bubblewrap (bwrap) isn't installed here");
         return 1;
     }
-    let mut l = crate::terminal::launch(&cfg, a, &dir, policy.as_ref(), &crate::terminal::user_shell());
+    let mut l = crate::terminal::launch(&cfg, a, &dir, policy.as_ref(), None, &crate::terminal::user_shell());
     // A login shell, as ssh's are.
     l.args.push("-l".into());
     let e = Command::new(&l.program).args(&l.args).current_dir(l.dir.as_deref().unwrap_or(&dir)).exec();

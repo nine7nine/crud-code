@@ -27,7 +27,7 @@
 //!   "graphics": "auto",
 //!   "sandbox": {
 //!     "accounts": {
-//!       "work":     { "mode": "own_folders", "allow": ["~/Work/shared"], "allow_ro": ["~/Work/reference"], "sign_commits": true },
+//!       "work":     { "mode": "own_folders", "allow": ["~/Work/shared"], "allow_ro": ["~/Work/reference"], "sign_commits": true, "links": "ask", "windows": "never" },
 //!       "personal": { "mode": "hide_others", "hide": ["~/Documents/taxes"] }
 //!     }
 //!   }
@@ -37,8 +37,10 @@
 //! `sandbox` (Linux, bubblewrap), per account, in one of three modes:
 //! - `own_folders`: its engine sees the system read-only and, of your home, only its own config
 //!   directory, the tab's folder, the folders mapped to it, `allow` (read-write) and a few
-//!   toolchain folders plus `allow_ro` (read-only). `sign_commits` lets it sign through gpg-agent
-//!   outside (the keys stay out).
+//!   toolchain folders plus `allow_ro` (read-only). Its home (`~`) is its own, kept between tabs:
+//!   `<account dir>/home`. `sign_commits` lets it sign through gpg-agent outside (the keys stay
+//!   out); `links` ("ask", "always", "never") whether links it opens reach your browser, and
+//!   `windows` whether its programs may open windows (see door.rs).
 //! - `hide_others`: everything but the other accounts' directories and folders, and `hide`.
 //! - `off`: everything you can see.
 //!
@@ -46,7 +48,8 @@
 //! `"work": false`, with the global `allow`/`allow_ro`; personal ones `off`, or `hide_others` with
 //! `"personal_hides_work": true`; `sign_commits` for all. An entry's missing keys come from there
 //! too. Work accounts, and any account in `own_folders` (the keyring is out of reach there), get
-//! their own GitHub CLI login: `GH_CONFIG_DIR` is `<account dir>/gh` (Settings logs it in).
+//! their own GitHub CLI login, in their own home: `GH_CONFIG_DIR` is
+//! `<account dir>/home/.config/gh` (Settings logs it in).
 //!
 //! An account is a Claude Code login: its own config directory (`CLAUDE_CONFIG_DIR`; null is the
 //! default `~/.claude`), so its own credentials, settings, memory and session history. `folders`
@@ -74,6 +77,14 @@ impl Account {
     }
     pub fn is_work(&self) -> bool {
         self.work
+    }
+    /// Its own home, which its sandbox (own_folders) shows as `~`, kept between tabs.
+    pub fn home_dir(&self) -> PathBuf {
+        self.dir().join("home")
+    }
+    /// Its GitHub CLI login (work accounts, and any in own_folders): where gh looks in its home.
+    pub fn gh_dir(&self) -> PathBuf {
+        self.home_dir().join(".config/gh")
     }
     /// Where this account keeps the session transcripts for `cwd` (what `--resume` picks from).
     pub fn projects_dir(&self, cwd: &Path) -> PathBuf {
@@ -328,13 +339,47 @@ pub struct Sandbox {
     pub personal_hides_work: bool,
     /// Work engines sign commits through gpg-agent outside the sandbox.
     pub sign_commits: bool,
+    /// Links opened in a sandbox reach the browser (own_folders).
+    pub links: Grant,
+    /// Programs in a sandbox open windows (own_folders).
+    pub windows: Grant,
     /// Per account, by name (overrides the keys above for it).
     pub accounts: BTreeMap<String, SandboxEntry>,
 }
 
 impl Default for Sandbox {
     fn default() -> Sandbox {
-        Sandbox { work: true, allow: Vec::new(), allow_ro: Vec::new(), personal_hides_work: false, sign_commits: true, accounts: BTreeMap::new() }
+        Sandbox { work: true, allow: Vec::new(), allow_ro: Vec::new(), personal_hides_work: false, sign_commits: true, links: Grant::Ask, windows: Grant::Ask, accounts: BTreeMap::new() }
+    }
+}
+
+/// Whether something a sandbox asks of the desktop is let through (door.rs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Grant {
+    Ask,
+    Always,
+    Never,
+}
+
+impl Grant {
+    pub const ALL: [Grant; 3] = [Grant::Ask, Grant::Always, Grant::Never];
+    /// As config.json spells it.
+    pub fn key(self) -> &'static str {
+        match self {
+            Grant::Ask => "ask",
+            Grant::Always => "always",
+            Grant::Never => "never",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Grant> {
+        Grant::ALL.into_iter().find(|g| g.key() == s)
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Grant::Ask => "Ask",
+            Grant::Always => "Always",
+            Grant::Never => "Never",
+        }
     }
 }
 
@@ -376,6 +421,10 @@ pub struct AccountSandbox {
     pub hide: Vec<PathBuf>,
     /// It signs commits through gpg-agent outside (own_folders).
     pub sign_commits: bool,
+    /// Links it opens reach your browser (own_folders).
+    pub links: Grant,
+    /// Its programs open windows (own_folders).
+    pub windows: Grant,
 }
 
 /// An account's entry in `sandbox.accounts`: what it sets (the rest is the global keys').
@@ -386,6 +435,8 @@ pub struct SandboxEntry {
     pub allow_ro: Option<Vec<PathBuf>>,
     pub hide: Option<Vec<PathBuf>>,
     pub sign_commits: Option<bool>,
+    pub links: Option<Grant>,
+    pub windows: Option<Grant>,
 }
 
 impl Default for Handoff {
@@ -401,6 +452,8 @@ struct RawSandbox {
     allow_ro: Option<Vec<String>>,
     personal_hides_work: Option<bool>,
     sign_commits: Option<bool>,
+    links: Option<String>,
+    windows: Option<String>,
     accounts: Option<BTreeMap<String, RawSandboxEntry>>,
 }
 
@@ -411,6 +464,8 @@ struct RawSandboxEntry {
     allow_ro: Option<Vec<String>>,
     hide: Option<Vec<String>>,
     sign_commits: Option<bool>,
+    links: Option<String>,
+    windows: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -519,8 +574,8 @@ pub fn known_keys(path: &[&str]) -> Option<&'static [&'static str]> {
         ["custom_theme"] => &CUSTOM_THEME_KEYS,
         ["text_colours_custom_dark"] | ["text_colours_custom_light"] => &crate::theme::ROLES,
         ["handoff"] => &["enabled", "approve_out", "approve_back", "returns"],
-        ["sandbox"] => &["work", "allow", "allow_ro", "personal_hides_work", "sign_commits", "accounts"],
-        ["sandbox", "accounts", _] => &["mode", "allow", "allow_ro", "hide", "sign_commits"],
+        ["sandbox"] => &["work", "allow", "allow_ro", "personal_hides_work", "sign_commits", "links", "windows", "accounts"],
+        ["sandbox", "accounts", _] => &["mode", "allow", "allow_ro", "hide", "sign_commits", "links", "windows"],
         _ => return None,
     })
 }
@@ -606,6 +661,21 @@ pub fn migrate() {
     }
 }
 
+/// An account's GitHub CLI login moves into its own home (`<account dir>/gh` before 0.28), where
+/// gh finds it in its sandbox without being told.
+pub fn move_gh_logins(cfg: &Config) {
+    for a in &cfg.accounts {
+        let (old, new) = (a.dir().join("gh"), a.gh_dir());
+        if !old.is_dir() || new.exists() {
+            continue;
+        }
+        let moved = crate::door::make_private(&a.home_dir()).and_then(|_| std::fs::create_dir_all(new.parent().unwrap_or(&new))).and_then(|_| std::fs::rename(&old, &new));
+        if let Err(e) = moved {
+            eprintln!("crud-code: couldn't move {} to {}: {e}", tilde(&old), tilde(&new));
+        }
+    }
+}
+
 impl Config {
     /// The terminals' colours are the desktop terminal's (not Crud-Code's).
     pub fn terminal_standard(&self) -> bool {
@@ -672,6 +742,8 @@ impl Config {
             allow_ro: sb.allow_ro.unwrap_or_default().iter().map(|p| expand(p)).collect(),
             personal_hides_work: sb.personal_hides_work.unwrap_or(false),
             sign_commits: sb.sign_commits.unwrap_or(true),
+            links: sb.links.as_deref().and_then(Grant::parse).unwrap_or(Grant::Ask),
+            windows: sb.windows.as_deref().and_then(Grant::parse).unwrap_or(Grant::Ask),
             accounts: sb
                 .accounts
                 .unwrap_or_default()
@@ -679,7 +751,17 @@ impl Config {
                 .map(|(name, e)| {
                     let paths = |v: Option<Vec<String>>| v.map(|v| v.iter().map(|p| expand(p)).collect());
                     // An unknown mode is left to the default (Settings won't write one).
-                    (name, SandboxEntry { mode: e.mode.as_deref().and_then(SandboxMode::parse), allow: paths(e.allow), allow_ro: paths(e.allow_ro), hide: paths(e.hide), sign_commits: e.sign_commits })
+                    let grant = |g: Option<String>| g.as_deref().and_then(Grant::parse);
+                    let entry = SandboxEntry {
+                        mode: e.mode.as_deref().and_then(SandboxMode::parse),
+                        allow: paths(e.allow),
+                        allow_ro: paths(e.allow_ro),
+                        hide: paths(e.hide),
+                        sign_commits: e.sign_commits,
+                        links: grant(e.links),
+                        windows: grant(e.windows),
+                    };
+                    (name, entry)
                 })
                 .collect(),
         };
@@ -739,6 +821,8 @@ impl Config {
                 allow_ro: g.allow_ro.clone(),
                 hide: Vec::new(),
                 sign_commits: g.sign_commits,
+                links: g.links,
+                windows: g.windows,
             }
         } else {
             AccountSandbox {
@@ -747,6 +831,8 @@ impl Config {
                 allow_ro: Vec::new(),
                 hide: Vec::new(),
                 sign_commits: g.sign_commits,
+                links: g.links,
+                windows: g.windows,
             }
         };
         let Some(e) = g.accounts.get(&a.name) else { return base };
@@ -756,6 +842,8 @@ impl Config {
             allow_ro: e.allow_ro.clone().unwrap_or(base.allow_ro),
             hide: e.hide.clone().unwrap_or(base.hide),
             sign_commits: e.sign_commits.unwrap_or(base.sign_commits),
+            links: e.links.unwrap_or(base.links),
+            windows: e.windows.unwrap_or(base.windows),
         }
     }
 
@@ -813,6 +901,39 @@ mod tests {
             contrast: None,
             terminal_colours: None,
         }
+    }
+
+    #[test]
+    fn grants_are_read_per_account_with_ask_by_default() {
+        let dir = std::env::temp_dir().join(format!("crud-grants-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        std::fs::write(&path, r#"{"accounts": {"work": {"config_dir": "/w", "role": "work"}}, "sandbox": {"windows": "never", "accounts": {"work": {"links": "always", "windows": "bogus"}}}}"#)
+            .unwrap();
+        let c = Config::load_from(&path);
+        let w = c.sandbox_for(c.account("work").unwrap());
+        assert_eq!((w.links, w.windows), (Grant::Always, Grant::Never));
+        assert_eq!(c.account("work").unwrap().gh_dir(), PathBuf::from("/w/home/.config/gh"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_github_login_moves_into_the_accounts_home() {
+        let dir = std::env::temp_dir().join(format!("crud-ghmove-{}", std::process::id()));
+        let acct = dir.join(".claude-work");
+        std::fs::create_dir_all(acct.join("gh")).unwrap();
+        std::fs::write(acct.join("gh/hosts.yml"), "github.com: {}").unwrap();
+        let mut c = Config::load_from(&dir.join("none.json"));
+        c.accounts = vec![Account { name: "work".into(), config_dir: Some(acct.clone()), work: true }];
+        move_gh_logins(&c);
+        assert_eq!(std::fs::read_to_string(acct.join("home/.config/gh/hosts.yml")).unwrap(), "github.com: {}");
+        assert!(!acct.join("gh").exists());
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(acct.join("home")).unwrap().permissions().mode() & 0o777, 0o700);
+        // Once moved, nothing more happens.
+        move_gh_logins(&c);
+        assert!(acct.join("home/.config/gh/hosts.yml").is_file());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

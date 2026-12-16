@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 
-use crate::config::{self, Account, Config, SandboxMode};
+use crate::config::{self, Account, Config, Grant, SandboxMode};
 use crate::desk::{BIG, BODY, Btn, Desk, Look, Rect, SMALL, TITLE, mix};
 use crate::editor::Editor;
 use crate::engine::{SCRUBBED_ENV, Waker};
@@ -446,6 +446,8 @@ enum Act {
     SbMode(usize),
     /// Account `n` signs commits from inside its sandbox.
     SbSign(usize),
+    /// Account `n`'s `links` or `windows` (door.rs).
+    SbGrant(usize, &'static str),
     /// Entry `i` of account `acct`'s `list` ("allow", "allow_ro" or "hide").
     SbPath {
         acct: usize,
@@ -1384,7 +1386,8 @@ impl Settings {
 
     /// Log work account `ai`'s tabs in to GitHub, in a terminal: `gh auth login` with a pasted
     /// token, run inside the account's sandbox (so gh can't reach the login in your keyring, let
-    /// alone replace it), saved in `<account dir>/gh`, where its tabs look (GH_CONFIG_DIR).
+    /// alone replace it), saved in its own home (`<account dir>/home/.config/gh`), where its tabs
+    /// look (GH_CONFIG_DIR).
     fn github_login(&mut self, ai: usize) {
         let Some(a) = self.cfg.accounts.get(ai).cloned() else { return };
         if self.cfg.sandbox_for(&a).mode != SandboxMode::OwnFolders {
@@ -1393,7 +1396,7 @@ impl Settings {
         if !crate::sandbox::available() {
             return self.say("bubblewrap (bwrap) isn't installed, so this can't run sandboxed.", COL_ERR);
         }
-        let gh = self.acct_dir(&a).join("gh");
+        let gh = self.acct_dir(&a).join("home/.config/gh");
         if let Err(e) = fs::create_dir_all(&gh) {
             return self.say(format!("couldn't make {}: {e}", self.tilde(&gh)), COL_ERR);
         }
@@ -1982,7 +1985,25 @@ impl Settings {
                     "sandbox.accounts.<name>.sign_commits: sign commits with your gpg key through the gpg-agent outside the sandbox. The key never goes in; if a passphrase is needed, the prompt shows on your desktop as usual.",
                     vec![Widget::Toggle { on: sb.sign_commits, act: Act::SbSign(ai) }],
                 ));
-                let gh = self.acct_dir(a).join("gh");
+                let grants: Vec<String> = Grant::ALL.iter().map(|g| g.label().to_string()).collect();
+                for (key, title, help, now) in [
+                    (
+                        "links",
+                        "Links",
+                        "sandbox.accounts.<name>.links: links its programs open (az login, gcloud, npm login…) go to your browser through Crud-Code. Only web links; ask shows each one in its tab first.",
+                        sb.links,
+                    ),
+                    (
+                        "windows",
+                        "Windows",
+                        "sandbox.accounts.<name>.windows: its programs may open windows on your desktop (Wayland only). Ask asks the first time in each tab or terminal.",
+                        sb.windows,
+                    ),
+                ] {
+                    let sel = Grant::ALL.iter().position(|g| *g == now);
+                    v.push(Row::control(title, help, vec![Widget::Pills { opts: grants.clone(), sel, act: Act::SbGrant(ai, key) }]));
+                }
+                let gh = self.acct_dir(a).join("home/.config/gh");
                 let set = gh.join("hosts.yml").is_file();
                 let (note, col) =
                     if set { (format!("Logged in · kept in {}", self.tilde(&gh)), COL_OK) } else { ("Not set up: its tabs can't pull or push private repositories".to_string(), COL_WARN) };
@@ -3385,6 +3406,10 @@ impl Settings {
             },
             Act::SbSign(ai) => match toggle(&how) {
                 Some(on) => self.sb_set(ai, "sign_commits", json!(on)),
+                None => SetFx::default(),
+            },
+            Act::SbGrant(ai, key) => match pick(&how).and_then(|i| Grant::ALL.get(i).copied()) {
+                Some(g) => self.sb_set(ai, key, json!(g.key())),
                 None => SetFx::default(),
             },
             Act::SbPath { acct, list, i } => self.sb_path(acct, list, Some(i), text(&how)),
@@ -5278,10 +5303,14 @@ pub(crate) fn check_config(v: &Value) -> Result<(), String> {
     fn flag(x: Option<&Value>) -> bool {
         x.is_none_or(|x| x.is_null() || x.is_boolean())
     }
+    fn grant(x: Option<&Value>) -> bool {
+        x.is_none_or(|x| x.is_null() || x.as_str().is_some_and(|g| Grant::parse(g).is_some()))
+    }
     is("sandbox", |s| {
         s.as_object().is_some_and(|s| {
             ["work", "personal_hides_work", "sign_commits"].iter().all(|k| flag(s.get(*k)))
                 && ["allow", "allow_ro"].iter().all(|k| strings(s.get(*k)))
+                && ["links", "windows"].iter().all(|k| grant(s.get(*k)))
                 && s.get("accounts").is_none_or(|a| {
                     a.as_object().is_some_and(|a| {
                         a.values().all(|e| {
@@ -5289,6 +5318,7 @@ pub(crate) fn check_config(v: &Value) -> Result<(), String> {
                                 e.get("mode").is_none_or(|m| m.as_str().is_some_and(|m| SandboxMode::parse(m).is_some()))
                                     && ["allow", "allow_ro", "hide"].iter().all(|k| strings(e.get(*k)))
                                     && flag(e.get("sign_commits"))
+                                    && ["links", "windows"].iter().all(|k| grant(e.get(*k)))
                             })
                         })
                     })
@@ -5301,6 +5331,31 @@ pub(crate) fn check_config(v: &Value) -> Result<(), String> {
 /// Normalise a path's spelling (no `.`, no trailing slash) without touching the disk.
 fn clean(p: &Path) -> PathBuf {
     p.components().collect()
+}
+
+/// Account `account`'s `key` ("links", "windows") in config.json at `path`, as a tab's
+/// "always" answer sets it: checked as Settings checks it, the old file kept as config.json.bak.
+pub fn set_grant(path: &Path, cfg: &Config, account: &str, key: &str, g: Grant) -> Result<(), String> {
+    let (mut root, orig) = match fs::read_to_string(path) {
+        Ok(s) => match serde_json::from_str::<Value>(&s) {
+            Ok(v) if v.is_object() => (v, Some(s)),
+            _ => return Err("config.json isn't valid JSON".into()),
+        },
+        Err(e) if e.kind() == ErrorKind::NotFound => (seed_config(cfg, &config::home()), None),
+        Err(e) => return Err(e.to_string()),
+    };
+    let m = root.as_object_mut().ok_or("config.json isn't an object")?;
+    obj(obj(obj(m, "sandbox")?, "accounts")?, account)?.insert(key.into(), json!(g.key()));
+    let text = pretty(&root, orig.as_deref());
+    serde_json::from_str::<Value>(&text).map_err(|e| e.to_string()).and_then(|v| check_config(&v))?;
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let target = resolve(path);
+    if target.exists() {
+        fs::copy(&target, bak_of(&target)).map_err(|e| e.to_string())?;
+    }
+    write_atomic(&target, text.as_bytes()).map_err(|e| e.to_string())
 }
 
 pub(crate) fn bak_of(p: &Path) -> PathBuf {
@@ -5720,6 +5775,24 @@ mod tests {
         // A hand-edited colour that isn't one is refused, not written.
         assert!(check_config(&json!({"custom_theme": {"accent": "orange"}})).is_err());
         assert!(check_config(&json!({"text_colours_custom_light": {"text": "#fff"}})).is_ok());
+    }
+
+    /// A tab's "always" answer: saved for its account only, as Settings would, the old file kept.
+    #[test]
+    fn an_always_answer_is_saved_for_its_account() {
+        let dir = std::env::temp_dir().join(format!("crud-grant-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        fs::write(&path, "{\n  \"theme\": \"Crud-Code\"\n}\n").unwrap();
+        let cfg = Config::load_from(&path);
+        set_grant(&path, &cfg, "work", "windows", Grant::Always).unwrap();
+        let v: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(v["sandbox"]["accounts"]["work"], json!({"windows": "always"}));
+        assert_eq!(v["theme"], json!("Crud-Code"));
+        assert!(bak_of(&path).is_file());
+        assert!(check_config(&json!({"sandbox": {"accounts": {"work": {"links": "sometimes"}}}})).is_err());
+        assert!(check_config(&json!({"sandbox": {"links": "never", "accounts": {"work": {"windows": "ask"}}}})).is_ok());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -6216,7 +6289,7 @@ mod tests {
     fn github_login_live_keeps_out_of_the_keyring() {
         let root = std::env::temp_dir().join(format!("crud-gh-{}", std::process::id()));
         let acct = root.join("work-acct");
-        fs::create_dir_all(acct.join("gh")).unwrap();
+        fs::create_dir_all(acct.join("home/.config/gh")).unwrap();
         let cfg = Config {
             claude_bin: None,
             accounts: vec![Account { name: "work".into(), config_dir: Some(acct.clone()), work: true }],
@@ -6254,7 +6327,7 @@ mod tests {
             terminal_colours: None,
         };
         let a = cfg.accounts[0].clone();
-        let gh = acct.join("gh");
+        let gh = acct.join("home/.config/gh");
         let p = crate::sandbox::policy(&cfg, &a, &gh, &[]).unwrap();
         let bwrap = crate::sandbox::bwrap_args(&p, &config::home(), crate::sandbox::uid());
         // In there, your own GitHub login (in the keyring) isn't found.

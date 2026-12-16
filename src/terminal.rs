@@ -121,11 +121,12 @@ pub struct Launch {
 
 /// How `account`'s shell starts in `cwd`: in its sandbox if `policy` says it has one (bwrap, as
 /// its engines; see sandbox.rs), else as it is. Either way with its config directory, its own
-/// GitHub CLI login where its engines have one, and without the API key variables.
-pub fn launch(cfg: &Config, account: &Account, cwd: &Path, policy: Option<&Policy>, shell: &str) -> Launch {
+/// GitHub CLI login where its engines have one, and without the API key variables. A sandbox's
+/// `door` lets its links (and windows) out.
+pub fn launch(cfg: &Config, account: &Account, cwd: &Path, policy: Option<&Policy>, door: Option<&crate::door::Door>, shell: &str) -> Launch {
     let s = |p: &Path| p.to_string_lossy().into_owned();
     let own = cfg.sandbox_for(account).mode == SandboxMode::OwnFolders;
-    let gh = (account.is_work() || own).then(|| s(&account.dir().join("gh")));
+    let gh = (account.is_work() || own).then(|| s(&account.gh_dir()));
     let config_dir = account.config_dir.as_deref().map(s);
     match policy {
         Some(p) => {
@@ -134,6 +135,9 @@ pub fn launch(cfg: &Config, account: &Account, cwd: &Path, policy: Option<&Polic
             // with what's outside; this one is the sandbox's own, so typing into it (TIOCSTI) only
             // reaches this shell.
             let mut a: Vec<String> = sandbox::bwrap_args(p, &crate::config::home(), sandbox::uid()).into_iter().filter(|x| x != "--new-session").collect();
+            if let Some(d) = door.filter(|_| p.kind == sandbox::Kind::Allow) {
+                a.extend(d.args(sandbox::uid()));
+            }
             for k in SCRUBBED_ENV {
                 a.extend(["--unsetenv".into(), k.to_string()]);
             }
@@ -184,6 +188,8 @@ pub struct Shell {
     /// What the shell calls itself (its title), if it says.
     pub title: String,
     pub sandboxed: bool,
+    /// Its sandbox's way out (links, windows), while it runs.
+    pub door: Option<crate::door::Door>,
     term: Arc<FairMutex<Term<Listener>>>,
     tx: EventLoopSender,
     rx: mpsc::Receiver<Event>,
@@ -281,6 +287,7 @@ impl Shell {
             cwd,
             title: String::new(),
             sandboxed: launch.sandboxed,
+            door: None,
             term,
             tx,
             rx,
@@ -416,6 +423,8 @@ pub enum StripHit {
     /// A tab's ×.
     Close(usize),
     New,
+    /// An option of the ask shown (door.rs).
+    Answer(usize),
 }
 
 /// Every terminal, whose are shown, the one in front, and where things were last drawn (for the
@@ -450,6 +459,27 @@ pub struct Terminals {
     pub pointer: (f32, f32),
     /// The usual sixteen colours rather than Crud-Code's (config: terminal_colours).
     pub standard: bool,
+    /// A terminal's sandbox asking for something (set and answered by main.rs).
+    pub ask: Option<TermAsk>,
+}
+
+/// What a terminal's sandbox asks, shown in the strip while its terminal's group is.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TermAsk {
+    pub id: u64,
+    /// The terminal asking (Shell::id).
+    pub shell: u64,
+    pub question: String,
+    pub options: Vec<String>,
+    /// When it was put up: a click that lands as it appears (meant for what was there) doesn't
+    /// answer it.
+    pub at: Instant,
+}
+
+impl TermAsk {
+    pub fn settled(&self) -> bool {
+        self.at.elapsed() >= Duration::from_millis(500)
+    }
 }
 
 /// What the terminals' pump found.
@@ -482,6 +512,7 @@ impl Terminals {
             group: None,
             tick: 0,
             warn: None,
+            ask: None,
         }
     }
 
@@ -510,9 +541,11 @@ impl Terminals {
         if policy.is_some() && !sandbox::available() {
             return Err(format!("{}'s terminals run sandboxed, but bubblewrap (bwrap) isn't installed", account.name));
         }
-        let l = launch(cfg, account, cwd, policy.as_ref(), &user_shell());
+        let door = policy.as_ref().filter(|p| p.kind == sandbox::Kind::Allow).and_then(|_| crate::door::Door::new(&account.name, cfg.sandbox_for(account).windows));
+        let l = launch(cfg, account, cwd, policy.as_ref(), door.as_ref(), &user_shell());
         let cell = (self.cell.0.round().max(1.0) as u16, self.cell.1.round().max(1.0) as u16);
-        let sh = Shell::start(owner, account.clone(), cwd.to_path_buf(), l, self.size, cell, self.wake.clone()).map_err(|e| format!("the shell didn't start: {e}"))?;
+        let mut sh = Shell::start(owner, account.clone(), cwd.to_path_buf(), l, self.size, cell, self.wake.clone()).map_err(|e| format!("the shell didn't start: {e}"))?;
+        sh.door = door;
         self.tabs.push(sh);
         self.group = owner;
         self.focus(self.tabs.len() - 1);
@@ -764,6 +797,21 @@ impl Terminals {
         }
         let plus = d.chip(x, cy, None, "+", false, d.look.accent);
         self.strip.push((plus, StripHit::New));
+        // An ask from one of these terminals' sandboxes: its question, then its options.
+        if let Some(ask) = self.ask.clone().filter(|a| self.tabs.iter().any(|t| t.id == a.shell && t.owner == self.group)) {
+            let work = self.tabs.iter().find(|t| t.id == ask.shell).is_some_and(|t| t.account.is_work());
+            let tint = if work { l.work } else { l.accent };
+            let room: f32 = ask.options.iter().enumerate().map(|(i, o)| d.chip_rect(0.0, cy, false, o, i == 0, 0.0).w + gap).sum();
+            let mut x = plus.r() + d.u(18.0);
+            let q = d.fit(&ask.question, desk::BODY, true, (r.r() - x - room - d.u(12.0)).max(d.u(40.0)));
+            x += d.text(x, cy, &q, desk::BODY, true, l.fg) + d.u(12.0);
+            for (i, o) in ask.options.iter().enumerate() {
+                let c = d.chip(x, cy, None, o, i == 0, if i + 1 == ask.options.len() { l.dim } else { tint });
+                self.strip.push((c, StripHit::Answer(i)));
+                x = c.r() + gap;
+            }
+            return;
+        }
         if let Some((w, at)) = &self.warn
             && at.elapsed() < WARN_FOR
         {
@@ -1223,7 +1271,7 @@ mod tests {
         let mut cfg = Config::load_from(Path::new("/nonexistent/crud-code/config.json"));
         cfg.accounts = vec![personal.clone(), work.clone()];
         // Personal, unsandboxed: env without the API keys, with Claude Code's default directory.
-        let l = launch(&cfg, &personal, Path::new("/p/site"), None, "/bin/bash");
+        let l = launch(&cfg, &personal, Path::new("/p/site"), None, None, "/bin/bash");
         assert_eq!(l.program, "env");
         assert!(!l.sandboxed);
         assert!(l.args.windows(2).any(|w| w == ["-u", "ANTHROPIC_API_KEY"]));
@@ -1231,14 +1279,14 @@ mod tests {
         assert_eq!(l.args.last().map(String::as_str), Some("/bin/bash"));
         // Work, sandboxed: bwrap with the engines' mounts, its own session kept (a shell needs its
         // terminal), its account's directory and GitHub login, started in the folder.
-        let p = Policy { kind: sandbox::Kind::Allow, rw: vec![PathBuf::from("/h/job")], ro: Vec::new(), hide: Vec::new(), gpg: None };
-        let l = launch(&cfg, &work, Path::new("/h/job"), Some(&p), "/bin/bash");
+        let p = Policy { kind: sandbox::Kind::Allow, rw: vec![PathBuf::from("/h/job")], ro: Vec::new(), hide: Vec::new(), gpg: None, home: None };
+        let l = launch(&cfg, &work, Path::new("/h/job"), Some(&p), None, "/bin/bash");
         assert_eq!(l.program, "bwrap");
         assert!(l.sandboxed);
         assert!(!l.args.iter().any(|a| a == "--new-session"));
         assert!(l.args.iter().any(|a| a == "--die-with-parent"));
         assert!(l.args.windows(3).any(|w| w == ["--setenv", "CLAUDE_CONFIG_DIR", "/h/.claude-work"]));
-        assert!(l.args.windows(3).any(|w| w == ["--setenv", "GH_CONFIG_DIR", "/h/.claude-work/gh"]));
+        assert!(l.args.windows(3).any(|w| w == ["--setenv", "GH_CONFIG_DIR", "/h/.claude-work/home/.config/gh"]));
         assert!(l.args.windows(2).any(|w| w == ["--unsetenv", "ANTHROPIC_API_KEY"]));
         assert!(l.args.windows(2).any(|w| w == ["--chdir", "/h/job"]));
         assert_eq!(l.args.last().map(String::as_str), Some("/bin/bash"));

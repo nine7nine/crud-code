@@ -1608,7 +1608,7 @@ Binary files /dev/null and b/logo.png differ",
         if crate::sandbox::available() {
             let home = d.join("home");
             std::fs::create_dir_all(&home).unwrap();
-            let p = crate::sandbox::Policy { kind: crate::sandbox::Kind::Allow, rw: vec![d.clone()], ro: Vec::new(), hide: Vec::new(), gpg: None };
+            let p = crate::sandbox::Policy { kind: crate::sandbox::Kind::Allow, rw: vec![d.clone()], ro: Vec::new(), hide: Vec::new(), gpg: None, home: None };
             let boxed = Git { dir: d.clone(), sandbox: Some(crate::sandbox::bwrap_args(&p, &home, crate::sandbox::uid())), away: None };
             let (log, _) = boxed.log(0).unwrap();
             assert_eq!(log.len(), 2);

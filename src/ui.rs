@@ -377,6 +377,8 @@ pub enum AskKind {
     Out,
     /// Work's answer coming back into this tab.
     Back,
+    /// The tab's sandbox asking for a link or windows (door.rs).
+    Door,
 }
 
 /// A handoff waiting on the user in this tab (set and answered by main.rs).
@@ -6207,7 +6209,7 @@ mod tests {
         assert_eq!(p.images.len(), 1);
         assert_eq!(p.images[0].media_type, "image/png");
         // A sandbox kept to the folder can't see a file elsewhere in home: said, not mentioned.
-        p.s.sandbox = Some(crate::sandbox::Policy { kind: crate::sandbox::Kind::Allow, rw: vec![dir.join("my docs")], ro: vec![], hide: vec![], gpg: None });
+        p.s.sandbox = Some(crate::sandbox::Policy { kind: crate::sandbox::Kind::Allow, rw: vec![dir.join("my docs")], ro: vec![], hide: vec![], gpg: None, home: None });
         let before = p.ed.text().to_string();
         let home = crate::config::home().join(".bashrc-not-bound");
         p.drop_path(&home);

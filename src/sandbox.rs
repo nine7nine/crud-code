@@ -1,8 +1,9 @@
 //! Engine sandboxes (Linux, bubblewrap).
 //!
 //! Each account picks how much its engine sees (config.rs: `sandbox`). In `own_folders` (work
-//! accounts' default) its engine runs on an allowlist: the system read-only; an empty, throwaway `$HOME`,
-//! `/tmp` and `/run/user/<uid>`; then, bound back in, its own config directory, the tab's folder
+//! accounts' default) its engine runs on an allowlist: the system read-only; its own home as `$HOME`
+//! (`<account dir>/home`, kept between tabs: what it logs into stays logged in, apart from yours);
+//! empty, throwaway `/tmp` and `/run/user/<uid>`; then, bound back in, its own config directory, the tab's folder
 //! (and `--add-dir`s), the folders mapped to it and `sandbox.allow` read-write, and toolchains, git's
 //! config and `sandbox.allow_ro` read-only. Its processes get their own PID namespace: without it,
 //! `/proc/<pid>/cwd` of a personal engine would reach past the mounts.
@@ -11,7 +12,8 @@
 //! socket is bound in where gpg looks for the agent, with the public keyring and gpg's options
 //! read-only. The agent outside does the signing and asks for the passphrase on the desktop; the
 //! secret keys never enter the sandbox, and the extra socket can't export or change them.
-//! The session bus and ssh-agent stay out (so does the keyring behind them).
+//! The session bus and ssh-agent stay out (so does the keyring behind them). Links and windows
+//! go through Crud-Code (door.rs).
 //!
 //! In `hide_others` an engine sees everything but the other accounts' directories and folders
 //! (and its own `hide` list); in `off` (personal accounts' default), everything.
@@ -89,6 +91,8 @@ pub struct Policy {
     pub hide: Vec<PathBuf>,
     /// Commit signing through the agent outside.
     pub gpg: Option<Gpg>,
+    /// Its own home, shown as `$HOME` (an allowlist's; else `$HOME` is empty).
+    pub home: Option<PathBuf>,
 }
 
 impl Policy {
@@ -218,7 +222,13 @@ pub fn may_add(cfg: &Config, account: &Account, path: &Path) -> Result<(), Strin
 
 /// The sandbox for `account`'s engine in `cwd`, if it gets one.
 pub fn policy(cfg: &Config, account: &Account, cwd: &Path, add_dirs: &[String]) -> Option<Policy> {
-    policy_in(cfg, account, cwd, add_dirs, &home(), probe_gpg)
+    let mut p = policy_in(cfg, account, cwd, add_dirs, &home(), probe_gpg)?;
+    if let Some(h) = &p.home
+        && crate::door::make_private(h).is_err()
+    {
+        p.home = None;
+    }
+    Some(p)
 }
 
 fn policy_in(cfg: &Config, account: &Account, cwd: &Path, add_dirs: &[String], home: &Path, gpg: impl FnOnce() -> Option<Gpg>) -> Option<Policy> {
@@ -246,7 +256,7 @@ fn policy_in(cfg: &Config, account: &Account, cwd: &Path, add_dirs: &[String], h
             hide.extend(sb.hide);
             hide.retain(|f| !f.starts_with(home));
             let gpg = if sb.sign_commits { gpg() } else { None };
-            Some(Policy { kind: Kind::Allow, rw: existing(rw), ro: existing(ro), hide: existing(hide), gpg })
+            Some(Policy { kind: Kind::Allow, rw: existing(rw), ro: existing(ro), hide: existing(hide), gpg, home: Some(account.home_dir()) })
         }
         SandboxMode::HideOthers => {
             let mut hide = Vec::new();
@@ -266,7 +276,7 @@ fn policy_in(cfg: &Config, account: &Account, cwd: &Path, add_dirs: &[String], h
             if hide.is_empty() {
                 return None;
             }
-            Some(Policy { kind: Kind::Hide, rw: Vec::new(), ro: Vec::new(), hide, gpg: None })
+            Some(Policy { kind: Kind::Hide, rw: Vec::new(), ro: Vec::new(), hide, gpg: None, home: None })
         }
     }
 }
@@ -284,7 +294,12 @@ pub fn bwrap_args(p: &Policy, home: &Path, uid: u32) -> Vec<String> {
             if run.is_dir() {
                 a.extend(["--tmpfs".into(), s(&run)]);
             }
-            a.extend(["--tmpfs".into(), s(home)]);
+            // Its own home, or an empty one. (What's bound inside it below gets an empty folder or
+            // file there to be bound on: bwrap makes them.)
+            match p.home.as_deref().filter(|h| h.is_dir()) {
+                Some(own) => a.extend(["--bind".into(), s(own), s(home)]),
+                None => a.extend(["--tmpfs".into(), s(home)]),
+            }
             hide_all(&mut a, &p.hide);
             let mut binds: Vec<(&PathBuf, bool)> = p.ro.iter().map(|x| (x, false)).chain(p.rw.iter().map(|x| (x, true))).collect();
             // Parents first; at equal depth read-write wins (it comes last).
@@ -292,8 +307,9 @@ pub fn bwrap_args(p: &Policy, home: &Path, uid: u32) -> Vec<String> {
             for (x, rw) in binds {
                 a.extend([if rw { "--bind" } else { "--ro-bind" }.into(), s(x), s(x)]);
             }
-            // The session bus and ssh-agent live in the hidden /run/user: say so plainly.
-            a.extend(["--unsetenv", "DBUS_SESSION_BUS_ADDRESS", "--unsetenv", "SSH_AUTH_SOCK"].map(String::from));
+            // The session bus and ssh-agent live in the hidden /run/user, and X's login in the
+            // hidden /tmp or /run/user: say so plainly.
+            a.extend(["--unsetenv", "DBUS_SESSION_BUS_ADDRESS", "--unsetenv", "SSH_AUTH_SOCK", "--unsetenv", "DISPLAY", "--unsetenv", "XAUTHORITY"].map(String::from));
             if let Some(g) = &p.gpg {
                 // gpg wants its home and the agent's directory private (0700).
                 for d in [Some(g.home.as_path()), g.socket.parent()].into_iter().flatten() {
@@ -332,9 +348,13 @@ pub fn describe(p: &Policy) -> String {
     let list = |v: &[PathBuf]| v.iter().map(|x| tilde(x)).collect::<Vec<_>>().join(", ");
     match p.kind {
         Kind::Allow => format!(
-            "sandboxed: of your files this engine sees only {} (read-write) and {} toolchain/config paths (read-only); the rest of home, /tmp and other processes are hidden.{} More in Settings → Sandbox & handoffs.",
+            "sandboxed: of your files this engine sees only {} (read-write) and {} toolchain/config paths (read-only); {}, and the rest of home, /tmp and other processes are hidden.{} More in Settings → Sandbox & handoffs.",
             list(&p.rw),
             p.ro.len(),
+            match p.home.as_deref().filter(|h| h.is_dir()) {
+                Some(h) => format!("its home is its own ({})", tilde(h)),
+                None => "its home is empty".into(),
+            },
             if p.gpg.is_some() { " Commits are signed by your gpg-agent outside (the key stays out)." } else { "" }
         ),
         Kind::Hide => format!("sandboxed: work's files are hidden from this engine ({})", list(&p.hide)),
@@ -460,6 +480,16 @@ mod tests {
             let (ok, out) = run(&p, &home, &format!("cat {hidden}"));
             assert!(!ok, "{hidden} is visible: {out}");
         }
+        // Its own home: what it writes in ~ is kept in <account dir>/home, with the tab's folder
+        // still there and nothing else of yours.
+        let mut own = p.clone();
+        own.home = Some(home.join(".claude-work/home"));
+        std::fs::create_dir_all(home.join(".claude-work/home")).unwrap();
+        let (ok, out) = run(&own, &home, &format!("echo t > {h}/.azure-token && cat {h}/job/repo/code && ! cat {h}/private/secret && echo ok"));
+        assert!(ok, "its own home: {out}");
+        assert_eq!(std::fs::read_to_string(home.join(".claude-work/home/.azure-token")).unwrap(), "t\n");
+        assert!(!home.join(".azure-token").exists());
+        assert!(bwrap_args(&own, &home, 7).join(" ").contains("--unsetenv DISPLAY --unsetenv XAUTHORITY"));
         // Other processes (and their /proc/<pid>/cwd) are out of reach.
         let (_, out) = run(&p, &home, "ls /proc | grep -c '^[0-9]'");
         assert!(out.trim().parse::<u32>().unwrap_or(99) <= 4, "sees {out} processes");
@@ -501,7 +531,7 @@ mod tests {
             socket: "/run/user/7/gnupg/S.gpg-agent".into(),
             extra: "/run/user/7/gnupg/S.gpg-agent.extra".into(),
         };
-        let p = Policy { kind: Kind::Allow, rw: vec![], ro: vec![], hide: vec![], gpg: Some(g) };
+        let p = Policy { kind: Kind::Allow, rw: vec![], ro: vec![], hide: vec![], gpg: Some(g), home: None };
         let a = bwrap_args(&p, Path::new("/h"), 7).join(" ");
         assert!(a.contains("--perms 0700 --dir /h/.gnupg --perms 0700 --dir /run/user/7/gnupg"), "{a}");
         assert!(a.contains("--ro-bind /h/.gnupg/pubring.kbx /h/.gnupg/pubring.kbx"));

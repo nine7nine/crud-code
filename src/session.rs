@@ -619,6 +619,8 @@ pub struct Session {
     tools_listed: bool,
     /// The engine's sandbox (set by the window from the config).
     pub sandbox: Option<crate::sandbox::Policy>,
+    /// Its way out to the desktop (links, windows), for the tab's life (door.rs).
+    pub door: Option<crate::door::Door>,
     /// Why the engine may not start (a work account that should be sandboxed, without bwrap).
     pub blocked: Option<String>,
     sandbox_said: bool,
@@ -760,6 +762,7 @@ impl Session {
             tools_off: Vec::new(),
             tools_listed: false,
             sandbox: None,
+            door: None,
             blocked: None,
             sandbox_said: false,
             mcp_calls: Vec::new(),
@@ -1376,7 +1379,14 @@ impl Session {
             self.version += 1;
             return;
         }
-        self.opts.sandbox = self.sandbox.as_ref().map(|p| crate::sandbox::bwrap_args(p, &crate::config::home(), crate::sandbox::uid()));
+        self.opts.sandbox = self.sandbox.as_ref().map(|p| {
+            let uid = crate::sandbox::uid();
+            let mut a = crate::sandbox::bwrap_args(p, &crate::config::home(), uid);
+            if let Some(d) = self.door.as_ref().filter(|_| p.kind == crate::sandbox::Kind::Allow) {
+                a.extend(d.args(uid));
+            }
+            a
+        });
         // The session link and Co-Authored-By stay off Claude's commits unless the account turns
         // them on (Settings › Claude Code).
         let user = std::fs::read_to_string(self.account.dir().join("settings.json")).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).unwrap_or(Value::Null);
@@ -3479,7 +3489,7 @@ mod tests {
         assert_eq!(s.git_wanted, None);
         // Sandboxed (work): not told whether something outside it exists; the page (git run in
         // the sandbox) shows the user what it can.
-        s.sandbox = Some(crate::sandbox::Policy { kind: crate::sandbox::Kind::Allow, rw: vec![], ro: vec![], hide: vec![], gpg: None });
+        s.sandbox = Some(crate::sandbox::Policy { kind: crate::sandbox::Kind::Allow, rw: vec![], ro: vec![], hide: vec![], gpg: None, home: None });
         let said = call(&mut s, "tools/call", show("/nonexistent/repo", false));
         assert!(!said.contains("Not found"), "{said}");
         assert_eq!(s.git_wanted.take(), Some(("/nonexistent/repo".into(), false)));

@@ -27,6 +27,7 @@ mod copy;
 mod desk;
 mod diagram;
 mod docs;
+mod door;
 mod editor;
 mod engine;
 mod filecheck;
@@ -326,6 +327,10 @@ fn themed(name: &str, opacity: Option<u8>, cfg: &Config) -> (theme::Palette, The
 }
 
 fn main() {
+    // Inside a sandbox, as its xdg-open: hand the link to the window and go.
+    if door::is_shim() {
+        door::shim();
+    }
     let mut a = args();
     config::migrate();
     // Scratch sessions left by a run that didn't get to clean up. (Not by a host taking over:
@@ -334,6 +339,7 @@ fn main() {
         std::thread::spawn(scratch::sweep);
     }
     let cfg = Config::load();
+    config::move_gh_logins(&cfg);
     if a.host || a.attach_stdio {
         let bin = a.claude_bin.clone().or_else(|| std::env::var("CRUD_CLAUDE_BIN").ok()).or_else(|| cfg.claude_bin.clone()).unwrap_or_else(|| "claude".into());
         std::process::exit(if a.host { host::run(bin, a.handover.clone()) } else { host::attach_stdio(&bin) });
@@ -490,6 +496,8 @@ fn main() {
         })
     };
     fonts::start_listing(Some(waker.clone()));
+    // Sandboxes' doors are answered here (before the first tab gets one).
+    let door_rx = door::serve(waker.clone());
 
     // Later starts hand over to this one.
     let (host_tx, host_rx) = std::sync::mpsc::channel();
@@ -607,6 +615,9 @@ fn main() {
         clicked: Arc::new(Mutex::new(Vec::new())),
         awake: platform::Awake::default(),
         instance_rx,
+        door_rx,
+        door_asks: Vec::new(),
+        door_next: 0,
         running: running::Running::shared(),
     };
     if let Some(p) = app.panes.first() {
@@ -1300,6 +1311,30 @@ fn add_dir_to(cfg: &config::Config, s: &mut Session, arg: &str) -> (bool, String
     (false, format!("✦ Claude can now read and edit {shown} too, in this tab (it's forgotten when the tab closes)."))
 }
 
+/// A sandbox's ask let through: its link opened in your browser.
+fn door_let(a: door::Asked) {
+    if let door::What::Link(url) = &a.what {
+        platform::open(std::ffi::OsStr::new(url));
+    }
+    let _ = a.reply.send(true);
+}
+
+/// A door ask's question, what's shown with it, and its options (`tab`: a tab's, else a
+/// terminal's).
+fn door_prompt(a: &door::Asked, account: &str, tab: bool) -> (String, String, Vec<String>) {
+    let always = format!("Always for {account}");
+    match &a.what {
+        door::What::Link(url) => {
+            // A sign-in link runs to thousands of characters: its start says enough.
+            let shown = if url.chars().count() > 300 { format!("{}…", url.chars().take(300).collect::<String>()) } else { url.clone() };
+            (format!("▌ Open {} in your browser?", door::link_host(url)), shown, vec!["Open".into(), always, "No".into()])
+        }
+        door::What::Window => {
+            ("▌ Let programs here open windows on your desktop?".into(), String::new(), vec![if tab { "Allow in this tab" } else { "Allow in this terminal" }.into(), always, "No".into()])
+        }
+    }
+}
+
 fn prepare(s: &mut Session, cfg: &config::Config) {
     // A tab opened in one of Claude Code's worktrees knows it (its header says how it stands).
     if s.worktree.is_none() && s.cwd.to_string_lossy().contains("/.claude/worktrees/") {
@@ -1314,12 +1349,20 @@ fn prepare(s: &mut Session, cfg: &config::Config) {
     s.usage = cfg.usage_settings();
     s.set_tools_off(&cfg.tools_off);
     s.sandbox = sandbox::policy(cfg, &s.account, &s.cwd, &s.opts.add_dirs);
+    // An allowlist's way out (links, windows), kept for the tab's life.
+    let sb = cfg.sandbox_for(&s.account);
+    if s.sandbox.as_ref().is_some_and(|p| p.kind == sandbox::Kind::Allow) {
+        match &mut s.door {
+            Some(d) => d.set_windows(sb.windows),
+            None => s.door = door::Door::new(&s.account.name, sb.windows),
+        }
+    }
     // Work engines use their own GitHub CLI login (and so git's gh credential helper does too),
     // never the one in your keyring; so does any engine sandboxed to its own folders (the keyring
     // is out of its reach).
-    let own = cfg.sandbox_for(&s.account).mode == config::SandboxMode::OwnFolders;
+    let own = sb.mode == config::SandboxMode::OwnFolders;
     if (s.account.is_work() || own) && !s.opts.env.iter().any(|(k, _)| k == "GH_CONFIG_DIR") {
-        s.opts.env.push(("GH_CONFIG_DIR".into(), s.account.dir().join("gh").to_string_lossy().into_owned()));
+        s.opts.env.push(("GH_CONFIG_DIR".into(), s.account.gh_dir().to_string_lossy().into_owned()));
     }
     s.blocked = (s.sandbox.is_some() && !sandbox::available()).then(|| {
         format!("this {} tab should run sandboxed, but bubblewrap (bwrap) isn't installed. Install it, or turn its sandbox off in Settings › Sandbox & handoffs, then Ctrl+Shift+R.", s.account.name)
@@ -1435,6 +1478,11 @@ struct App {
     reopen: reopen::State,
     /// The terminals (shown as Page::Terminal).
     terms: terminal::Terminals,
+    /// What sandboxes ask through their doors (door.rs), and those waiting on you (with their
+    /// ids, as their prompts know them).
+    door_rx: std::sync::mpsc::Receiver<door::Asked>,
+    door_asks: Vec<(u64, door::Asked)>,
+    door_next: u64,
     /// A close that was asked about (a program running in a terminal), and when: the same close
     /// again soon goes ahead.
     closing: Option<(Armed, Instant)>,
@@ -2563,6 +2611,11 @@ impl App {
                 Some(StripHit::Tab(i)) if button == 2 => self.ask_close_terminal(i, closing::From::Strip),
                 Some(StripHit::Tab(i)) => self.terms.current = i,
                 Some(StripHit::New) => self.new_terminal(),
+                Some(StripHit::Answer(choice)) => {
+                    if let Some(id) = self.terms.ask.as_ref().filter(|a| a.settled()).map(|a| a.id) {
+                        self.door_answer(id, choice);
+                    }
+                }
                 // The middle button pastes what's selected anywhere (unless the program takes it).
                 None if button == 2 && !self.terms.wants_mouse(mods) => {
                     if let Ok(t) = self.clipboard.primary_selection_text() {
@@ -3452,8 +3505,12 @@ impl App {
             self.add_dir(tab, &arg);
         }
         if let Some((id, choice, show)) = fx.handoff {
-            let open = self.handoffs.answer(&self.cfg, &mut self.panes, id, choice, show);
-            self.open_for_handoffs(open);
+            if self.panes.get(tab).and_then(|p| p.handoff.as_ref()).is_some_and(|h| h.kind == ui::AskKind::Door && h.id == id) {
+                self.door_answer(id, choice);
+            } else {
+                let open = self.handoffs.answer(&self.cfg, &mut self.panes, id, choice, show);
+                self.open_for_handoffs(open);
+            }
         }
         if let Some((only, task)) = fx.send
             && let Some(from) = self.panes.get(tab).map(|p| p.id)
@@ -3643,6 +3700,8 @@ impl App {
         for r in asked {
             self.open_request(r, window);
         }
+        // Sandboxes asking for links and windows.
+        self.pump_doors();
         // Handoffs: new asks, cancellations, finished work turns.
         let open = self.handoffs.pump(&self.cfg, &mut self.panes, &self.mru);
         self.open_for_handoffs(open);
@@ -3653,7 +3712,7 @@ impl App {
                 self.panes[i].s.mcp_answer(&req, &rpc, &text, false);
             }
         }
-        if self.panes.iter().enumerate().any(|(i, p)| p.handoff.is_some() && (i != self.current || !self.focused)) {
+        if self.panes.iter().enumerate().any(|(i, p)| p.handoff.is_some() && (i != self.current || !self.focused)) || (self.terms.ask.is_some() && !self.focused) {
             wants = true;
         }
         if wants {
@@ -3667,6 +3726,122 @@ impl App {
             }
         }
         self.keep_tabs();
+    }
+
+    /// Asks from sandboxes' doors: let through or refused as their account says, else shown in
+    /// the tab or terminal they came from (one at a time there); refused when that's gone.
+    fn pump_doors(&mut self) {
+        while let Ok(a) = self.door_rx.try_recv() {
+            match self.grant(&a) {
+                config::Grant::Always => door_let(a),
+                config::Grant::Never => {
+                    let _ = a.reply.send(false);
+                }
+                config::Grant::Ask => {
+                    self.door_next += 1;
+                    self.door_asks.push((self.door_next, a));
+                    self.dirty = true;
+                }
+            }
+        }
+        let mut i = 0;
+        while i < self.door_asks.len() {
+            let (id, door, work) = {
+                let (id, a) = &self.door_asks[i];
+                (*id, a.door, self.cfg.account(&a.account).is_some_and(|x| x.is_work()))
+            };
+            let pane = self.panes.iter().position(|p| p.s.door.as_ref().is_some_and(|d| d.id == door));
+            let shell = self.terms.tabs.iter().position(|t| t.door.as_ref().is_some_and(|d| d.id == door));
+            let (question, body, options) = door_prompt(&self.door_asks[i].1, &self.door_asks[i].1.account, pane.is_some());
+            match (pane, shell) {
+                (Some(p), _) => {
+                    let p = &mut self.panes[p];
+                    if p.handoff.is_none() {
+                        let tints = vec![Some(work), Some(work), None];
+                        p.s.notice = Some(("Waiting for you".into(), question.clone()));
+                        p.handoff = Some(ui::HandoffAsk { id, kind: ui::AskKind::Door, question, body, options, sel: 0, tints });
+                        p.s.attention = true;
+                        self.dirty = true;
+                    }
+                }
+                (None, Some(t)) => {
+                    if self.terms.ask.is_none() {
+                        let shell = self.terms.tabs[t].id;
+                        if let Some(owner) = self.terms.tabs[t].owner.and_then(|o| self.panes.iter_mut().find(|p| p.id == o)) {
+                            owner.s.attention = true;
+                        }
+                        let question = question.trim_start_matches("▌ ").to_string();
+                        self.terms.ask = Some(terminal::TermAsk { id, shell, question, options, at: Instant::now() });
+                        self.dirty = true;
+                    }
+                }
+                (None, None) => {
+                    let (_, a) = self.door_asks.remove(i);
+                    let _ = a.reply.send(false);
+                    if self.terms.ask.as_ref().is_some_and(|t| t.id == id) {
+                        self.terms.ask = None;
+                    }
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    /// What `a`'s account says about what it asks.
+    fn grant(&self, a: &door::Asked) -> config::Grant {
+        let Some(acct) = self.cfg.account(&a.account) else { return config::Grant::Never };
+        let sb = self.cfg.sandbox_for(acct);
+        match a.what {
+            door::What::Link(_) => sb.links,
+            door::What::Window => sb.windows,
+        }
+    }
+
+    /// Door ask `id` answered: 0 let it through, 1 always (for its account, saved), else not.
+    fn door_answer(&mut self, id: u64, choice: usize) {
+        for p in &mut self.panes {
+            if p.handoff.as_ref().is_some_and(|h| h.kind == ui::AskKind::Door && h.id == id) {
+                p.handoff = None;
+            }
+        }
+        if self.terms.ask.as_ref().is_some_and(|a| a.id == id) {
+            self.terms.ask = None;
+        }
+        self.dirty = true;
+        let Some(at) = self.door_asks.iter().position(|(i, _)| *i == id) else { return };
+        let (_, a) = self.door_asks.remove(at);
+        if choice == 1 {
+            let key = match a.what {
+                door::What::Link(_) => "links",
+                door::What::Window => "windows",
+            };
+            match settings::set_grant(&config::config_path(), &self.cfg, &a.account, key, config::Grant::Always) {
+                Ok(()) => {
+                    self.cfg = Config::load();
+                    // The same asks from its account waiting behind this one go through too.
+                    let mut k = 0;
+                    while k < self.door_asks.len() {
+                        if self.grant(&self.door_asks[k].1) == config::Grant::Always {
+                            let (_, b) = self.door_asks.remove(k);
+                            door_let(b);
+                        } else {
+                            k += 1;
+                        }
+                    }
+                }
+                Err(e) => {
+                    if let Some(p) = self.panes.get_mut(self.current) {
+                        p.toast(format!("Not saved: {e}"));
+                    }
+                }
+            }
+        }
+        if choice <= 1 {
+            door_let(a);
+        } else {
+            let _ = a.reply.send(false);
+        }
     }
 
     /// With the reopen switch on: the tabs as they are now, kept when they've changed.
