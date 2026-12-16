@@ -51,7 +51,7 @@ const MOST_WORKED: usize = 2_400;
 pub fn definition() -> Value {
     serde_json::json!({
         "name": NAME,
-        "description": "Where things are in this project and their code, from Crud-Code's map of it (kept on this computer, current as files change). Several names in one call: a symbol (Session::mcp, mcp, MAX_ROWS) gets its file, lines and code; a file (src/ui.rs, README.md, Cargo.toml) gets its size, what it's for and its outline (a document's headings, a config's sections); a part of one (README.md#Install, src/ui.rs#render) gets its text; a pattern with * (*midi*, jack_port_*) gets every file and definition it names, and a folder's (src/net/*) its files with what's in each, for finding the code on a subject. Use it before grep, sed or find to find code or read definitions; it doesn't search what code says (grep does).",
+        "description": "Where things are in this project and their code, from Crud-Code's map of it (kept on this computer, current as files change). Several names in one call: a symbol (Session::mcp, mcp, MAX_ROWS) gets its file, lines and code; a file (src/ui.rs, README.md, Cargo.toml) gets its size, what it's for and its outline (a document's headings, a config's sections); a part of one (README.md#Install, src/ui.rs#render) gets its text; a pattern with * (*midi*, jack_port_*) gets every file and definition it names, and a folder's (src/net/*) its files with what's in each, for finding the code on a subject. A path in another project (~/Github/other/src/*, or its folder for an overview) is answered from that project's map. Use it before grep, sed or find to find code or read definitions; it doesn't search what code says (grep does).",
         "inputSchema": {
             "type": "object",
             "properties": {"names": {"type": "array", "items": {"type": "string"}, "description": "Symbols, files or patterns."}},
@@ -1391,8 +1391,7 @@ pub fn lookup(input: &Value, scope: &Scope) -> (String, bool) {
     if names.is_empty() {
         return ("`names` lists symbols or files.".into(), true);
     }
-    let shared = get(scope);
-    let Ok(m) = shared.lock() else { return ("The map is unavailable.".into(), true) };
+    let here = get(scope);
     // Names and files first: a pattern's answer can be long.
     let mut names = names;
     names.truncate(20);
@@ -1406,9 +1405,60 @@ pub fn lookup(input: &Value, scope: &Scope) -> (String, bool) {
         if !out.is_empty() {
             out.push('\n');
         }
-        answer(&m, name, &mut out);
+        // A path in another project (~/Github/other/src/*) is answered from that one's map.
+        let (shared, name) = match elsewhere(name, scope) {
+            // (This project's own, named by its path.)
+            Some((other, rel)) if other.cwd == root_of(scope) && !rel.is_empty() => (here.clone(), rel),
+            Some((other, rel)) => {
+                out.push_str(&format!("{name} · in {}:\n", other.cwd.display()));
+                if rel.is_empty() {
+                    out.push_str(&card(&other, None, None).unwrap_or_else(|| "nothing mapped there.".into()));
+                    out.push('\n');
+                    continue;
+                }
+                (get(&other), rel)
+            }
+            None => (here.clone(), name.clone()),
+        };
+        let Ok(m) = shared.lock() else { return ("The map is unavailable.".into(), true) };
+        answer(&m, &name, &mut out);
     }
     (out.trim_end().to_string(), false)
+}
+
+/// A name with a path (~/Github/other/Cargo.toml, /p/other/src/*, or a project's folder): the
+/// project it's in, as a scope of its own (a repository the tab may see), and the name as that
+/// project's map has it (empty for the project itself).
+fn elsewhere(name: &str, scope: &Scope) -> Option<(Scope, String)> {
+    if !name.starts_with(['/', '~']) {
+        return None;
+    }
+    let (path, part) = name.split_once('#').map_or((name, None), |(p, q)| (p, Some(q)));
+    // The longest folder it starts with.
+    let mut cut = path.find(['*', '?']).map_or(path.len(), |i| path[..i].rfind('/').unwrap_or(0));
+    let dir = loop {
+        let head = path[..cut].trim_end_matches('/');
+        if head.is_empty() || head == "~" {
+            return None;
+        }
+        if let Some(d) = crate::browse::on_disk(head).filter(|d| d.is_dir()) {
+            break d;
+        }
+        cut = head.rfind('/')?;
+    };
+    if !(scope.sees)(&dir) {
+        return None;
+    }
+    let root = root_of(&Scope { cwd: dir.clone(), ..scope.clone() });
+    if !root.join(".git").exists() {
+        return None;
+    }
+    let inside = dir.strip_prefix(&root).ok()?.to_string_lossy().into_owned();
+    let mut rel = [inside.as_str(), path[cut..].trim_matches('/')].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("/");
+    if let Some(q) = part {
+        rel = format!("{rel}#{q}");
+    }
+    Some((Scope { cwd: root, ..scope.clone() }, rel))
 }
 
 fn answer(m: &Map, name: &str, out: &mut String) {
@@ -2020,7 +2070,7 @@ mod tests {
         // A long definition comes with its code though a header declares it too, and so do
         // overloads named in full; the declarations are named after them.
         let cpp = dir.join("cpp");
-        let scope_cpp = Scope { cwd: cpp.clone(), ..scope };
+        let scope_cpp = Scope { cwd: cpp.clone(), ..scope.clone() };
         std::fs::create_dir_all(cpp.join("src")).unwrap();
         std::fs::write(cpp.join("src/graph.h"), "class Graph {\n    int Get(int a);\n    int Get();\n};\n").unwrap();
         let long: String = (0..40).map(|i| format!("    x = {i};\n")).collect();
@@ -2031,6 +2081,14 @@ mod tests {
         // A path guessed wrong names the files its last name is in.
         let (a, _) = lookup(&serde_json::json!({"names": ["lib/graph/*"]}), &scope_cpp);
         assert!(a.ends_with("lib/graph/*: no file or definition in this project's files matches it.\n  paths with graph in them: src/graph.cpp, src/graph.h"), "{a}");
+        // Another project named by its path is answered from its own map: a file, a pattern,
+        // and the folder itself for its card.
+        assert!(std::process::Command::new("git").args(["init", "-q"]).current_dir(&cpp).status().unwrap().success());
+        let c = cpp.display();
+        let (a, _) = lookup(&serde_json::json!({"names": [format!("{c}/src/graph.h"), format!("{c}/src/*.cpp"), format!("{c}")]}), &scope);
+        assert!(a.contains(&format!("{c}/src/graph.h · in {c}:\nsrc/graph.h · 4 lines")), "{a}");
+        assert!(a.contains(&format!("{c}/src/*.cpp · in {c}:\nsrc/*.cpp: 1 files, 2 definitions\nsrc/graph.cpp")), "{a}");
+        assert!(a.contains(&format!("{c} · in {c}:\nCrud-Code's map of this project (cpp, 2 files")), "{a}");
         assert_eq!(u.missed, ["*zzz*", "nothing"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
