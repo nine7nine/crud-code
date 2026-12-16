@@ -345,6 +345,25 @@ fn running_sessions_that_are_tabs_are_known_before_their_first_message() {
 }
 
 #[test]
+fn past_conversations_are_listed_for_the_new_tab_page() {
+    let Some(mut rig) = Rig::new("past") else { return };
+    let id = "00000000-0000-4000-8000-000000000001";
+    let saved = std::fs::read_dir(rig.root.join("home/.claude/projects")).unwrap().next().unwrap().unwrap().path();
+    let said = json!({"type": "user", "uuid": "u1", "parentUuid": null, "cwd": rig.proj, "message": {"role": "user", "content": "the third"}});
+    std::fs::write(saved.join(format!("{id}.jsonl")), format!("{said}\n")).unwrap();
+    rig.start();
+    let (mut w, _) = rig.window();
+    let r = w.ask(json!({"op": "past"}));
+    assert_eq!(r["ev"], "past", "{r}");
+    let past: Vec<_> = r["past"].as_array().unwrap().iter().map(|p| (p["id"].as_str().unwrap(), p["label"].as_str().unwrap(), p["cwd"].as_str().unwrap())).collect();
+    assert_eq!(past, [(id, "the third", rig.proj.to_str().unwrap())]);
+    // A tab's own list (/resume) is another question, its folder's only.
+    let tab = w.ask(json!({"op": "new", "account": "", "cwd": rig.proj}))["tab"].as_u64().unwrap();
+    let r = w.ask(json!({"op": "sessions", "tab": tab}));
+    assert!(r.get("past").is_none() && r["ev"] != "error", "{r}");
+}
+
+#[test]
 fn a_tab_resumed_in_one_window_is_switched_in_every_window() {
     let Some(mut rig) = Rig::new("switch") else { return };
     rig.start();

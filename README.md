@@ -17,6 +17,7 @@ desktop app. Written in Rust on SDL3, with Vulkan (OpenGL as a fallback), on Way
   it goes.
 - **Launcher and sessions:**
   - recent folders from both accounts, and a folder browser;
+  - every past session by name, last used first (Settings → Behaviour turns it on);
   - sessions already running elsewhere;
   - a search of past conversations;
   - each account's plan usage.

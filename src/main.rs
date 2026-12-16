@@ -69,6 +69,7 @@ mod sanitizer;
 mod scratch;
 mod search;
 mod session;
+mod sessions;
 mod settings;
 mod shadow;
 mod sidebar;
@@ -4218,6 +4219,10 @@ impl App {
             }
             return;
         }
+        // (A kept scratch chat's is one still.)
+        if let Some(c) = scratch::kept_in(&cwd) {
+            return self.open_kept(c, Some(id));
+        }
         if self.record {
             launcher::remember(&account.name, &cwd);
         }
@@ -4317,7 +4322,8 @@ impl App {
         self.dirty = true;
     }
 
-    fn open_kept(&mut self, c: scratch::Chat) {
+    /// A kept scratch chat in a new tab: its conversation `id`, else its last.
+    fn open_kept(&mut self, c: scratch::Chat, id: Option<&str>) {
         let Some(account) = self.cfg.account(&c.account).cloned() else { return };
         let mut s = Session::new(account, c.folder.clone(), self.bin.clone(), self.waker.clone());
         s.scratch = true;
@@ -4326,7 +4332,7 @@ impl App {
         prepare(&mut s, &self.cfg);
         s.start(None, false);
         let mut p = Pane::new(s, self.waker.clone());
-        p.resume_at_start(None);
+        p.resume_at_start(id);
         self.panes.push(p);
         self.switch(self.panes.len() - 1);
         self.page = None;
@@ -4366,7 +4372,7 @@ impl App {
         // (Ctrl+T or Ctrl+Shift+T from a scratch tab) is a new scratch chat.
         if scratch::is_scratch(&cwd) {
             return match scratch::kept_in(&cwd) {
-                Some(c) => self.open_kept(c),
+                Some(c) => self.open_kept(c, None),
                 None => self.new_scratch(account),
             };
         }

@@ -47,6 +47,12 @@ pub struct Running {
     index: std::sync::Arc<std::sync::Mutex<crate::search::Index>>,
     searching: Option<Receiver<(String, Vec<crate::search::Found>)>>,
     search_next: Option<(String, Vec<crate::config::Account>, Waker)>,
+    /// Past conversations by name (sessions.rs), last used first: as last listed, the accounts
+    /// that was for, and the list being read (with whether it's all of it).
+    pub past: Vec<crate::sessions::Past>,
+    pub past_loaded: bool,
+    past_for: Vec<Account>,
+    past_loading: Option<Receiver<(Vec<crate::sessions::Past>, bool)>>,
     /// Counts changes: whatever keeps indexes into the list rebuilds them when it moves.
     pub version: u64,
     /// This window's own engines: their session ids (any its tabs have had) and processes.
@@ -165,6 +171,35 @@ impl Running {
         self.version += 1;
     }
 
+    pub fn past_loading(&self) -> bool {
+        self.past_loading.is_some()
+    }
+
+    /// List every account's past conversations (again); what was listed shows meanwhile.
+    pub fn load_past(&mut self, accounts: &[Account], wake: Waker) {
+        if self.past_for != accounts {
+            // (Another list's accounts: what's listed, or being read, isn't of these.)
+            self.past.clear();
+            (self.past_loaded, self.past_loading) = (false, None);
+            self.past_for = accounts.to_vec();
+        }
+        if self.past_loading.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        let accounts = accounts.to_vec();
+        std::thread::spawn(move || {
+            let all = crate::sessions::list(&accounts, |some| {
+                let _ = tx.send((some.to_vec(), false));
+                wake();
+            });
+            let _ = tx.send((all, true));
+            wake();
+        });
+        self.past_loading = Some(rx);
+        self.version += 1;
+    }
+
     pub fn plans_loading(&self) -> bool {
         self.plans_loading.is_some()
     }
@@ -187,6 +222,22 @@ impl Running {
     /// Take what has arrived. True if anything changed.
     pub fn pump(&mut self) -> bool {
         let mut changed = false;
+        while let Some(got) = self.past_loading.as_ref().and_then(|rx| match rx.try_recv() {
+            Ok(v) => Some(Some(v)),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(None),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+        }) {
+            let all = got.as_ref().is_none_or(|(_, all)| *all);
+            // (Part of it only while there's nothing better: the list from before is whole.)
+            if let Some((past, _)) = got.filter(|_| all || !self.past_loaded) {
+                self.past = past;
+            }
+            if all {
+                (self.past_loading, self.past_loaded) = (None, true);
+            }
+            self.version += 1;
+            changed = true;
+        }
         match self.searching.as_ref().map(|rx| rx.try_recv()) {
             Some(Ok((words, found))) => {
                 self.searching = None;
@@ -345,6 +396,49 @@ mod tests {
             std::hint::black_box(stamp(&accounts));
         }
         println!("one look: {:?}", t0.elapsed() / n);
+    }
+
+    #[test]
+    fn past_conversations_stay_listed_while_theyre_read_again_but_not_for_other_accounts() {
+        let root = std::env::temp_dir().join(format!("crud-past-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let id = |n: u8| format!("00000000-0000-4000-8000-00000000000{n}");
+        let add = |account: &str, n: u8| {
+            let d = root.join(account).join("projects/p");
+            std::fs::create_dir_all(&d).unwrap();
+            let line = serde_json::json!({"parentUuid": null, "type": "user", "message": {"role": "user", "content": "hi"}, "uuid": "u", "cwd": root});
+            std::fs::write(d.join(format!("{}.jsonl", id(n))), format!("{line}\n")).unwrap();
+        };
+        let account = |n: &str| Account { name: n.into(), config_dir: Some(root.join(n)), work: false };
+        let wait = |r: &mut Running| {
+            let t0 = Instant::now();
+            while r.past_loading() && t0.elapsed() < Duration::from_secs(10) {
+                r.pump();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            r.past.iter().map(|p| p.id.clone()).collect::<Vec<_>>()
+        };
+        add("me", 1);
+        let wake: Waker = std::sync::Arc::new(|| {});
+        let mut r = Running::default();
+        r.load_past(&[account("me")], wake.clone());
+        assert!(r.past_loading() && !r.past_loaded);
+        assert_eq!(wait(&mut r), [id(1)]);
+        assert!(r.past_loaded);
+        // Read again: what was listed shows meanwhile, and what's new is in it after.
+        add("me", 2);
+        let version = r.version;
+        r.load_past(&[account("me")], wake.clone());
+        assert_eq!(r.past.len(), 1);
+        assert_eq!(wait(&mut r).len(), 2);
+        assert!(r.version > version, "the page takes the new list");
+        // The accounts changed in Settings: the old list's say nothing of these.
+        add("you", 3);
+        r.load_past(&[account("you"), account("me")], wake);
+        assert!(r.past.is_empty() && !r.past_loaded);
+        assert_eq!(wait(&mut r).len(), 3);
+        assert_eq!(r.past.iter().find(|p| p.id == id(3)).map(|p| p.account), Some(0));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

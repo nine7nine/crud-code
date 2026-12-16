@@ -217,7 +217,7 @@ impl Sec {
             Sec::Work => "What each account's Claude can see on this computer, and how a personal tab hands work a task.",
             Sec::Tools => "Crud-Code's own tools for Claude: each shows you something the terminal can't, or does here what would take Claude several steps.",
             Sec::Usage => "What Claude Code spends of the plan, in every account's tabs.",
-            Sec::Behaviour => "Closing the window, the tabs' names, the mouse, notifications and sleep.",
+            Sec::Behaviour => "Closing the window, the tabs' names, the New tab page, the mouse, notifications and sleep.",
             Sec::Appearance => "The window's look.",
             Sec::Files => "The files behind these pages. Every write keeps the previous version as .bak.",
         }
@@ -476,6 +476,8 @@ enum Act {
     Graphics,
     Notifications,
     KeepAwake,
+    /// Which tab the New tab page opens on.
+    PageOpensOn,
     AutoContinue,
     PromptSuggestions,
     /// A switch kept in config.json: its key.
@@ -2274,6 +2276,22 @@ impl Settings {
             vec![Widget::Toggle { on, act: Act::Usage("session_names") }],
         ));
         v.push(Row::gap());
+        v.push(Row::heading("New tab page"));
+        let on = self.raw_get(&["sessions_tab"]).and_then(Value::as_bool).unwrap_or(false);
+        v.push(Row::control(
+            "Sessions tab",
+            "sessions_tab: beside Folders, every past conversation on each account, last used first, found by its name or folder. Enter opens it in its folder, on its account.",
+            vec![Widget::Toggle { on, act: Act::Usage("sessions_tab") }],
+        ));
+        if on {
+            let first = usize::from(self.raw_get(&["page_opens_on"]).and_then(Value::as_str) == Some("sessions"));
+            v.push(Row::control(
+                "Opens on",
+                "page_opens_on: the tab the page shows first, from + or Ctrl+T.",
+                vec![Widget::Pills { opts: vec!["Folders".into(), "Sessions".into()], sel: Some(first), act: Act::PageOpensOn }],
+            ));
+        }
+        v.push(Row::gap());
         v.push(Row::heading("Mouse"));
         let rev = self.raw_get(&["reverse_scroll"]).and_then(Value::as_bool).unwrap_or(false);
         v.push(Row::control(
@@ -3569,6 +3587,22 @@ impl Settings {
                         Ok(())
                     }),
                 }
+            }
+            Act::PageOpensOn => {
+                let sessions = match how {
+                    How::Pick(i) => i == 1,
+                    How::Reset => false,
+                    _ => return SetFx::default(),
+                };
+                self.edit_config(&format!("opens on {}", if sessions { "sessions" } else { "folders" }), |m, _| {
+                    // Folders is the default: no key.
+                    if sessions {
+                        m.insert("page_opens_on".into(), json!("sessions"));
+                    } else {
+                        m.shift_remove("page_opens_on");
+                    }
+                    Ok(())
+                })
             }
             Act::KeepAwake => match toggle(&how) {
                 Some(on) => self.edit_config(&format!("keep awake {}", if on { "on" } else { "off" }), |m, _| {
@@ -5218,6 +5252,8 @@ pub(crate) fn check_config(v: &Value) -> Result<(), String> {
     is("keep_awake", Value::is_boolean)?;
     is("auto_continue", Value::is_boolean)?;
     is("session_names", Value::is_boolean)?;
+    is("sessions_tab", Value::is_boolean)?;
+    is("page_opens_on", |v| matches!(v.as_str(), Some("folders" | "sessions")))?;
     is("tools", |t| t.as_object().is_some_and(|t| t.values().all(Value::is_boolean)))?;
     // One's own colours: hex, #rrggbb (or #rgb).
     let colours: fn(&Value) -> bool = |x| x.as_object().is_some_and(|o| o.values().all(|c| c.as_str().is_some_and(|c| crate::theme::parse_hex(c).is_some())));
@@ -5480,6 +5516,8 @@ mod tests {
             background_memory: false,
             keep_running: true,
             session_names: true,
+            sessions_tab: false,
+            opens_on_sessions: false,
             remotes: Vec::new(),
             computer_name: String::new(),
             tools_off: Vec::new(),
@@ -5886,6 +5924,35 @@ mod tests {
     }
 
     #[test]
+    fn the_sessions_tab_is_switched_in_behaviour_and_can_open_first() {
+        let (_t, mut s) = setup("sessions-tab");
+        // (The switch, and the choice of tab to open on if it's there.)
+        let shown = |s: &Settings| {
+            let rows = s.rows_behaviour();
+            let all = || rows.iter().flat_map(|r| &r.widgets);
+            let on = all().find_map(|w| if let Widget::Toggle { on, act: Act::Usage("sessions_tab") } = w { Some(*on) } else { None });
+            let first = all().find_map(|w| if let Widget::Pills { opts, sel, act: Act::PageOpensOn } = w { Some((opts.join(" "), *sel)) } else { None });
+            (on, first)
+        };
+        let read = |s: &Settings| serde_json::from_str::<Value>(&fs::read_to_string(&s.paths.config).unwrap()).unwrap();
+        assert_eq!(shown(&s), (Some(false), None), "off unless turned on, and nothing to choose");
+        assert!(s.run(Act::Usage("sessions_tab"), How::Toggle(true)).config_changed);
+        assert_eq!(read(&s)["sessions_tab"], json!(true));
+        assert_eq!(shown(&s), (Some(true), Some(("Folders Sessions".into(), Some(0)))));
+        s.run(Act::PageOpensOn, How::Pick(1));
+        assert_eq!(read(&s)["page_opens_on"], json!("sessions"));
+        assert_eq!(shown(&s).1, Some(("Folders Sessions".into(), Some(1))));
+        assert!(s.cfg.sessions_tab && s.cfg.opens_on_sessions);
+        // Folders is the default: no key.
+        s.run(Act::PageOpensOn, How::Pick(0));
+        assert!(read(&s).get("page_opens_on").is_none());
+        assert!(!s.cfg.opens_on_sessions);
+        assert!(check_config(&json!({"sessions_tab": 1})).is_err());
+        assert!(check_config(&json!({"page_opens_on": "running"})).is_err());
+        assert!(check_config(&json!({"sessions_tab": true, "page_opens_on": "sessions"})).is_ok() && check_config(&json!({"page_opens_on": "folders"})).is_ok());
+    }
+
+    #[test]
     fn sandbox_reverse_scroll_theme_and_font_size_keys() {
         let (_t, mut s) = setup("sandbox");
         // Work keeps to its own folders, personal sees everything: as before, with nothing written.
@@ -6171,6 +6238,8 @@ mod tests {
             background_memory: false,
             keep_running: true,
             session_names: true,
+            sessions_tab: false,
+            opens_on_sessions: false,
             remotes: Vec::new(),
             computer_name: String::new(),
             tools_off: Vec::new(),

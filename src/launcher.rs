@@ -9,6 +9,11 @@
 //! Its "Running" tab lists the Claude sessions already running on this computer, from
 //! `claude agents --json` on each account (running.rs). Enter goes to the one that's a Crud-Code
 //! tab, or opens a copy of another (a fork: the original keeps running).
+//!
+//! Its "Sessions" tab (Settings › Behaviour; off unless turned on) lists every past conversation
+//! by name, on each account, the last used first (sessions.rs). Enter goes on with it in its
+//! folder, on the account it's saved under: in its tab if it's open, as a copy if it's running
+//! here or on another computer connected.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -16,6 +21,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::time::{Instant, SystemTime};
 
 use crate::running::Live;
+use crate::sessions::Past;
 
 use serde_json::{Value, json};
 
@@ -147,10 +153,30 @@ pub struct Computer {
 
 /// What another computer answered.
 enum Said {
-    Info { accounts: Vec<Account>, default: String, folders: Vec<(PathBuf, String)>, entries: Vec<Entry>, home: PathBuf },
-    Dirs { dir: PathBuf, ok: bool, names: Vec<String> },
-    Live { live: Vec<Live>, tabs: Vec<Option<u64>>, errors: Vec<String> },
-    Found { words: String, found: Vec<crate::search::Found> },
+    Info {
+        accounts: Vec<Account>,
+        default: String,
+        folders: Vec<(PathBuf, String)>,
+        entries: Vec<Entry>,
+        home: PathBuf,
+    },
+    Dirs {
+        dir: PathBuf,
+        ok: bool,
+        names: Vec<String>,
+    },
+    Live {
+        live: Vec<Live>,
+        tabs: Vec<Option<u64>>,
+        errors: Vec<String>,
+    },
+    Found {
+        words: String,
+        found: Vec<crate::search::Found>,
+    },
+    Past(Result<Vec<Past>, String>),
+    /// The sessions running on a computer that isn't the one picked.
+    Elsewhere(Vec<String>),
     Failed(String),
 }
 
@@ -170,8 +196,23 @@ struct Away {
     dirs_asked: Option<PathBuf>,
     live_asked: Option<Instant>,
     searching: bool,
+    /// Its past conversations are being listed; why they can't be (an older Crud-Code there).
+    listing: bool,
+    past_error: Option<String>,
     ready: bool,
     error: Option<String>,
+}
+
+/// What Enter on a past conversation does.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Goes {
+    /// Goes to its tab here.
+    Tab(usize),
+    /// Opens the tab it has on the computer picked.
+    HostTab(u64),
+    /// Opens a copy: it's running, here or on another computer, and two can't add to one.
+    Copy,
+    Reopen,
 }
 
 /// Where a tab starts on another computer (or which of its host's tabs opens).
@@ -250,21 +291,23 @@ pub struct LaunchFx {
     pub start_on: Option<StartOn>,
 }
 
-/// The Sessions page's tabs: folders to open a session in, the sessions already running on this
-/// computer, past conversations by what was said in them, or each account's plan usage.
+/// The New tab page's tabs: folders to open a session in, past conversations by name (if turned
+/// on), the sessions already running on this computer, past conversations by what was said in them, or each account's plan usage.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum View {
     Folders,
+    Sessions,
     Running,
     Search,
     Usage,
 }
 
 impl View {
-    /// The next tab (Ctrl+Tab).
-    fn next(self) -> View {
+    /// The next tab (Ctrl+Tab); `sessions`: the page has a Sessions tab.
+    fn next(self, sessions: bool) -> View {
         match self {
-            View::Folders => View::Running,
+            View::Folders if sessions => View::Sessions,
+            View::Folders | View::Sessions => View::Running,
             View::Running => View::Search,
             View::Search => View::Usage,
             View::Usage => View::Folders,
@@ -274,6 +317,7 @@ impl View {
     fn label(self) -> &'static str {
         match self {
             View::Folders => "folders",
+            View::Sessions => "sessions",
             View::Running => "running",
             View::Search => "search",
             View::Usage => "plan usage",
@@ -314,6 +358,14 @@ pub struct Launcher {
     live_sel: usize,
     /// The lit search result.
     found_sel: usize,
+    /// The past conversations the filter keeps (indexes into the list, and their ids: the list
+    /// is replaced as it's read), the lit one, and whether it was chosen (else it's the first).
+    past_rows: Vec<usize>,
+    past_ids: Vec<String>,
+    past_sel: usize,
+    past_moved: bool,
+    /// Sessions running on the other computers: which one's (its index in `computers`).
+    elsewhere: HashMap<String, usize>,
     /// This computer's name, for its group's title.
     host: Option<String>,
     cfg: Config,
@@ -356,6 +408,7 @@ enum Hit {
     View(View),
     Live(usize),
     Found(usize),
+    Past(usize),
     Row(usize),
     Account(usize),
     Browse,
@@ -392,6 +445,11 @@ impl Launcher {
             live_ids: Vec::new(),
             live_sel: 0,
             found_sel: 0,
+            past_rows: Vec::new(),
+            past_ids: Vec::new(),
+            past_sel: 0,
+            past_moved: false,
+            elsewhere: HashMap::new(),
             host: crate::platform::hostname(),
             cfg: cfg.clone(),
             here,
@@ -419,6 +477,9 @@ impl Launcher {
             said_rx,
         };
         l.refilter();
+        if cfg.opens_on_sessions {
+            l.show(View::Sessions);
+        }
         l
     }
 
@@ -452,6 +513,8 @@ impl Launcher {
                 dirs_asked: None,
                 live_asked: None,
                 searching: false,
+                listing: false,
+                past_error: None,
                 ready: false,
                 error: None,
             });
@@ -467,6 +530,7 @@ impl Launcher {
         match self.view {
             View::Running => self.load_live(),
             View::Search => self.search_now(),
+            View::Sessions => self.show_past(),
             _ => {}
         }
         self.refilter();
@@ -491,6 +555,13 @@ impl Launcher {
     fn pump_away(&mut self) -> bool {
         let mut changed = false;
         while let Ok((at, said)) = self.said_rx.try_recv() {
+            // (Of a computer that isn't the one picked.)
+            if let Said::Elsewhere(ids) = said {
+                self.elsewhere.retain(|_, c| *c != at);
+                self.elsewhere.extend(ids.into_iter().map(|id| (id, at)));
+                changed = true;
+                continue;
+            }
             let Some(a) = self.away.as_mut().filter(|a| a.at == at) else { continue };
             changed = true;
             match said {
@@ -520,6 +591,20 @@ impl Launcher {
                     (r.found, r.found_for) = (found, words);
                     r.version += 1;
                 }
+                Said::Past(r) => {
+                    a.listing = false;
+                    match r {
+                        Ok(past) => {
+                            a.past_error = None;
+                            let mut r = self.run.borrow_mut();
+                            (r.past, r.past_loaded) = (past, true);
+                            r.version += 1;
+                        }
+                        Err(e) => a.past_error = Some(e),
+                    }
+                }
+                // (Taken above.)
+                Said::Elsewhere(_) => {}
                 Said::Failed(e) => {
                     a.searching = false;
                     a.error = Some(e);
@@ -543,8 +628,9 @@ impl Launcher {
     }
 
     /// Start with `account` chosen (as if picked with Tab), e.g. from the desktop entry's "New
-    /// work tab".
+    /// work tab": on Folders, to pick where.
     pub fn prefer(&mut self, account: &str) {
+        self.show(View::Folders);
         self.manual = self.cfg.accounts.iter().position(|a| a.name == account);
     }
 
@@ -576,6 +662,9 @@ impl Launcher {
             let first_load = loaded && !self.live_seen;
             self.live_seen |= loaded;
             self.refilter_live();
+            if self.view == View::Sessions {
+                self.refilter_past();
+            }
             if first_load {
                 self.live_sel = 0;
             }
@@ -616,6 +705,7 @@ impl Launcher {
         self.follow = true;
         match v {
             View::Folders => self.refilter(),
+            View::Sessions => self.show_past(),
             View::Running => {
                 if !self.run.borrow().live_loaded {
                     self.load_live();
@@ -671,20 +761,107 @@ impl Launcher {
             }
             r.found.get(self.found_sel).cloned()
         };
-        let Some(f) = f else { return LaunchFx::default() };
-        if let Some(&(_, t)) = self.tabs.iter().find(|(s, _)| *s == f.id) {
+        f.map(|f| self.go_on(f.account, f.cwd, f.id)).unwrap_or_default()
+    }
+
+    /// The tab after this one.
+    fn next_view(&self) -> View {
+        self.view.next(self.cfg.sessions_tab)
+    }
+
+    /// What Enter does on conversation `id`.
+    fn goes(&self, id: &str) -> Goes {
+        if let Some(&(_, t)) = self.tabs.iter().find(|(s, _)| s == id) {
+            return Goes::Tab(t);
+        }
+        if let Some(&t) = self.away.as_ref().and_then(|a| a.host_tabs.get(id)) {
+            return Goes::HostTab(t);
+        }
+        let runs = |r: &crate::running::Shared| r.borrow().live.iter().any(|l| l.session == id);
+        // (The other computers are asked for the Sessions tab.)
+        let elsewhere = || self.away.as_ref().is_some_and(|a| runs(&a.home_run)) || self.elsewhere.contains_key(id);
+        if runs(&self.run) || self.view == View::Sessions && elsewhere() { Goes::Copy } else { Goes::Reopen }
+    }
+
+    /// Go on with conversation `id`, on its account and in its folder (see `Goes`).
+    fn go_on(&self, account: usize, cwd: PathBuf, id: String) -> LaunchFx {
+        let goes = self.goes(&id);
+        if let Goes::Tab(t) = goes {
             return LaunchFx { switch_to: Some(t), ..LaunchFx::default() };
         }
-        let Some(a) = self.cfg.accounts.get(f.account).cloned() else { return LaunchFx::default() };
-        let running = self.run.borrow().live.iter().any(|l| l.session == f.id);
-        if let Some(w) = &self.away {
-            let tab = w.host_tabs.get(&f.id).copied();
-            return self.start_on(&a.name, &f.cwd.to_string_lossy(), Some(f.id), running && tab.is_none(), tab);
+        let Some(a) = self.cfg.accounts.get(account).cloned() else { return LaunchFx::default() };
+        if self.away.is_some() {
+            let tab = if let Goes::HostTab(t) = goes { Some(t) } else { None };
+            return self.start_on(&a.name, &cwd.to_string_lossy(), Some(id), goes == Goes::Copy, tab);
         }
-        if running {
-            return LaunchFx { copy: Some((a, f.cwd, f.id)), ..LaunchFx::default() };
+        if goes == Goes::Copy {
+            return LaunchFx { copy: Some((a, cwd, id)), ..LaunchFx::default() };
         }
-        LaunchFx { resume: Some((a, f.cwd, f.id)), ..LaunchFx::default() }
+        LaunchFx { resume: Some((a, cwd, id)), ..LaunchFx::default() }
+    }
+
+    /// The Sessions tab, as it opens.
+    fn show_past(&mut self) {
+        (self.past_sel, self.past_moved) = (0, false);
+        self.load_past();
+        self.refilter_past();
+    }
+
+    /// List the past conversations (again), and what's running (here, and on the other computers).
+    fn load_past(&mut self) {
+        if let Some(a) = &mut self.away {
+            (a.listing, a.past_error) = (true, None);
+            let (tx, wake, at) = (self.said_tx.clone(), self.wake.clone(), a.at);
+            // (The first time, it reads them all.)
+            self.computers[at].remote.ask(json!({"op": "past", "wait": 60}), move |r| {
+                let _ = tx.send((at, Said::Past(r.map(|v| crate::place::read_past(&v)))));
+                wake();
+            });
+        } else {
+            self.run.borrow_mut().load_past(&self.cfg.accounts, self.wake.clone());
+        }
+        if self.away.is_some() || !self.run.borrow().live_loaded {
+            self.load_live();
+        }
+        for (at, c) in self.computers.iter().enumerate().filter(|(i, _)| self.away.as_ref().is_none_or(|a| a.at != *i)) {
+            let (tx, wake) = (self.said_tx.clone(), self.wake.clone());
+            c.remote.ask(json!({"op": "running"}), move |r| {
+                // (One that isn't connected says nothing of them.)
+                if let Ok(v) = r {
+                    let _ = tx.send((at, Said::Elsewhere(crate::place::read_running(&v).0.into_iter().map(|l| l.session).collect())));
+                    wake();
+                }
+            });
+        }
+    }
+
+    /// The past conversations the filter keeps: the one chosen stays lit wherever it goes, else
+    /// the first is.
+    fn refilter_past(&mut self) {
+        let keep = self.past_ids.get(self.past_sel).filter(|_| self.past_moved).cloned();
+        let r = self.run.borrow();
+        self.past_rows = crate::sessions::matching(&r.past, &self.query);
+        self.past_ids = self.past_rows.iter().map(|&i| r.past[i].id.clone()).collect();
+        let at = keep.and_then(|k| self.past_ids.iter().position(|id| *id == k));
+        (self.past_sel, self.past_moved) = (at.unwrap_or(0), at.is_some());
+    }
+
+    /// What's typed on the Sessions tab changed: from the top.
+    fn find_past(&mut self) {
+        self.past_moved = false;
+        self.refilter_past();
+        (self.scroll, self.follow) = (0.0, true);
+    }
+
+    /// The lit past conversation (by its id: the list may have changed since it was filtered).
+    fn lit_past(&self) -> Option<Past> {
+        let id = self.past_ids.get(self.past_sel)?;
+        self.run.borrow().past.iter().find(|p| p.id == *id).cloned()
+    }
+
+    /// Enter on a past conversation (one whose folder is gone can't go on).
+    fn open_past(&mut self) -> LaunchFx {
+        self.lit_past().filter(|p| !p.gone).map(|p| self.go_on(p.account, p.cwd, p.id)).unwrap_or_default()
     }
 
     fn load_plans(&mut self) {
@@ -748,9 +925,9 @@ impl Launcher {
         false
     }
 
-    /// The Running view is shown.
+    /// A view that shows what's running is.
     pub fn showing_running(&self) -> bool {
-        self.view == View::Running
+        matches!(self.view, View::Running | View::Sessions)
     }
 
     /// The folder browser is open.
@@ -760,7 +937,11 @@ impl Launcher {
 
     /// Nothing is still loading (the folders, the running sessions).
     pub fn settled(&self) -> bool {
-        self.loading.is_none() && !self.run.borrow().live_loading() && !self.browser.as_ref().is_some_and(|b| b.loading()) && self.away.as_ref().is_none_or(|a| a.ready || a.error.is_some())
+        self.loading.is_none()
+            && !self.run.borrow().live_loading()
+            && !(self.view == View::Sessions && self.run.borrow().past_loading())
+            && !self.browser.as_ref().is_some_and(|b| b.loading())
+            && self.away.as_ref().is_none_or(|a| a.ready || a.error.is_some())
     }
 
     /// The folder a typed path names (`~/x`, `/x`), if the query is one.
@@ -999,6 +1180,8 @@ impl Launcher {
         let sub = match (self.view, &on) {
             (View::Folders, None) => "Pick a folder to work in, or a scratch chat. The account follows the folder.".to_string(),
             (View::Folders, Some(c)) => format!("Pick a folder on {c} to work in. The account follows the folder."),
+            (View::Sessions, None) => "Go on with a past conversation, on any account, in the folder it was in.".to_string(),
+            (View::Sessions, Some(c)) => format!("Go on with a past conversation on {c}, on any account, in the folder it was in."),
             (View::Running, None) => "Claude sessions running on this computer, on each account.".to_string(),
             (View::Running, Some(c)) => format!("Claude sessions running on {c}, on each account."),
             (View::Search, None) => "Find a past conversation, on any account, by what was said in it.".to_string(),
@@ -1023,7 +1206,10 @@ impl Launcher {
         // The page's tabs: what's listed.
         let mut tx = x0;
         let ty = y + d.u(10.0);
-        for (label, v) in [("Folders", View::Folders), ("Running", View::Running), ("Search", View::Search), ("Plan usage", View::Usage)] {
+        for (label, v) in [("Folders", View::Folders), ("Sessions", View::Sessions), ("Running", View::Running), ("Search", View::Search), ("Plan usage", View::Usage)] {
+            if v == View::Sessions && !self.cfg.sessions_tab {
+                continue;
+            }
             let on = self.view == v;
             let tw = d.width(label, BODY, on);
             let hot = self.hover == Some(Hit::View(v));
@@ -1052,6 +1238,7 @@ impl Launcher {
             View::Running => return self.draw_running(d, area, x0, x1, y),
             View::Usage => return self.draw_usage(d, area, x0, x1, y),
             View::Search => return self.draw_search(d, area, x0, x1, y),
+            View::Sessions => return self.draw_past(d, area, x0, x1, y),
             View::Folders => {}
         }
 
@@ -1188,7 +1375,7 @@ impl Launcher {
         if !self.computers.is_empty() {
             hints.push(("Ctrl+E", "computer"));
         }
-        hints.push(("Ctrl+Tab", "running"));
+        hints.push(("Ctrl+Tab", self.next_view().label()));
         hints.push(if self.closable { ("Esc", "back") } else { ("Ctrl+Q", "quit") });
         hints.push(("F1", "all keys"));
         d.key_hints(x0, hy, &hints, x1 - d.u(90.0));
@@ -1297,7 +1484,7 @@ impl Launcher {
             _ if self.away.is_some() => "open a copy there",
             _ => "open a copy here",
         };
-        let mut hints = vec![("Enter", enter), ("↑ ↓", "move"), ("Ctrl+R", "refresh"), ("Ctrl+Tab", self.view.next().label())];
+        let mut hints = vec![("Enter", enter), ("↑ ↓", "move"), ("Ctrl+R", "refresh"), ("Ctrl+Tab", self.next_view().label())];
         hints.push(if self.closable { ("Esc", "back") } else { ("Ctrl+Q", "quit") });
         hints.push(("F1", "all keys"));
         d.key_hints(x0, hy, &hints, x1);
@@ -1407,7 +1594,7 @@ impl Launcher {
         d.scrollbar(view, total, view.h, self.scroll);
 
         let hy = area.b() - hint_h / 2.0 - d.u(4.0);
-        let mut hints = vec![("Ctrl+R", "check again"), ("Ctrl+Tab", self.view.next().label())];
+        let mut hints = vec![("Ctrl+R", "check again"), ("Ctrl+Tab", self.next_view().label())];
         hints.push(if self.closable { ("Esc", "back") } else { ("Ctrl+Q", "quit") });
         hints.push(("F1", "all keys"));
         d.key_hints(x0, hy, &hints, x1);
@@ -1475,7 +1662,7 @@ impl Launcher {
             Some(f) if self.run.borrow().live.iter().any(|l| l.session == f.id) => "open a copy (it's running)",
             _ => "reopen it in a new tab",
         };
-        let mut hints = vec![("Enter", enter), ("↑ ↓", "move"), ("Ctrl+Tab", self.view.next().label())];
+        let mut hints = vec![("Enter", enter), ("↑ ↓", "move"), ("Ctrl+Tab", self.next_view().label())];
         hints.push(if self.closable { ("Esc", "back") } else { ("Ctrl+Q", "quit") });
         hints.push(("F1", "all keys"));
         d.key_hints(x0, hy, &hints, x1);
@@ -1545,7 +1732,7 @@ impl Launcher {
                     return LaunchFx { close: true, ..LaunchFx::default() };
                 }
             }
-            Key::Tab if m.ctrl => self.show(self.view.next()),
+            Key::Tab if m.ctrl => self.show(self.next_view()),
             Key::Up => self.found_sel = self.found_sel.saturating_sub(1),
             Key::Down => self.found_sel = (self.found_sel + 1).min(n.saturating_sub(1)),
             Key::PgUp => self.found_sel = self.found_sel.saturating_sub(self.page()),
@@ -1566,11 +1753,181 @@ impl Launcher {
         LaunchFx::default()
     }
 
+    /// The list's filter changed: what it keeps, in the view shown.
+    fn refilter_shown(&mut self) {
+        match self.view {
+            View::Folders => self.refilter(),
+            View::Sessions => self.find_past(),
+            _ => self.refilter_live(),
+        }
+    }
+
+    /// The "Sessions" tab, from `y` down.
+    fn draw_past(&mut self, d: &mut Desk, area: Rect, x0: f32, x1: f32, mut y: f32) {
+        let l = d.look;
+        let w = x1 - x0;
+        let fr = Rect::new(x0, y, w, d.u(42.0));
+        d.field(fr, &self.query, "Type to filter by name or folder", true, Some(self.query.chars().count()));
+        y = fr.b() + d.u(14.0);
+        let hint_h = d.u(40.0);
+        let card = Rect::new(x0, y, w, (area.b() - hint_h - d.u(10.0) - y).max(d.u(60.0)));
+        d.card(card);
+        let view = card.inset(d.u(1.0), d.u(1.0));
+        self.list_view = view;
+        let row_h = d.u(54.0);
+        self.row_h = row_h;
+        let n = self.past_rows.len();
+        let total = n as f32 * row_h;
+        if self.follow {
+            let top = self.past_sel as f32 * row_h;
+            if top < self.scroll {
+                self.scroll = top;
+            } else if top + row_h > self.scroll + view.h {
+                self.scroll = top + row_h - view.h;
+            }
+            self.follow = false;
+        }
+        self.scroll = self.scroll.clamp(0.0, (total - view.h).max(0.0));
+        if n == 0 {
+            let (any, reading) = {
+                let r = self.run.borrow();
+                (!r.past.is_empty(), self.away.as_ref().map_or(r.past_loading(), |a| a.listing))
+            };
+            let say = match &self.away {
+                Some(Away { past_error: Some(e), .. }) => e.clone(),
+                Some(Away { at, error: Some(e), .. }) => format!("Can't reach {}: {e}", self.computers[*at].name),
+                _ if any => "Nothing matches. The Search tab finds words said in a conversation.".to_string(),
+                _ if reading => "Reading your conversations… (the first time takes a few seconds)".to_string(),
+                _ => "No past conversations yet.".to_string(),
+            };
+            let say = d.fit(&say, BODY, false, view.w - d.u(36.0));
+            d.text(view.x + d.u(18.0), view.y + row_h / 2.0, &say, BODY, false, l.dim);
+        }
+        d.clip(Some(view));
+        let first = (self.scroll / row_h).floor() as usize;
+        let shown = first..(first + (view.h / row_h).ceil() as usize + 1).min(n);
+        let rows: Vec<(usize, Past)> = {
+            let r = self.run.borrow();
+            shown.filter_map(|k| Some((k, r.past.get(self.past_rows[k])?.clone()))).collect()
+        };
+        for (k, p) in rows {
+            let rr = Rect::new(view.x, view.y + k as f32 * row_h - self.scroll, view.w, row_h);
+            self.draw_past_row(d, rr, &p, k);
+            self.hits.push((rr.and(&view), Hit::Past(k)));
+        }
+        d.clip(None);
+        d.scrollbar(view, total, view.h, self.scroll);
+
+        let hy = area.b() - hint_h / 2.0 - d.u(4.0);
+        let mut hints = Vec::new();
+        if let Some(p) = self.lit_past().filter(|p| !p.gone) {
+            hints.push((
+                "Enter",
+                match self.goes(&p.id) {
+                    Goes::Tab(_) => "go to its tab",
+                    Goes::HostTab(_) => "open its tab",
+                    Goes::Copy => "open a copy (it's running)",
+                    Goes::Reopen => "go on with it",
+                },
+            ));
+        }
+        hints.extend([("↑ ↓", "move"), ("Ctrl+N", "scratch"), ("Ctrl+R", "refresh")]);
+        if !self.computers.is_empty() {
+            hints.push(("Ctrl+E", "computer"));
+        }
+        hints.push(("Ctrl+Tab", self.next_view().label()));
+        hints.push(if self.closable { ("Esc", "back") } else { ("Ctrl+Q", "quit") });
+        hints.push(("F1", "all keys"));
+        d.key_hints(x0, hy, &hints, x1 - d.u(90.0));
+        if n > 0 {
+            d.text_right(x1, hy, &format!("{} of {n}", self.past_sel + 1), SMALL, false, l.faint);
+        }
+    }
+
+    /// Past conversation `p`, the `k`-th row, in `rr`: its name, its account and folder, when it
+    /// was last used, and where it's open if it is.
+    fn draw_past_row(&self, d: &mut Desk, rr: Rect, p: &Past, k: usize) {
+        let l = d.look;
+        let (sel, top, bottom) = (k == self.past_sel, k == 0, k + 1 == self.past_rows.len());
+        if sel {
+            d.fill(rr, if top || bottom { d.u(11.0) } else { 0.0 }, l.sel);
+            // Square the corners that aren't the card's.
+            if top && !bottom {
+                d.fill(Rect::new(rr.x, rr.y + rr.h / 2.0, rr.w, rr.h / 2.0), 0.0, l.sel);
+            }
+            if bottom && !top {
+                d.fill(Rect::new(rr.x, rr.y, rr.w, rr.h / 2.0), 0.0, l.sel);
+            }
+        } else if !bottom && k + 1 != self.past_sel {
+            d.row_line(rr.x + d.u(46.0), rr.r(), rr.b() - d.u(1.0));
+        }
+        let pad = d.u(18.0);
+        let (tx, right) = (rr.x + pad + d.u(28.0), rr.r() - pad);
+        d.fill(Rect::new(rr.x + pad, rr.cy() - d.u(5.0), d.u(10.0), d.u(10.0)), d.u(5.0), self.colour(p.account, d));
+        let (badge, bc) = match self.goes(&p.id) {
+            Goes::Tab(t) => (format!("tab {}", t + 1), l.accent),
+            Goes::HostTab(_) => ("open there".to_string(), l.accent),
+            Goes::Copy => (self.elsewhere.get(&p.id).map_or_else(|| "running".to_string(), |&c| format!("running on {}", self.computers[c].name)), l.fg),
+            Goes::Reopen if p.gone => ("its folder is gone".to_string(), l.faint),
+            Goes::Reopen => (String::new(), l.faint),
+        };
+        let when = ago(p.modified.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |t| t.as_millis() as i64).max(1));
+        let wx = d.text_right(right, if badge.is_empty() { rr.cy() } else { rr.cy() + d.u(10.0) }, &when, SMALL, false, l.faint);
+        let bx = if badge.is_empty() { right } else { d.text_right(right, rr.cy() - d.u(9.0), &badge, SMALL, true, bc) };
+        let room = bx.min(wx) - tx - d.u(16.0);
+        let name = d.fit(&p.label, BODY, true, room);
+        d.text(tx, rr.cy() - d.u(9.0), &name, BODY, true, if p.gone { l.dim } else { l.fg });
+        let account = self.cfg.accounts.get(p.account).map_or("", |a| a.name.as_str());
+        let sub = format!("{account} · {}", if p.scratch { "scratch chat".to_string() } else { tilde(&p.cwd) });
+        let sub = d.fit_path(&sub, SMALL, false, room);
+        d.text(tx, rr.cy() + d.u(10.0), &sub, SMALL, false, if sel { l.fg } else { l.dim });
+    }
+
+    /// Keys on the "Sessions" tab.
+    fn key_past(&mut self, k: Key, m: Mods) -> LaunchFx {
+        let last = self.past_rows.len().saturating_sub(1);
+        let to = match k {
+            Key::Up => Some(self.past_sel.saturating_sub(1)),
+            Key::Down => Some(self.past_sel + 1),
+            Key::PgUp => Some(self.past_sel.saturating_sub(self.page())),
+            Key::PgDown => Some(self.past_sel + self.page()),
+            Key::Home if m.ctrl => Some(0),
+            Key::End if m.ctrl => Some(last),
+            _ => None,
+        };
+        if let Some(to) = to {
+            (self.past_sel, self.past_moved, self.follow) = (to.min(last), true, true);
+            return LaunchFx::default();
+        }
+        match k {
+            Key::Enter => return self.open_past(),
+            Key::Esc if self.query.is_empty() => return LaunchFx { close: self.closable, ..LaunchFx::default() },
+            Key::Esc => {
+                self.query.clear();
+                self.find_past();
+            }
+            Key::Tab if m.ctrl => self.show(self.next_view()),
+            Key::Char('n') if m.ctrl => return self.scratch(),
+            Key::Char('r') if m.ctrl => self.load_past(),
+            Key::F(5) => self.load_past(),
+            Key::Backspace => {
+                self.query.pop();
+                self.find_past();
+            }
+            Key::Char('u') if m.ctrl => {
+                self.query.clear();
+                self.find_past();
+            }
+            _ => {}
+        }
+        LaunchFx::default()
+    }
+
     /// Keys on the "Plan usage" tab.
     fn key_usage(&mut self, k: Key, m: Mods) -> LaunchFx {
         match k {
             Key::Esc if self.closable => return LaunchFx { close: true, ..LaunchFx::default() },
-            Key::Tab if m.ctrl => self.show(self.view.next()),
+            Key::Tab if m.ctrl => self.show(self.next_view()),
             Key::Char('r') if m.ctrl => self.load_plans(),
             Key::F(5) => self.load_plans(),
             Key::Up => self.scroll -= self.row_h,
@@ -1657,7 +2014,7 @@ impl Launcher {
                     return LaunchFx { close: true, ..LaunchFx::default() };
                 }
             }
-            Key::Tab if m.ctrl => self.show(self.view.next()),
+            Key::Tab if m.ctrl => self.show(self.next_view()),
             Key::Up => self.live_sel = self.live_sel.saturating_sub(1),
             Key::Down => self.live_sel = (self.live_sel + 1).min(n.saturating_sub(1)),
             Key::PgUp => self.live_sel = self.live_sel.saturating_sub(self.page()),
@@ -1706,10 +2063,11 @@ impl Launcher {
             View::Running => return self.key_running(k, m),
             View::Usage => return self.key_usage(k, m),
             View::Search => return self.key_search(k, m),
+            View::Sessions => return self.key_past(k, m),
             View::Folders => {}
         }
         match k {
-            Key::Tab if m.ctrl => self.show(self.view.next()),
+            Key::Tab if m.ctrl => self.show(self.next_view()),
             Key::Enter => return self.open_selected(),
             Key::Esc => {
                 if !self.query.is_empty() {
@@ -1853,11 +2211,7 @@ impl Launcher {
             self.search_now();
             return;
         }
-        if self.view != View::Folders {
-            self.refilter_live();
-        } else {
-            self.refilter();
-        }
+        self.refilter_shown();
     }
 
     pub fn paste(&mut self, t: &str) {
@@ -1885,6 +2239,7 @@ impl Launcher {
                         self.sel = i;
                         self.moved = true;
                     }
+                    Some(Hit::Past(i)) if moved => (self.past_sel, self.past_moved) = (i, true),
                     Some(Hit::Live(i)) => self.live_sel = i,
                     Some(Hit::Found(i)) => self.found_sel = i,
                     _ => {}
@@ -1900,6 +2255,10 @@ impl Launcher {
                 Some(Hit::Found(i)) => {
                     self.found_sel = i;
                     return self.open_found();
+                }
+                Some(Hit::Past(i)) => {
+                    (self.past_sel, self.past_moved) = (i, true);
+                    return self.open_past();
                 }
                 Some(Hit::Account(i)) => self.manual = Some(i),
                 Some(Hit::Browse) => self.start_browse(),
@@ -1957,6 +2316,8 @@ mod tests {
             background_memory: false,
             keep_running: true,
             session_names: true,
+            sessions_tab: false,
+            opens_on_sessions: false,
             remotes: Vec::new(),
             computer_name: String::new(),
             tools_off: Vec::new(),
@@ -2037,6 +2398,8 @@ mod tests {
             background_memory: false,
             keep_running: true,
             session_names: true,
+            sessions_tab: false,
+            opens_on_sessions: false,
             remotes: Vec::new(),
             computer_name: String::new(),
             tools_off: Vec::new(),
@@ -2071,6 +2434,8 @@ mod tests {
             r.live = vec![Live { account: 1, pid: 0, session: "live".into(), name: String::new(), cwd: "/w/app".into(), kind: String::new(), status: "idle".into(), started: 1 }];
         }
         let enter = |l: &mut Launcher| l.key(Key::Enter, Mods::default());
+        // (What the Sessions tab heard of other computers changes nothing here: it isn't asked for.)
+        l.elsewhere.insert("past".into(), 0);
         assert_eq!(enter(&mut l).resume, Some((cfg.accounts[1].clone(), PathBuf::from("/w/app"), "past".to_string())), "reopened, on its account");
         l.key(Key::Down, Mods::default());
         assert_eq!(enter(&mut l).switch_to, Some(2), "open in a tab: go there");
@@ -2080,6 +2445,171 @@ mod tests {
         l.query = "cache stale".into();
         let fx = enter(&mut l);
         assert!(fx.resume.is_none() && fx.copy.is_none() && fx.switch_to.is_none());
+    }
+
+    /// Two accounts (that have nothing), with a Sessions tab.
+    fn with_sessions() -> Config {
+        let mut cfg = Config::load_from(Path::new("/nonexistent/crud-config.json"));
+        cfg.accounts =
+            vec![Account { name: "personal".into(), config_dir: Some("/nonexistent/p".into()), work: false }, Account { name: "work".into(), config_dir: Some("/nonexistent/w".into()), work: true }];
+        cfg.sessions_tab = true;
+        cfg
+    }
+
+    /// What's running, known already: nothing is started to ask.
+    fn asked() -> crate::running::Shared {
+        let run = crate::running::Running::shared();
+        run.borrow_mut().live_loaded = true;
+        run
+    }
+
+    fn past(account: usize, id: &str, cwd: &str) -> Past {
+        Past { account, id: id.into(), cwd: cwd.into(), label: format!("about {id}"), modified: SystemTime::now(), scratch: false, gone: false }
+    }
+
+    const CTRL: Mods = Mods { ctrl: true, alt: false, shift: false, sup: false };
+
+    #[test]
+    fn the_sessions_tab_is_there_when_its_turned_on_and_first_if_chosen() {
+        let mut cfg = with_sessions();
+        let new = |cfg: &Config| Launcher::new(cfg, None, true, std::sync::Arc::new(|| {}), "/nonexistent/claude", Vec::new(), asked(), Vec::new());
+        let round = |cfg: &Config| {
+            let mut l = new(cfg);
+            (0..5)
+                .map(|_| {
+                    l.key(Key::Tab, CTRL);
+                    l.view
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(round(&cfg), [View::Sessions, View::Running, View::Search, View::Usage, View::Folders]);
+        assert_eq!(new(&cfg).view, View::Folders);
+        cfg.opens_on_sessions = true;
+        assert_eq!(new(&cfg).view, View::Sessions);
+        // Asked for on an account ("New work tab"): a new conversation, so its folder.
+        let mut l = new(&cfg);
+        l.prefer("work");
+        assert_eq!((l.view, l.manual), (View::Folders, Some(1)));
+        (cfg.sessions_tab, cfg.opens_on_sessions) = (false, false);
+        assert_eq!(round(&cfg), [View::Running, View::Search, View::Usage, View::Folders, View::Running]);
+    }
+
+    #[test]
+    fn a_past_conversation_goes_on_in_its_folder_on_its_account() {
+        let cfg = with_sessions();
+        let run = asked();
+        let remote = crate::host::Remote::new(Some("me@box".into()), std::sync::Arc::new(|| {}));
+        let computers = vec![Computer { name: "box".into(), remote }];
+        let mut l = Launcher::new(&cfg, None, true, std::sync::Arc::new(|| {}), "/nonexistent/claude", vec![("open".into(), 2)], run.clone(), computers);
+        l.show(View::Sessions);
+        {
+            let mut r = run.borrow_mut();
+            r.past = vec![past(1, "old", "/w/app"), past(0, "open", "/p"), past(1, "live", "/w/app"), past(0, "there", "/p"), Past { gone: true, ..past(0, "lost", "/p/gone") }];
+            r.past_loaded = true;
+            r.live = vec![Live { account: 1, pid: 0, session: "live".into(), name: String::new(), cwd: "/w/app".into(), kind: String::new(), status: "idle".into(), started: 1 }];
+            r.version += 1;
+        }
+        l.said_tx.send((0, Said::Elsewhere(vec!["there".into(), "another".into()]))).unwrap();
+        l.pump();
+        assert_eq!(l.past_rows.len(), 5);
+        let enter = |l: &mut Launcher| l.key(Key::Enter, Mods::default());
+        assert_eq!(enter(&mut l).resume, Some((cfg.accounts[1].clone(), PathBuf::from("/w/app"), "old".to_string())), "gone on with, on the account it's saved under");
+        l.key(Key::Down, Mods::default());
+        assert_eq!(enter(&mut l).switch_to, Some(2), "open in a tab: go there");
+        l.key(Key::Down, Mods::default());
+        assert_eq!(enter(&mut l).copy, Some((cfg.accounts[1].clone(), PathBuf::from("/w/app"), "live".to_string())), "running here: a copy");
+        l.key(Key::Down, Mods::default());
+        let fx = enter(&mut l);
+        assert_eq!(fx.copy.map(|c| c.2), Some("there".to_string()), "running on another computer: a copy too, so that two don't add to one");
+        assert!(fx.resume.is_none());
+        l.key(Key::Down, Mods::default());
+        let fx = enter(&mut l);
+        assert!(fx.resume.is_none() && fx.copy.is_none() && fx.switch_to.is_none() && !fx.close, "its folder is gone: it can't go on");
+        // A click does as Enter does.
+        l.hits = vec![(Rect::new(0.0, 0.0, 10.0, 10.0), Hit::Past(0))];
+        assert_eq!(l.mouse(Mouse::Press { clicks: 1 }, 5.0, 5.0).resume.map(|r| r.2), Some("old".to_string()));
+        // Ctrl+N is a scratch chat here too (the page may open on this tab).
+        assert_eq!(l.key(Key::Char('n'), CTRL).scratch.map(|a| a.name), Some("personal".to_string()));
+    }
+
+    #[test]
+    fn past_conversations_are_found_by_name_or_folder_and_the_chosen_one_stays_lit() {
+        let cfg = with_sessions();
+        let run = asked();
+        let mut l = Launcher::new(&cfg, None, true, std::sync::Arc::new(|| {}), "/nonexistent/claude", Vec::new(), run.clone(), Vec::new());
+        l.show(View::Sessions);
+        let list = |l: &mut Launcher, v: &[Past]| {
+            let mut r = run.borrow_mut();
+            (r.past, r.past_loaded) = (v.to_vec(), true);
+            r.version += 1;
+            drop(r);
+            l.pump();
+        };
+        let (a, b, c) = (past(0, "a", "/srv/site"), past(0, "b", "/srv/api"), past(1, "c", "/srv/site"));
+        list(&mut l, &[a.clone(), b.clone()]);
+        // More arrive above: the first stays the one lit until another is chosen...
+        list(&mut l, &[c.clone(), a.clone(), b.clone()]);
+        assert_eq!((l.past_ids.join(" "), l.past_sel), ("c a b".to_string(), 0));
+        l.key(Key::Down, Mods::default());
+        // ... and then that one, wherever it goes; gone, the first.
+        list(&mut l, &[b.clone(), c.clone(), a.clone()]);
+        assert_eq!(l.past_ids[l.past_sel], "a");
+        list(&mut l, &[b.clone(), c.clone()]);
+        assert_eq!(l.past_sel, 0);
+        l.text("site");
+        assert_eq!(l.past_ids, ["c"]);
+        l.key(Key::Backspace, Mods::default());
+        l.text(" c");
+        assert_eq!(l.past_ids, ["c"], "a word in the folder, a word in the name");
+        l.key(Key::Esc, Mods::default());
+        assert_eq!((l.query.as_str(), l.past_ids.len()), ("", 2), "Esc clears what's typed first");
+        assert!(l.key(Key::Esc, Mods::default()).close);
+    }
+
+    #[test]
+    fn another_computers_past_conversations_go_on_there() {
+        let cfg = with_sessions();
+        let wake: Waker = std::sync::Arc::new(|| {});
+        let remote = crate::host::Remote::new(Some("me@box".into()), wake.clone());
+        let run = asked();
+        let mut l = Launcher::new(&cfg, None, true, wake, "/nonexistent/claude", Vec::new(), run.clone(), vec![Computer { name: "box".into(), remote }]);
+        l.show(View::Sessions);
+        (run.borrow_mut().past, run.borrow_mut().past_loaded) = (vec![past(0, "mine", "/here")], true);
+        run.borrow_mut().live = vec![Live { account: 0, pid: 0, session: "here-too".into(), name: String::new(), cwd: "/p".into(), kind: String::new(), status: "idle".into(), started: 1 }];
+        l.pick_computer(1);
+        assert!(l.past_rows.is_empty(), "nothing until it says what it has");
+        // (It isn't connected: what was asked as it was picked fails first. Then, as if it were.)
+        for _ in 0..3 {
+            let (_, said) = l.said_rx.recv_timeout(std::time::Duration::from_secs(20)).expect("an answer to each question");
+            assert!(matches!(said, Said::Failed(_) | Said::Past(Err(_))));
+        }
+        let tx = l.said_tx.clone();
+        let accounts = vec![Account { name: "its".into(), config_dir: None, work: false }];
+        tx.send((0, Said::Info { accounts, default: "its".into(), folders: Vec::new(), entries: Vec::new(), home: "/home/me".into() })).unwrap();
+        tx.send((0, Said::Past(Ok(vec![past(0, "old", "/home/me/app"), past(0, "tab", "/home/me/app"), past(0, "run", "/home/me/app"), past(0, "here-too", "/home/me/app")])))).unwrap();
+        let live = |s: &str| Live { account: 0, pid: 0, session: s.into(), name: String::new(), cwd: "/home/me/app".into(), kind: String::new(), status: "idle".into(), started: 1 };
+        tx.send((0, Said::Live { live: vec![live("tab"), live("run")], tabs: vec![Some(9), None], errors: Vec::new() })).unwrap();
+        l.pump();
+        let mut got = Vec::new();
+        for _ in 0..4 {
+            let s = l.key(Key::Enter, Mods::default()).start_on.expect("a tab there");
+            got.push((s.account, s.cwd, s.resume.unwrap_or_default(), s.fork, s.tab));
+            l.key(Key::Down, Mods::default());
+        }
+        let app = || "/home/me/app".to_string();
+        let its = || "its".to_string();
+        assert_eq!(got[0], (its(), app(), "old".into(), false, None));
+        assert_eq!(got[1], (its(), app(), "tab".into(), false, Some(9)), "its host's tab");
+        assert_eq!(got[2], (its(), app(), "run".into(), true, None), "running there: a copy");
+        assert_eq!(got[3], (its(), app(), "here-too".into(), true, None), "running on this one: a copy");
+        // One too old to list them says so here, and only here.
+        tx.send((0, Said::Past(Err("box has an older Crud-Code: update it there".into())))).unwrap();
+        l.pump();
+        let a = l.away.as_ref().unwrap();
+        assert_eq!((a.past_error.as_deref(), a.error.as_deref(), a.listing), (Some("box has an older Crud-Code: update it there"), None, false));
+        // Back to this computer: its own again.
+        l.pick_computer(0);
+        assert_eq!(l.past_ids, ["mine"]);
     }
 
     #[test]
@@ -2150,6 +2680,8 @@ mod tests {
             background_memory: false,
             keep_running: true,
             session_names: true,
+            sessions_tab: false,
+            opens_on_sessions: false,
             remotes: Vec::new(),
             computer_name: String::new(),
             tools_off: Vec::new(),
