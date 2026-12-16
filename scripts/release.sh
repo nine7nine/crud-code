@@ -95,7 +95,7 @@ build)
         tail -n 25 "$LOGS/check.log" >&2
         fail "the checks failed, so the version is back as it was (all of it: $LOGS/check.log)"
     fi
-    say "✓ checks: $(grep -E '^test result' "$LOGS/check.log" | awk '{p += $4; f += $6} END {print p " passed, " f " failed"}') (normal, ASan, TSan)"
+    say "✓ checks: $(grep -E '^test result' "$LOGS/check.log" | awk '{p += $4; f += $6} END {print p " passed, " f " failed"}') (fmt, clippy, tests)"
     msg=$(mktemp /tmp/crud-msg.XXXXXX)
     printf 'Crud-Code %s\n' "$v" >"$msg"
     git add Cargo.toml Cargo.lock packaging/arch/PKGBUILD
