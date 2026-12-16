@@ -1321,17 +1321,12 @@ fn door_let(a: door::Asked) {
 
 /// A door ask's question, what's shown with it, and its options (`tab`: a tab's, else a
 /// terminal's).
-fn door_prompt(a: &door::Asked, account: &str, tab: bool) -> (String, String, Vec<String>) {
-    let always = format!("Always for {account}");
+fn door_prompt(a: &door::Asked) -> (String, String, Vec<String>) {
+    let opts = |yes: &str| vec![yes.to_string(), "Always".into(), "No".into()];
     match &a.what {
-        door::What::Link(url) => {
-            // A sign-in link runs to thousands of characters: its start says enough.
-            let shown = if url.chars().count() > 300 { format!("{}…", url.chars().take(300).collect::<String>()) } else { url.clone() };
-            (format!("▌ Open {} in your browser?", door::link_host(url)), shown, vec!["Open".into(), always, "No".into()])
-        }
-        door::What::Window => {
-            ("▌ Let programs here open windows on your desktop?".into(), String::new(), vec![if tab { "Allow in this tab" } else { "Allow in this terminal" }.into(), always, "No".into()])
-        }
+        // (The link itself under it, on one line: ui.rs.)
+        door::What::Link(url) => (format!("▌ Open {}?", door::link_host(url)), url.clone(), opts("Open")),
+        door::What::Window => ("▌ Allow windows?".into(), String::new(), opts("Allow")),
     }
 }
 
@@ -3752,7 +3747,7 @@ impl App {
             };
             let pane = self.panes.iter().position(|p| p.s.door.as_ref().is_some_and(|d| d.id == door));
             let shell = self.terms.tabs.iter().position(|t| t.door.as_ref().is_some_and(|d| d.id == door));
-            let (question, body, options) = door_prompt(&self.door_asks[i].1, &self.door_asks[i].1.account, pane.is_some());
+            let (question, body, options) = door_prompt(&self.door_asks[i].1);
             match (pane, shell) {
                 (Some(p), _) => {
                     let p = &mut self.panes[p];

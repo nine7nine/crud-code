@@ -2841,7 +2841,13 @@ impl Pane {
         }
         let mut lines = Vec::new();
         if let Some(h) = &self.handoff {
-            lines = markup::block_lines(&Block::new(Kind::Sys, h.body.clone()), w, true);
+            // A sandbox's link (thousands of characters for a sign-in) on one line: the question
+            // names its host.
+            let body = match h.kind {
+                AskKind::Door if str_width(&h.body) > w - 4 => format!("{}…", h.body.chars().take((w - 5).max(1) as usize).collect::<String>()),
+                _ => h.body.clone(),
+            };
+            lines = markup::block_lines(&Block::new(Kind::Sys, body), w, true);
         } else if let Some(a) = &self.ask {
             let mut md = String::new();
             if a.review() {
