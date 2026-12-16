@@ -1131,11 +1131,9 @@ fn place_labels(d: &mut Desk, g: &Diagram, laid: &mut Laid, w: f32) {
 /// Drawn over its band: the rows it needs (none if none of it is on screen).
 pub fn draw(d: &mut Desk, band: &Band, g: &Diagram, at: (f32, f32), cell: (f32, f32), mouse: (f32, f32), hits: &mut Vec<Hit>) -> Option<usize> {
     let (cw, ch) = cell;
-    // Under the conversation's text (after "● "), not the tool's indent: a diagram wants the width.
-    let col = band.col.min(2);
-    let x = at.0 + col as f32 * cw;
+    let x = at.0 + band.col as f32 * cw;
     let top = at.1 + band.row as f32 * ch;
-    let full = (band.cols + band.col - col) as f32 * cw;
+    let full = band.cols as f32 * cw;
     let w = (full - d.u(10.0)).max(d.u(200.0));
     let mut h = None;
     for &(y0, y1) in &band.open {

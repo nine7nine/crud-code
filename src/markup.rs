@@ -659,57 +659,36 @@ fn result(o: &mut Out, b: &Block, expand: bool) {
         text.truncate(cut);
         text.push_str("\n… (truncated)");
     }
-    o.lead("  ⎿  ", Sty::new(COL_DIM));
-    // Files shown (show_files): to browse, not the reply's text.
+    // Files shown (show_files) and display tools' panels: under the text, not hung from a ⎿
+    // (they're wide).
     if b.tool.as_deref() == Some(crate::thumbs::SHOW_TOOL) && b.browse.is_some() {
+        o.lead("  ", Sty::new(COL_DIM));
         o.browser();
         return;
     }
     // A display tool's panel: as tall as it needs (a report, a log), or as it is.
-    match b.panel.as_deref() {
-        Some(crate::panel::Panel::Report(r)) => {
-            let cols = o.avail(0);
-            o.panel(r.fit.rows(|| r.guess(cols)));
-            return;
-        }
-        Some(crate::panel::Panel::Sanitizer(s)) => {
-            o.panel(s.fit.rows(|| s.guess()));
-            return;
-        }
-        Some(crate::panel::Panel::Github(g)) => {
-            o.panel(g.fit.rows(|| g.guess()));
-            return;
-        }
-        Some(crate::panel::Panel::Table(t)) => {
-            o.panel(t.fit.rows(|| t.guess()));
-            return;
-        }
-        Some(crate::panel::Panel::Problems(p)) => {
-            o.panel(p.fit.rows(|| p.guess()));
-            return;
-        }
-        Some(crate::panel::Panel::Tree(t)) => {
-            o.panel(t.fit.rows(|| t.guess()));
-            return;
-        }
-        Some(crate::panel::Panel::Diagram(g)) => {
-            o.panel(g.fit.rows(|| g.guess()));
-            return;
-        }
-        Some(crate::panel::Panel::Processes(live)) => {
-            o.panel(live.height());
-            return;
-        }
-        Some(crate::panel::Panel::Profile(_)) => {
-            o.panel(crate::profile::ROWS);
-            return;
-        }
-        Some(crate::panel::Panel::Man(m)) => {
-            o.panel(m.rows());
-            return;
-        }
-        None => {}
+    if let Some(p) = b.panel.as_deref() {
+        use crate::panel::Panel;
+        o.lead("  ", Sty::new(COL_DIM));
+        let rows = match p {
+            Panel::Report(r) => {
+                let cols = o.avail(0);
+                r.fit.rows(|| r.guess(cols))
+            }
+            Panel::Sanitizer(s) => s.fit.rows(|| s.guess()),
+            Panel::Github(g) => g.fit.rows(|| g.guess()),
+            Panel::Table(t) => t.fit.rows(|| t.guess()),
+            Panel::Problems(p) => p.fit.rows(|| p.guess()),
+            Panel::Tree(t) => t.fit.rows(|| t.guess()),
+            Panel::Diagram(g) => g.fit.rows(|| g.guess()),
+            Panel::Processes(live) => live.height(),
+            Panel::Profile(_) => crate::profile::ROWS,
+            Panel::Man(m) => m.rows(),
+        };
+        o.panel(rows);
+        return;
     }
+    o.lead("  ⎿  ", Sty::new(COL_DIM));
     // Pictures (a Read of an image, a screenshot): any text with them, then them, not "[image]".
     if !b.pics.is_empty() {
         // (A Write's "File created successfully at …": its call names the file already.)
