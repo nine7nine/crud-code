@@ -398,6 +398,31 @@ const CELL: f32 = 6.0;
 struct Paint {
     hue: u32,
     alpha: f32,
+    /// Its edge: colour, how far in its border goes, its corners' radius, dashed.
+    line: u32,
+    inset: f32,
+    rad: f32,
+    dashed: bool,
+    /// How tall it's drawn (as tall as the others in its line).
+    h: f32,
+}
+
+/// A box's title band, `bh` from its top: a stronger tint of its hue than the box, a line under
+/// it. A box that's only a title is all band.
+fn band(d: &mut Desk, x: f32, y: f32, w: f32, bh: f32, p: &Paint) {
+    let l = d.look;
+    let c = desk::mix(l.bg, p.hue, if l.light { 0.17 } else { 0.27 });
+    let i = p.inset;
+    let rad = (p.rad - i).max(0.0);
+    let whole = bh >= p.h - 0.5;
+    let r = Rect::new(x + i, y + i, w - 2.0 * i, if whole { p.h - 2.0 * i } else { (bh - i).round() });
+    d.fill_a(r, rad, c, p.alpha);
+    if !whole {
+        // Square below: only its top corners are the box's.
+        d.fill_a(Rect::new(r.x, r.b() - rad, r.w, rad), 0.0, c, p.alpha);
+        let t = d.u(1.0).max(1.0);
+        segment(d, (r.x, r.b()), (r.r() - t, r.b()), t, p.dashed.then(|| (d.u(6.0), d.u(4.0))), p.line, p.alpha);
+    }
 }
 
 /// A box without boxes in it, at (x, y), `w` wide: its height and its rows' middles (from its
@@ -410,11 +435,23 @@ fn leaf(d: &mut Desk, b: &Node, x: f32, y: f32, w: f32, paint: Option<&Paint>) -
     let soft = desk::mix(l.fg, l.dim, 0.3);
     let mut cy = y + py + lp / 2.0;
     let title = if b.title.contains("**") || b.title.is_empty() { b.title.clone() } else { format!("**{}**", b.title) };
-    for ln in wrap(d, &title, desk::BODY, iw) {
+    let tl = if title.is_empty() { Vec::new() } else { wrap(d, &title, desk::BODY, iw) };
+    // The title on a band of its own, set off from what's under it.
+    let more = !b.note.is_empty() || !b.rows.is_empty() || !b.tags.is_empty();
+    let bh = py + tl.len() as f32 * lp + py;
+    if let Some(p) = paint
+        && !tl.is_empty()
+    {
+        band(d, x, y, w, if more { bh } else { p.h }, p);
+    }
+    for ln in &tl {
         if paint.is_some() {
-            draw_line(d, x + px, cy, &ln, desk::BODY, l.fg);
+            draw_line(d, x + px, cy, ln, desk::BODY, l.fg);
         }
         cy += lp;
+    }
+    if !tl.is_empty() && more {
+        cy += py + py * 0.9;
     }
     if !b.note.is_empty() {
         for ln in wrap(d, &b.note, desk::BODY, iw) {
@@ -533,7 +570,7 @@ fn want(d: &mut Desk, g: &Diagram, k: usize, flows: &[Flow]) -> (f32, f32) {
     let p = 2.0 * d.u(GROUP_PAD);
     let kids: Vec<(f32, f32)> = b.kids.iter().map(|&c| want(d, g, c, flows)).collect();
     let least = kids.iter().map(|c| c.0).fold(0.0, f32::max) + p;
-    let gaps = d.u(GAP_IN) * kids.len().saturating_sub(1) as f32;
+    let gaps = inner_gaps(d, g, k).0 * kids.len().saturating_sub(1) as f32;
     let head = d.width(&plain(&b.title), desk::BODY, true) + p;
     let want = match flows[k] {
         Flow::Row => kids.iter().map(|c| c.1).sum::<f32>() + gaps + p,
@@ -581,6 +618,32 @@ fn lines(items: &[(usize, f32, f32)], room: f32, gap: f32, stretch: f32) -> Vec<
         .collect()
 }
 
+/// The room between group `k`'s boxes, across and down: more where a labelled link joins two
+/// of them, so its label sits between them rather than on them.
+fn inner_gaps(d: &mut Desk, g: &Diagram, k: usize) -> (f32, f32) {
+    let gap = d.u(GAP_IN);
+    let subs: Vec<Vec<usize>> = g.boxes[k]
+        .kids
+        .iter()
+        .map(|&c| {
+            let mut v = Vec::new();
+            g.within(c, &mut v);
+            v
+        })
+        .collect();
+    let kid_of = |b: usize| subs.iter().position(|s| s.contains(&b));
+    let (mut across, mut down) = (gap, gap);
+    for li in g.links.iter().filter(|li| !li.label.is_empty()) {
+        if let (Some(a), Some(z)) = (kid_of(li.from), kid_of(li.to))
+            && a != z
+        {
+            across = across.max(d.width(&plain(&li.label), desk::SMALL, true) + d.u(16.0) + d.u(36.0));
+            down = down.max(gap + tight(d) + d.u(8.0));
+        }
+    }
+    (across, down)
+}
+
 /// Box `k` placed at (x, y), `w` wide, at least `least` tall (its boxes placed in it): its height.
 #[allow(clippy::too_many_arguments)]
 fn place(d: &mut Desk, g: &Diagram, k: usize, x: f32, y: f32, w: f32, least: f32, flows: &[Flow], wants: &[(f32, f32)], laid: &mut Laid) -> f32 {
@@ -596,28 +659,29 @@ fn place(d: &mut Desk, g: &Diagram, k: usize, x: f32, y: f32, w: f32, least: f32
     let (hh, hw) = head(d, b, x, y, w, false);
     laid.heads[k] = (hh, hw);
     let (ix, iw) = (x + p, w - 2.0 * p);
-    let gap = d.u(GAP_IN);
+    let (across, down) = inner_gaps(d, g, k);
+    let across = across.min(iw / 3.0).max(d.u(GAP_IN));
     let mut cy = y + hh;
     match flows[k] {
         Flow::Column => {
             for (j, &c) in b.kids.iter().enumerate() {
                 if j > 0 {
-                    cy += gap;
+                    cy += down;
                 }
                 cy += place(d, g, c, ix, cy, iw, 0.0, flows, wants, laid);
             }
         }
         Flow::Row => {
             let items: Vec<(usize, f32, f32)> = b.kids.iter().map(|&c| (c, wants[c].0, wants[c].1)).collect();
-            for (j, (off, line)) in lines(&items, iw, gap, f32::MAX).into_iter().enumerate() {
+            for (j, (off, line)) in lines(&items, iw, across, f32::MAX).into_iter().enumerate() {
                 if j > 0 {
-                    cy += gap;
+                    cy += down;
                 }
                 let lh = line.iter().map(|&(c, cw)| place(d, g, c, ix, cy, cw, 0.0, flows, wants, laid)).fold(0.0, f32::max);
                 let mut cx = ix + off;
                 for (c, cw) in line {
                     place(d, g, c, cx, cy, cw, lh, flows, wants, laid);
-                    cx += cw + gap;
+                    cx += cw + across;
                 }
                 cy += lh;
             }
@@ -1210,7 +1274,8 @@ fn lay(d: &mut Desk, g: &Diagram, x: f32, top: f32, w: f32, mouse: Option<(f32, 
         if group {
             head(d, b, r.x, r.y, r.w, true);
         } else {
-            leaf(d, b, r.x, r.y, r.w, Some(&Paint { hue, alpha: 1.0 }));
+            let inset = if b.status.is_some() && !b.dashed { 2.0 * bw } else { bw };
+            leaf(d, b, r.x, r.y, r.w, Some(&Paint { hue, alpha: 1.0, line, inset, rad, dashed: b.dashed, h: r.h }));
         }
     }
     // Links over them: lines, a dot where each leaves, arrowheads where it arrives; the ones
