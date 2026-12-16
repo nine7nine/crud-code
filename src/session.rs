@@ -494,6 +494,9 @@ pub struct Session {
     cur_think: Option<usize>,
     streamed: bool,
     seen_tools: HashSet<String>,
+    /// Tool calls shown while Claude writes them, not whole yet: one never finished (the turn
+    /// stopped, the message was sent again) goes.
+    writing: Vec<String>,
     tool_names: HashMap<String, String>,
     /// Handoff tasks and commands given during a turn, held for its end: (text, images, their
     /// block, handoff tag).
@@ -688,6 +691,7 @@ impl Session {
             cur_think: None,
             streamed: false,
             seen_tools: HashSet::new(),
+            writing: Vec::new(),
             tool_names: HashMap::new(),
             queue: VecDeque::new(),
             waiting: Vec::new(),
@@ -1430,6 +1434,7 @@ impl Session {
     pub fn resume(&mut self, id: String, fork: bool, blocks: Vec<Block>) {
         self.name = None;
         self.blocks = blocks;
+        self.writing.clear();
         self.reindex();
         self.context_tokens = 0;
         self.cache_from = None;
@@ -1469,6 +1474,20 @@ impl Session {
     }
 
     /// Rebuild the tool indexes after the blocks were replaced wholesale.
+    /// Tool calls shown while being written that never came whole: gone.
+    fn drop_unwritten(&mut self) {
+        if self.writing.is_empty() {
+            return;
+        }
+        let w = std::mem::take(&mut self.writing);
+        self.blocks.retain(|b| !(b.kind == Kind::Tool && b.input.is_none() && b.tool_use_id.as_ref().is_some_and(|id| w.contains(id))));
+        for id in &w {
+            self.seen_tools.remove(id);
+            self.tool_names.remove(id);
+        }
+        self.version += 1;
+    }
+
     pub fn reindex(&mut self) {
         self.seen_tools = self.blocks.iter().filter_map(|b| b.tool_use_id.clone()).collect();
         self.tool_names = self.blocks.iter().filter(|b| b.kind == Kind::Tool).filter_map(|b| Some((b.tool_use_id.clone()?, b.tool.clone()?))).collect();
@@ -1539,6 +1558,7 @@ impl Session {
     pub fn clear(&mut self) {
         self.name = None;
         self.blocks.clear();
+        self.writing.clear();
         self.seen_tools.clear();
         self.tool_names.clear();
         self.session_id.clear();
@@ -1600,6 +1620,7 @@ impl Session {
                 }
                 Ev::Switched => {
                     self.blocks.clear();
+                    self.writing.clear();
                     self.seen_tools.clear();
                     self.tool_names.clear();
                     self.context_tokens = 0;
@@ -2412,6 +2433,7 @@ impl Session {
                 }
             }
             Msg::MessageStart { parent: None } => {
+                self.drop_unwritten();
                 // A turn we didn't start (a message from the Claude app or another session).
                 if !self.busy {
                     self.busy = true;
@@ -2451,6 +2473,21 @@ impl Session {
                 self.blocks[i].text.push_str(&text);
             }
             Msg::TextDelta { .. } | Msg::ThinkingDelta { .. } => {}
+            // A tool call is shown as soon as Claude starts writing it: a big one (a file, a
+            // diagram) takes a while, and its input coming in is the turn moving on.
+            Msg::ToolStart { id, name, parent: None } if !self.seen_tools.contains(&id) => {
+                self.tool_names.insert(id.clone(), name.clone());
+                let mut b = Block::new(Kind::Tool, name.clone());
+                b.tool = Some(name);
+                b.tool_use_id = Some(id.clone());
+                self.push(b);
+                self.writing.push(id);
+                self.cur_text = None;
+                self.cur_think = None;
+            }
+            Msg::ToolStart { .. } => {}
+            Msg::InputDelta { bytes, parent: None } => self.turn_bytes += bytes,
+            Msg::InputDelta { .. } => {}
             Msg::ContextTokens(t) => self.context_tokens = t,
             Msg::Assistant { content, parent } => self.assistant(content, parent),
             Msg::ToolResults { results, parent } => {
@@ -2538,6 +2575,7 @@ impl Session {
                 self.attention = true;
             }
             Msg::Result { cost, duration_ms, is_error, subtype, text, context_window, session_id } => {
+                self.drop_unwritten();
                 self.cost += cost;
                 self.duration_ms += duration_ms;
                 // The model's whole window, unless the engine said which one it compacts within.
@@ -2711,6 +2749,21 @@ impl Session {
                 "tool_use" => {
                     let id = c.get("id").and_then(Value::as_str).unwrap_or("").to_string();
                     if !id.is_empty() && !self.seen_tools.insert(id.clone()) {
+                        continue;
+                    }
+                    // Shown while it was written: now whole.
+                    if let Some(k) = self.writing.iter().position(|w| *w == id) {
+                        self.writing.remove(k);
+                        if let Some(b) = self.blocks.iter_mut().rev().find(|b| b.kind == Kind::Tool && b.tool_use_id.as_deref() == Some(id.as_str())) {
+                            b.input = c.get("input").cloned();
+                            if b.tool.as_deref() == Some("Edit") {
+                                b.line = b.input.as_ref().and_then(crate::markup::edit_start_line);
+                            }
+                            self.version += 1;
+                        }
+                        if parent.is_none() {
+                            self.status = "tool".into();
+                        }
                         continue;
                     }
                     let name = c.get("name").and_then(Value::as_str).unwrap_or("tool").to_string();
@@ -3924,6 +3977,29 @@ mod tests {
         assert_eq!(s.blocks[2].tool.as_deref(), Some("Bash"));
         assert!(!s.busy);
         assert_eq!(s.session_id, "s1");
+    }
+
+    #[test]
+    fn a_tool_call_shows_while_it_is_written() {
+        let mut s = session();
+        s.busy = true;
+        let ev = |e: Value| json!({"type":"stream_event","event":e,"parent_tool_use_id":null});
+        feed(&mut s, ev(json!({"type":"message_start","message":{}})));
+        feed(&mut s, ev(json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"mcp__crud__show_diagram","input":{}}})));
+        assert_eq!((s.blocks.len(), s.blocks[0].kind, s.blocks[0].input.is_none()), (1, Kind::Tool, true));
+        feed(&mut s, ev(json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"title\": \"A"}})));
+        assert_eq!(s.turn_bytes, 12, "what's written moves the turn on");
+        let call = json!({"type":"tool_use","id":"t1","name":"mcp__crud__show_diagram","input":{"title":"A","boxes":["a"]}});
+        feed(&mut s, json!({"type":"assistant","message":{"content":[call]},"parent_tool_use_id":null}));
+        assert_eq!(s.blocks.len(), 1, "the same block, now whole");
+        assert_eq!(s.blocks[0].input.as_ref().map(|i| i["title"].clone()), Some(json!("A")));
+        // One never finished (the turn was stopped) goes.
+        feed(&mut s, ev(json!({"type":"message_start","message":{}})));
+        feed(&mut s, ev(json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t2","name":"Write","input":{}}})));
+        assert_eq!(s.blocks.len(), 2);
+        feed(&mut s, json!({"type":"result","subtype":"success","is_error":false,"result":"","session_id":"s1","total_cost_usd":0.0,"duration_ms":10}));
+        assert_eq!(s.blocks.len(), 1);
+        assert_eq!(s.blocks[0].tool_use_id.as_deref(), Some("t1"));
     }
 
     #[test]

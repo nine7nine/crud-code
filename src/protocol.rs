@@ -293,6 +293,18 @@ pub enum Msg {
         text: String,
         parent: Option<String>,
     },
+    /// A tool call Claude has started writing (its input comes in pieces, then whole in the
+    /// assistant message).
+    ToolStart {
+        id: String,
+        name: String,
+        parent: Option<String>,
+    },
+    /// A piece of a tool call's input: how many bytes.
+    InputDelta {
+        bytes: usize,
+        parent: Option<String>,
+    },
     ThinkingDelta {
         text: String,
         parent: Option<String>,
@@ -419,11 +431,19 @@ pub fn parse(v: Value) -> Msg {
             let p = parent(&v);
             match e.get("type").and_then(Value::as_str).unwrap_or("") {
                 "message_start" => Msg::MessageStart { parent: p },
+                "content_block_start" => {
+                    let b = &e["content_block"];
+                    match (b.get("type").and_then(Value::as_str), s(b, "id"), s(b, "name")) {
+                        (Some("tool_use"), Some(id), Some(name)) => Msg::ToolStart { id, name, parent: p },
+                        _ => Msg::Other,
+                    }
+                }
                 "content_block_delta" => {
                     let d = &e["delta"];
                     match d.get("type").and_then(Value::as_str).unwrap_or("") {
                         "text_delta" => Msg::TextDelta { text: s(d, "text").unwrap_or_default(), parent: p },
                         "thinking_delta" => Msg::ThinkingDelta { text: s(d, "thinking").unwrap_or_default(), parent: p },
+                        "input_json_delta" => Msg::InputDelta { bytes: d.get("partial_json").and_then(Value::as_str).map_or(0, str::len), parent: p },
                         _ => Msg::Other,
                     }
                 }

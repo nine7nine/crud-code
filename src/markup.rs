@@ -981,7 +981,8 @@ fn tool(o: &mut Out, b: &Block, expand: bool) {
             close(o);
         }
     }
-    if nested {
+    // (Still being written: its name for now.)
+    if nested || b.input.is_none() {
         return;
     }
     match name.as_str() {
