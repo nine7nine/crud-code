@@ -384,6 +384,7 @@ struct Laid {
 
 /// Sizes, in units (× the desk's).
 const MARGIN: f32 = 22.0;
+const LANE: f32 = 16.0;
 const GAP_X: f32 = 46.0;
 const GAP_Y: f32 = 44.0;
 const GAP_IN: f32 = 16.0;
@@ -469,8 +470,16 @@ fn leaf(d: &mut Desk, b: &Node, x: f32, y: f32, w: f32, paint: Option<&Paint>) -
         // A name with a word too long for its column (narrow): each name on a line of its
         // own, what it is under it, rather than the name cut short.
         let word = b.rows.iter().flat_map(|(n, _)| plain(n).split_whitespace().map(str::to_string).collect::<Vec<_>>()).map(|w| d.width(&w, desk::BODY, false)).fold(0.0, f32::max);
-        let stacked = word > names + 0.5;
         let gap = if names > 0.0 { d.u(12.0) } else { 0.0 };
+        // (Or a word of what they are too long for what's left beside them.)
+        let said = b
+            .rows
+            .iter()
+            .filter(|(n, _)| !n.is_empty())
+            .flat_map(|(_, t)| plain(t).split_whitespace().map(str::to_string).collect::<Vec<_>>())
+            .map(|w| d.width(&w, desk::BODY, false))
+            .fold(0.0, f32::max);
+        let stacked = word > names + 0.5 || said > iw - names - gap + 0.5;
         for (n, t) in &b.rows {
             let (nl, tx, tw, under) = if n.is_empty() {
                 (Vec::new(), x + px, iw, 0)
@@ -697,7 +706,9 @@ fn layout(d: &mut Desk, g: &Diagram, w: f32) -> Laid {
     let n = g.boxes.len();
     let mut laid = Laid { rects: vec![Rect::new(0.0, 0.0, 0.0, 0.0); n], heads: vec![(0.0, 0.0); n], rows: vec![Vec::new(); n], ..Laid::default() };
     let m = d.u(MARGIN);
-    let room = (w - 2.0 * m).max(d.u(120.0));
+    // Across, a lane each side for links going round (what isn't used goes, below).
+    let mx = d.u(LANE);
+    let room = (w - 2.0 * mx).max(d.u(120.0));
     let gx = d.u(GAP_X);
     let labelled = g.links.iter().any(|l| !l.label.is_empty());
     let gy = d.u(GAP_Y) + if labelled { tight(d) } else { 0.0 };
@@ -740,8 +751,8 @@ fn layout(d: &mut Desk, g: &Diagram, w: f32) -> Laid {
             if j + i > 0 {
                 y += gy;
             }
-            let lh = line.iter().map(|&(k, cw)| place(d, g, k, m, y, cw, 0.0, &flows, &wants, &mut laid)).fold(0.0, f32::max);
-            let mut cx = m + off;
+            let lh = line.iter().map(|&(k, cw)| place(d, g, k, mx, y, cw, 0.0, &flows, &wants, &mut laid)).fold(0.0, f32::max);
+            let mut cx = mx + off;
             for (k, cw) in line {
                 place(d, g, k, cx, y, cw, lh, &flows, &wants, &mut laid);
                 cx += cw + gx;
@@ -751,6 +762,15 @@ fn layout(d: &mut Desk, g: &Diagram, w: f32) -> Laid {
     }
     laid.h = y + m;
     route_all(d, g, &mut laid, w);
+    // Flush left, as the other panels are: the margin nothing was routed through goes.
+    let reach = d.u(5.0);
+    let left = laid.rects.iter().map(|r| r.x).chain(laid.paths.iter().flatten().map(|p| p.0 - reach)).chain(laid.labels.iter().flatten().map(|r| r.x)).fold(f32::MAX, f32::min);
+    let s = left.floor();
+    if s.is_finite() && s > 0.0 {
+        laid.rects.iter_mut().for_each(|r| r.x -= s);
+        laid.paths.iter_mut().flatten().for_each(|p| p.0 -= s);
+        laid.labels.iter_mut().flatten().for_each(|r| r.x -= s);
+    }
     laid
 }
 
@@ -1111,9 +1131,11 @@ fn place_labels(d: &mut Desk, g: &Diagram, laid: &mut Laid, w: f32) {
 /// Drawn over its band: the rows it needs (none if none of it is on screen).
 pub fn draw(d: &mut Desk, band: &Band, g: &Diagram, at: (f32, f32), cell: (f32, f32), mouse: (f32, f32), hits: &mut Vec<Hit>) -> Option<usize> {
     let (cw, ch) = cell;
-    let x = at.0 + band.col as f32 * cw;
+    // Under the conversation's text (after "● "), not the tool's indent: a diagram wants the width.
+    let col = band.col.min(2);
+    let x = at.0 + col as f32 * cw;
     let top = at.1 + band.row as f32 * ch;
-    let full = band.cols as f32 * cw;
+    let full = (band.cols + band.col - col) as f32 * cw;
     let w = (full - d.u(10.0)).max(d.u(200.0));
     let mut h = None;
     for &(y0, y1) in &band.open {
