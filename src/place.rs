@@ -492,6 +492,15 @@ pub fn read_search(v: &Value) -> (String, Vec<crate::search::Found>) {
     (v["words"].as_str().unwrap_or("").to_string(), serde_json::from_value(v["found"].clone()).unwrap_or_default())
 }
 
+/// `past`: every past conversation there, by name, on any account.
+pub fn past_answer(past: &[crate::sessions::Past]) -> Value {
+    json!({"ev": "past", "past": past})
+}
+
+pub fn read_past(v: &Value) -> Vec<crate::sessions::Past> {
+    serde_json::from_value(v["past"].clone()).unwrap_or_default()
+}
+
 /// `ls` without files: whether the folder is there, and its folders.
 pub fn read_dirs(v: &Value) -> (bool, Vec<String>) {
     (v["ok"].as_bool() == Some(true), serde_json::from_value(v["names"].clone()).unwrap_or_default())
@@ -689,6 +698,9 @@ mod tests {
         let found = crate::search::Index::default().search(std::slice::from_ref(&h.account), "second", 10);
         assert_eq!(found.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(), ["def"]);
         assert_eq!(read_search(&wire(search_answer("second", &found))), ("second".to_string(), found));
+        // Past conversations by name.
+        let past = vec![crate::sessions::Past { account: 1, id: "s".into(), cwd: "/p/ü x".into(), label: "a “name”".into(), modified: std::time::SystemTime::now(), scratch: true, gone: true }];
+        assert_eq!(read_past(&wire(past_answer(&past))), past);
         // A folder's folders (a host answers `ls` for both pages).
         let (ok, names) = read_dirs(&wire(ls_answer(&json!({"path": h.cwd}))));
         assert!(ok);

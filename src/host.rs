@@ -584,6 +584,12 @@ impl Host {
                 self.later(c, v, move || crate::place::search_answer(&words, &lock(&index).search(&accounts, &words, 200)));
                 None
             }
+            // Past conversations here by name, on any account.
+            "past" => {
+                let accounts = self.cfg.accounts.clone();
+                self.later(c, v, move || crate::place::past_answer(&crate::sessions::list(&accounts, |_| {})));
+                None
+            }
             // A live panel's figures now (a window on another computer showing it asks each second).
             "panel" => {
                 let now = t.and_then(|t| t.s.shared.get(v["key"].as_str().unwrap_or(""))).and_then(|p| p.now());

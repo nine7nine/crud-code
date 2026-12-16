@@ -202,20 +202,25 @@ fn read_piece(path: &Path, s: u64, e: u64, first: u64, each: &mut dyn FnMut(u64,
 
 /// What listing needs from a transcript, and how far into it that was read.
 #[derive(Clone, Default)]
-struct Scan {
+pub(crate) struct Scan {
     /// Bytes read (whole lines only).
     read: u64,
     modified: Option<SystemTime>,
     /// User + assistant entries.
     entries: usize,
-    first_prompt: Option<String>,
-    custom_title: Option<String>,
+    pub(crate) first_prompt: Option<String>,
+    pub(crate) custom_title: Option<String>,
+    /// The title Claude Code gave it by itself.
+    pub(crate) ai_title: Option<String>,
+    /// The folder it started in.
+    pub(crate) cwd: Option<PathBuf>,
 }
 
 /// Transcripts already read, by path: a reopened picker only reads what was appended since.
 static INDEX: Mutex<Option<HashMap<PathBuf, Scan>>> = Mutex::new(None);
 
-fn scan(path: &Path) -> Scan {
+/// What `path` says of itself (read on from where it was last).
+pub(crate) fn scan(path: &Path) -> Scan {
     let meta = std::fs::metadata(path).ok();
     let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
     let modified = meta.and_then(|m| m.modified().ok());
@@ -231,15 +236,22 @@ fn scan(path: &Path) -> Scan {
         _ => Scan::default(),
     };
     s.modified = modified;
-    // Each piece counts its own; the first prompt is the earliest piece's, the name the latest's.
+    // Each piece counts its own; the first prompt and the folder are the earliest piece's, the
+    // names the latest's.
     let (pieces, end) = in_pieces(path, s.read, |s, _, line| scan_line(s, line));
     for p in pieces {
         s.entries += p.entries;
         if s.first_prompt.is_none() {
             s.first_prompt = p.first_prompt;
         }
+        if s.cwd.is_none() {
+            s.cwd = p.cwd;
+        }
         if p.custom_title.is_some() {
             s.custom_title = p.custom_title;
+        }
+        if p.ai_title.is_some() {
+            s.ai_title = p.ai_title;
         }
     }
     s.read = end;
@@ -311,6 +323,11 @@ fn scan_line(s: &mut Scan, line: &[u8]) {
                 s.custom_title = Some(t);
             }
         }
+        Line::Meta(b"ai-title") => {
+            if let Some(t) = parse().and_then(|v| text(v, "aiTitle")) {
+                s.ai_title = Some(t);
+            }
+        }
         Line::Meta(_) | Line::Other => {}
         Line::User => {
             let head = &line[..line.len().min(512)];
@@ -318,8 +335,15 @@ fn scan_line(s: &mut Scan, line: &[u8]) {
                 return;
             }
             s.entries += 1;
-            if s.first_prompt.is_none() {
-                s.first_prompt = parse().and_then(|v| prompt_of(&v));
+            if (s.first_prompt.is_none() || s.cwd.is_none())
+                && let Some(v) = parse()
+            {
+                if s.first_prompt.is_none() {
+                    s.first_prompt = prompt_of(&v);
+                }
+                if s.cwd.is_none() {
+                    s.cwd = v.get("cwd").and_then(Value::as_str).map(PathBuf::from);
+                }
             }
         }
         Line::Assistant => {
