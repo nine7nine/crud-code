@@ -203,6 +203,7 @@ pub const TOOLS: &[&str] = &[
     "show_system",
     "show_network",
     "show_json",
+    "local_docs",
     "crud_code",
     "ask_scratch",
 ];

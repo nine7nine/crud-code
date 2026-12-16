@@ -23,6 +23,7 @@ mod closing;
 mod config;
 mod copy;
 mod desk;
+mod docs;
 mod editor;
 mod engine;
 mod filecheck;

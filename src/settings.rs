@@ -5140,6 +5140,11 @@ pub(crate) fn tool_about(name: &str) -> (&'static str, &'static str, &'static st
         "show_system" => ("System", "this computer's state answered here: uptime, memory, disks and what could go from them, failed services, the journal's errors.", "why is my disk full?"),
         "show_network" => ("Network", "addresses, the route out, what's listening and connected, and a domain's records, mail settings and certificate.", "what ports are open?"),
         "show_json" => ("JSON", "a JSON file's shape: its keys as a tree with types and sizes, and which keys a list's objects have.", "what's in this JSON file?"),
+        "local_docs" => (
+            "Local docs",
+            "man pages, C and C++ declarations from the installed headers (or the running kernel's), and PowerShell help, looked up here before Claude goes online: for the versions installed.",
+            "what does O_NONBLOCK do here?",
+        ),
         "crud_code" => ("Crud-Code itself", "what Crud-Code can do, and how it stands: accounts, this tab, the other computers and why one won't connect.", "why won't my other computer connect?"),
         "ask_scratch" => ("Scratch tabs", "a task handed to a new scratch tab you can watch and steer, its answer back here, instead of a sub-agent.", "research this in a scratch tab"),
         _ => ("", "", ""),

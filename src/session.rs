@@ -150,7 +150,8 @@ struct ToolJob {
 }
 
 /// The display tools whose panels are worked out (off the window's thread).
-const PANEL_TOOLS: [&str; 10] = ["show_sanitizer", "show_problems", "show_processes", "show_table", "show_github", "show_packages", "show_system", "show_network", "show_json", "show_profile"];
+const PANEL_TOOLS: [&str; 11] =
+    ["show_sanitizer", "show_problems", "show_processes", "show_table", "show_github", "show_packages", "show_system", "show_network", "show_json", "show_profile", "local_docs"];
 
 type Work = Box<dyn FnOnce() -> crate::panel::Done + Send>;
 
@@ -218,6 +219,10 @@ fn keeps_input(tool: Option<&str>) -> bool {
 /// What Claude is told about Crud-Code (its MCP server's instructions, in Claude's system prompt).
 const INSTRUCTIONS: &str = "Crud-Code is the app this conversation runs in. Its show_ tools draw a panel for the user and give you back a short summary: answer from that, and don't repeat or describe what the panel shows. Paths take ~/ and any case. Commands for the user to run themselves go alone in a ```sh block: Crud-Code gives it a button that puts the command in a terminal tab, where sudo and anything else that asks for a password or needs a terminal works. Don't tell them to type a command with a leading ! instead: that runs without a terminal.";
 
+/// Said when local_docs is on: Claude tends to search online first, for other versions.
+const DOCS_FIRST: &str =
+    "Before searching online for a man page, a C or C++ header's API (the kernel's too) or a PowerShell command's help, look it up with local_docs: it's for the versions installed here.";
+
 /// Crud-Code's tools that only show the user something, asking nothing of them.
 pub fn only_shows(tool: &str) -> bool {
     matches!(
@@ -235,6 +240,7 @@ pub fn only_shows(tool: &str) -> bool {
             | crate::system::TOOL
             | crate::network::TOOL
             | crate::jsonview::TOOL
+            | crate::docs::TOOL
     )
 }
 
@@ -1671,6 +1677,16 @@ impl Session {
                 let (text, is_error, p) = crate::profile::run(&input, sandbox.as_deref());
                 Done { text, is_error, panel: p.map(Panel::Profile) }
             }),
+            // Only words for Claude; a path it names must be in the tab's sandbox.
+            "local_docs" => {
+                let policy = self.sandbox.clone();
+                Box::new(move || {
+                    let (home, uid) = (crate::config::home(), crate::sandbox::uid());
+                    let sees = |p: &std::path::Path| policy.as_ref().is_none_or(|x| x.sees(p, &home, uid));
+                    let (text, is_error) = crate::docs::run(&input, &cwd, sandbox.as_deref(), &sees);
+                    Done { text, is_error, panel: None }
+                })
+            }
             _ => return None,
         })
     }
@@ -1785,7 +1801,7 @@ impl Session {
                 "protocolVersion": m["params"].get("protocolVersion").cloned().unwrap_or_else(|| "2025-06-18".into()),
                 "capabilities": {"tools": {"listChanged": true}},
                 "serverInfo": {"name": "crud-code", "version": env!("CARGO_PKG_VERSION")},
-                "instructions": INSTRUCTIONS
+                "instructions": if self.tool_off("local_docs") { INSTRUCTIONS.to_string() } else { format!("{INSTRUCTIONS} {DOCS_FIRST}") }
             })),
             ("tools/list", _) => {
                 let mut tools = vec![
@@ -1802,7 +1818,7 @@ impl Session {
                 if crate::packages::available() {
                     tools.push(crate::packages::definition());
                 }
-                tools.extend([crate::system::definition(), crate::network::definition(), crate::jsonview::definition()]);
+                tools.extend([crate::system::definition(), crate::network::definition(), crate::jsonview::definition(), crate::docs::definition()]);
                 if self.about_tool {
                     tools.push(about_tool());
                 }
