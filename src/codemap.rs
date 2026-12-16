@@ -1456,18 +1456,36 @@ fn answer(m: &Map, name: &str, out: &mut String) {
     if hits.iter().any(|(_, s)| s.name == leaf) {
         hits.retain(|(_, s)| s.name == leaf);
     }
-    match hits.len() {
+    // A header's declaration doesn't stand in the way of its definition's code: it's named
+    // after it. Overloads named in full (Type::name) can't be named any closer, so their code
+    // comes whole when it isn't long.
+    let (defs, decls): (Vec<_>, Vec<_>) = hits.iter().partition(|(_, s)| s.kind != "decl");
+    let shown = if defs.is_empty() { &decls } else { &defs };
+    let lines: u32 = shown.iter().map(|(_, s)| s.end - s.start + 1).sum();
+    let short = shown.iter().all(|(_, s)| s.end - s.start < 30) || parent.is_some() && lines <= 200;
+    match shown.len() {
         0 => {
             let more = if m.capped { " (the map holds this project's first 20,000 files)" } else { "" };
             out.push_str(&format!("{name}: no definition of it in this project's files{more}; grep finds its uses.\n"));
         }
-        1..=3 if hits.iter().all(|(_, s)| (s.end - s.start) < 30) || hits.len() == 1 => {
-            for (rel, s) in hits {
+        n if n == 1 || n <= 3 && short => {
+            for (rel, s) in shown {
                 code(m, rel, s, out);
             }
+            if !defs.is_empty() && !decls.is_empty() {
+                let at: Vec<String> = decls.iter().map(|(rel, s)| format!("{rel}:{}", s.start + 1)).collect();
+                out.push_str(&format!("(declared at {})\n", at.join(", ")));
+            }
         }
-        k => {
-            let pick = if hits.iter().any(|(_, s)| s.parent.is_some()) { format!(" (name one as Parent::{leaf} for its code)") } else { String::new() };
+        _ => {
+            let k = hits.len();
+            let pick = if parent.is_some() {
+                format!(" (file#{leaf} gives one file's)")
+            } else if hits.iter().any(|(_, s)| s.parent.is_some()) {
+                format!(" (name one as Parent::{leaf} for its code)")
+            } else {
+                String::new()
+            };
             out.push_str(&format!("{name}: {k} definitions{pick}\n"));
             for (rel, s) in hits.iter().take(15) {
                 out.push_str(&format!("  {} {} {rel}:{}-{}\n", s.kind, s.full(), s.start + 1, s.end + 1));
@@ -1503,6 +1521,15 @@ fn matching(m: &Map, pat: &str, out: &mut String) {
     }
     if by_file.is_empty() {
         out.push_str(&format!("{pat}: no file or definition in this project's files matches it.\n"));
+        // A path guessed wrong (linux/alsa_seqmidi/* for linux/alsa/alsa_seqmidi.c): the files
+        // its last name is in.
+        let last = p.split('/').rev().map(|w| w.trim_matches(['*', '?'])).find(|w| w.len() > 2 && !w.contains(['*', '?']));
+        if paths && let Some(w) = last {
+            let near: Vec<&String> = m.files.keys().filter(|rel| rel.to_lowercase().contains(w)).take(8).collect();
+            if !near.is_empty() {
+                out.push_str(&format!("  paths with {w} in them: {}\n", near.iter().map(|r| r.as_str()).collect::<Vec<_>>().join(", ")));
+            }
+        }
         return;
     }
     let defs: usize = by_file.values().map(Vec::len).sum();
@@ -1990,6 +2017,20 @@ mod tests {
         ];
         let u = used(calls.iter().map(|(t, v, b)| (*t, v, *b)));
         assert_eq!((u.lookups, u.names, u.searches, u.search_chars, u.reads, u.read_chars), (1, 2, 1, 3, 1, 8));
+        // A long definition comes with its code though a header declares it too, and so do
+        // overloads named in full; the declarations are named after them.
+        let cpp = dir.join("cpp");
+        let scope_cpp = Scope { cwd: cpp.clone(), ..scope };
+        std::fs::create_dir_all(cpp.join("src")).unwrap();
+        std::fs::write(cpp.join("src/graph.h"), "class Graph {\n    int Get(int a);\n    int Get();\n};\n").unwrap();
+        let long: String = (0..40).map(|i| format!("    x = {i};\n")).collect();
+        std::fs::write(cpp.join("src/graph.cpp"), format!("int Graph::Get(int a)\n{{\n{long}}}\nint Graph::Get()\n{{\n    return 0;\n}}\n")).unwrap();
+        let (a, _) = lookup(&serde_json::json!({"names": ["Graph::Get"]}), &scope_cpp);
+        assert!(a.contains("fn Graph::Get · src/graph.cpp:1-43\nint Graph::Get(int a)\n") && a.contains("fn Graph::Get · src/graph.cpp:44-47\n"), "{a}");
+        assert!(a.ends_with("(declared at src/graph.h:2, src/graph.h:3)"), "{a}");
+        // A path guessed wrong names the files its last name is in.
+        let (a, _) = lookup(&serde_json::json!({"names": ["lib/graph/*"]}), &scope_cpp);
+        assert!(a.ends_with("lib/graph/*: no file or definition in this project's files matches it.\n  paths with graph in them: src/graph.cpp, src/graph.h"), "{a}");
         assert_eq!(u.missed, ["*zzz*", "nothing"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
