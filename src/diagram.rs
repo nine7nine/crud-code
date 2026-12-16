@@ -419,6 +419,8 @@ const BOX_PAD: f32 = 12.0;
 const GROUP_PAD: f32 = 14.0;
 const MOST_WANT: f32 = 420.0;
 const LEAST_W: f32 = 110.0;
+/// How much narrower than it would like a box goes to share a line: past that, it starts the next.
+const SNUG: f32 = 0.75;
 /// The routing grid's cell.
 const CELL: f32 = 6.0;
 
@@ -606,7 +608,8 @@ fn want(d: &mut Desk, g: &Diagram, k: usize, flows: &[Flow]) -> (f32, f32) {
     let p = 2.0 * d.u(GROUP_PAD);
     let kids: Vec<(f32, f32)> = b.kids.iter().map(|&c| want(d, g, c, flows)).collect();
     let least = kids.iter().map(|c| c.0).fold(0.0, f32::max) + p;
-    let gaps = inner_gaps(d, g, k).0 * kids.len().saturating_sub(1) as f32;
+    let subs = subtrees(g, &b.kids);
+    let gaps: f32 = (1..subs.len()).map(|j| gap_between(d, g, &subs[j - 1], &subs[j], d.u(GAP_IN))).sum();
     let head = d.width(&plain(&b.title), desk::BODY, true) + p;
     let want = match flows[k] {
         Flow::Row => kids.iter().map(|c| c.1).sum::<f32>() + gaps + p,
@@ -615,69 +618,89 @@ fn want(d: &mut Desk, g: &Diagram, k: usize, flows: &[Flow]) -> (f32, f32) {
     (least, want.max(head).max(least))
 }
 
-/// Items (with how narrow they go and how wide they'd be) in lines `room` wide: each line's
-/// items and their widths. A line's items share what's over by how wide they'd be (stretching
-/// at most `stretch` times, the line then centred: its x offset).
-fn lines(items: &[(usize, f32, f32)], room: f32, gap: f32, stretch: f32) -> Vec<(f32, Vec<(usize, f32)>)> {
-    let mut out: Vec<Vec<(usize, f32, f32)>> = Vec::new();
-    let mut cur: Vec<(usize, f32, f32)> = Vec::new();
+/// A line of boxes: its x offset, and each box with its width and the room before it.
+type Line = (f32, Vec<(usize, f32, f32)>);
+
+/// Items (with how narrow they go and how wide they'd be) in lines `room` wide, `gaps[i]` the
+/// room between item i and the one before it: each line's items, their widths and the room before
+/// each. An item shares a line only going at most a little narrower than it would like (not down
+/// to its narrowest, cutting its words short while there's room below). A line's items share
+/// what's over by how wide they'd be (stretching at most `stretch` times, the line then centred:
+/// its x offset).
+fn lines(items: &[(usize, f32, f32)], gaps: &[f32], room: f32, stretch: f32) -> Vec<Line> {
+    let mut out: Vec<Vec<usize>> = Vec::new();
+    let mut cur: Vec<usize> = Vec::new();
     let mut used = 0.0;
-    for &it in items {
-        let need = if cur.is_empty() { it.1 } else { used + gap + it.1 };
-        if !cur.is_empty() && need > room {
+    for (i, it) in items.iter().enumerate() {
+        let snug = it.1.max(it.2 * SNUG).min(room);
+        if !cur.is_empty() && used + gaps[i] + snug > room {
             out.push(std::mem::take(&mut cur));
             used = 0.0;
         }
-        used = if cur.is_empty() { it.1 } else { used + gap + it.1 };
-        cur.push(it);
+        used = if cur.is_empty() { snug } else { used + gaps[i] + snug };
+        cur.push(i);
     }
     if !cur.is_empty() {
         out.push(cur);
     }
     out.into_iter()
         .map(|line| {
-            let gaps = gap * line.len().saturating_sub(1) as f32;
-            let wants: f32 = line.iter().map(|i| i.2).sum();
-            let f = ((room - gaps) / wants.max(1.0)).min(stretch);
-            let mut ws: Vec<(usize, f32)> = line.iter().map(|&(k, lo, hi)| (k, (hi * f).max(lo).min(room))).collect();
+            let before = |j: usize| if j == 0 { 0.0 } else { gaps[line[j]] };
+            let between: f32 = (0..line.len()).map(before).sum();
+            let wants: f32 = line.iter().map(|&i| items[i].2).sum();
+            let f = ((room - between) / wants.max(1.0)).min(stretch);
+            let mut ws: Vec<(usize, f32, f32)> = line
+                .iter()
+                .enumerate()
+                .map(|(j, &i)| {
+                    let (k, lo, hi) = items[i];
+                    (k, (hi * f).max(lo).min(room), before(j))
+                })
+                .collect();
             // Wider than the room (each at its narrowest): shrink them alike.
-            let total: f32 = ws.iter().map(|w| w.1).sum::<f32>() + gaps;
+            let total: f32 = ws.iter().map(|w| w.1).sum::<f32>() + between;
             if total > room + 0.5 {
-                let f = (room - gaps).max(1.0) / (total - gaps).max(1.0);
+                let f = (room - between).max(1.0) / (total - between).max(1.0);
                 for w in &mut ws {
                     w.1 *= f;
                 }
             }
-            let total: f32 = ws.iter().map(|w| w.1).sum::<f32>() + gaps;
+            let total: f32 = ws.iter().map(|w| w.1).sum::<f32>() + between;
             (((room - total) / 2.0).max(0.0), ws)
         })
         .collect()
 }
 
-/// The room between group `k`'s boxes, across and down: more where a labelled link joins two
-/// of them, so its label sits between them rather than on them.
-fn inner_gaps(d: &mut Desk, g: &Diagram, k: usize) -> (f32, f32) {
-    let gap = d.u(GAP_IN);
-    let subs: Vec<Vec<usize>> = g.boxes[k]
-        .kids
-        .iter()
+/// The boxes each of `kids` is and holds.
+fn subtrees(g: &Diagram, kids: &[usize]) -> Vec<Vec<usize>> {
+    kids.iter()
         .map(|&c| {
             let mut v = Vec::new();
             g.within(c, &mut v);
             v
         })
-        .collect();
+        .collect()
+}
+
+/// The room across between two boxes side by side (`a` and `b`: each and what's in it): `base`,
+/// or as much as a labelled link between them needs, so its label sits between them rather than
+/// on them.
+fn gap_between(d: &mut Desk, g: &Diagram, a: &[usize], b: &[usize], base: f32) -> f32 {
+    g.links
+        .iter()
+        .filter(|li| !li.label.is_empty() && (a.contains(&li.from) && b.contains(&li.to) || b.contains(&li.from) && a.contains(&li.to)))
+        .map(|li| d.width(&plain(&li.label), desk::SMALL, true) + d.u(16.0) + d.u(36.0))
+        .fold(base, f32::max)
+}
+
+/// The room down between group `k`'s lines of boxes: more where a labelled link joins two of
+/// them, so its label sits between them rather than on them.
+fn down_gap(d: &mut Desk, g: &Diagram, k: usize) -> f32 {
+    let gap = d.u(GAP_IN);
+    let subs = subtrees(g, &g.boxes[k].kids);
     let kid_of = |b: usize| subs.iter().position(|s| s.contains(&b));
-    let (mut across, mut down) = (gap, gap);
-    for li in g.links.iter().filter(|li| !li.label.is_empty()) {
-        if let (Some(a), Some(z)) = (kid_of(li.from), kid_of(li.to))
-            && a != z
-        {
-            across = across.max(d.width(&plain(&li.label), desk::SMALL, true) + d.u(16.0) + d.u(36.0));
-            down = down.max(gap + tight(d) + d.u(8.0));
-        }
-    }
-    (across, down)
+    let joined = g.links.iter().any(|li| !li.label.is_empty() && matches!((kid_of(li.from), kid_of(li.to)), (Some(a), Some(z)) if a != z));
+    if joined { gap + tight(d) + d.u(8.0) } else { gap }
 }
 
 /// Box `k` placed at (x, y), `w` wide, at least `least` tall (its boxes placed in it): its height.
@@ -695,8 +718,7 @@ fn place(d: &mut Desk, g: &Diagram, k: usize, x: f32, y: f32, w: f32, least: f32
     let (hh, hw) = head(d, b, x, y, w, false);
     laid.heads[k] = (hh, hw);
     let (ix, iw) = (x + p, w - 2.0 * p);
-    let (across, down) = inner_gaps(d, g, k);
-    let across = across.min(iw / 3.0).max(d.u(GAP_IN));
+    let down = down_gap(d, g, k);
     let mut cy = y + hh;
     match flows[k] {
         Flow::Column => {
@@ -709,15 +731,18 @@ fn place(d: &mut Desk, g: &Diagram, k: usize, x: f32, y: f32, w: f32, least: f32
         }
         Flow::Row => {
             let items: Vec<(usize, f32, f32)> = b.kids.iter().map(|&c| (c, wants[c].0, wants[c].1)).collect();
-            for (j, (off, line)) in lines(&items, iw, across, f32::MAX).into_iter().enumerate() {
+            let subs = subtrees(g, &b.kids);
+            let gaps: Vec<f32> = (0..subs.len()).map(|j| if j == 0 { 0.0 } else { gap_between(d, g, &subs[j - 1], &subs[j], d.u(GAP_IN)).min(iw / 3.0) }).collect();
+            for (j, (off, line)) in lines(&items, &gaps, iw, f32::MAX).into_iter().enumerate() {
                 if j > 0 {
                     cy += down;
                 }
-                let lh = line.iter().map(|&(c, cw)| place(d, g, c, ix, cy, cw, 0.0, flows, wants, laid)).fold(0.0, f32::max);
+                let lh = line.iter().map(|&(c, cw, _)| place(d, g, c, ix, cy, cw, 0.0, flows, wants, laid)).fold(0.0, f32::max);
                 let mut cx = ix + off;
-                for (c, cw) in line {
+                for (c, cw, gap) in line {
+                    cx += gap;
                     place(d, g, c, cx, cy, cw, lh, flows, wants, laid);
-                    cx += cw + across;
+                    cx += cw;
                 }
                 cy += lh;
             }
@@ -764,25 +789,20 @@ fn layout(d: &mut Desk, g: &Diagram, w: f32) -> Laid {
     for (j, (_, row)) in rows.iter().enumerate() {
         let items: Vec<(usize, f32, f32)> = row.iter().map(|&k| (k, wants[k].0, wants[k].1)).collect();
         // Top boxes side by side that a labelled link joins: as far apart as the label needs.
-        let top_of = |b: usize| g.tops[g.boxes[b].top];
-        let gx = g
-            .links
-            .iter()
-            .filter(|li| !li.label.is_empty() && top_of(li.from) != top_of(li.to) && row.contains(&top_of(li.from)) && row.contains(&top_of(li.to)))
-            .map(|li| d.width(&plain(&li.label), desk::SMALL, true) + d.u(16.0) + d.u(36.0))
-            .fold(gx, f32::max)
-            .min(room / 3.0);
+        let subs = subtrees(g, row);
+        let gaps: Vec<f32> = (0..subs.len()).map(|j| if j == 0 { 0.0 } else { gap_between(d, g, &subs[j - 1], &subs[j], gx).min(room / 3.0) }).collect();
         // Groups fill the width; boxes alone take up to half as much again as they'd like.
         let groups = row.iter().any(|&k| !g.boxes[k].kids.is_empty());
-        for (i, (off, line)) in lines(&items, room, gx, if groups { f32::MAX } else { 1.5 }).into_iter().enumerate() {
+        for (i, (off, line)) in lines(&items, &gaps, room, if groups { f32::MAX } else { 1.5 }).into_iter().enumerate() {
             if j + i > 0 {
                 y += gy;
             }
-            let lh = line.iter().map(|&(k, cw)| place(d, g, k, mx, y, cw, 0.0, &flows, &wants, &mut laid)).fold(0.0, f32::max);
+            let lh = line.iter().map(|&(k, cw, _)| place(d, g, k, mx, y, cw, 0.0, &flows, &wants, &mut laid)).fold(0.0, f32::max);
             let mut cx = mx + off;
-            for (k, cw) in line {
+            for (k, cw, gap) in line {
+                cx += gap;
                 place(d, g, k, cx, y, cw, lh, &flows, &wants, &mut laid);
-                cx += cw + gx;
+                cx += cw;
             }
             y += lh;
         }
@@ -800,8 +820,9 @@ fn layout(d: &mut Desk, g: &Diagram, w: f32) -> Laid {
     laid
 }
 
-/// A link, for routing: from, to, from's row, to's row, its label's width (0: none).
-type RouteLink = (usize, usize, Option<usize>, Option<usize>, f32);
+/// A link, for routing: from, to, from's row, to's row, its label's width (0: none) and its
+/// width on two lines (0: it can't be split).
+type RouteLink = (usize, usize, Option<usize>, Option<usize>, f32, f32);
 
 /// What routing needs, its own (it's done on a worker): the boxes as laid, the links and their
 /// labels' widths, the desk's scale (for its units), and whether it's still wanted.
@@ -823,8 +844,10 @@ impl RouteIn {
             .links
             .iter()
             .map(|l| {
-                let lw = if l.label.is_empty() { 0.0 } else { d.width(&plain(&l.label), desk::SMALL, true) + d.u(16.0) };
-                (l.from, l.to, l.from_row, l.to_row, lw)
+                let said = plain(&l.label);
+                let lw = if said.is_empty() { 0.0 } else { d.width(&said, desk::SMALL, true) + d.u(16.0) };
+                let two = split_label(&said).map_or(0.0, |(a, b)| d.width(a, desk::SMALL, true).max(d.width(b, desk::SMALL, true)) + d.u(16.0));
+                (l.from, l.to, l.from_row, l.to_row, lw, two)
             })
             .collect();
         RouteIn { scale: d.s, w, h: laid.h, rects: laid.rects.clone(), heads: laid.heads.clone(), rows: laid.rows.clone(), leaf: g.boxes.iter().map(|b| b.kids.is_empty()).collect(), links, stop }
@@ -1024,9 +1047,12 @@ impl Grid {
         if self.spent > ALL_BUDGET {
             return self.search(starts, ends, goal, near, GUESS_HARD, BUDGET / 4);
         }
+        // Last, anywhere, unhurried (its guess not pulled: no cell looked at twice the same way),
+        // as long as it takes to look at every cell each way: a long way round is still a way,
+        // an elbow straight through boxes isn't.
         self.search(starts, ends, goal, near, GUESS, BUDGET.min(cells(near) * 6))
             .or_else(|| self.search(starts, ends, goal, near, GUESS_HARD, cells(near) * 2))
-            .or_else(|| if near == all { None } else { self.search(starts, ends, goal, all, GUESS_HARD, cells(all) * 2) })
+            .or_else(|| self.search(starts, ends, goal, all, 1, cells(all) * 4))
     }
 
     /// A* over (cell, way going) within `win` (cells, both ends in it), its guess weighted
@@ -1184,7 +1210,7 @@ fn route(r: &RouteIn) -> Option<Routed> {
         if r.stop.load(Ordering::Relaxed) {
             return None;
         }
-        let (from, to, from_row, to_row, _) = r.links[k];
+        let (from, to, from_row, to_row, _, _) = r.links[k];
         let (ra, rb) = (r.rects[from], r.rects[to]);
         let row = |b: usize, n: Option<usize>| n.and_then(|n| r.rows[b].get(n).copied());
         let (rya, ryb) = (row(from, from_row), row(to, to_row));
@@ -1217,43 +1243,102 @@ fn route(r: &RouteIn) -> Option<Routed> {
     Some((paths, labels))
 }
 
-/// Each label beside its link's longest run that has room for it (out of every box and other
-/// label), else on its line.
+/// A straight run of a link's line: its ends.
+type Run = ((f32, f32), (f32, f32));
+
+/// Where a label is free, or else where it covers least (and how much).
+type Spot = (Option<Rect>, Option<(f32, Rect)>);
+
+/// A label's height on two lines.
+const LABEL_TWO: f32 = 34.0;
+
+/// A label in two lines: split at the space nearest its middle.
+fn split_label(s: &str) -> Option<(&str, &str)> {
+    let half = s.len() / 2;
+    let at = s.char_indices().filter(|&(_, c)| c == ' ').map(|(i, _)| i).min_by_key(|&i| i.abs_diff(half))?;
+    Some((s[..at].trim_end(), s[at + 1..].trim_start())).filter(|(a, b)| !a.is_empty() && !b.is_empty())
+}
+
+/// Each label beside its link (the longer runs first, their middles first) where it's out of
+/// every box and other label; else where it covers least.
 fn place_labels(r: &RouteIn, paths: &[Vec<(f32, f32)>]) -> Vec<Option<Rect>> {
     let (w, lh, near) = (r.w, r.u(20.0), r.u(3.0));
     let mut taken: Vec<Rect> = (0..r.rects.len()).filter(|&k| r.leaf[k]).map(|k| r.rects[k]).collect();
     taken.extend((0..r.rects.len()).filter(|&k| !r.leaf[k]).map(|k| Rect::new(r.rects[k].x, r.rects[k].y, r.heads[k].1.min(r.rects[k].w), r.heads[k].0)));
     let mut labels = vec![None; r.links.len()];
-    for (k, &(_, _, _, _, lw)) in r.links.iter().enumerate() {
+    // (Past these, the labels placed: covering one of them is worse than a box's edge.)
+    let boxes = taken.len();
+    let on_page = |q: &Rect| q.x >= 0.0 && q.r() <= w;
+    let over = |q: &Rect, t: &Rect| {
+        let o = q.and(&t.inset(-near, -near));
+        o.w.max(0.0) * o.h.max(0.0)
+    };
+    // A label `lw` by `lh` beside (or on) a run, free: its middle first, then further out, a little
+    // at a time while the label stays along it. None free: where it covers least.
+    let look = |runs: &[Run], lw: f32, lh: f32, taken: &[Rect]| -> Spot {
+        let mut least: Option<(f32, Rect)> = None;
+        for &(a, b) in runs {
+            let flat = (a.1 - b.1).abs() < 0.01;
+            let len = (a.0 - b.0).abs() + (a.1 - b.1).abs();
+            let need = if flat { lw + r.u(8.0) } else { lh + r.u(6.0) };
+            if len < need {
+                continue;
+            }
+            let step = r.u(12.0);
+            let n = ((len - need) / 2.0 / step).floor() as i32;
+            for i in 0..=n {
+                for side in [1.0, -1.0] {
+                    if i == 0 && side < 0.0 {
+                        continue;
+                    }
+                    let t = 0.5 + side * i as f32 * step / len;
+                    let (mx, my) = (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+                    let cands = if flat {
+                        vec![Rect::new(mx - lw / 2.0, my - lh / 2.0, lw, lh), Rect::new(mx - lw / 2.0, my - lh - r.u(4.0), lw, lh)]
+                    } else {
+                        vec![Rect::new(mx + r.u(6.0), my - lh / 2.0, lw, lh), Rect::new(mx - r.u(6.0) - lw, my - lh / 2.0, lw, lh), Rect::new(mx - lw / 2.0, my - lh / 2.0, lw, lh)]
+                    };
+                    for q in cands {
+                        if !on_page(&q) {
+                            continue;
+                        }
+                        let c: f32 = taken.iter().enumerate().map(|(i, t)| over(&q, t) * if i < boxes { 1.0 } else { 4.0 }).sum();
+                        if c <= 0.0 {
+                            return (Some(q), None);
+                        }
+                        if least.is_none_or(|(l, _)| c < l) {
+                            least = Some((c, q));
+                        }
+                    }
+                }
+            }
+        }
+        (None, least)
+    };
+    for (k, &(_, _, _, _, lw, two)) in r.links.iter().enumerate() {
         if lw <= 0.0 {
             continue;
         }
-        let mut runs: Vec<((f32, f32), (f32, f32))> = paths[k].windows(2).map(|p| (p[0], p[1])).collect();
+        let mut runs: Vec<Run> = paths[k].windows(2).map(|p| (p[0], p[1])).collect();
         runs.sort_by(|a, b| {
-            let len = |r: &((f32, f32), (f32, f32))| (r.0.0 - r.1.0).abs() + (r.0.1 - r.1.1).abs();
+            let len = |r: &Run| (r.0.0 - r.1.0).abs() + (r.0.1 - r.1.1).abs();
             len(b).total_cmp(&len(a))
         });
-        let free = |q: &Rect, taken: &[Rect]| q.x >= 0.0 && q.r() <= w && taken.iter().all(|t| q.and(&t.inset(-near, -near)).w <= 0.0 || q.and(&t.inset(-near, -near)).h <= 0.0);
-        let mut at = None;
-        for &(a, b) in &runs {
-            let (mx, my) = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
-            let cands = if (a.1 - b.1).abs() < 0.01 {
-                if (a.0 - b.0).abs() < lw + r.u(8.0) {
-                    continue;
-                }
-                vec![Rect::new(mx - lw / 2.0, my - lh / 2.0, lw, lh), Rect::new(mx - lw / 2.0, my - lh - r.u(4.0), lw, lh)]
-            } else {
-                if (a.1 - b.1).abs() < lh + r.u(6.0) {
-                    continue;
-                }
-                vec![Rect::new(mx + r.u(6.0), my - lh / 2.0, lw, lh), Rect::new(mx - r.u(6.0) - lw, my - lh / 2.0, lw, lh), Rect::new(mx - lw / 2.0, my - lh / 2.0, lw, lh)]
-            };
-            if let Some(q) = cands.into_iter().find(|q| free(q, &taken)) {
-                at = Some(q);
-                break;
+        // On one line; with no room for that, on two (split near its middle); else where it
+        // covers least.
+        let (at, least) = look(&runs, lw, lh, &taken);
+        let (at, least) = match at {
+            None if two > 0.0 => {
+                let (at2, least2) = look(&runs, two, r.u(LABEL_TWO), &taken);
+                let least = match (least, least2) {
+                    (Some(a), Some(b)) => Some(if b.0 < a.0 { b } else { a }),
+                    (a, b) => a.or(b),
+                };
+                (at2, least)
             }
-        }
-        let q = at.unwrap_or_else(|| {
+            _ => (at, least),
+        };
+        let q = at.or(least.map(|l| l.1)).unwrap_or_else(|| {
             let (a, b) = runs.first().copied().unwrap_or(((0.0, 0.0), (0.0, 0.0)));
             let (mx, my) = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
             Rect::new((mx - lw / 2.0).clamp(0.0, (w - lw).max(0.0)), my - lh / 2.0, lw, lh)
@@ -1361,6 +1446,30 @@ fn dashed_outline(d: &mut Desk, r: Rect, t: f32, c: u32, alpha: f32) {
 }
 
 /// The diagram drawn from (x, top), `w` wide: its height.
+/// Diagrams whose links are being routed now (a snapshot waits for them).
+static ROUTING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether a diagram's links are being routed.
+pub fn routing() -> bool {
+    ROUTING.load(Ordering::Relaxed) > 0
+}
+
+/// A routing run, counted while it lasts.
+struct Busy;
+
+impl Busy {
+    fn new() -> Busy {
+        ROUTING.fetch_add(1, Ordering::Relaxed);
+        Busy
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        ROUTING.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 fn lay(d: &mut Desk, g: &Diagram, x: f32, top: f32, w: f32, mouse: Option<(f32, f32)>, hit: &mut dyn FnMut(Rect, Act)) -> f32 {
     let l = d.look;
     let Ok(mut view) = g.view.lock() else { return d.u(40.0) };
@@ -1392,8 +1501,9 @@ fn lay(d: &mut Desk, g: &Diagram, x: f32, top: f32, w: f32, mouse: Option<(f32, 
             let stop = Arc::new(AtomicBool::new(false));
             let input = RouteIn::new(d, g, &laid, w, stop.clone());
             let done = Arc::new(Mutex::new(None));
-            let (into, wake) = (done.clone(), g.wake.0.clone());
+            let (into, wake, busy) = (done.clone(), g.wake.0.clone(), Busy::new());
             let work = move || {
+                let _busy = busy;
                 if let Some(r) = route(&input)
                     && let Ok(mut d) = into.lock()
                 {
@@ -1522,10 +1632,20 @@ fn lay(d: &mut Desk, g: &Diagram, x: f32, top: f32, w: f32, mouse: Option<(f32, 
         let c = link_colour(d, li);
         let alpha = if lit.is_empty() || lit.contains(&li.from) || lit.contains(&li.to) { 1.0 } else { 0.3 };
         let q = Rect::new(r.x.round(), r.y.round(), r.w.ceil(), r.h.round());
-        d.fill_a(q, q.h / 2.0, c, alpha);
-        d.fill_a(q.inset(bw, bw), (q.h / 2.0 - bw).max(0.0), desk::mix(l.bg, c, if l.light { 0.1 } else { 0.16 }), alpha);
-        let label = d.fit(&plain(&li.label), desk::SMALL, true, q.w - d.u(16.0) + 1.0);
-        d.text_a(q.x + d.u(8.0), q.y + q.h / 2.0, &label, desk::SMALL, true, desk::mix(c, l.fg, if l.light { 0.25 } else { 0.5 }), alpha);
+        let rad = (q.h / 2.0).min(d.u(10.0));
+        d.fill_a(q, rad, c, alpha);
+        d.fill_a(q.inset(bw, bw), (rad - bw).max(0.0), desk::mix(l.bg, c, if l.light { 0.1 } else { 0.16 }), alpha);
+        let said = plain(&li.label);
+        // (Placed on two lines: no room for it on one.)
+        let lines = match split_label(&said) {
+            Some((a, b)) if q.h > d.u(27.0) => vec![(a, -d.u(7.0)), (b, d.u(7.0))],
+            _ => vec![(said.as_str(), 0.0)],
+        };
+        let fg = desk::mix(c, l.fg, if l.light { 0.25 } else { 0.5 });
+        for (t, dy) in lines {
+            let t = d.fit(t, desk::SMALL, true, q.w - d.u(16.0) + 1.0);
+            d.text_a(q.x + d.u(8.0), q.y + q.h / 2.0 + dy, &t, desk::SMALL, true, fg, alpha);
+        }
     }
     let mut bottom = oy + laid.h;
     // The legend: each kind's line and what it is.
@@ -1564,6 +1684,38 @@ mod tests {
         let (paths, labels) = route(&RouteIn::new(d, g, &laid, w, Arc::new(AtomicBool::new(false)))).expect("not stopped");
         (laid.paths, laid.labels) = (paths, labels);
         laid
+    }
+
+    #[test]
+    fn a_long_label_splits_near_its_middle() {
+        assert_eq!(split_label("copy 2: robocopy via service endpoint"), Some(("copy 2: robocopy", "via service endpoint")));
+        assert_eq!(split_label("outbound"), None);
+    }
+
+    #[test]
+    fn a_box_goes_to_the_next_line_rather_than_far_narrower_than_it_would_be() {
+        // Three wanting 400 in 900: two share a line, the third goes below,
+        // rather than all three cut to their narrowest.
+        let items = [(0, 120.0, 400.0), (1, 120.0, 400.0), (2, 120.0, 400.0)];
+        let out = lines(&items, &[0.0, 20.0, 20.0], 900.0, f32::MAX);
+        assert_eq!(out.len(), 2);
+        assert!(out[0].1.iter().all(|&(_, w, _)| w >= 400.0 * SNUG));
+        // The room before each: none for a line's first.
+        assert_eq!(out[0].1.iter().map(|i| i.2).collect::<Vec<_>>(), [0.0, 20.0]);
+        assert_eq!(out[1].1[0].2, 0.0);
+    }
+
+    #[test]
+    fn only_boxes_a_labelled_link_joins_are_set_apart_for_it() {
+        let spec = serde_json::json!({"boxes": [{"id": "g", "title": "G", "boxes": ["a", "b", "c"]}], "links": [{"from": "b", "to": "c", "label": "a label as long as this one is"}]});
+        let g = Diagram::new(&spec, Arc::new(|| {}));
+        let mut f = desk::test_fonts();
+        let mut d = Desk::new(&mut f, look(), 1.0);
+        let laid = layout(&mut d, &g, 1400.0);
+        let id = |s: &str| g.boxes.iter().position(|b| b.id == s).unwrap();
+        let (a, b, c) = (laid.rects[id("a")], laid.rects[id("b")], laid.rects[id("c")]);
+        assert!(b.x - a.r() < d.u(GAP_IN) + 1.0, "a and b: the usual room");
+        assert!(c.x - b.r() > d.width("a label as long as this one is", desk::SMALL, true), "b and c: room for the label");
     }
     use crate::desk::Look;
 

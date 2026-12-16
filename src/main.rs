@@ -1186,9 +1186,9 @@ fn main() {
             }
             *g = HitGeom { w: pw as f32, h: ph as f32, bar_h: (chrome::BAR_H * app.scale).round(), controls, density: app.density, scale: app.scale, maximized: app.maximized };
         }
-        // A snapshot waits for the pictures it shows, for the bar to settle, and for a command to
-        // reach its terminal.
-        if a.snapshot.is_some() && (!app.pics.idle() || app.chrome.animating() || app.refit || app.terms.waiting()) && Instant::now() < snap_deadline {
+        // A snapshot waits for the pictures it shows, for the bar to settle, for a command to
+        // reach its terminal and for a diagram's links.
+        if a.snapshot.is_some() && (!app.pics.idle() || app.chrome.animating() || app.refit || app.terms.waiting() || diagram::routing()) && Instant::now() < snap_deadline {
             continue;
         }
         // CRUD_CLICK=<x,y>: a click there once it's drawn (what's to click is known then), then
