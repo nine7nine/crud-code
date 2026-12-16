@@ -244,7 +244,8 @@ const DOCS_FIRST: &str =
     "Before searching online for a man page, a C or C++ header's API (the kernel's too) or a PowerShell command's help, look it up with local_docs: it's for the versions installed here.";
 
 /// Said when project memory is on.
-const MAP_FIRST: &str = "For where a definition is and its code, use lookup (several names in one call) before grep or sed.";
+const MAP_FIRST: &str =
+    "For where a definition is and its code, a file's outline, a part of a document, or the files and definitions on a subject (*midi*), use lookup (several in one call) before grep, sed or find.";
 
 /// Said when show_tree is on: Claude draws trees in code blocks out of habit.
 const TREE_FIRST: &str = "For a hierarchy (APIs by layer, a folder's layout, a plan's parts), use show_tree instead of drawing one with ├─ └─ in a code block.";

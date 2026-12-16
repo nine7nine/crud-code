@@ -1,7 +1,9 @@
-//! Project memory, first part: a map of a project's source code, for `lookup` and for the card
-//! Claude is given at a conversation's first prompt and after each compaction (so it needn't
-//! grep its way back to where things are). The map holds each source file's definitions (where
-//! each starts and ends, and what it's inside) and which files recent commits touched. It's worked
+//! Project memory, first part: a map of a project's files, for `lookup` and for the card Claude
+//! is given at a conversation's first prompt and after each compaction (so it needn't grep its
+//! way back to where things are). The map holds each source file's definitions (where each
+//! starts and ends, and what it's inside), the other text files' parts (a document's headings, a
+//! config's sections and keys, a Makefile's targets, a patch's files) and what each says it's for,
+//! and which files recent commits touched. It's worked
 //! out here, at no plan cost, from what the tab may see; kept in memory, brought up to date by
 //! files' sizes and times as they're used, and never written anywhere. Code is read from the
 //! files when it's asked for.
@@ -44,7 +46,7 @@ const MOST_WORKED: usize = 2_400;
 pub fn definition() -> Value {
     serde_json::json!({
         "name": NAME,
-        "description": "Where things are in this project and their code, from Crud-Code's map of it (kept on this computer, current as files change). Several names in one call: a symbol (Session::mcp, mcp, MAX_ROWS) gets its file, lines and code; a file (src/ui.rs) gets its size, what it's for and its outline; a pattern with * (*midi*, jack_port_*, src/net/*) gets every file and definition it names, file by file, for finding the code on a subject. Use it before grep, sed or find to find or read definitions.",
+        "description": "Where things are in this project and their code, from Crud-Code's map of it (kept on this computer, current as files change). Several names in one call: a symbol (Session::mcp, mcp, MAX_ROWS) gets its file, lines and code; a file (src/ui.rs, README.md, Cargo.toml) gets its size, what it's for and its outline (a document's headings, a config's sections); a part of one (README.md#Install, src/ui.rs#render) gets its text; a pattern with * (*midi*, jack_port_*) gets every file and definition it names, and a folder's (src/net/*) its files with what's in each, for finding the code on a subject. Use it before grep, sed or find to find code or read definitions; it doesn't search what code says (grep does).",
         "inputSchema": {
             "type": "object",
             "properties": {"names": {"type": "array", "items": {"type": "string"}, "description": "Symbols, files or patterns."}},
@@ -56,7 +58,7 @@ pub fn definition() -> Value {
 pub fn map_definition() -> Value {
     serde_json::json!({
         "name": MAP_COMMAND,
-        "description": "Show Crud-Code's map of a project's code in a panel: its source files, most active first, with what each is for, what was left out, and the card you're given. Use it when the user wants to see a project's map; you get a one-line summary back.",
+        "description": "Show Crud-Code's map of a project in a panel: its files, most active first, with what each is for, what was left out, and the card you're given. Use it when the user wants to see a project's map; you get a one-line summary back.",
         "inputSchema": {
             "type": "object",
             "properties": {"path": {"type": "string", "description": "A folder in the project (~/ and any case); left out: this tab's."}}
@@ -108,20 +110,59 @@ enum Lang {
     Py,
     Sh,
     Ps,
+    Md,
+    Conf,
+    Yaml,
+    Json,
+    Make,
+    Cmake,
+    Patch,
+    Text,
 }
+
+/// Files that aren't text, or are text no one reads (locks, minified, generated maps): left out
+/// unread.
+const NOT_TEXT: [&str; 42] = [
+    "png", "jpg", "jpeg", "gif", "webp", "ico", "bmp", "tif", "tiff", "svg", "psd", "xcf", "ttf", "otf", "woff", "woff2", "pdf", "zip", "gz", "xz", "zst", "bz2", "7z", "tar", "so", "a", "o", "dll",
+    "exe", "bin", "wasm", "spv", "mp3", "ogg", "wav", "flac", "mp4", "webm", "mkv", "mov", "lock", "map",
+];
+const NOT_READ: [&str; 6] = ["package-lock.json", "pnpm-lock.yaml", "go.sum", "Pipfile.lock", "npm-shrinkwrap.json", ".SRCINFO"];
 
 impl Lang {
     fn of(path: &str) -> Option<Lang> {
-        let ext = path.rsplit_once('.')?.1.to_ascii_lowercase();
+        let name = path.rsplit('/').next().unwrap_or(path);
+        if NOT_READ.contains(&name) || name.contains(".min.") {
+            return None;
+        }
+        match name {
+            "PKGBUILD" | "APKBUILD" | "configure" => return Some(Lang::Sh),
+            "Makefile" | "GNUmakefile" | "makefile" => return Some(Lang::Make),
+            "CMakeLists.txt" => return Some(Lang::Cmake),
+            "wscript" | "SConstruct" | "SConscript" => return Some(Lang::Py),
+            _ => {}
+        }
+        let Some((_, ext)) = name.rsplit_once('.').filter(|(stem, _)| !stem.is_empty()) else { return Some(Lang::Text) };
+        let ext = ext.to_ascii_lowercase();
+        if NOT_TEXT.contains(&ext.as_str()) {
+            return None;
+        }
         Some(match ext.as_str() {
             "rs" => Lang::Rust,
-            "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" | "ino" | "java" | "kt" | "kts" | "cs" | "swift" | "scala" | "dart" | "m" | "mm" => Lang::C,
+            "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" | "ino" | "java" | "kt" | "kts" | "cs" | "swift" | "scala" | "dart" | "m" | "mm" | "glsl" | "vert" | "frag" | "comp" | "geom"
+            | "hlsl" | "wgsl" => Lang::C,
             "go" => Lang::Go,
             "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "mts" | "cts" => Lang::Js,
             "py" | "pyi" => Lang::Py,
-            "sh" | "bash" | "zsh" => Lang::Sh,
+            "sh" | "bash" | "zsh" | "install" => Lang::Sh,
             "ps1" | "psm1" => Lang::Ps,
-            _ => return None,
+            "md" | "markdown" => Lang::Md,
+            "toml" | "ini" | "cfg" | "conf" | "desktop" | "service" | "socket" | "timer" | "target" | "editorconfig" => Lang::Conf,
+            "yml" | "yaml" => Lang::Yaml,
+            "json" | "jsonc" => Lang::Json,
+            "mk" | "mak" => Lang::Make,
+            "cmake" => Lang::Cmake,
+            "patch" | "diff" => Lang::Patch,
+            _ => Lang::Text,
         })
     }
     fn word(self) -> &'static str {
@@ -133,8 +174,25 @@ impl Lang {
             Lang::Py => "Python",
             Lang::Sh => "shell",
             Lang::Ps => "PowerShell",
+            Lang::Md => "Markdown",
+            Lang::Conf => "config",
+            Lang::Yaml => "YAML",
+            Lang::Json => "JSON",
+            Lang::Make => "Makefile",
+            Lang::Cmake => "CMake",
+            Lang::Patch => "patch",
+            Lang::Text => "text",
         }
     }
+    /// Code (lexed, its definitions found), not a document, a config or other text.
+    fn code(self) -> bool {
+        matches!(self, Lang::Rust | Lang::C | Lang::Go | Lang::Js | Lang::Py | Lang::Sh | Lang::Ps)
+    }
+}
+
+/// A part of a document or config rather than a definition in code.
+fn doc_kind(kind: &str) -> bool {
+    kind.starts_with('#') || matches!(kind, "section" | "key" | "target" | "file")
 }
 
 /// A definition: its name, what it's inside, its kind, and its first and last lines (from 0).
@@ -156,6 +214,10 @@ impl Sym {
     }
     fn test(&self) -> bool {
         self.parent.as_deref() == Some("tests")
+    }
+    /// As it's shown: a heading or a section by its own name (its level says where it is).
+    fn shown(&self) -> String {
+        if doc_kind(self.kind) { self.name.clone() } else { self.full() }
     }
 }
 
@@ -319,7 +381,8 @@ impl Map {
             Ok((out, _, true)) => out.split('\0').filter(|p| !p.is_empty()).map(String::from).collect(),
             _ => walk(&self.root),
         };
-        all.retain(|p| Lang::of(p).is_some());
+        // (Dot folders are tools' own, but for CI's.)
+        all.retain(|p| Lang::of(p).is_some() && !p.split('/').any(|c| c.starts_with('.') && !matches!(c, ".github" | ".gitlab" | ".forgejo" | ".gitea" | ".circleci")));
         let n = all.len();
         all.retain(|p| vendored_root(p).is_none_or(|v| self.forks.contains(&v) || self.asked.contains(&v)));
         self.vendored = n - all.len();
@@ -389,9 +452,9 @@ impl Map {
     }
 }
 
-/// A source file read and its definitions found.
+/// A file read and its definitions (or parts) found.
 fn read_file(path: &Path, rel: &str, size: u64, mtime: Option<SystemTime>) -> Option<File> {
-    let lang = Lang::of(rel)?;
+    let mut lang = Lang::of(rel)?;
     if size > MOST_BYTES {
         return None;
     }
@@ -400,6 +463,22 @@ fn read_file(path: &Path, rel: &str, size: u64, mtime: Option<SystemTime>) -> Op
         return None;
     }
     let text = String::from_utf8_lossy(&bytes);
+    // A script without an extension: what its #! says it is.
+    if lang == Lang::Text
+        && let Some(bang) = text.lines().next().and_then(|l| l.strip_prefix("#!"))
+    {
+        if bang.contains("python") {
+            lang = Lang::Py;
+        } else if ["sh", "bash", "zsh", "dash"].iter().any(|s| bang.split(['/', ' ']).any(|w| w == *s)) {
+            lang = Lang::Sh;
+        } else if bang.contains("pwsh") {
+            lang = Lang::Ps;
+        }
+    }
+    if !lang.code() {
+        let syms = parts(&text, lang);
+        return Some(File { size, mtime, lang, lines: text.lines().count() as u32, doc: doc_text(&text, lang), syms });
+    }
     let lex = lex(&text, lang);
     let syms = match lang {
         Lang::Rust => rust(&lex),
@@ -407,6 +486,186 @@ fn read_file(path: &Path, rel: &str, size: u64, mtime: Option<SystemTime>) -> Op
         _ => clike(&lex, lang, matches!(rel.rsplit_once('.').map(|e| e.1), Some("h" | "hpp" | "hh" | "hxx"))),
     };
     Some(File { size, mtime, lang, lines: lex.clean.len() as u32, doc: doc_line(&text), syms })
+}
+
+/// What a document or other text file says it's for: a document's first heading (else its first
+/// line of text), a config's first comment, other text's first line.
+fn doc_text(text: &str, lang: Lang) -> String {
+    let first = || {
+        text.lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty() && !l.starts_with("---") && !l.starts_with("<") && !l.starts_with("[![") && !l.starts_with("#!"))
+            .map_or(String::new(), |l| cut(l.trim_start_matches(['#', ' ']), 110))
+    };
+    match lang {
+        Lang::Md => text.lines().find_map(|l| l.strip_prefix('#').map(|h| cut(h.trim_start_matches('#').trim(), 110))).filter(|h| !h.is_empty()).unwrap_or_else(first),
+        Lang::Text => first(),
+        Lang::Json | Lang::Patch => String::new(),
+        _ => doc_line(text),
+    }
+}
+
+/// A document's or config's parts: headings (each to the next as high), sections, top keys (and
+/// a workflow's jobs), Makefile targets, CMake functions, the files a patch changes.
+fn parts(text: &str, lang: Lang) -> Vec<Sym> {
+    let lines: Vec<&str> = text.lines().collect();
+    let n = lines.len();
+    let mut out: Vec<Sym> = Vec::new();
+    // Each part to the line before the next at its level or higher, its blank lines after it left out.
+    let close = |out: &mut Vec<Sym>, level: &dyn Fn(&Sym) -> usize| {
+        for k in 0..out.len() {
+            let l = level(&out[k]);
+            let next = out[k + 1..].iter().find(|s| level(s) <= l).map_or(n, |s| s.start as usize);
+            let end = (out[k].start as usize..next).rev().find(|&j| !lines[j].trim().is_empty()).unwrap_or(out[k].start as usize);
+            out[k].end = end as u32;
+        }
+    };
+    match lang {
+        Lang::Md => {
+            const LEVELS: [&str; 6] = ["#", "##", "###", "####", "#####", "######"];
+            let mut fence: Option<&str> = None;
+            let mut open: Vec<(usize, String)> = Vec::new();
+            for (i, l) in lines.iter().enumerate() {
+                let t = l.trim_start();
+                if let Some(f) = fence {
+                    if t.starts_with(f) {
+                        fence = None;
+                    }
+                    continue;
+                }
+                if t.starts_with("```") || t.starts_with("~~~") {
+                    fence = Some(&t[..3]);
+                    continue;
+                }
+                let hashes = l.chars().take_while(|&c| c == '#').count();
+                let Some(title) = l.get(hashes..).filter(|r| (1..=6).contains(&hashes) && r.starts_with(' ')) else { continue };
+                let title = title.trim().trim_end_matches('#').trim();
+                if title.is_empty() {
+                    continue;
+                }
+                while open.last().is_some_and(|o| o.0 >= hashes) {
+                    open.pop();
+                }
+                out.push(Sym { name: cut(title, 80), parent: open.last().map(|o| o.1.clone()), kind: LEVELS[hashes - 1], start: i as u32, end: i as u32 });
+                open.push((hashes, cut(title, 80)));
+            }
+            close(&mut out, &|s| s.kind.len());
+        }
+        Lang::Conf => {
+            for (i, l) in lines.iter().enumerate() {
+                if let Some(name) = l.strip_prefix('[').and_then(|r| r.trim_start_matches('[').split(']').next()).map(str::trim).filter(|n| !n.is_empty()) {
+                    out.push(Sym { name: name.to_string(), parent: None, kind: "section", start: i as u32, end: i as u32 });
+                }
+            }
+            close(&mut out, &|_| 0);
+        }
+        Lang::Yaml => {
+            // Top keys; a workflow's jobs and a compose file's services under theirs.
+            let mut top: Option<String> = None;
+            for (i, l) in lines.iter().enumerate() {
+                let key = |l: &str| l.split_once(':').map(|(k, _)| k.trim().trim_matches(['"', '\'']).to_string()).filter(|k| !k.is_empty() && !k.contains(' ') && !k.starts_with(['#', '-']));
+                if !l.starts_with([' ', '\t', '#', '-']) && !l.trim().is_empty() {
+                    top = key(l);
+                    if let Some(k) = &top {
+                        out.push(Sym { name: k.clone(), parent: None, kind: "key", start: i as u32, end: i as u32 });
+                    }
+                } else if let Some(t) = top.as_deref().filter(|t| matches!(*t, "jobs" | "services"))
+                    && l.starts_with("  ")
+                    && !l.starts_with("   ")
+                    && let Some(k) = key(l)
+                {
+                    out.push(Sym { name: k, parent: Some(t.to_string()), kind: "key", start: i as u32, end: i as u32 });
+                }
+            }
+            close(&mut out, &|s| usize::from(s.parent.is_some()));
+        }
+        Lang::Json => {
+            // Top keys: a string at depth one followed by a colon.
+            let (mut depth, mut i) = (0i32, 0usize);
+            let mut key: Option<(String, usize)> = None;
+            let mut chars = text.chars().peekable();
+            let mut s = String::new();
+            let mut in_str = false;
+            while let Some(c) = chars.next() {
+                if c == '\n' {
+                    i += 1;
+                }
+                if in_str {
+                    match c {
+                        '\\' => {
+                            chars.next();
+                        }
+                        '"' => {
+                            in_str = false;
+                            if depth == 1 {
+                                key = Some((std::mem::take(&mut s), i));
+                            }
+                        }
+                        _ if depth == 1 => s.push(c),
+                        _ => {}
+                    }
+                    continue;
+                }
+                match c {
+                    '"' => {
+                        in_str = true;
+                        s.clear();
+                    }
+                    '{' | '[' => depth += 1,
+                    '}' | ']' => depth -= 1,
+                    ':' if depth == 1 => {
+                        if let Some((k, at)) = key.take() {
+                            out.push(Sym { name: cut(&k, 80), parent: None, kind: "key", start: at as u32, end: at as u32 });
+                        }
+                    }
+                    c if !c.is_whitespace() => key = None,
+                    _ => {}
+                }
+            }
+            close(&mut out, &|_| 0);
+        }
+        Lang::Make => {
+            for (i, l) in lines.iter().enumerate() {
+                if l.starts_with(['\t', ' ', '#', '.']) {
+                    continue;
+                }
+                let Some((head, rest)) = l.split_once(':') else { continue };
+                if rest.starts_with('=') || head.contains('=') || head.trim().is_empty() || head.contains('$') {
+                    continue;
+                }
+                let mut end = i;
+                while end + 1 < n && lines[end + 1].starts_with('\t') {
+                    end += 1;
+                }
+                for target in head.split_whitespace() {
+                    out.push(Sym { name: target.to_string(), parent: None, kind: "target", start: i as u32, end: end as u32 });
+                }
+            }
+        }
+        Lang::Cmake => {
+            for (i, l) in lines.iter().enumerate() {
+                let t = l.trim_start().to_ascii_lowercase();
+                let Some(r) = t.strip_prefix("function").or_else(|| t.strip_prefix("macro")) else { continue };
+                let Some(lower) = r.trim_start().strip_prefix('(').and_then(ident) else { continue };
+                // (As written, not lowercased.)
+                let lt = l.trim_start();
+                let name = t.find(lower).and_then(|k| lt.get(k..k + lower.len())).unwrap_or(lower).to_string();
+                let end = (i + 1..n).find(|&j| lines[j].trim_start().to_ascii_lowercase().starts_with("end")).unwrap_or(i);
+                out.push(Sym { name, parent: None, kind: "fn", start: i as u32, end: end as u32 });
+            }
+        }
+        Lang::Patch => {
+            for (i, l) in lines.iter().enumerate() {
+                if let Some(r) = l.strip_prefix("diff --git ") {
+                    let file = r.rsplit_once(" b/").map_or(r, |(_, b)| b);
+                    out.push(Sym { name: file.to_string(), parent: None, kind: "file", start: i as u32, end: i as u32 });
+                }
+            }
+            close(&mut out, &|_| 0);
+        }
+        _ => {}
+    }
+    out
 }
 
 /// Folders a walk (a project without git) leaves out: built and installed things.
@@ -900,6 +1159,8 @@ fn clike(x: &Lexed, lang: Lang, header: bool) -> Vec<Sym> {
                 if !guard {
                     out.push(Sym { name: name.to_string(), parent: None, kind: "macro", start: i as u32, end: end as u32 });
                 }
+                // (Its lines go on past a backslash: they're its own.)
+                i = end;
             }
             i += 1;
             continue;
@@ -1147,6 +1408,21 @@ fn answer(m: &Map, name: &str, out: &mut String) {
     if name.contains(['*', '?']) {
         return matching(m, name, out);
     }
+    // README.md#Install, src/ui.rs#render: a part of one file.
+    if let Some((f, part)) = name.split_once('#')
+        && let Some(rel) = m.rel(f)
+    {
+        let file = &m.files[&rel];
+        let hits: Vec<&Sym> = file.syms.iter().filter(|s| s.name.eq_ignore_ascii_case(part.trim()) || s.full().eq_ignore_ascii_case(part.trim())).collect();
+        if hits.is_empty() {
+            out.push_str(&format!("{name}: nothing in {rel} is called that; its outline:\n"));
+            return outline(m, &rel, out);
+        }
+        for s in hits.into_iter().take(3) {
+            code(m, &rel, s, out);
+        }
+        return;
+    }
     let (parent, leaf) = match name.rsplit_once("::").or_else(|| name.rsplit_once('.')) {
         Some((p, l)) if !p.is_empty() => (Some(p.rsplit("::").next().unwrap_or(p)), l),
         _ => (None, name),
@@ -1157,18 +1433,23 @@ fn answer(m: &Map, name: &str, out: &mut String) {
         .into_iter()
         .flatten()
         .filter_map(|(rel, i)| Some((rel.as_str(), m.sym(rel, *i)?)))
-        .filter(|(_, s)| parent.is_none_or(|p| s.parent.as_deref().is_some_and(|q| q.eq_ignore_ascii_case(p))))
+        .filter(|(rel, s)| {
+            // Type::name, or module::name (a file's stem).
+            parent.is_none_or(|p| {
+                s.parent.as_deref().is_some_and(|q| q.eq_ignore_ascii_case(p)) || rel.rsplit('/').next().and_then(|f| f.split('.').next()).is_some_and(|stem| stem.eq_ignore_ascii_case(p))
+            })
+        })
         .collect();
     // The exact case first, then not tests, definitions before declarations, then the shorter
     // path.
-    hits.sort_by_key(|(rel, s)| (s.name != leaf, s.test(), s.kind == "decl", rel.len(), s.start));
+    hits.sort_by_key(|(rel, s)| (s.name != leaf, s.test(), doc_kind(s.kind), s.kind == "decl", rel.len(), s.start));
     if hits.iter().any(|(_, s)| s.name == leaf) {
         hits.retain(|(_, s)| s.name == leaf);
     }
     match hits.len() {
         0 => {
-            let more = if m.capped { " (the map holds this project's first 20,000 source files)" } else { "" };
-            out.push_str(&format!("{name}: no definition of it in this project's source{more}; grep finds its uses.\n"));
+            let more = if m.capped { " (the map holds this project's first 20,000 files)" } else { "" };
+            out.push_str(&format!("{name}: no definition of it in this project's files{more}; grep finds its uses.\n"));
         }
         1..=3 if hits.iter().all(|(_, s)| (s.end - s.start) < 30) || hits.len() == 1 => {
             for (rel, s) in hits {
@@ -1197,7 +1478,11 @@ fn matching(m: &Map, pat: &str, out: &mut String) {
     for (rel, f) in &m.files {
         let r = rel.to_lowercase();
         if glob(&p, if paths { &r } else { r.rsplit('/').next().unwrap_or(&r) }) || paths && glob(&format!("{p}/**"), &r) {
-            by_file.entry(rel).or_default();
+            // (Files named by their path: what's in each, its tests left out.)
+            let e = by_file.entry(rel).or_default();
+            if paths {
+                e.extend(f.syms.iter().filter(|s| !s.test()));
+            }
         }
         if !paths {
             let syms: Vec<&Sym> = f.syms.iter().filter(|s| glob(&p, &s.name.to_lowercase())).collect();
@@ -1207,7 +1492,7 @@ fn matching(m: &Map, pat: &str, out: &mut String) {
         }
     }
     if by_file.is_empty() {
-        out.push_str(&format!("{pat}: no file or definition in this project's source matches it.\n"));
+        out.push_str(&format!("{pat}: no file or definition in this project's files matches it.\n"));
         return;
     }
     let defs: usize = by_file.values().map(Vec::len).sum();
@@ -1224,14 +1509,15 @@ fn matching(m: &Map, pat: &str, out: &mut String) {
         }
         line.push('\n');
         if !syms.is_empty() {
+            let most = if paths { 16 } else { 40 };
             let each: Vec<String> = syms
                 .iter()
-                .take(40)
-                .map(|s| if matches!(s.kind, "fn" | "def" | "decl") { format!("{} {}", s.full(), s.start + 1) } else { format!("{} {} {}", s.kind, s.full(), s.start + 1) })
+                .take(most)
+                .map(|s| if matches!(s.kind, "fn" | "def" | "decl") { format!("{} {}", s.full(), s.start + 1) } else { format!("{} {} {}", s.kind, s.shown(), s.start + 1) })
                 .collect();
             line.push_str(&format!("  {}", each.join(" · ")));
-            if syms.len() > 40 {
-                line.push_str(&format!(" · … {} more", syms.len() - 40));
+            if syms.len() > most {
+                line.push_str(&format!(" · … {} more (lookup the file for all)", syms.len() - most));
             }
             line.push('\n');
         }
@@ -1246,7 +1532,7 @@ fn matching(m: &Map, pat: &str, out: &mut String) {
 /// A definition's place and its code (a long one's start, and where the rest is).
 fn code(m: &Map, rel: &str, s: &Sym, out: &mut String) {
     let (a, b) = (s.start as usize, s.end as usize);
-    out.push_str(&format!("{} {} · {rel}:{}-{}\n", s.kind, s.full(), a + 1, b + 1));
+    out.push_str(&format!("{} {} · {rel}:{}-{}\n", s.kind, s.shown(), a + 1, b + 1));
     let Ok(text) = std::fs::read_to_string(m.root.join(rel)) else { return };
     let lines: Vec<&str> = text.lines().collect();
     let shown = if b - a < MOST_BODY { b } else { a + MOST_BODY / 2 - 1 };
@@ -1269,7 +1555,7 @@ fn outline(m: &Map, rel: &str, out: &mut String) {
     out.push('\n');
     let tests = f.syms.iter().filter(|s| s.test()).count();
     for s in f.syms.iter().filter(|s| !s.test()).take(120) {
-        out.push_str(&format!("  {} {} {}\n", s.start + 1, s.kind, s.full()));
+        out.push_str(&format!("  {} {} {}\n", s.start + 1, s.kind, s.shown()));
     }
     let more = f.syms.iter().filter(|s| !s.test()).count().saturating_sub(120);
     if more > 0 {
@@ -1311,7 +1597,7 @@ pub fn card(scope: &Scope, worked: Option<&Worked>, check: Option<&str>) -> Opti
     langs.sort_by_key(|l| std::cmp::Reverse(l.1));
     let langs = langs.iter().take(4).map(|(l, k)| format!("{l} {k}")).collect::<Vec<_>>().join(", ");
     let mut out = format!(
-        "Crud-Code's map of this project ({name}, {} source files: {langs}), kept on this computer and current as files change. `lookup` takes several symbols or files at once and gives where each is with its code: use it before grep or sed for a definition.\n",
+        "Crud-Code's map of this project ({name}, {} files: {langs}), kept on this computer and current as files change. `lookup` takes several names, files (README.md#Install for a part of one) or patterns (*midi*, src/net/*) at once and gives where each is with its code or outline: use it before grep, sed or find to find code or read a definition.\n",
         thousands(m.files.len())
     );
     // What it worked on: files, newest first, with the definitions it looked for in them.
@@ -1391,7 +1677,7 @@ pub fn report(scope: &Scope, used: Option<&Used>) -> Value {
     let mut files: Vec<(&String, &File)> = m.files.iter().filter(|(rel, _)| focus.as_ref().is_none_or(|f| rel.starts_with(&format!("{f}/")))).collect();
     let defs: usize = files.iter().map(|(_, f)| f.syms.len()).sum();
     let took = m.took.map_or(String::new(), |t| format!(", made in {:.1} s", t.as_secs_f32()));
-    let mut summary = format!("{} source files and {} definitions{took}; kept in memory, nothing on disk.", thousands(files.len()), thousands(defs));
+    let mut summary = format!("{} files and {} definitions and parts{took}; kept in memory, nothing on disk.", thousands(files.len()), thousands(defs));
     let mut out = Vec::new();
     match &focus {
         Some(f) => name = format!("{name}/{f}"),
@@ -1676,16 +1962,16 @@ mod tests {
         ];
         let w = worked(calls.iter().map(|(t, v)| (*t, v)));
         let c = card(&scope, Some(&w), Some("cargo test")).unwrap();
-        assert!(c.contains("2 source files: Rust 2"), "{c}");
+        assert!(c.contains("2 files: Rust 2"), "{c}");
         assert!(c.contains("Before the compaction you worked in (where things are now):\nsrc/other.rs: Tab::new 3-3\n"), "{c}");
         assert!(c.contains("Most active files:\nsrc/lib.rs (3 lines): The library.\n"), "{c}");
         assert!(c.ends_with("Its checks: cargo test") && !c.contains(".env"), "{c}");
         // A pattern: the files and definitions it names, file by file.
         let (a, _) = lookup(&serde_json::json!({"names": ["*ELP*", "src/oth*", "*zzz*"]}), &scope);
         assert!(a.contains("*ELP*: 1 files, 1 definitions\nsrc/lib.rs (3 lines): The library.\n  helper 3\n"), "{a}");
-        assert!(a.contains("src/oth*: 1 files, 0 definitions\nsrc/other.rs (4 lines)\n"), "{a}");
+        assert!(a.contains("src/oth*: 1 files, 2 definitions\nsrc/other.rs (4 lines)\n  struct Tab 1 · Tab::new 3\n"), "{a}");
         // What the conversation did, for /map to say.
-        let back = format!("{a}\nnothing: no definition of it in this project's source; grep finds its uses.");
+        let back = format!("{a}\nnothing: no definition of it in this project's files; grep finds its uses.");
         let calls = [
             ("mcp__crud__lookup", serde_json::json!({"names": ["*ELP*", "nothing"]}), back.as_str()),
             ("Bash", serde_json::json!({"command": "cd x && git ls-files | grep -i midi"}), "a\nb"),
@@ -1696,6 +1982,29 @@ mod tests {
         assert_eq!((u.lookups, u.names, u.searches, u.search_chars, u.reads, u.read_chars), (1, 2, 1, 3, 1, 8));
         assert_eq!(u.missed, ["*zzz*", "nothing"]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn documents_configs_and_build_files_have_parts() {
+        let names = |text: &str, lang: Lang| parts(text, lang).into_iter().map(|s| (s.full(), s.kind, s.start + 1, s.end + 1)).collect::<Vec<_>>();
+        let md = "# Crud-Code\nIntro.\n\n## Install\n```sh\n# not a heading\n```\n\n### Arch\nyay\n\n## Use\nGo.\n";
+        assert_eq!(names(md, Lang::Md), t(&[("Crud-Code", "#", 1, 13), ("Crud-Code::Install", "##", 4, 10), ("Install::Arch", "###", 9, 10), ("Crud-Code::Use", "##", 12, 13)]));
+        assert_eq!(doc_text(md, Lang::Md), "Crud-Code");
+        assert_eq!(names("[package]\nname = \"x\"\n\n[[bin]]\nname = \"y\"\n", Lang::Conf), t(&[("package", "section", 1, 2), ("bin", "section", 4, 5)]));
+        assert_eq!(
+            names("name: CI\non: push\njobs:\n  build:\n    runs-on: x\n  test:\n    steps: []\n", Lang::Yaml),
+            t(&[("name", "key", 1, 1), ("on", "key", 2, 2), ("jobs", "key", 3, 7), ("jobs::build", "key", 4, 5), ("jobs::test", "key", 6, 7)])
+        );
+        assert_eq!(names("{\n  \"name\": \"x\",\n  \"scripts\": {\n    \"a\": \"b:c\"\n  }\n}\n", Lang::Json), t(&[("name", "key", 2, 2), ("scripts", "key", 3, 6)]));
+        assert_eq!(names("CC := gcc\n.PHONY: all\nall: app\n\t$(CC) -o app\napp test: x.c\n\tcc x.c\n", Lang::Make), t(&[("all", "target", 3, 4), ("app", "target", 5, 6), ("test", "target", 5, 6)]));
+        assert_eq!(names("Function(Add_Thing x)\n  message(x)\nendfunction()\n", Lang::Cmake), t(&[("Add_Thing", "fn", 1, 3)]));
+        assert_eq!(names("diff --git a/src/a.c b/src/a.c\n+x\ndiff --git a/b.h b/b.h\n-y\n", Lang::Patch), t(&[("src/a.c", "file", 1, 2), ("b.h", "file", 3, 4)]));
+        // What each file is, by its name; what's left out unread.
+        let of = |p: &str| Lang::of(p).map(Lang::word);
+        assert_eq!(
+            [of("PKGBUILD"), of("a/Makefile"), of("CMakeLists.txt"), of("wscript"), of("shaders/ui.frag"), of("README"), of("doc/jack.0"), of("Cargo.lock"), of("icon.png"), of("x.min.js")],
+            [Some("shell"), Some("Makefile"), Some("CMake"), Some("Python"), Some("C-like"), Some("text"), Some("text"), None, None, None]
+        );
     }
 
     #[test]
