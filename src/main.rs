@@ -3651,7 +3651,7 @@ impl App {
             let tab = match o.folder {
                 Some(folder) => self.spawn_tab(o.account, folder),
                 // (Not shown: the tab that asked stays in front.)
-                None => match self.spawn_scratch(o.account, o.model) {
+                None => match self.spawn_scratch(o.account, o.model, o.topic) {
                     Ok(tab) => tab,
                     Err(e) => {
                         self.handoffs.failed(&self.cfg, o.id, &mut self.panes, format!("Crud-Code couldn't make a scratch folder: {e}"));
@@ -4260,7 +4260,7 @@ impl App {
 
     /// A scratch tab: in its own folder, out of the recents, deleted when it closes (unless kept).
     fn new_scratch(&mut self, account: config::Account) {
-        if let Err(e) = self.spawn_scratch(account, None) {
+        if let Err(e) = self.spawn_scratch(account, None, None) {
             eprintln!("crud-code: couldn't make a scratch folder: {e}");
             return;
         }
@@ -4269,10 +4269,10 @@ impl App {
     }
 
     /// A new scratch tab (not shown), on `model` if one's named; its id.
-    fn spawn_scratch(&mut self, account: config::Account, model: Option<String>) -> Result<u64, String> {
+    fn spawn_scratch(&mut self, account: config::Account, model: Option<String>, topic: Option<String>) -> Result<u64, String> {
         let cwd = scratch::open(&account).map_err(|e| e.to_string())?;
         let mut s = Session::new(account, cwd, self.bin.clone(), self.waker.clone());
-        s.scratch = true;
+        (s.scratch, s.topic) = (true, topic);
         prepare(&mut s, &self.cfg);
         if model.is_some() {
             s.opts.model = model;

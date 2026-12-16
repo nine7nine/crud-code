@@ -174,6 +174,8 @@ pub struct McpCall {
     pub scratch: bool,
     /// ask_scratch's model for the scratch tab (else the account's).
     pub model: Option<String>,
+    /// ask_scratch's topic: the scratch tab's name.
+    pub topic: Option<String>,
 }
 
 /// Crud-Code's own tools: what it can do and how it stands (answered by the window, or a host for
@@ -203,9 +205,10 @@ fn ask_scratch_tool() -> Value {
             "type": "object",
             "properties": {
                 "task": {"type": "string", "description": "The complete, self-contained request."},
+                "topic": {"type": "string", "description": "The task's topic in two to four words: the tab's name."},
                 "model": {"type": "string", "description": "Its model (sonnet, haiku, opus or a full id); left out: the account's."}
             },
-            "required": ["task"]
+            "required": ["task", "topic"]
         }
     })
 }
@@ -601,6 +604,11 @@ pub struct Session {
     pub mcp_cancelled: Vec<Value>,
     /// The tag of the turn now running (a handoff's id), 0 for the user's own.
     cur_tag: u64,
+    /// A tagged turn that ended with its background agents still at work: its answer is the
+    /// first turn's to end after they're done (Claude Code carries on when they finish).
+    held_tag: u64,
+    /// A scratch tab's topic, as ask_scratch named it: its title (its icon says it's a scratch tab).
+    pub topic: Option<String>,
     /// Tagged turns that ended: (tag, final answer, is_error).
     pub tagged_done: Vec<(u64, String, bool)>,
 }
@@ -712,6 +720,8 @@ impl Session {
             shared: HashMap::new(),
             mcp_cancelled: Vec::new(),
             cur_tag: 0,
+            held_tag: 0,
+            topic: None,
             tagged_done: Vec::new(),
         }
     }
@@ -1774,9 +1784,10 @@ impl Session {
 
     /// A tagged turn (and any queued ones) won't finish: tell whoever is waiting.
     fn end_tagged(&mut self, why: &str) {
-        if self.cur_tag != 0 {
-            self.tagged_done.push((self.cur_tag, why.to_string(), true));
-            self.cur_tag = 0;
+        for tag in [std::mem::take(&mut self.cur_tag), std::mem::take(&mut self.held_tag)] {
+            if tag != 0 {
+                self.tagged_done.push((tag, why.to_string(), true));
+            }
         }
         for (_, _, _, tag) in &self.queue {
             if *tag != 0 {
@@ -1901,6 +1912,12 @@ impl Session {
                 let args = &m["params"]["arguments"];
                 let task = args["task"].as_str().unwrap_or("").trim().to_string();
                 let model = args["model"].as_str().map(str::trim).filter(|m| !m.is_empty()).map(String::from);
+                // One line, short enough for a tab.
+                let topic = args["topic"]
+                    .as_str()
+                    .map(|t| t.split_whitespace().collect::<Vec<_>>().join(" "))
+                    .filter(|t| !t.is_empty())
+                    .map(|t| if t.chars().count() > 40 { format!("{}…", t.chars().take(39).collect::<String>().trim_end()) } else { t });
                 let bad = if task.is_empty() {
                     Some("`task` is empty".to_string())
                 } else {
@@ -1909,7 +1926,7 @@ impl Session {
                 if let Some(why) = bad {
                     reply(serde_json::json!({"content": [{"type": "text", "text": why}], "isError": true}))
                 } else {
-                    self.mcp_calls.push(McpCall { request_id, rpc_id: rpc_id.clone(), task, folder: None, scratch: true, model });
+                    self.mcp_calls.push(McpCall { request_id, rpc_id: rpc_id.clone(), task, folder: None, scratch: true, model, topic });
                     self.status = "handoff".into();
                     self.version += 1;
                     return;
@@ -1948,7 +1965,7 @@ impl Session {
                     reply(serde_json::json!({"content": [{"type": "text", "text": why}], "isError": true}))
                 } else {
                     let folder = args.get("folder").and_then(Value::as_str).map(str::trim).filter(|f| !f.is_empty()).map(String::from);
-                    self.mcp_calls.push(McpCall { request_id, rpc_id: rpc_id.clone(), task, folder, scratch: false, model: None });
+                    self.mcp_calls.push(McpCall { request_id, rpc_id: rpc_id.clone(), task, folder, scratch: false, model: None, topic: None });
                     self.status = "handoff".into();
                     self.version += 1;
                     return;
@@ -2302,6 +2319,13 @@ impl Session {
                 self.status = "idle".into();
                 self.cache_from = Some(now_secs());
                 self.nudge();
+                // A handoff's turn whose agents still work in the background: its answer waits.
+                let agents = self.tasks.iter().any(|t| t.kind.ends_with("agent"));
+                if self.cur_tag != 0 && agents {
+                    self.held_tag = std::mem::take(&mut self.cur_tag);
+                } else if self.cur_tag == 0 && self.held_tag != 0 && !agents {
+                    self.cur_tag = std::mem::take(&mut self.held_tag);
+                }
                 if self.cur_tag != 0 {
                     // A handoff's turn: its answer is the turn's final text.
                     let answer = if text.trim().is_empty() {
@@ -2835,7 +2859,11 @@ impl Session {
             return n.clone();
         }
         if self.scratch {
-            return self.scratch_name.clone().unwrap_or_else(|| "scratch".into());
+            return match (&self.scratch_name, &self.topic) {
+                (Some(n), _) => n.clone(),
+                (None, Some(t)) => t.clone(),
+                (None, None) => "scratch".into(),
+            };
         }
         self.cwd.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "/".into())
     }
@@ -3681,6 +3709,27 @@ mod tests {
         feed(&mut s, json!({"type":"system","subtype":"hook_response","hook_name":"PreToolUse:Bash","output":"blocked rm -rf\n","exit_code":2,"outcome":"error"}));
         assert_eq!(s.blocks.last().unwrap().text, "PreToolUse:Bash hook failed (exit 2): blocked rm -rf");
         assert_eq!(human_secs(185.0), "3m 5s");
+    }
+
+    #[test]
+    fn a_handoffs_answer_waits_for_its_background_agents() {
+        let mut s = session();
+        s.alive = true;
+        s.submit_tagged("look into it", Vec::new(), 7);
+        let tasks = |t: Value| json!({"type":"system","subtype":"background_tasks_changed","tasks":t});
+        let result = |r: &str| json!({"type":"result","subtype":"success","is_error":false,"result":r,"session_id":"s1"});
+        // A background command doesn't hold it; a sub-agent does.
+        feed(&mut s, tasks(json!([{"task_id":"a1","task_type":"local_agent","description":"Survey","start_time":1}, {"task_id":"b1","task_type":"local_bash","description":"serve","start_time":1}])));
+        feed(&mut s, result("Still waiting on the survey agent."));
+        assert!(s.tagged_done.is_empty(), "not while its agent works");
+        feed(&mut s, tasks(json!([{"task_id":"b1","task_type":"local_bash","description":"serve","start_time":1}])));
+        feed(&mut s, result("The report."));
+        assert_eq!(s.tagged_done, vec![(7, "The report.".to_string(), false)]);
+        // A scratch tab is named for its topic, until it's kept under a name.
+        (s.scratch, s.topic) = (true, Some("relational memory".into()));
+        assert_eq!(s.own_title(), "relational memory");
+        s.scratch_name = Some("memory".into());
+        assert_eq!(s.own_title(), "memory");
     }
 
     #[test]

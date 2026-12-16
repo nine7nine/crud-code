@@ -52,6 +52,8 @@ pub struct Open {
     pub account: Account,
     pub folder: Option<PathBuf>,
     pub model: Option<String>,
+    /// A scratch tab's topic (its name).
+    pub topic: Option<String>,
     pub id: u64,
 }
 
@@ -560,7 +562,7 @@ impl Handoffs {
         if let Target::Tab(_, _, f) | Target::Folder(_, f) = &t {
             h.folder = f.clone();
         }
-        let model = h.call.as_ref().and_then(|c| c.model.clone());
+        let (model, topic) = h.call.as_ref().map_or((None, None), |c| (c.model.clone(), c.topic.clone()));
         // On its way: no more asking where (a tab being opened gets it in `started`).
         h.state = State::Running;
         let from = h.from;
@@ -581,9 +583,9 @@ impl Handoffs {
                 if show {
                     self.switch_to = Some(u64::MAX);
                 }
-                Some(Open { account: a, folder: Some(f), model: None, id })
+                Some(Open { account: a, folder: Some(f), model: None, topic: None, id })
             }
-            Target::Scratch(a) => Some(Open { account: a, folder: None, model, id }),
+            Target::Scratch(a) => Some(Open { account: a, folder: None, model, topic, id }),
         }
     }
 
@@ -742,14 +744,14 @@ mod tests {
         let cfg = Config::load_from(std::path::Path::new("/nonexistent/config.json"));
         let mut panes = vec![tab("work", true, "/tmp")];
         panes[0].s.sink = Some(Vec::new());
-        let call = McpCall { request_id: "r9".into(), rpc_id: json!(7), task: "find out".into(), folder: None, scratch: true, model: Some("haiku".into()) };
+        let call = McpCall { request_id: "r9".into(), rpc_id: json!(7), task: "find out".into(), folder: None, scratch: true, model: Some("haiku".into()), topic: Some("finding out".into()) };
         panes[0].s.mcp_calls.push(call);
         let mut h = Handoffs::new();
         // Sent now, nothing asked: a new scratch tab on the asking tab's account and its model.
         let open = h.pump(&cfg, &mut panes, &[]);
         assert_eq!(open.len(), 1);
         let o = &open[0];
-        assert!(o.folder.is_none() && o.account.name == "work" && o.model.as_deref() == Some("haiku"));
+        assert!(o.folder.is_none() && o.account.name == "work" && o.model.as_deref() == Some("haiku") && o.topic.as_deref() == Some("finding out"));
         assert!(panes[0].handoff.is_none(), "no prompt");
         let id = o.id;
         panes.push(tab("work", true, "/tmp/scratch"));

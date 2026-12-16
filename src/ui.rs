@@ -4964,6 +4964,8 @@ impl Pane {
                         n
                     } else if let Some(n) = self.s.scratch_name.clone().filter(|_| self.s.kept) {
                         n
+                    } else if let Some(t) = self.s.topic.clone() {
+                        t
                     } else {
                         crate::scratch::next_name()
                     };
