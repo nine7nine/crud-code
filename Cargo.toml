@@ -1,6 +1,6 @@
 [package]
 name = "crud-code"
-version = "0.28.0"
+version = "0.28.1"
 edition = "2024"
 description = "A standalone SDL front-end for the Claude Code CLI (personal + work accounts in one place)"
 license = "MIT"
