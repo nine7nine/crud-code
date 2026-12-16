@@ -21,6 +21,11 @@ pub const NAME: &str = "lookup";
 /// show_map (and `/map`): the map shown in a panel. Under project memory's switch.
 pub const MAP_COMMAND: &str = "show_map";
 pub const MAP_TOOL: &str = "mcp__crud__show_map";
+/// Said by each prompt (the card says it at the start): left to itself, Claude keeps to grep and
+/// sed, but told by the prompt, it uses lookup.
+pub const REMINDER: &str =
+    "Crud-Code: `lookup` answers names, files, file#part and patterns (*midi*, src/net/*) in one call, with their code or outlines: use it before grep, sed or find to find code or read definitions.";
+
 /// How long a card is waited for (a big project's first map can take longer): past that, it
 /// comes with the next prompt.
 pub const CARD_WAIT: Duration = Duration::from_millis(1500);
@@ -320,6 +325,11 @@ fn get(scope: &Scope) -> Shared {
         m.took.get_or_insert(t.elapsed());
     }
     shared
+}
+
+/// Whether the project `scope` is in has anything mapped (brought up to date).
+pub fn mapped(scope: &Scope) -> bool {
+    get(scope).lock().is_ok_and(|m| !m.files.is_empty())
 }
 
 /// Builds the map ahead of the first prompt (off the window's thread).
