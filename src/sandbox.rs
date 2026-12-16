@@ -40,7 +40,11 @@ const TOOLCHAINS: &[&str] = &[
     ".yarn",
     ".dotnet",
     ".nuget",
-    ".local/share/powershell",
+    // PowerShell's modules and scripts, and its profile: one setup for every account. Its history
+    // (PSReadLine) is each account's own, in its home.
+    ".local/share/powershell/Modules",
+    ".local/share/powershell/Scripts",
+    ".local/share/powershell/Help",
     ".config/powershell",
     ".local/share/uv",
     ".gitconfig",
@@ -482,9 +486,25 @@ mod tests {
         }
         // Its own home: what it writes in ~ is kept in <account dir>/home, with the tab's folder
         // still there and nothing else of yours.
+        for d in [".local/share/powershell/Modules/Az", ".local/share/powershell/PSReadLine"] {
+            std::fs::create_dir_all(home.join(d)).unwrap();
+        }
+        std::fs::write(home.join(".local/share/powershell/PSReadLine/ConsoleHost_history.txt"), "personal").unwrap();
+        let p = policy_in(&c, &work, &home.join("job/repo"), &[], &home, || None).unwrap();
         let mut own = p.clone();
         own.home = Some(home.join(".claude-work/home"));
         std::fs::create_dir_all(home.join(".claude-work/home")).unwrap();
+        // PowerShell: the modules are yours (read-only), the history its own.
+        let ps = format!("{h}/.local/share/powershell");
+        let (ok, out) = run(
+            &own,
+            &home,
+            &format!(
+                "ls {ps}/Modules/Az && ! touch {ps}/Modules/x && ! cat {ps}/PSReadLine/ConsoleHost_history.txt && mkdir -p {ps}/PSReadLine && echo w > {ps}/PSReadLine/ConsoleHost_history.txt && echo ok"
+            ),
+        );
+        assert!(ok, "powershell: {out}");
+        assert_eq!(std::fs::read_to_string(home.join(".local/share/powershell/PSReadLine/ConsoleHost_history.txt")).unwrap(), "personal");
         let (ok, out) = run(&own, &home, &format!("echo t > {h}/.azure-token && cat {h}/job/repo/code && ! cat {h}/private/secret && echo ok"));
         assert!(ok, "its own home: {out}");
         assert_eq!(std::fs::read_to_string(home.join(".claude-work/home/.azure-token")).unwrap(), "t\n");
