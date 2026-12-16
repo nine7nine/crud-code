@@ -1673,10 +1673,7 @@ impl Session {
                 self.compacted_at = self.blocks.len();
             }
         }
-        // The card when it's due; else, by each prompt, a line saying lookup is there (left to
-        // itself, Claude keeps to grep and sed).
-        let reminder = !self.map_due && event == "UserPromptSubmit";
-        if callback_id != MAP_HOOK || self.tool_off(crate::codemap::NAME) || !self.map_due && !reminder {
+        if callback_id != MAP_HOOK || self.tool_off(crate::codemap::NAME) || !self.map_due {
             self.send(&protocol::hook_reply(request_id, &event, None));
             return;
         }
@@ -1693,8 +1690,7 @@ impl Session {
         std::thread::spawn(move || {
             let (made, card) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
-                let said = if reminder { crate::codemap::mapped(&scope).then(|| crate::codemap::REMINDER.to_string()) } else { crate::codemap::card(&scope, worked.as_ref(), check.as_deref()) };
-                let _ = made.send(said);
+                let _ = made.send(crate::codemap::card(&scope, worked.as_ref(), check.as_deref()));
             });
             let _ = tx.send(card.recv_timeout(crate::codemap::CARD_WAIT).map_err(|_| ()));
             wake();
@@ -3967,16 +3963,9 @@ mod tests {
         assert_eq!(a["request_id"], "h1");
         let card = a["response"]["hookSpecificOutput"]["additionalContext"].as_str().unwrap().to_string();
         assert!(card.contains("Most active files:\nsrc/main.rs (3 lines): The app."), "{card}");
-        // Not again while the context still has it: a line by each prompt saying lookup is there.
+        // Not again while the context still has it.
         feed(&mut s, hook("h2", prompt.clone()));
-        assert_eq!(answer(&mut s)["response"]["hookSpecificOutput"]["additionalContext"], crate::codemap::REMINDER);
-        // Not where there's nothing mapped.
-        let empty = dir.join("empty");
-        std::fs::create_dir_all(&empty).unwrap();
-        let cwd = std::mem::replace(&mut s.cwd, empty);
-        feed(&mut s, hook("h2b", prompt.clone()));
         assert_eq!(answer(&mut s)["response"], json!({}));
-        s.cwd = cwd;
         // After a compaction: again, with where what was worked on is now.
         for (tool, input) in [("Read", json!({"file_path": dir.join("src/main.rs")})), ("Grep", json!({"pattern": "fn helper"}))] {
             let mut b = Block::new(Kind::Tool, tool);
@@ -3991,8 +3980,6 @@ mod tests {
         // Switched off: nothing added.
         s.set_tools_off(&["lookup".into()]);
         feed(&mut s, hook("h4", json!({"hook_event_name":"SessionStart","source":"clear"})));
-        assert_eq!(answer(&mut s)["response"], json!({}));
-        feed(&mut s, hook("h5", prompt.clone()));
         assert_eq!(answer(&mut s)["response"], json!({}));
         std::fs::remove_dir_all(&dir).unwrap();
     }
