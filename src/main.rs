@@ -1346,10 +1346,22 @@ enum HostDone {
         line: Option<u32>,
         got: Result<place::Read, String>,
     },
+    /// A host tab's conversation before it was resumed there, read (in a file of its own here).
     History {
         host: Option<String>,
         tab: u64,
+        blocks: Vec<session::Block>,
+    },
+    /// Where a branch of tab `from`'s session `id` from before a prompt starts (None: the prompt
+    /// isn't saved; Some(None): it's the first), and what came before it.
+    Branch {
+        from: u64,
+        account: config::Account,
+        cwd: PathBuf,
+        id: String,
         text: String,
+        before: Option<Option<String>>,
+        blocks: Vec<session::Block>,
     },
     Failed(String),
 }
@@ -2938,7 +2950,8 @@ impl App {
                     }
                 }
                 HostDone::View { pane, line, got } => self.viewed_away(pane, line, got),
-                HostDone::History { host, tab, text } => self.history_arrived(&host, tab, &text),
+                HostDone::History { host, tab, blocks } => self.history_arrived(&host, tab, blocks),
+                HostDone::Branch { from, account, cwd, id, text, before, blocks } => self.branch_ready(from, account, cwd, id, &text, before, blocks),
                 HostDone::Failed(e) => self.host_error(&e),
                 HostDone::Edit { pane, key, got, place } => self.edit_away(pane, key, got, place),
                 HostDone::Note(n) => {
@@ -3003,30 +3016,35 @@ impl App {
     /// A host tab's conversation before it was resumed there, to put in front of what it has.
     fn ask_history(&self, r: &Arc<host::Remote>, tab: u64) {
         let (tx, wake, host) = (self.host_tx.clone(), self.waker.clone(), r.ssh.clone());
+        let name: String = r.name().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
         r.ask(serde_json::json!({"op": "history", "tab": tab}), move |a| {
-            if let Ok(v) = a {
-                let _ = tx.send(HostDone::History { host, tab, text: v["text"].as_str().unwrap_or("").to_string() });
+            let Ok(v) = a else { return };
+            // Read on a thread of its own (a long conversation takes a while), in a file of its
+            // own (pictures in it are read from there when shown).
+            let _ = std::thread::Builder::new().name("history".into()).spawn(move || {
+                let text = v["text"].as_str().unwrap_or("");
+                if text.is_empty() {
+                    return;
+                }
+                let dir = config::cache_dir().join("remote");
+                let _ = std::fs::create_dir_all(&dir);
+                let path = dir.join(format!("{name}-{tab}-{}.jsonl", std::process::id()));
+                if std::fs::write(&path, text).is_err() {
+                    return;
+                }
+                let _ = tx.send(HostDone::History { host, tab, blocks: crate::history::load(&path) });
                 wake();
-            }
+            });
         });
     }
 
     /// A resumed host tab's conversation before it: in front of what it has.
-    fn history_arrived(&mut self, host: &Option<String>, tab: u64, text: &str) {
-        if text.is_empty() {
+    fn history_arrived(&mut self, host: &Option<String>, tab: u64, blocks: Vec<session::Block>) {
+        if blocks.is_empty() {
             return;
         }
         let Some(r) = self.remote(host) else { return };
         let Some(i) = self.panes.iter().position(|p| p.s.link().is_some_and(|l| Arc::ptr_eq(&l.remote, &r) && l.tab == tab)) else { return };
-        // A file of its own (pictures in it are read from there when shown).
-        let dir = config::cache_dir().join("remote");
-        let _ = std::fs::create_dir_all(&dir);
-        let name: String = r.name().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
-        let path = dir.join(format!("{name}-{tab}-{}.jsonl", std::process::id()));
-        if std::fs::write(&path, text).is_err() {
-            return;
-        }
-        let blocks = crate::history::load(&path);
         let p = &mut self.panes[i];
         p.s.splice_front(0, blocks);
         p.s.version += 1;
@@ -4234,24 +4252,42 @@ impl App {
             });
             return;
         }
+        // Where it starts is read from the saved conversation, on a thread of its own (a long
+        // one takes a while); what this tab shows up to the prompt isn't read again.
         let (account, cwd, id) = (src.s.account.clone(), src.s.cwd.clone(), src.s.session_id.clone());
         let path = account.projects_dir(&cwd).join(format!("{id}.jsonl"));
-        let Some(before) = history::message_before(&path, prompt) else {
+        let shown = src.s.blocks.iter().position(|b| b.kind == session::Kind::User && b.uuid.as_deref() == Some(prompt)).map(|at| src.s.blocks[..at].to_vec());
+        let (tx, wake, from, prompt, text) = (self.host_tx.clone(), self.waker.clone(), src.id, prompt.to_string(), text.to_string());
+        let work = move || {
+            let before = history::message_before(&path, &prompt);
+            let blocks = match (&before, shown) {
+                (None, _) => Vec::new(),
+                (_, Some(b)) => b,
+                (_, None) => {
+                    let mut b = history::load(&path);
+                    if let Some(at) = b.iter().position(|b| b.kind == session::Kind::User && b.uuid.as_deref() == Some(prompt.as_str())) {
+                        b.truncate(at);
+                    }
+                    b
+                }
+            };
+            let _ = tx.send(HostDone::Branch { from, account, cwd, id, text, before, blocks });
+            wake();
+        };
+        if std::thread::Builder::new().name("branch".into()).spawn(work).is_err() {
+            src.s.note(session::Kind::Error, "Couldn't start the branch (no thread to be had).");
+        }
+    }
+
+    /// A branch's start worked out (`open_branch`): its tab.
+    #[allow(clippy::too_many_arguments)]
+    fn branch_ready(&mut self, from: u64, account: config::Account, cwd: PathBuf, id: String, text: &str, before: Option<Option<String>>, blocks: Vec<session::Block>) {
+        let Some(src) = self.panes.iter_mut().find(|p| p.id == from) else { return };
+        let Some(before) = before else {
             src.s.note(session::Kind::Error, "That prompt isn't in the saved conversation, so there's nothing to branch from.");
             return;
         };
         let (model, effort, add_dirs, mode, title) = (src.s.opts.model.clone(), src.s.opts.effort.clone(), src.s.opts.add_dirs.clone(), src.s.permission_mode.clone(), src.s.title());
-        // What this tab shows up to the prompt (not read again: a long transcript takes a while).
-        let blocks = match src.s.blocks.iter().position(|b| b.kind == session::Kind::User && b.uuid.as_deref() == Some(prompt)) {
-            Some(at) => src.s.blocks[..at].to_vec(),
-            None => {
-                let mut b = history::load(&path);
-                if let Some(at) = b.iter().position(|b| b.kind == session::Kind::User && b.uuid.as_deref() == Some(prompt)) {
-                    b.truncate(at);
-                }
-                b
-            }
-        };
         let mut s = Session::new(account, cwd, self.bin.clone(), self.waker.clone());
         s.opts.model = model;
         s.opts.effort = effort;

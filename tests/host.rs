@@ -210,6 +210,18 @@ fn a_resumed_tab_is_on_its_conversation_at_once() {
 }
 
 #[test]
+fn a_branch_is_worked_out_off_the_loop_and_answered() {
+    let Some(mut rig) = Rig::new("branch") else { return };
+    rig.start();
+    let (mut w, _) = rig.window();
+    // From before the first prompt: a fresh start.
+    let made = w.ask(json!({"op": "new", "account": "", "cwd": rig.proj, "resume": "abc", "before": "u1"}));
+    assert!(made["tab"].as_u64().is_some(), "a tab: {made}");
+    let gone = w.ask(json!({"op": "new", "account": "", "cwd": rig.proj, "resume": "abc", "before": "nope"}));
+    assert_eq!(gone["ev"], "error", "a prompt that isn't saved: {gone}");
+}
+
+#[test]
 fn a_new_tab_and_a_copy_run_under_ids_known_at_once() {
     let Some(mut rig) = Rig::new("ids") else { return };
     rig.start();

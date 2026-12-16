@@ -248,7 +248,16 @@ enum In {
     Wake,
     /// An answer worked out off the loop, for a connection.
     Reply(u64, Value),
+    /// Tab `0`'s conversation before it was resumed here, read off the loop.
+    Loaded(u64, Vec<crate::session::Block>),
+    /// Connection `0`'s new tab `1` branching from before a prompt: where it starts, read off
+    /// the loop (`crate::history::message_before`).
+    Branch(u64, Value, Before),
 }
+
+/// Where a branch from before a prompt starts: None, the prompt isn't saved; Some(None), it's the
+/// first (a fresh start); else the message it resumes at.
+type Before = Option<Option<String>>;
 
 struct Tab {
     id: u64,
@@ -430,6 +439,19 @@ impl Host {
             }
             In::Gone(id) => self.drop_conn(id),
             In::Reply(c, r) => self.say(c, &r),
+            In::Loaded(tab, blocks) => {
+                if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) {
+                    t.s.splice_front(0, blocks);
+                    t.s.version += 1;
+                }
+            }
+            In::Branch(c, v, before) => {
+                let mut r = self.made(&v, Some(before));
+                if let Some(re) = v.get("id") {
+                    r["re"] = re.clone();
+                }
+                self.say(c, &r);
+            }
             In::Msg(c, v) => {
                 if let Some(mut r) = self.op(c, &v) {
                     if let Some(re) = v.get("id") {
@@ -493,10 +515,25 @@ impl Host {
                 None
             }
             "list" => Some(json!({"ev": "tabs", "tabs": self.list()})),
-            "new" => Some(match self.new_tab(v) {
-                Ok(id) => json!({"ev": "new", "tab": id, "info": self.list().into_iter().find(|t| t["tab"] == id)}),
-                Err(e) => json!({"ev": "error", "error": e}),
-            }),
+            // A branch from before a prompt: where it starts read off the loop first.
+            "new" if v["before"].is_string() && v["resume"].as_str().is_some_and(|r| !r.is_empty()) => {
+                let name = v["account"].as_str().unwrap_or("");
+                let account = if name.is_empty() { self.cfg.account(&self.cfg.default_account) } else { self.cfg.account(name) };
+                let Some(account) = account.cloned() else { return Some(self.made(v, None)) };
+                let cwd = crate::config::expand(v["cwd"].as_str().unwrap_or(""));
+                let path = account.projects_dir(&cwd).join(format!("{}.jsonl", v["resume"].as_str().unwrap_or("")));
+                let (tx, wake, v2) = (self.tx.clone(), self.wake.clone(), v.clone());
+                let work = move || {
+                    let before = crate::history::message_before(&path, v2["before"].as_str().unwrap_or(""));
+                    let _ = tx.send(In::Branch(c, v2, before));
+                    wake();
+                };
+                if std::thread::Builder::new().name("branch".into()).spawn(work).is_err() {
+                    return Some(json!({"ev": "error", "error": "couldn't start the branch (no thread to be had)"}));
+                }
+                None
+            }
+            "new" => Some(self.made(v, None)),
             "attach" => {
                 let Some(t) = t else { return Some(json!({"ev": "gone", "tab": tab})) };
                 let from = v["from"].as_u64().unwrap_or(0);
@@ -817,13 +854,23 @@ impl Host {
             s.handoff_tool = false;
             s.window_tools = false;
             s.log = Some(Vec::new());
+            let tab = t["id"].as_u64().unwrap_or(0);
             match id {
-                // What it said so far (its title, for windows that open it later).
-                Some(id) => s.resume(id, false, st.map(|st| crate::history::load(&st.path)).unwrap_or_default()),
+                // What it said so far (its title, for windows that open it later): read off the
+                // loop, put in front once it's in.
+                Some(id) => {
+                    s.resume(id, false, Vec::new());
+                    if let Some(path) = st.map(|st| st.path) {
+                        let (tx, wake) = (self.tx.clone(), self.wake.clone());
+                        let _ = std::thread::Builder::new().name("history".into()).spawn(move || {
+                            let _ = tx.send(In::Loaded(tab, crate::history::load(&path)));
+                            wake();
+                        });
+                    }
+                }
                 None => s.start(None, false),
             }
             s.name = t["name"].as_str().map(String::from);
-            let tab = t["id"].as_u64().unwrap_or(0);
             self.next = self.next.max(tab + 1);
             self.tabs.push(Tab { id: tab, s, log: Vec::new(), seq: t["seq"].as_u64().unwrap_or(0), subs: Vec::new(), hist });
         }
@@ -854,7 +901,15 @@ impl Host {
             .collect()
     }
 
-    fn new_tab(&mut self, v: &Value) -> Result<u64, String> {
+    /// A new tab as asked (`before`: a branch's start, read off the loop), and the answer.
+    fn made(&mut self, v: &Value, before: Option<Before>) -> Value {
+        match self.new_tab(v, before) {
+            Ok(id) => json!({"ev": "new", "tab": id, "info": self.list().into_iter().find(|t| t["tab"] == id)}),
+            Err(e) => json!({"ev": "error", "error": e}),
+        }
+    }
+
+    fn new_tab(&mut self, v: &Value, before: Option<Before>) -> Result<u64, String> {
         // Accounts added since the host started count.
         self.cfg = crate::config::Config::load();
         let name = v["account"].as_str().unwrap_or("");
@@ -894,7 +949,7 @@ impl Host {
         // before it (the window shows what came before; the first prompt: a fresh start).
         let mut resume_at = None;
         if let (Some(id), Some(prompt)) = (resume.clone(), v["before"].as_str()) {
-            match crate::history::message_before(&account.projects_dir(&cwd).join(format!("{id}.jsonl")), prompt) {
+            match before.unwrap_or_else(|| crate::history::message_before(&account.projects_dir(&cwd).join(format!("{id}.jsonl")), prompt)) {
                 Some(Some(at)) => (resume_at, fork) = (Some(at), true),
                 Some(None) => resume = None,
                 None => return Err("that prompt isn't in the conversation saved there, so there's nothing to branch from".into()),

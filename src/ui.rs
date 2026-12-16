@@ -155,12 +155,20 @@ impl Selection {
 
 type CacheKey = (usize, bool, bool, i32, bool, bool, usize, u64);
 
+/// A match in a block: its line, first column and end column.
+type Hit = (usize, i32, i32);
+
 /// Ctrl+F: find in the conversation (what's shown: Ctrl+O shows more).
 #[derive(Default)]
 struct Find {
     query: String,
     /// Every match, top to bottom: (view row, first column, end column).
     hits: Vec<(usize, i32, i32)>,
+    /// Each match's block and line in it (the view moves as blocks above are laid out).
+    at: Vec<(usize, usize)>,
+    /// Each block's matches as last looked for, (line, first column, end column), with the
+    /// layout they were found in: looked for again only when that changes.
+    by_block: Vec<Option<(CacheKey, Vec<Hit>)>>,
     cur: Option<usize>,
     /// The query `hits` were found for.
     found_for: Option<String>,
@@ -177,6 +185,30 @@ const FIND_CUR_FG: u32 = crate::theme::ON_FILL;
 /// A character as find compares it (one for one, so columns line up).
 fn fold(c: char) -> char {
     c.to_lowercase().next().unwrap_or(c)
+}
+
+/// Line `k`'s matches of `q` (folded): (k, first column, end column).
+fn line_hits(text: &str, q: &[char], k: usize, out: &mut Vec<Hit>) {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() < q.len() {
+        return;
+    }
+    let mut col = Vec::with_capacity(chars.len() + 1);
+    let mut x = 0;
+    for c in &chars {
+        col.push(x);
+        x += char_width(*c);
+    }
+    col.push(x);
+    let mut i = 0;
+    while i + q.len() <= chars.len() {
+        if chars[i..i + q.len()].iter().zip(q).all(|(a, b)| fold(*a) == *b) {
+            out.push((k, col[i], col[i + q.len()]));
+            i += q.len();
+        } else {
+            i += 1;
+        }
+    }
 }
 
 struct Cached {
@@ -1605,7 +1637,7 @@ impl Pane {
     /// out at once: further away, a block keeps its layout for another width (or has none yet)
     /// until the few milliseconds each frame spends catching up. So a resize, or opening a long
     /// transcript, costs what a screenful does — as a terminal's reflow does.
-    fn layout_blocks(&mut self, w: i32, body: usize, all: bool) {
+    fn layout_blocks(&mut self, w: i32, body: usize, budget: std::time::Duration) {
         let n = self.s.blocks.len();
         if n < self.cache.len() {
             // A new transcript (resume, /clear): block numbers mean other blocks now.
@@ -1636,14 +1668,13 @@ impl Pane {
             }
         }
         // Catch up, nearest the end first.
-        let deadline = Instant::now() + std::time::Duration::from_millis(4);
+        let deadline = Instant::now() + budget;
         self.stale = false;
         for i in (0..n).rev() {
             if self.fresh(i, w) {
                 continue;
             }
-            // (Finding searches everything, so everything is laid out at once.)
-            if Instant::now() >= deadline && !all {
+            if Instant::now() >= deadline {
                 self.stale = true;
                 break;
             }
@@ -1766,49 +1797,62 @@ impl Pane {
         at.saturating_sub(d).min(last)
     }
 
-    /// Find's matches in the laid-out view, and the scroll that shows the current one.
+    /// Find's matches in the laid-out view, and the scroll that shows the current one. A block is
+    /// looked through again only when its layout or the query changed (typed on: only those
+    /// that matched before).
     fn find_hits(&mut self, body: usize) {
         let Some(f) = self.find.as_mut() else { return };
         let q: Vec<char> = f.query.chars().map(fold).collect();
-        let was = f.cur.and_then(|c| f.hits.get(c).copied());
-        f.hits.clear();
-        if !q.is_empty() {
-            for (vi, v) in self.view.iter().enumerate() {
-                let ViewRef::Line(b, k) = *v else { continue };
-                let Some(line) = self.cache.get(b).and_then(|c| c.as_ref()).and_then(|c| c.lines.get(k)) else { continue };
-                let text = line.text();
-                let chars: Vec<char> = text.chars().collect();
-                if chars.len() < q.len() {
-                    continue;
-                }
-                let mut col = Vec::with_capacity(chars.len() + 1);
-                let mut x = 0;
-                for c in &chars {
-                    col.push(x);
-                    x += char_width(*c);
-                }
-                col.push(x);
-                let mut i = 0;
-                while i + q.len() <= chars.len() {
-                    if chars[i..i + q.len()].iter().zip(&q).all(|(a, b)| fold(*a) == *b) {
-                        f.hits.push((vi, col[i], col[i + q.len()]));
-                        i += q.len();
-                    } else {
-                        i += 1;
+        let was = f.cur.and_then(|c| Some((*f.at.get(c)?, f.hits.get(c)?.1)));
+        let n = self.s.blocks.len();
+        if f.found_for.as_deref() != Some(f.query.as_str()) || f.by_block.len() > n {
+            let on = f.by_block.len() <= n && f.found_for.as_deref().is_some_and(|o| !o.is_empty() && f.query.starts_with(o));
+            if on {
+                for e in &mut f.by_block {
+                    if e.as_ref().is_some_and(|(_, h)| !h.is_empty()) {
+                        *e = None;
                     }
+                }
+            } else {
+                f.by_block.clear();
+            }
+        }
+        f.by_block.resize_with(n, || None);
+        f.hits.clear();
+        f.at.clear();
+        if !q.is_empty() {
+            for b in 0..n {
+                let start = self.starts.get(b).copied().unwrap_or(usize::MAX);
+                let Some(c) = self.cache.get(b).and_then(|c| c.as_ref()).filter(|_| start != usize::MAX) else { continue };
+                if f.by_block[b].as_ref().is_none_or(|(key, _)| *key != c.key) {
+                    let mut hs = Vec::new();
+                    for (k, line) in c.lines.iter().enumerate() {
+                        line_hits(&line.text(), &q, k, &mut hs);
+                    }
+                    f.by_block[b] = Some((c.key, hs));
+                }
+                for &(k, c0, c1) in f.by_block[b].as_ref().map_or(&[][..], |e| &e.1[..]) {
+                    f.hits.push((start + k, c0, c1));
+                    f.at.push((b, k));
                 }
             }
         }
         let total = self.view.len();
         let first = total.saturating_sub(body + self.scroll);
+        let nearest = f.hits.iter().rposition(|h| h.0 < first + body).or((!f.hits.is_empty()).then_some(0));
         if f.found_for.as_deref() != Some(f.query.as_str()) {
             // A new query: the nearest match at or above the bottom of the screen.
             f.found_for = Some(f.query.clone());
-            f.cur = f.hits.iter().rposition(|h| h.0 < first + body).or((!f.hits.is_empty()).then_some(0));
+            f.cur = nearest;
+            f.jump = true;
+        } else if f.cur.is_none() && nearest.is_some() {
+            // None till now: found further up as that's laid out.
+            f.cur = nearest;
             f.jump = true;
         } else {
-            // The same query over a changed view (output arriving, a resize): the same match.
-            f.cur = was.and_then(|w| f.hits.iter().position(|h| *h == w)).or_else(|| f.cur.filter(|c| *c < f.hits.len()));
+            // The same query over a changed view (output arriving, a resize, blocks above laid
+            // out): the same match.
+            f.cur = was.and_then(|(at, c0)| (0..f.hits.len()).find(|&i| f.at[i] == at && f.hits[i].1 == c0)).or_else(|| f.cur.filter(|c| *c < f.hits.len()));
         }
         let n = f.hits.len() as i64;
         if f.step != 0 && n > 0 {
@@ -1981,7 +2025,8 @@ impl Pane {
         // Message times (showMessageTimestamps): in a margin of their own at the right.
         let stamps = self.stamp_format().filter(|_| w >= 50).map(|(f, utc)| (f, if utc { jiff::tz::TimeZone::UTC } else { jiff::tz::TimeZone::system() }));
         let stamp_w = stamps.as_ref().map_or(0, |(f, tz)| str_width(&stamp(jiff::Timestamp::now().as_second(), f, tz)) + 2);
-        self.layout_blocks(w - stamp_w, body as usize, finding);
+        // (Finding searches everything: it's caught up with faster, still a piece a frame.)
+        self.layout_blocks(w - stamp_w, body as usize, std::time::Duration::from_millis(if finding { 12 } else { 4 }));
         let total = self.view.len();
         let max_scroll = total.saturating_sub(body as usize);
         let held = if self.hold > 0 {
@@ -2362,7 +2407,9 @@ impl Pane {
             let after = qx + g.put_cols_yx(i_top, qx, content_w - qx, &f.query);
             let (count, col) = match (f.query.is_empty(), f.cur) {
                 (true, _) => ("find in the conversation".to_string(), COL_HINT),
-                (false, Some(c)) => (format!("{} of {}", c + 1, f.hits.len()), 0x9a9aa2),
+                // (… : still laying out what's further up.)
+                (false, Some(c)) => (format!("{} of {}{}", c + 1, f.hits.len(), if self.stale { "…" } else { "" }), 0x9a9aa2),
+                (false, None) if self.stale => ("…".to_string(), 0x9a9aa2),
                 (false, None) => ("no matches (ctrl+o shows hidden output too)".to_string(), COL_ERR),
             };
             let cx = (after + 3).max(content_w - str_width(&count) - 1);
@@ -6738,6 +6785,45 @@ mod tests {
             p.key(Key::Esc, Mods::default());
             p.ed.clear();
         }
+    }
+
+    #[test]
+    fn find_catches_up_a_piece_a_frame_and_keeps_what_it_found() {
+        let account = crate::config::Account { name: "personal".into(), config_dir: Some("/nonexistent".into()), work: false };
+        let mut s = Session::new(account, "/tmp".into(), "true".into(), std::sync::Arc::new(|| {}));
+        for i in 0..3000 {
+            let w = if i % 1000 == 0 {
+                "needles"
+            } else if i % 500 == 0 {
+                "needle"
+            } else {
+                "hay"
+            };
+            s.blocks.push(Block::new(Kind::Assistant, format!("block{i:04} {w} alpha beta gamma")));
+        }
+        let mut p = Pane::bare(s, std::sync::Arc::new(|| {}));
+        let now = Instant::now();
+        let mut g = Grid::new(40, 120);
+        p.draw(&mut g, now);
+        p.find = Some(Find { query: "needle".into(), ..Find::default() });
+        let mut frames = 0;
+        p.draw(&mut g, now);
+        while p.stale {
+            p.draw(&mut g, now);
+            frames += 1;
+            assert!(frames < 10_000);
+        }
+        let f = p.find.as_ref().unwrap();
+        assert_eq!(f.hits.len(), 6, "all of them, once laid out");
+        assert_eq!(f.cur.map(|c| f.at[c].0), Some(2500), "the nearest the bottom, kept as what's above was laid out");
+        // Typed on: what matched is looked through again.
+        p.find.as_mut().unwrap().query.push('s');
+        p.draw(&mut g, now);
+        assert_eq!(p.find.as_ref().unwrap().hits.len(), 3);
+        // Back: everything again.
+        p.find.as_mut().unwrap().query.pop();
+        p.draw(&mut g, now);
+        assert_eq!(p.find.as_ref().unwrap().hits.len(), 6);
     }
 
     #[test]
