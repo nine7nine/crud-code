@@ -16,6 +16,12 @@ use serde_json::Value;
 /// The tool, as Claude Code names it, and as Crud-Code's server lists it (and its switch).
 pub const TOOL: &str = "mcp__crud__lookup";
 pub const NAME: &str = "lookup";
+/// show_map (and `/map`): the map shown in a panel. Under project memory's switch.
+pub const MAP_COMMAND: &str = "show_map";
+pub const MAP_TOOL: &str = "mcp__crud__show_map";
+/// How long a card is waited for (a big project's first map can take longer): past that, it
+/// comes with the next prompt.
+pub const CARD_WAIT: Duration = Duration::from_millis(1500);
 
 /// Source files a map holds at most (a bigger project's first ones), and a file's size at most
 /// (bigger ones are generated, or data).
@@ -45,7 +51,27 @@ pub fn definition() -> Value {
     })
 }
 
+pub fn map_definition() -> Value {
+    serde_json::json!({
+        "name": MAP_COMMAND,
+        "description": "Show Crud-Code's map of a project's code in a panel: its source files, most active first, with what each is for, what was left out, and the card you're given. Use it when the user wants to see a project's map; you get a one-line summary back.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"path": {"type": "string", "description": "A folder in the project (~/ and any case); left out: this tab's."}}
+        }
+    })
+}
+
+/// A folder as named (~/, absolute, or in `cwd`), if it is one.
+pub fn folder(name: &str, cwd: &Path) -> Option<PathBuf> {
+    let p = if name.starts_with('/') || name.starts_with('~') { crate::browse::on_disk(name)? } else { cwd.join(name) };
+    p.is_dir().then_some(p)
+}
+
 pub fn summary(input: &Value) -> String {
+    if let Some(p) = input["path"].as_str() {
+        return p.to_string();
+    }
     input["names"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")).unwrap_or_default()
 }
 
@@ -150,6 +176,11 @@ struct Map {
     /// Definitions by lowercase name: (file, index).
     names: HashMap<String, Vec<(String, usize)>>,
     deny: Vec<String>,
+    /// How long it took to make, the first time.
+    took: Option<Duration>,
+    /// Source files left out: others' (vendored), and hidden (secrets, deny rules, the sandbox).
+    vendored: usize,
+    hidden: usize,
 }
 
 type Shared = Arc<Mutex<Map>>;
@@ -184,14 +215,30 @@ fn get(scope: &Scope) -> Shared {
         maps.retain(|k, (m, used)| *k == key || Arc::strong_count(m) > 1 || used.elapsed() < Duration::from_secs(3600));
         let e = maps.entry(key).or_insert_with(|| {
             let deny = deny_rules(&scope.config_dir, &root);
-            let m = Map { root, files: HashMap::new(), paths: Vec::new(), listed: None, capped: false, activity: HashMap::new(), head: None, log_read: None, names: HashMap::new(), deny };
+            let m = Map {
+                root,
+                files: HashMap::new(),
+                paths: Vec::new(),
+                listed: None,
+                capped: false,
+                activity: HashMap::new(),
+                head: None,
+                log_read: None,
+                names: HashMap::new(),
+                deny,
+                took: None,
+                vendored: 0,
+                hidden: 0,
+            };
             (Arc::new(Mutex::new(m)), Instant::now())
         });
         e.1 = Instant::now();
         e.0.clone()
     };
     if let Ok(mut m) = shared.lock() {
+        let t = Instant::now();
         m.refresh(scope);
+        m.took.get_or_insert(t.elapsed());
     }
     shared
 }
@@ -255,7 +302,13 @@ impl Map {
             Ok((out, _, true)) => out.split('\0').filter(|p| !p.is_empty()).map(String::from).collect(),
             _ => walk(&self.root),
         };
-        all.retain(|p| Lang::of(p).is_some() && !p.split('/').any(|c| VENDORED.contains(&c)) && !secret(p) && !denied(&self.deny, &self.root, p) && (scope.sees)(&self.root.join(p)));
+        all.retain(|p| Lang::of(p).is_some());
+        let n = all.len();
+        all.retain(|p| !p.split('/').any(|c| VENDORED.contains(&c)));
+        self.vendored = n - all.len();
+        let n = all.len();
+        all.retain(|p| !secret(p) && !denied(&self.deny, &self.root, p) && (scope.sees)(&self.root.join(p)));
+        self.hidden = n - all.len();
         all.sort();
         all.dedup();
         self.capped = all.len() > MOST_FILES;
@@ -972,7 +1025,8 @@ fn answer(m: &Map, name: &str, out: &mut String) {
             }
         }
         k => {
-            out.push_str(&format!("{name}: {k} definitions (name one as Parent::{leaf} for its code)\n"));
+            let pick = if hits.iter().any(|(_, s)| s.parent.is_some()) { format!(" (name one as Parent::{leaf} for its code)") } else { String::new() };
+            out.push_str(&format!("{name}: {k} definitions{pick}\n"));
             for (rel, s) in hits.iter().take(15) {
                 out.push_str(&format!("  {} {} {rel}:{}-{}\n", s.kind, s.full(), s.start + 1, s.end + 1));
             }
@@ -1098,6 +1152,40 @@ pub fn card(scope: &Scope, worked: Option<&Worked>, check: Option<&str>) -> Opti
         out.push_str(&format!("\nIts checks: {c}\n"));
     }
     Some(out.trim_end().to_string())
+}
+
+/// `/map`: the map as a report (what it holds, what it left out, and the card exactly as Claude
+/// is given it).
+pub fn report(scope: &Scope) -> Value {
+    let card = card(scope, None, crate::checks::get("", &scope.cwd).as_deref());
+    let shared = get(scope);
+    let Ok(m) = shared.lock() else { return serde_json::json!({"title": "Project map", "status": "failed", "summary": "The map is unavailable."}) };
+    let name = m.root.file_name().map_or_else(|| m.root.display().to_string(), |n| n.to_string_lossy().into_owned());
+    let defs: usize = m.files.values().map(|f| f.syms.len()).sum();
+    let took = m.took.map_or(String::new(), |t| format!(", made in {:.1} s", t.as_secs_f32()));
+    let mut summary = format!("{} source files and {} definitions{took}; kept in memory, nothing on disk.", thousands(m.files.len()), thousands(defs));
+    let mut out = Vec::new();
+    if m.vendored + m.hidden > 0 || m.capped {
+        let mut parts = Vec::new();
+        if m.vendored > 0 {
+            parts.push(format!("{} vendored", thousands(m.vendored)));
+        }
+        if m.hidden > 0 {
+            parts.push(format!("{} hidden (secrets, deny rules or the sandbox)", thousands(m.hidden)));
+        }
+        if m.capped {
+            parts.push(format!("all past the first {}", thousands(MOST_FILES)));
+        }
+        summary.push_str(&format!(" Left out: {}.", parts.join(", ")));
+    }
+    if let Some(c) = &card {
+        out.push(serde_json::json!({"title": format!("What Claude is given · about {} tokens", thousands(c.len() / 4)), "text": c}));
+    }
+    let mut files: Vec<(&String, &File)> = m.files.iter().collect();
+    files.sort_by(|a, b| m.activity.get(b.0).copied().unwrap_or(0.0).total_cmp(&m.activity.get(a.0).copied().unwrap_or(0.0)).then(a.0.cmp(b.0)));
+    let rows: Vec<Value> = files.iter().map(|(rel, f)| serde_json::json!([rel, f.lines, f.syms.len(), f.lang.word(), f.doc])).collect();
+    out.push(serde_json::json!({"title": "Files, most active first", "columns": ["File", "Lines", "Definitions", "Language", "What it's for"], "rows": rows}));
+    serde_json::json!({"title": format!("Project map · {name}"), "status": "info", "summary": summary, "sections": out})
 }
 
 /// What a conversation's tool calls worked on (`calls`: each tool's name and input).

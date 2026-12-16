@@ -150,7 +150,7 @@ struct ToolJob {
 }
 
 /// The display tools whose panels are worked out (off the window's thread).
-const PANEL_TOOLS: [&str; 13] = [
+const PANEL_TOOLS: [&str; 14] = [
     "show_sanitizer",
     "show_problems",
     "show_processes",
@@ -164,9 +164,13 @@ const PANEL_TOOLS: [&str; 13] = [
     "local_docs",
     crate::manpage::TOOL,
     crate::codemap::NAME,
+    crate::codemap::MAP_COMMAND,
 ];
 
 type Work = Box<dyn FnOnce() -> crate::panel::Done + Send>;
+
+/// Project memory's card for a hook: made (or nothing to say), or Err if not in time.
+type CardMade = Result<Option<String>, ()>;
 
 /// A host's tab: what's typed asked of its host (which shares the panel as Claude's are).
 fn asked(a: crate::host::Asker, q: Value) -> Work {
@@ -265,6 +269,7 @@ pub fn only_shows(tool: &str) -> bool {
             | crate::jsonview::TOOL
             | crate::docs::TOOL
             | crate::codemap::TOOL
+            | crate::codemap::MAP_TOOL
     )
 }
 
@@ -634,8 +639,9 @@ pub struct Session {
     map_due: bool,
     /// Where the context's current part starts (its last compaction): what was worked on since.
     compacted_at: usize,
-    /// Project memory's answers to hooks being worked out: (request id, event, the card).
-    hook_jobs: Vec<(String, String, std::sync::mpsc::Receiver<Option<String>>)>,
+    /// Project memory's answers to hooks being worked out: (request id, event, the card, or Err
+    /// if it wasn't ready in time).
+    hook_jobs: Vec<(String, String, std::sync::mpsc::Receiver<CardMade>)>,
     /// Tagged turns that ended: (tag, final answer, is_error).
     pub tagged_done: Vec<(u64, String, bool)>,
 }
@@ -908,6 +914,8 @@ impl Session {
     }
 
     fn tool_off(&self, name: &str) -> bool {
+        // show_map is project memory's too.
+        let name = if name == crate::codemap::MAP_COMMAND { crate::codemap::NAME } else { name };
         self.tools_off.iter().any(|t| t == name)
     }
 
@@ -1637,8 +1645,14 @@ impl Session {
         let (scope, check) = (self.map_scope(), crate::checks::get("", &self.cwd));
         let (tx, rx) = std::sync::mpsc::channel();
         let wake = self.wake.clone();
+        // A first map that isn't made in time goes on being made; the card comes with the next
+        // prompt instead of keeping this one waiting.
         std::thread::spawn(move || {
-            let _ = tx.send(crate::codemap::card(&scope, worked.as_ref(), check.as_deref()));
+            let (made, card) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = made.send(crate::codemap::card(&scope, worked.as_ref(), check.as_deref()));
+            });
+            let _ = tx.send(card.recv_timeout(crate::codemap::CARD_WAIT).map_err(|_| ()));
             wake();
         });
         self.hook_jobs.push((request_id.to_string(), event, rx));
@@ -1661,12 +1675,14 @@ impl Session {
             }
             Err(TryRecvError::Empty) => true,
             Err(TryRecvError::Disconnected) => {
-                cards.push((rid.clone(), event.clone(), None));
+                cards.push((rid.clone(), event.clone(), Ok(None)));
                 false
             }
         });
         for (rid, event, card) in cards {
-            self.send(&protocol::hook_reply(&rid, &event, card.as_deref()));
+            // Not ready in time: due at the next prompt.
+            self.map_due |= card.is_err();
+            self.send(&protocol::hook_reply(&rid, &event, card.ok().flatten().as_deref()));
         }
         let mut done = Vec::new();
         self.jobs.retain(|j| match j.rx.try_recv() {
@@ -1795,6 +1811,29 @@ impl Session {
                 Box::new(move || {
                     let (text, is_error) = crate::codemap::lookup(&input, &scope);
                     Done { text, is_error, panel: None }
+                })
+            }
+            // show_map and `/map`: a project's map as a report (this tab's, or a folder's), or
+            // names looked up as Claude would be told.
+            crate::codemap::MAP_COMMAND => {
+                let mut scope = self.map_scope();
+                Box::new(move || {
+                    let names: Vec<&str> = input["names"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                    let one = (names.len() == 1).then(|| names[0]).filter(|n| crate::codemap::folder(n, &scope.cwd).is_some());
+                    match input["path"].as_str().or(one) {
+                        Some(f) => match crate::codemap::folder(f, &scope.cwd).filter(|p| (scope.sees)(p)) {
+                            Some(p) => scope.cwd = p,
+                            None => return Done { text: format!("{f}: no such folder here."), is_error: true, panel: None },
+                        },
+                        None if !names.is_empty() => {
+                            let (text, is_error) = crate::codemap::lookup(&input, &scope);
+                            return Done { text, is_error, panel: None };
+                        }
+                        None => {}
+                    }
+                    let spec = crate::codemap::report(&scope);
+                    let text = format!("{}: {}", spec["title"].as_str().unwrap_or(""), spec["summary"].as_str().unwrap_or(""));
+                    Done { text, is_error: false, panel: Some(Panel::Report(crate::report::Report::new(&spec))) }
                 })
             }
             "local_docs" => {
@@ -1942,7 +1981,14 @@ impl Session {
                 if crate::packages::available() {
                     tools.push(crate::packages::definition());
                 }
-                tools.extend([crate::system::definition(), crate::network::definition(), crate::jsonview::definition(), crate::docs::definition(), crate::codemap::definition()]);
+                tools.extend([
+                    crate::system::definition(),
+                    crate::network::definition(),
+                    crate::jsonview::definition(),
+                    crate::docs::definition(),
+                    crate::codemap::definition(),
+                    crate::codemap::map_definition(),
+                ]);
                 if self.about_tool {
                     tools.push(about_tool());
                 }
@@ -3159,7 +3205,10 @@ mod tests {
         assert!(s.sink.as_ref().unwrap().is_empty());
         let all = names(&call(&mut s, "tools/list", Value::Null));
         assert!(!all.contains(&"show_github".to_string()) && all.contains(&"show_table".to_string()), "{all:?}");
-        assert_eq!(all.len(), crate::config::TOOLS.len() - 1, "every built-in is in config::TOOLS: {all:?}");
+        // (show_map is under project memory's switch.)
+        let switches: std::collections::BTreeSet<&str> = all.iter().map(|n| if n == crate::codemap::MAP_COMMAND { crate::codemap::NAME } else { n.as_str() }).collect();
+        assert_eq!(switches.len(), crate::config::TOOLS.len() - 1, "every built-in is in config::TOOLS: {all:?}");
+        assert!(switches.iter().all(|n| crate::config::TOOLS.contains(n)), "{all:?}");
         // Called anyway (an engine that listed it before): refused, and said why.
         let r = call(&mut s, "tools/call", serde_json::json!({"name": "show_github", "arguments": {}}));
         let r = &r["response"]["response"]["mcp_response"]["result"];
@@ -3181,7 +3230,7 @@ mod tests {
         assert!(!all.contains(&"show_problems".to_string()) && !all.contains(&"show_github".to_string()), "{all:?}");
         // Back on.
         s.set_tools_off(&[]);
-        assert_eq!(names(&call(&mut s, "tools/list", Value::Null)).len(), crate::config::TOOLS.len());
+        assert_eq!(names(&call(&mut s, "tools/list", Value::Null)).len(), crate::config::TOOLS.len() + 1, "each, and show_map");
     }
 
     #[test]
