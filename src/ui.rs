@@ -72,6 +72,7 @@ pub(crate) const CLIENT_COMMANDS: &[(&str, &str)] = &[
     ("system", "This computer: overview, disk [folder], journal [since], services [units]: no Claude, nothing of the plan"),
     ("net", "The network: overview, ports, connections, or a domain's records: no Claude, nothing of the plan"),
     ("pkg", "Packages: overview, the ones named, or search <words>: no Claude, nothing of the plan"),
+    ("man", "A man page here (printf, 3 printf, systemd.unit), to scroll: no Claude, nothing of the plan"),
     ("add-dir", "Let Claude work in another folder too, for this tab"),
     ("remote-control", "Use this tab from the Claude app or claude.ai, and let Claude reach your other devices (on/off)"),
     ("crud-control", "Run this tab on this computer's host, for your other computers to open (off: back here)"),
@@ -4937,6 +4938,14 @@ impl Pane {
                     None => self.note(Kind::Sys, "/check <command> runs this folder's checks (cargo test, make check, npm test, a script…), and /check runs it again."),
                 }
             }
+            // As wide as the conversation (its grid's, before anything's laid out), less the panel's edges.
+            "/man" => match crate::manpage::asked(arg, self.sl_size.map_or(0, |s| s.0).max(self.laid_w) - 10) {
+                Some(args) => {
+                    self.s.show_here(crate::manpage::TOOL, args);
+                    self.scroll = 0;
+                }
+                None => self.note(Kind::Sys, "/man <page> shows a man page here: printf, 3 printf, systemd.unit."),
+            },
             "/ps" | "/system" | "/net" | "/pkg" => {
                 if let Some((name, args)) = panel_command(cmd, arg) {
                     self.s.show_here(name, args);
@@ -5516,7 +5525,7 @@ pub(crate) const HELP: &str = "Crud-Code — keys & modes   (f1 or ctrl+/ shows 
   /statusline [what to show]  Claude sets up a status line (shown under the input box)
   /hooks · /permissions  edit them, checked as you type   ·   /theme · /keybindings · /release-notes
   /model · /effort · /plan · /vim · /usage · /cost · /status · /export · /diff
-  /ps [names] · /system [disk|journal|services] · /net [ports|connections|domain] · /pkg [names|search words]
+  /ps [names] · /system [disk|journal|services] · /net [ports|connections|domain] · /pkg [names|search words] · /man <page>
                   shown here, no Claude: on the computer the tab runs on
   /check [command]  this folder's checks run where the tab runs; what failed is put in the input box to send
   start: crud-code [dir] [--account work] [-c | -r <name|id>]";

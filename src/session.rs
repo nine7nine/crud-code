@@ -150,8 +150,8 @@ struct ToolJob {
 }
 
 /// The display tools whose panels are worked out (off the window's thread).
-const PANEL_TOOLS: [&str; 11] =
-    ["show_sanitizer", "show_problems", "show_processes", "show_table", "show_github", "show_packages", "show_system", "show_network", "show_json", "show_profile", "local_docs"];
+const PANEL_TOOLS: [&str; 12] =
+    ["show_sanitizer", "show_problems", "show_processes", "show_table", "show_github", "show_packages", "show_system", "show_network", "show_json", "show_profile", "local_docs", crate::manpage::TOOL];
 
 type Work = Box<dyn FnOnce() -> crate::panel::Done + Send>;
 
@@ -1554,6 +1554,11 @@ impl Session {
         true
     }
 
+    /// Whether a display tool's work is still going (a snapshot waits for it).
+    pub fn working(&self) -> bool {
+        !self.jobs.is_empty()
+    }
+
     /// Display tools' work that's done: Claude answered, what it shows kept for its result.
     fn finish_jobs(&mut self) -> bool {
         use std::sync::mpsc::TryRecvError;
@@ -1678,6 +1683,7 @@ impl Session {
                 Done { text, is_error, panel: p.map(Panel::Profile) }
             }),
             // Only words for Claude; a path it names must be in the tab's sandbox.
+            crate::manpage::TOOL => Box::new(move || crate::manpage::run(&input, sandbox.as_deref())),
             "local_docs" => {
                 let policy = self.sandbox.clone();
                 Box::new(move || {

@@ -25,6 +25,8 @@ pub enum Panel {
     Profile(crate::profile::Profile),
     /// show_problems: a build's, a check's or a test run's problems.
     Problems(crate::problems::Shown),
+    /// `/man`: a man page.
+    Man(crate::manpage::Shown),
 }
 
 impl Panel {
@@ -39,6 +41,7 @@ impl Panel {
             Panel::Problems(p) => serde_json::json!({"problems": to(serde_json::to_value(&p.found))?}),
             Panel::Profile(p) => serde_json::json!({"profile": to(serde_json::to_value(p))?}),
             Panel::Processes(l) => serde_json::json!({"processes": l.wire()}),
+            Panel::Man(m) => serde_json::json!({"man": to(serde_json::to_value(&m.page))?}),
         })
     }
 
@@ -55,6 +58,7 @@ impl Panel {
             "sanitizer" => Panel::Sanitizer(crate::sanitizer::Shown::new(de(d)?)),
             "problems" => Panel::Problems(crate::problems::Shown::new(de(d)?)),
             "profile" => Panel::Profile(de(d)?),
+            "man" => Panel::Man(crate::manpage::Shown::new(de(d)?)),
             "processes" => Panel::Processes(std::sync::Arc::new(crate::procs::Live::remote(d, fetch, wake)?)),
             _ => return None,
         })
@@ -102,6 +106,8 @@ pub enum Act {
     Scroll(u16),
     /// Every bar opened, or, if they all are, every one shut.
     All,
+    /// A man page scrolled to its section (its number).
+    Jump(u16),
 }
 
 /// A panel as tall as what it shows. Its text is measured when it's drawn, so the rows it needs
@@ -146,7 +152,7 @@ impl Panel {
             Panel::Github(g) => g.fit.changes(),
             Panel::Table(t) => t.fit.changes(),
             Panel::Problems(p) => p.fit.changes(),
-            Panel::Processes(_) | Panel::Profile(_) => 0,
+            Panel::Processes(_) | Panel::Profile(_) | Panel::Man(_) => 0,
         }
     }
 }
@@ -214,6 +220,7 @@ pub fn draw(
                     refit |= p.fit.found(rows);
                 }
             }
+            Some(Panel::Man(m)) => crate::manpage::draw(d, band, m, at, cell, mouse, &mut hits),
             None => {}
         }
     }
@@ -231,6 +238,7 @@ pub fn act(blocks: &[crate::session::Block], h: &Hit) {
         Some(Panel::Table(t)) => crate::table::act(t, h.act),
         Some(Panel::Report(r)) => crate::report::act(r, h.act),
         Some(Panel::Problems(p)) => crate::problems::act(p, h.act),
+        Some(Panel::Man(m)) => crate::manpage::act(m, h.act),
         _ => {}
     }
 }
@@ -243,6 +251,7 @@ pub fn scroll(blocks: &[crate::session::Block], h: &Hit, lines: f32) -> bool {
         Some(Panel::Report(r)) => crate::report::scroll(r, k, lines),
         Some(Panel::Table(t)) => crate::table::scroll(t, lines),
         Some(Panel::Github(g)) => crate::github::scroll(g, lines),
+        Some(Panel::Man(m)) => crate::manpage::scroll(m, lines),
         _ => false,
     }
 }
@@ -254,6 +263,7 @@ pub fn copy(blocks: &[crate::session::Block], h: &Hit) -> Option<crate::copy::Cl
         Some(Panel::Table(t)) => Some(crate::table::clip(t, k)),
         Some(Panel::Report(r)) => Some(crate::report::clip(r, k)),
         Some(Panel::Problems(p)) => Some(crate::problems::clip(p, k)),
+        Some(Panel::Man(m)) => Some(crate::manpage::clip(m)),
         _ => None,
     }
 }

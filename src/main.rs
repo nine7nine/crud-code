@@ -44,6 +44,7 @@ mod keys;
 mod launcher;
 mod links;
 mod lsp;
+mod manpage;
 mod markup;
 mod network;
 mod packages;
@@ -794,7 +795,7 @@ fn main() {
                 sent = Some(Instant::now());
             }
             let now_please = sent.is_some_and(|t| snap_after.is_some_and(|d| t.elapsed() >= d));
-            let done = a.send.is_none() || sent.is_some() && app.panes.iter().all(|p| !p.animating() || p.s.perm.is_some() || p.handoff.is_some());
+            let done = a.send.is_none() || sent.is_some() && app.panes.iter().all(|p| (!p.animating() || p.s.perm.is_some() || p.handoff.is_some()) && !p.s.working());
             // After --type, give what it started (an answer sent, a menu) a moment to land.
             let typed_settled = typed_at.is_none_or(|t| t.elapsed() > Duration::from_millis(600));
             let done = done && typed_settled;

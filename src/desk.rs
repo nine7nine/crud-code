@@ -89,6 +89,8 @@ pub enum Op {
         top: f32,
         s: String,
         c: u32,
+        /// crate::grid's BOLD and ITALIC.
+        st: u8,
     },
 }
 
@@ -265,8 +267,13 @@ impl<'a> Desk<'a> {
     /// Text in the cell font at (x, top). Tabs and control characters take no room: the caller
     /// lays the text out (crate::textarea::width).
     pub fn mono(&mut self, x: f32, top: f32, s: &str, c: u32) {
+        self.mono_st(x, top, s, c, 0);
+    }
+
+    /// As [`Desk::mono`], in crate::grid's styles `st` (BOLD, ITALIC).
+    pub fn mono_st(&mut self, x: f32, top: f32, s: &str, c: u32, st: u8) {
         if !s.trim().is_empty() {
-            self.ops.push(Op::Mono { x: x.round(), top: top.round(), s: s.to_string(), c });
+            self.ops.push(Op::Mono { x: x.round(), top: top.round(), s: s.to_string(), c, st });
         }
     }
 
@@ -588,14 +595,14 @@ pub fn play(ops: &[Op], r: &mut Renderer, fonts: &mut Fonts) {
             }
             Op::Ring { cx, cy, r: rad, w, c, a } => r.ring(*cx, *cy, *rad, *w, rgba(*c, *a)),
             Op::Clip(c) => r.clip(c.map(|q| [q.x, q.y, q.r(), q.b()])),
-            Op::Mono { x, top, s, c } => {
+            Op::Mono { x, top, s, c, st } => {
                 let cw = fonts.m.cw as f32;
                 let mut pen = *x;
                 for ch in s.chars() {
                     let cells = crate::grid::char_width(ch).clamp(0, 2) as u8;
                     if cells > 0
                         && ch != ' '
-                        && let Some(g) = fonts.glyph(ch, 0, cells)
+                        && let Some(g) = fonts.glyph(ch, *st, cells)
                     {
                         r.glyph(pen, *top, &g, rgba(*c, 1.0));
                     }

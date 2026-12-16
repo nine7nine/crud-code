@@ -75,7 +75,7 @@ fn word_ok(s: &str, extra: &str) -> bool {
 }
 
 /// The package that has `path`, and its version (pacman's), if it's a package's.
-fn owner(path: &Path, sandbox: Option<&[String]>) -> Option<String> {
+pub(crate) fn owner(path: &Path, sandbox: Option<&[String]>) -> Option<String> {
     let (out, _, ok) = crate::packages::command("pacman", &["-Qo", &path.to_string_lossy()], sandbox, None, 20, &[], false).ok()?;
     let rest = out.lines().next().filter(|_| ok)?.split_once(" is owned by ")?.1;
     Some(rest.trim().to_string())
@@ -153,8 +153,9 @@ fn decompress(path: &Path) -> Option<&'static str> {
     }
 }
 
-/// The page at `path` as text: a `.so` page followed to the one it names, formatted by groff.
-fn render(mut path: PathBuf, sandbox: Option<&[String]>) -> Result<(PathBuf, String), String> {
+/// A page formatted by groff `cols` wide (following .so pages): the file it's in, and its text;
+/// `styled` keeps its bold and italic as overstrikes (x\u{8}x, _\u{8}x).
+pub(crate) fn render(mut path: PathBuf, sandbox: Option<&[String]>, cols: u16, styled: bool) -> Result<(PathBuf, String), String> {
     for _ in 0..3 {
         let src = match decompress(&path) {
             Some(z) => crate::packages::command(z, &["-dc", &path.to_string_lossy()], sandbox, None, 20, &[], false)?.0,
@@ -176,7 +177,8 @@ fn render(mut path: PathBuf, sandbox: Option<&[String]>) -> Result<(PathBuf, Str
         }
     }
     let cat = decompress(&path).map_or("cat".to_string(), |z| format!("{z} -dc"));
-    let script = format!("{cat} \"$1\" | groff -mandoc -t -Tutf8 -rLL=100n -rHY=0 -dAD=l -P -cbou");
+    let plain = if styled { "" } else { "bou" };
+    let script = format!("{cat} \"$1\" | groff -mandoc -t -Tutf8 -rLL={cols}n -rHY=0 -dAD=l -P -c{plain}");
     let (out, err, ok) = crate::packages::command("sh", &["-c", &script, "sh", &path.to_string_lossy()], sandbox, None, 30, &[], false)?;
     if !ok && out.trim().is_empty() {
         let why = err.lines().next().unwrap_or("").to_string();
@@ -221,7 +223,9 @@ fn sections(text: &str) -> Vec<(String, Vec<String>)> {
     v
 }
 
-fn man(name: &str, find: &str, sandbox: Option<&[String]>) -> Result<String, String> {
+/// The page `name` names (printf, printf(3)), the best of those here: its name, section and file,
+/// and the other sections it's in (printf(1)).
+pub(crate) fn find_page(name: &str) -> Result<(String, String, PathBuf, Vec<String>), String> {
     if !word_ok(name, ".:+-@()") {
         return Err("`name` is a man page's name, like printf or printf(3).".into());
     }
@@ -243,7 +247,13 @@ fn man(name: &str, find: &str, sandbox: Option<&[String]>) -> Result<String, Str
             (true, true) => format!("No man page {name} here."),
         });
     };
-    let (path, text) = render(path, sandbox)?;
+    let also = found.iter().skip(1).filter(|(x, _)| *x != s).map(|(x, _)| format!("{n}({x})")).collect();
+    Ok((n, s, path, also))
+}
+
+fn man(name: &str, find: &str, sandbox: Option<&[String]>) -> Result<String, String> {
+    let (n, s, path, also) = find_page(name)?;
+    let (path, text) = render(path, sandbox, 100, false)?;
     let secs = sections(&text);
     let mut out = format!("{n}({s})");
     if let Some(o) = owner(&path, sandbox) {
@@ -264,9 +274,8 @@ fn man(name: &str, find: &str, sandbox: Option<&[String]>) -> Result<String, Str
     };
     let heads: Vec<String> = secs.iter().filter(|(h, _)| h != "NAME" && h != "SYNOPSIS").map(|(h, b)| format!("{h} ({})", b.len())).collect();
     if find.is_empty() {
-        let others: Vec<String> = found.iter().skip(1).filter(|(x, _)| *x != s).map(|(x, _)| format!("{n}({x})")).collect();
-        if !others.is_empty() {
-            out.push_str(&format!("Also: {}.\n", others.join(", ")));
+        if !also.is_empty() {
+            out.push_str(&format!("Also: {}.\n", also.join(", ")));
         }
         for x in secs.iter().filter(|(h, _)| h == "NAME" || h == "SYNOPSIS") {
             whole(&mut out, x, 40);

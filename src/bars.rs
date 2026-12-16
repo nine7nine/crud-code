@@ -269,6 +269,12 @@ impl Scrolls {
             None => self.0.push((k, 0.0, most)),
         }
     }
+    /// List `k` scrolled to `to` (logical pixels), as far as it goes.
+    pub fn to(&mut self, k: usize, to: f32) {
+        if let Some(e) = self.0.iter_mut().find(|e| e.0 == k) {
+            e.1 = to.clamp(0.0, e.2);
+        }
+    }
     /// The wheel over list `k` (`lines` up, or down if less than none): whether it moved (at
     /// its end it doesn't, and the conversation scrolls instead).
     pub fn wheel(&mut self, k: usize, lines: f32) -> bool {
