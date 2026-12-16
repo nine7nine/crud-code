@@ -895,7 +895,7 @@ impl Host {
             .iter()
             .map(|t| {
                 json!({"tab": t.id, "account": t.s.account.name, "work": t.s.account.is_work(), "cwd": t.s.cwd, "title": t.s.title(), "busy": t.s.busy,
-                    "status": t.s.status, "asks": t.s.perm.is_some(), "alive": t.s.alive, "resumed": t.hist.is_some(), "session": t.s.session_id, "runs_as": t.s.engine_id, "pid": t.s.engine_pid(), "named": t.s.name,
+                    "status": t.s.status, "asks": t.s.perm.is_some(), "alive": t.s.alive, "resumed": t.hist.is_some(), "session": t.s.session_id, "runs_as": t.s.engine_id, "pid": t.s.engine_pid(), "named": t.s.name, "plain": t.s.plain_title(),
                     "scratch": t.s.scratch, "kept": t.s.kept, "name": t.s.scratch_name})
             })
             .collect()
@@ -1990,9 +1990,31 @@ pub fn attach_stdio(bin: &str) -> i32 {
     0
 }
 
+/// The title of a tab in a host's list, as this window's `session_names` has it (the host's own
+/// `title` goes by its computer's setting; hosts from before `plain` was sent say only that).
+pub fn tab_title(t: &Value, session_names: bool) -> String {
+    let wanted = if session_names { &t["named"] } else { &t["plain"] };
+    wanted.as_str().or(t["title"].as_str()).unwrap_or("").to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hosts_tab_is_named_as_this_window_has_it() {
+        // Named there, whatever that computer's own setting says.
+        for title in ["Install guide", "docs-site"] {
+            let t = json!({"title": title, "named": "Install guide", "plain": "docs-site"});
+            assert_eq!((tab_title(&t, true).as_str(), tab_title(&t, false).as_str()), ("Install guide", "docs-site"));
+        }
+        let t = json!({"title": "docs-site", "named": null, "plain": "docs-site"});
+        assert_eq!((tab_title(&t, true).as_str(), tab_title(&t, false).as_str()), ("docs-site", "docs-site"));
+        // A host from before `plain` was sent: the title it gives.
+        let t = json!({"title": "Install guide", "named": "Install guide"});
+        assert_eq!(tab_title(&t, false), "Install guide");
+        assert_eq!(tab_title(&Value::Null, true), "");
+    }
 
     #[test]
     fn addresses_ssh_takes_as_they_are() {

@@ -374,6 +374,7 @@ mod tests {
             background_compacting: false,
             background_memory: false,
             keep_running: true,
+            session_names: true,
             remotes: Vec::new(),
             computer_name: String::new(),
             tools_off: Vec::new(),

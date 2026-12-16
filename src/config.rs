@@ -15,6 +15,7 @@
 //!   "keep_awake": true,
 //!   "auto_continue": false,
 //!   "prompt_suggestions": false,
+//!   "session_names": true,
 //!   "theme": "Custom",
 //!   "custom_theme": { "background": "#1b2b4a", "bars": "#111a2c", "accent": "#62a0ea" },
 //!   "text_colours_dark": "Custom",
@@ -135,6 +136,9 @@ pub struct Config {
     /// Closing the window leaves Crud-Code and its working tabs running, the window hidden until
     /// Crud-Code is started again (`keep_running`). On unless turned off.
     pub keep_running: bool,
+    /// Tabs show their session's name once it has one (/rename), not their folder's
+    /// (`session_names`). On unless turned off.
+    pub session_names: bool,
     /// Other computers whose hosts Settings › Hosts lists: addresses as ssh takes them
     /// (`remotes`).
     pub remotes: Vec<String>,
@@ -452,6 +456,7 @@ struct Raw {
     background_compacting: Option<bool>,
     background_memory: Option<bool>,
     keep_running: Option<bool>,
+    session_names: Option<bool>,
     remotes: Option<Vec<String>>,
     computer_name: Option<String>,
     tools: Option<BTreeMap<String, bool>>,
@@ -490,6 +495,7 @@ pub fn known_keys(path: &[&str]) -> Option<&'static [&'static str]> {
             "background_compacting",
             "background_memory",
             "keep_running",
+            "session_names",
             "remotes",
             "computer_name",
             "tools",
@@ -696,6 +702,7 @@ impl Config {
             background_compacting: raw.background_compacting.unwrap_or(false),
             background_memory: raw.background_memory.unwrap_or(false),
             keep_running: raw.keep_running.unwrap_or(true),
+            session_names: raw.session_names.unwrap_or(true),
             remotes: raw.remotes.unwrap_or_default(),
             computer_name: raw.computer_name.map(|n| n.trim().to_string()).unwrap_or_default(),
             tools_off: raw.tools.unwrap_or_default().into_iter().filter(|(name, on)| !on && TOOLS.contains(&name.as_str())).map(|(name, _)| name).collect(),
@@ -776,6 +783,7 @@ mod tests {
             background_compacting: false,
             background_memory: false,
             keep_running: true,
+            session_names: true,
             remotes: Vec::new(),
             computer_name: String::new(),
             tools_off: Vec::new(),
@@ -838,6 +846,21 @@ mod tests {
         assert!(none.tools_off.is_empty());
         // Every one the settings can switch is one the editor knows.
         assert_eq!(known_keys(&["tools"]), Some(TOOLS));
+    }
+
+    #[test]
+    fn tabs_show_session_names_unless_turned_off() {
+        let dir = std::env::temp_dir().join(format!("crud-cfg-names-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("config.json");
+        let on = |text: &str| {
+            std::fs::write(&p, text).unwrap();
+            Config::load_from(&p).session_names
+        };
+        let got = [on("{}"), on(r#"{"session_names": false}"#), on(r#"{"session_names": true}"#)];
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(got, [true, false, true]);
+        assert!(known_keys(&[]).unwrap().contains(&"session_names"), "the editor knows it");
     }
 
     #[test]

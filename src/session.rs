@@ -598,6 +598,11 @@ pub struct Session {
     pub scratch_name: Option<String>,
     /// The session's own name (/rename, or the one it had when resumed): the tab shows it.
     pub name: Option<String>,
+    /// The name the engine last said this conversation has: it says it again each time it starts
+    /// on it, which isn't a rename.
+    titled: Option<String>,
+    /// The tab shows that name (Settings › Behaviour); off: its folder's.
+    pub session_names: bool,
     /// The engine's context breakdown (get_context_usage), for /context and the memory panel.
     pub context_detail: Option<Value>,
     /// The engine's settings (get_settings: `effective`, `sources`, `applied`), for the settings page.
@@ -744,6 +749,8 @@ impl Session {
             scratch_ids: Vec::new(),
             scratch_name: None,
             name: None,
+            titled: None,
+            session_names: true,
             context_detail: None,
             settings_detail: None,
             version: 0,
@@ -1433,6 +1440,7 @@ impl Session {
 
     pub fn resume(&mut self, id: String, fork: bool, blocks: Vec<Block>) {
         self.name = None;
+        self.titled = None;
         self.blocks = blocks;
         self.writing.clear();
         self.reindex();
@@ -1557,6 +1565,7 @@ impl Session {
     /// A fresh conversation (/clear): transcript and counters gone, a new engine.
     pub fn clear(&mut self) {
         self.name = None;
+        self.titled = None;
         self.blocks.clear();
         self.writing.clear();
         self.seen_tools.clear();
@@ -2407,8 +2416,19 @@ impl Session {
                     self.note(Kind::Sys, "⎿ Answered elsewhere (Remote Control).");
                 }
             }
+            // The engine's own /rename (and the name of a conversation resumed).
+            Msg::Titled(t) => {
+                if self.titled.as_deref() != Some(t.as_str()) {
+                    if t.is_empty() {
+                        self.name = None;
+                    } else {
+                        self.renamed(&t);
+                    }
+                    self.titled = Some(t);
+                }
+            }
             Msg::LocalOutput(t) => {
-                // The engine's own /rename: the tab takes the name too.
+                // /rename as older Claude Codes answer it: the tab takes the name too.
                 if let Some(n) = t.strip_prefix("Session renamed to:").map(str::trim).filter(|n| !n.is_empty()) {
                     self.renamed(n);
                 }
@@ -3154,7 +3174,7 @@ impl Session {
         }
     }
 
-    /// A short title for the tab: the folder's name.
+    /// A short title for the tab: the session's name (`session_names`), else the folder's.
     pub fn title(&self) -> String {
         match &self.remote_name {
             Some(host) => format!("{}@{host}", self.own_title()),
@@ -3164,9 +3184,15 @@ impl Session {
 
     /// Its title without the computer it runs on.
     pub fn own_title(&self) -> String {
-        if let Some(n) = &self.name {
-            return n.clone();
+        match &self.name {
+            Some(n) if self.session_names => n.clone(),
+            _ => self.plain_title(),
         }
+    }
+
+    /// Its title whatever the session is named: the folder's name (a scratch chat's, whose folder
+    /// says nothing, is the name it's kept under or its topic).
+    pub fn plain_title(&self) -> String {
         if self.scratch {
             return match (&self.scratch_name, &self.topic) {
                 (Some(n), _) => n.clone(),
@@ -3956,6 +3982,72 @@ mod tests {
         assert_eq!(s.title(), "lero-scan");
         s.clear();
         assert_eq!(s.title(), "Hello, my name is…");
+    }
+
+    /// Claude Code 2.1.346's /rename, as it sends it: the title on its own, then what it says as a
+    /// reply of Claude's (not the `<local-command-stdout>` message older ones sent).
+    fn retitled(s: &mut Session, title: &str) {
+        feed(s, json!({"type": "system", "subtype": "session_title_changed", "title": title, "session_id": "s1"}));
+    }
+
+    #[test]
+    fn a_title_the_engine_announces_names_the_tab() {
+        let mut s = session();
+        retitled(&mut s, "Install guide (second try)");
+        feed(
+            &mut s,
+            json!({"type": "assistant", "message": {"model": "<synthetic>", "content": [{"type": "text", "text": "Session renamed to: Install guide (second try)"}]}, "parent_tool_use_id": null,
+                "local_command_source": "<local-command-stdout>Session renamed to: Install guide (second try)</local-command-stdout>"}),
+        );
+        assert_eq!(s.title(), "Install guide (second try)");
+        // The title itself adds nothing to the conversation: what's said of it is the reply.
+        assert_eq!(s.blocks.iter().map(|b| b.kind).collect::<Vec<_>>(), [Kind::Assistant]);
+        retitled(&mut s, "second");
+        assert_eq!(s.title(), "second");
+    }
+
+    #[test]
+    fn a_title_announced_again_leaves_a_later_name_alone() {
+        // The engine says its title again each time it starts on the conversation (a new model, an
+        // effort): a name given here since (/keep) stays.
+        let mut s = session();
+        retitled(&mut s, "first");
+        s.name = Some("kept as".into());
+        retitled(&mut s, "first");
+        assert_eq!(s.title(), "kept as");
+        retitled(&mut s, "renamed since");
+        assert_eq!(s.title(), "renamed since");
+        // Another conversation's title counts, even one like the last.
+        s.clear();
+        assert_eq!(s.title(), "tmp");
+        retitled(&mut s, "renamed since");
+        assert_eq!(s.title(), "renamed since");
+    }
+
+    #[test]
+    fn with_session_names_off_a_tab_keeps_its_folders_name() {
+        let mut s = session();
+        s.session_names = false;
+        retitled(&mut s, "Install guide");
+        assert_eq!((s.title(), s.plain_title()), ("tmp".to_string(), "tmp".to_string()));
+        // The session is still named: turned on, the tab shows it at once.
+        s.session_names = true;
+        assert_eq!((s.title(), s.plain_title()), ("Install guide".to_string(), "tmp".to_string()));
+        // A scratch chat's folder says nothing: its own name or its topic does, as before.
+        (s.session_names, s.scratch, s.topic) = (false, true, Some("relational memory".into()));
+        assert_eq!(s.title(), "relational memory");
+        s.kept = true;
+        retitled(&mut s, "memory");
+        assert_eq!(s.title(), "memory", "a kept one is listed under the name it's given");
+    }
+
+    #[test]
+    fn an_empty_title_gives_the_tab_its_folders_name() {
+        let mut s = session();
+        retitled(&mut s, "named");
+        assert_eq!(s.title(), "named");
+        retitled(&mut s, "  ");
+        assert_eq!((s.name.clone(), s.title()), (None, "tmp".to_string()));
     }
 
     #[test]

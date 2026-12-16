@@ -1297,6 +1297,7 @@ fn prepare(s: &mut Session, cfg: &config::Config) {
     s.window_tools = s.log.is_none();
     s.about_tool = true;
     s.suggestions = cfg.prompt_suggestions;
+    s.session_names = cfg.session_names;
     s.usage = cfg.usage_settings();
     s.set_tools_off(&cfg.tools_off);
     s.sandbox = sandbox::policy(cfg, &s.account, &s.cwd, &s.opts.add_dirs);
@@ -2819,7 +2820,7 @@ impl App {
                         let at = if r.local() { config::tilde(Path::new(&s("cwd"))) } else { s("cwd") };
                         sidebar::HostTab {
                             id: t["tab"].as_u64().unwrap_or(0),
-                            title: s("title"),
+                            title: host::tab_title(t, self.cfg.session_names),
                             sub: format!("{} · {at}", s("account")),
                             badge: badge.into(),
                             work: t["work"].as_bool() == Some(true),
@@ -3464,6 +3465,10 @@ impl App {
         for (i, p) in self.panes.iter_mut().enumerate() {
             p.s.auto_continue = self.cfg.auto_continue;
             p.s.suggestions = self.cfg.prompt_suggestions;
+            if p.s.session_names != self.cfg.session_names {
+                p.s.session_names = self.cfg.session_names;
+                self.dirty = true;
+            }
             p.s.usage = self.cfg.usage_settings();
             p.s.set_tools_off(&self.cfg.tools_off);
             if !p.s.suggestions {
@@ -3881,7 +3886,7 @@ impl App {
             sidebar::Act::EndHost(hi, tab) => {
                 let Some(r) = self.hosts.get(hi) else { return };
                 let info = r.tabs().into_iter().find(|t| t["tab"].as_u64() == Some(tab)).unwrap_or_default();
-                let name = info["title"].as_str().unwrap_or("").to_string();
+                let name = host::tab_title(&info, self.cfg.session_names);
                 self.close_ask = Some(closing::Ask::new(closing::What::Host(hi, tab), closing::From::Sidebar, &name).ending(false));
             }
             sidebar::Act::Terminal(i) => self.tab_terminal(i),
