@@ -97,7 +97,7 @@ const COL_SEP: u32 = 0x39435a;
 const COL_OK: u32 = 0x87d787;
 const COL_WARN: u32 = 0xe6c25a;
 const COL_ERR: u32 = 0xf38ba8;
-const COL_CODEBG: u32 = 0x1c1c1c;
+pub(crate) const COL_CODEBG: u32 = 0x1c1c1c;
 const COL_USER_BG: u32 = 0x2a2f3a;
 /// Your messages: the logo's colour, blue (orange in a work account's tab). A step off the logo's
 /// own values, so a theme recolouring the logo (Claude Code's colours) can treat them apart.

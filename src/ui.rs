@@ -2030,6 +2030,37 @@ impl Pane {
         let mut btns: Vec<(i32, i32, i32, std::sync::Arc<str>)> = Vec::new();
         let mut runs: Vec<(i32, i32, i32, std::sync::Arc<str>)> = Vec::new();
         let mut bands: Vec<crate::pics::Band> = Vec::new();
+        // Each code block in view as one box, edged faintly in the accent, so what a copy takes
+        // is plain: under everything else (its rows' cells are left clear of its colour).
+        let mut boxes: Vec<(std::sync::Arc<str>, i32, i32, i32)> = Vec::new();
+        for r in 0..body {
+            let li = first + r as usize;
+            if li >= total {
+                break;
+            }
+            let Some(line) = self.view_line(self.view[li]) else { continue };
+            let Some(code) = &line.code else { continue };
+            let mut x = 0;
+            let Some(x0) = line.spans.iter().find_map(|sp| {
+                let at = x;
+                x += str_width(&sp.text);
+                (sp.bg == Some(markup::COL_CODEBG)).then_some(at)
+            }) else {
+                continue;
+            };
+            let y = hdr + r;
+            match boxes.last_mut() {
+                Some(b) if std::sync::Arc::ptr_eq(&b.0, code) && b.2 == y => {
+                    b.2 = y + 1;
+                    b.3 = b.3.min(x0);
+                }
+                _ => boxes.push((code.clone(), y, y + 1, x0)),
+            }
+        }
+        for (_, y0, y1, x0) in &boxes {
+            let edge = crate::desk::mix(markup::COL_CODEBG, COL_BRAND, 0.35);
+            g.panel(Panel { y0: *y0 as f32, x0: *x0 as f32, y1: *y1 as f32, x1: w as f32, fill: markup::COL_CODEBG, border: Some(edge), shadow: false, radius: 0.12 });
+        }
         for r in 0..body {
             let li = first + r as usize;
             if li >= total {
@@ -2063,6 +2094,8 @@ impl Pane {
                 g.set_fg(sp.fg);
                 g.set_styles(sp.styles);
                 match sp.bg.or(line.row_bg) {
+                    // (A code block's colour is its box's, drawn under it.)
+                    Some(b) if b == markup::COL_CODEBG && line.code.is_some() => g.set_bg_default(),
                     Some(b) => g.set_bg(b),
                     None => g.set_bg_default(),
                 }
@@ -2110,11 +2143,13 @@ impl Pane {
                 let pill = |g: &mut Grid, x: i32, label: &str| {
                     let hot = self.hover_copy == Some((y, x));
                     let (x0f, x1f, yf) = (x as f32, (x + label.len() as i32) as f32, y as f32);
-                    if let Some(b) = under {
+                    // (A code block's box is under it already.)
+                    if let Some(b) = under.filter(|b| *b != markup::COL_CODEBG) {
                         g.panel(Panel { y0: yf, x0: x0f, y1: yf + 1.0, x1: x1f, fill: b, border: None, shadow: false, radius: 0.0 });
                     }
                     let (fill, ink) = if hot { (crate::desk::mix(ground, COL_BRAND, 0.75), 0xffffff) } else { (crate::desk::mix(ground, COL_BRAND, 0.48), 0xeef2ff) };
-                    g.panel(Panel { y0: yf, x0: x0f, y1: yf + 1.0, x1: x1f, fill, border: None, shadow: false, radius: 0.5 });
+                    // Clear of the box's edge above it.
+                    g.panel(Panel { y0: yf + 0.1, x0: x0f, y1: yf + 0.92, x1: x1f, fill, border: None, shadow: false, radius: 0.5 });
                     g.set_bg_default();
                     g.set_fg(ink);
                     g.put_cols_yx(y, x, label.len() as i32, label);
