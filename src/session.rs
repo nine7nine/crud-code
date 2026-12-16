@@ -234,7 +234,7 @@ fn ask_scratch_tool() -> Value {
 /// A tool's result that keeps its call's input: a Read's or Bash's path or command picks the
 /// highlighting, a question's answers find their chips in it, a report is drawn from it.
 fn keeps_input(tool: Option<&str>) -> bool {
-    matches!(tool, Some("Read" | "Bash" | "AskUserQuestion" | crate::report::TOOL | crate::tree::TOOL | crate::table::TOOL))
+    matches!(tool, Some("Read" | "Bash" | "AskUserQuestion" | crate::report::TOOL | crate::tree::TOOL | crate::diagram::TOOL | crate::table::TOOL))
 }
 
 /// What Claude is told about Crud-Code (its MCP server's instructions, in Claude's system prompt).
@@ -251,6 +251,9 @@ const MAP_FIRST: &str =
 /// Said when show_tree is on: Claude draws trees in code blocks out of habit.
 const TREE_FIRST: &str = "For a hierarchy (APIs by layer, a folder's layout, a plan's parts), use show_tree instead of drawing one with ├─ └─ in a code block.";
 
+/// Said when show_diagram is on: Claude draws boxes and arrows with characters out of habit.
+const DIAGRAM_FIRST: &str = "To show boxes and how things connect or flow (an architecture, a program's layers, a pipeline, a network, services and who talks to whom), call show_diagram: never draw boxes and arrows with characters (┌─┐ │ ─▶ +--+) in a code block or in text.";
+
 /// The hooks Crud-Code answers for project memory (its card, at the first prompt and after a
 /// compaction), as registered at initialize.
 const MAP_HOOK: &str = "crud-map";
@@ -263,6 +266,7 @@ pub fn only_shows(tool: &str) -> bool {
             | crate::gitview::GIT_TOOL
             | crate::report::TOOL
             | crate::tree::TOOL
+            | crate::diagram::TOOL
             | crate::sanitizer::TOOL
             | crate::procs::TOOL
             | crate::profile::TOOL
@@ -1491,6 +1495,14 @@ impl Session {
             {
                 b.panel = Some(std::sync::Arc::new(crate::panel::Panel::Tree(crate::tree::Tree::new(input))));
             }
+            if b.kind == Kind::Result
+                && !b.is_error
+                && b.panel.is_none()
+                && b.tool.as_deref() == Some(crate::diagram::TOOL)
+                && let Some(input) = &b.input
+            {
+                b.panel = Some(std::sync::Arc::new(crate::panel::Panel::Diagram(crate::diagram::Diagram::new(input))));
+            }
             // So is a table given its rows (one from a file would need reading again).
             if b.kind == Kind::Result
                 && !b.is_error
@@ -2014,6 +2026,7 @@ impl Session {
                 let said = [
                     Some(INSTRUCTIONS),
                     (!self.tool_off("show_tree")).then_some(TREE_FIRST),
+                    (!self.tool_off("show_diagram")).then_some(DIAGRAM_FIRST),
                     (!self.tool_off("local_docs")).then_some(DOCS_FIRST),
                     (!self.tool_off(crate::codemap::NAME)).then_some(MAP_FIRST),
                 ];
@@ -2031,6 +2044,7 @@ impl Session {
                     show_git_tool(),
                     crate::report::definition(),
                     crate::tree::definition(),
+                    crate::diagram::definition(),
                     crate::sanitizer::definition(),
                     crate::procs::definition(),
                     crate::profile::definition(),
@@ -2100,6 +2114,16 @@ impl Session {
                 let (text, bad) = crate::report::reply(args);
                 if !bad {
                     let (key, p) = (crate::panel::key("show_report", args), std::sync::Arc::new(crate::panel::Panel::Report(crate::report::Report::new(args))));
+                    self.share(&key, &p);
+                    self.panels.insert(key, p);
+                }
+                reply(serde_json::json!({"content": [{"type": "text", "text": text}], "isError": bad}))
+            }
+            ("tools/call", Some(_)) if m["params"]["name"] == "show_diagram" => {
+                let args = &m["params"]["arguments"];
+                let (text, bad) = crate::diagram::reply(args);
+                if !bad {
+                    let (key, p) = (crate::panel::key("show_diagram", args), std::sync::Arc::new(crate::panel::Panel::Diagram(crate::diagram::Diagram::new(args))));
                     self.share(&key, &p);
                     self.panels.insert(key, p);
                 }

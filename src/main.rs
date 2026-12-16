@@ -25,6 +25,7 @@ mod codemap;
 mod config;
 mod copy;
 mod desk;
+mod diagram;
 mod docs;
 mod editor;
 mod engine;

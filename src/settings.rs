@@ -5159,6 +5159,9 @@ pub(crate) fn tool_about(name: &str) -> (&'static str, &'static str, &'static st
         "show_table" => ("Tables", "rows, or a CSV or TSV file, as a sortable table that copies formatted into mail, Teams or a document.", "compare these hosts in a table"),
         "show_report" => ("Reports", "a long piece of work summed up: its parts as bars that open, with tables, lists and progress.", "sum up what you did overnight"),
         "show_tree" => ("Trees", "a hierarchy drawn instead of typed with ├─ and └─: names as pills, notes in a column, parts that fold.", "show this crate's APIs as a tree"),
+        "show_diagram" => {
+            ("Diagrams", "boxes and the links between them drawn instead of typed with characters: a program's layers, a network, what talks to what.", "draw this system's architecture")
+        }
         "show_problems" => ("Problems", "a build's, a check's or a test run's problems read from its log, and PowerShell scripts checked without running them.", "build it and show me what's wrong"),
         "show_sanitizer" => ("Sanitizer logs", "AddressSanitizer, ThreadSanitizer, UBSan and Valgrind findings, each problem once, with its stacks.", "run the tests under ASan"),
         "show_profile" => ("CPU profiles", "a perf recording or folded stacks as a flame graph, with the hottest functions.", "profile it and show me where the time goes"),

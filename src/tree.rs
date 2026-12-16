@@ -361,7 +361,7 @@ fn lay(d: &mut Desk, t: &Tree, x: f32, top: f32, w: f32, mouse: Option<(f32, f32
     for &k in &shown {
         let n = &t.nodes[k];
         let hue = HUES[n.top % HUES.len()];
-        let guide = desk::mix(l.card, hue, if l.light { 0.38 } else { 0.45 });
+        let guide = desk::mix(l.card, hue, if l.light { 0.62 } else { 0.7 });
         let tx = text_x(n.depth);
         let bold = n.kids || n.depth == 0;
         let label = if bold && !n.text.contains("**") && !n.text.is_empty() { format!("**{}**", n.text) } else { n.text.clone() };

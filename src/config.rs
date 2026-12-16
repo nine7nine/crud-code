@@ -198,6 +198,7 @@ pub const TOOLS: &[&str] = &[
     "show_table",
     "show_report",
     "show_tree",
+    "show_diagram",
     "show_problems",
     "show_sanitizer",
     "show_profile",

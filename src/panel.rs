@@ -29,6 +29,8 @@ pub enum Panel {
     Man(crate::manpage::Shown),
     /// show_tree: a hierarchy.
     Tree(crate::tree::Tree),
+    /// show_diagram: boxes and links.
+    Diagram(crate::diagram::Diagram),
 }
 
 impl Panel {
@@ -45,6 +47,7 @@ impl Panel {
             Panel::Processes(l) => serde_json::json!({"processes": l.wire()}),
             Panel::Man(m) => serde_json::json!({"man": to(serde_json::to_value(&m.page))?}),
             Panel::Tree(t) => serde_json::json!({"tree": t.spec}),
+            Panel::Diagram(g) => serde_json::json!({"diagram": g.spec}),
         })
     }
 
@@ -63,6 +66,7 @@ impl Panel {
             "profile" => Panel::Profile(de(d)?),
             "man" => Panel::Man(crate::manpage::Shown::new(de(d)?)),
             "tree" => Panel::Tree(crate::tree::Tree::new(d)),
+            "diagram" => Panel::Diagram(crate::diagram::Diagram::new(d)),
             "processes" => Panel::Processes(std::sync::Arc::new(crate::procs::Live::remote(d, fetch, wake)?)),
             _ => return None,
         })
@@ -157,6 +161,7 @@ impl Panel {
             Panel::Table(t) => t.fit.changes(),
             Panel::Problems(p) => p.fit.changes(),
             Panel::Tree(t) => t.fit.changes(),
+            Panel::Diagram(g) => g.fit.changes(),
             Panel::Processes(_) | Panel::Profile(_) | Panel::Man(_) => 0,
         }
     }
@@ -231,6 +236,11 @@ pub fn draw(
                     refit |= t.fit.found(rows);
                 }
             }
+            Some(Panel::Diagram(g)) => {
+                if let Some(rows) = crate::diagram::draw(d, band, g, at, cell, mouse, &mut hits) {
+                    refit |= g.fit.found(rows);
+                }
+            }
             None => {}
         }
     }
@@ -250,6 +260,7 @@ pub fn act(blocks: &[crate::session::Block], h: &Hit) {
         Some(Panel::Problems(p)) => crate::problems::act(p, h.act),
         Some(Panel::Man(m)) => crate::manpage::act(m, h.act),
         Some(Panel::Tree(t)) => crate::tree::act(t, h.act),
+        Some(Panel::Diagram(g)) => crate::diagram::act(g, h.act),
         _ => {}
     }
 }
@@ -277,6 +288,7 @@ pub fn copy(blocks: &[crate::session::Block], h: &Hit) -> Option<crate::copy::Cl
         Some(Panel::Problems(p)) => Some(crate::problems::clip(p, k)),
         Some(Panel::Man(m)) => Some(crate::manpage::clip(m)),
         Some(Panel::Tree(t)) => Some(crate::tree::clip(t, k)),
+        Some(Panel::Diagram(g)) => Some(crate::diagram::clip(g)),
         _ => None,
     }
 }
@@ -345,6 +357,10 @@ mod tests {
         assert_eq!((back.title.as_str(), back.rows.len(), back.columns.len()), ("T", 2, 2));
         assert!(matches!(trip(&Panel::Problems(crate::problems::Shown::new(crate::problems::Found::default())), none()), Panel::Problems(_)));
         assert!(matches!(trip(&Panel::Sanitizer(crate::sanitizer::Shown::new(crate::sanitizer::Log::default())), none()), Panel::Sanitizer(_)));
+        let spec = serde_json::json!({"title": "Web", "boxes": [{"id": "a", "title": "nginx"}, {"id": "b", "title": "app"}], "links": [{"from": "a", "to": "b", "label": "proxy"}]});
+        let Panel::Diagram(g) = trip(&Panel::Diagram(crate::diagram::Diagram::new(&spec)), none()) else { panic!() };
+        let crate::copy::Clip::Text(text) = crate::diagram::clip(&g) else { panic!("copied as text") };
+        assert!(g.spec == spec && text.contains("app") && text.contains("proxy"), "{text}");
         // Processes: what's there, then its figures asked from there while it's shown.
         let me = std::process::id();
         let live = std::sync::Arc::new(crate::procs::Live::new(crate::procs::Spec::from(&serde_json::json!({"pids": [me]}), None), wake.clone()));
