@@ -1382,7 +1382,7 @@ fn function_name(t: &str) -> Option<(String, Option<String>)> {
 }
 
 /// `lookup`'s answer: each name's place and code, or each file's outline.
-pub fn lookup(input: &Value, scope: &Scope) -> (String, bool) {
+pub fn lookup(input: &Value, scope: &Scope, places: &[String]) -> (String, bool) {
     let names: Vec<String> = match &input["names"] {
         Value::Array(a) => a.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect(),
         Value::String(s) => s.split([',', ' ']).map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect(),
@@ -1397,6 +1397,7 @@ pub fn lookup(input: &Value, scope: &Scope) -> (String, bool) {
     names.truncate(20);
     names.sort_by_key(|n| n.contains(['*', '?']));
     let mut out = String::new();
+    let mut others: Option<Vec<Scope>> = None;
     for name in &names {
         if out.len() > MOST_ANSWER {
             out.push_str(&format!("… ({name} and the rest: ask again)\n"));
@@ -1406,7 +1407,7 @@ pub fn lookup(input: &Value, scope: &Scope) -> (String, bool) {
             out.push('\n');
         }
         // A path in another project (~/Github/other/src/*) is answered from that one's map.
-        let (shared, name) = match elsewhere(name, scope) {
+        let (shared, asked) = match elsewhere(name, scope) {
             // (This project's own, named by its path.)
             Some((other, rel)) if other.cwd == root_of(scope) && !rel.is_empty() => (here.clone(), rel),
             Some((other, rel)) => {
@@ -1420,8 +1421,26 @@ pub fn lookup(input: &Value, scope: &Scope) -> (String, bool) {
             }
             None => (here.clone(), name.clone()),
         };
-        let Ok(m) = shared.lock() else { return ("The map is unavailable.".into(), true) };
-        answer(&m, &name, &mut out);
+        let mut said = String::new();
+        let found = match shared.lock() {
+            Ok(m) => answer(&m, &asked, &mut said),
+            Err(_) => return ("The map is unavailable.".into(), true),
+        };
+        // Not in this project: the other projects this conversation has named by their paths
+        // (the code it's about often lives in another repository than the tab's folder).
+        if !found && !name.starts_with(['/', '~']) {
+            let others = others.get_or_insert_with(|| other_projects(scope, places));
+            let there = others.iter().find_map(|o| {
+                let mut s = String::new();
+                let m = get(o);
+                let m = m.lock().ok()?;
+                answer(&m, name, &mut s).then(|| format!("{name} · not in this project; in {}:\n{s}", o.cwd.display()))
+            });
+            if let Some(t) = there {
+                said = t;
+            }
+        }
+        out.push_str(&said);
     }
     (out.trim_end().to_string(), false)
 }
@@ -1461,9 +1480,11 @@ fn elsewhere(name: &str, scope: &Scope) -> Option<(Scope, String)> {
     Some((Scope { cwd: root, ..scope.clone() }, rel))
 }
 
-fn answer(m: &Map, name: &str, out: &mut String) {
+/// What lookup says of a name; false when nothing was found.
+fn answer(m: &Map, name: &str, out: &mut String) -> bool {
     if let Some(rel) = m.rel(name) {
-        return outline(m, &rel, out);
+        outline(m, &rel, out);
+        return true;
     }
     if name.contains(['*', '?']) {
         return matching(m, name, out);
@@ -1476,12 +1497,13 @@ fn answer(m: &Map, name: &str, out: &mut String) {
         let hits: Vec<&Sym> = file.syms.iter().filter(|s| s.name.eq_ignore_ascii_case(part.trim()) || s.full().eq_ignore_ascii_case(part.trim())).collect();
         if hits.is_empty() {
             out.push_str(&format!("{name}: nothing in {rel} is called that; its outline:\n"));
-            return outline(m, &rel, out);
+            outline(m, &rel, out);
+            return true;
         }
         for s in hits.into_iter().take(3) {
             code(m, &rel, s, out);
         }
-        return;
+        return true;
     }
     let (parent, leaf) = match name.rsplit_once("::").or_else(|| name.rsplit_once('.')) {
         Some((p, l)) if !p.is_empty() => (Some(p.rsplit("::").next().unwrap_or(p)), l),
@@ -1517,6 +1539,8 @@ fn answer(m: &Map, name: &str, out: &mut String) {
         0 => {
             let more = if m.capped { " (the map holds this project's first 20,000 files)" } else { "" };
             out.push_str(&format!("{name}: no definition of it in this project's files{more}; grep finds its uses.\n"));
+            near(m, leaf, out);
+            return false;
         }
         n if n == 1 || n <= 3 && short => {
             for (rel, s) in shown {
@@ -1545,11 +1569,80 @@ fn answer(m: &Map, name: &str, out: &mut String) {
             }
         }
     }
+    true
+}
+
+/// Names like one not found, the closest first: the same but for case, `_` or `-`
+/// (get_buffer for GetBuffer), then names holding it or held in it.
+fn near(m: &Map, leaf: &str, out: &mut String) {
+    let norm = |s: &str| s.to_lowercase().replace(['_', '-'], "");
+    let q = norm(leaf);
+    if q.len() < 3 {
+        return;
+    }
+    let mut close: Vec<(bool, usize, &str)> = m
+        .names
+        .keys()
+        .filter_map(|k| {
+            let n = norm(k);
+            (n == q || n.contains(&q) || n.len() >= 4 && n.len() * 2 >= q.len() && q.contains(&n)).then(|| (n != q, n.len().abs_diff(q.len()), k.as_str()))
+        })
+        .collect();
+    close.sort();
+    let each: Vec<String> = close
+        .iter()
+        .take(8)
+        .filter_map(|(_, _, k)| {
+            let (rel, i) = m.names.get(*k)?.first()?;
+            let s = m.sym(rel, *i)?;
+            Some(format!("{} {rel}:{}", s.full(), s.start + 1))
+        })
+        .collect();
+    if !each.is_empty() {
+        out.push_str(&format!("  close: {}\n", each.join(" · ")));
+    }
+}
+
+/// The other repositories this conversation has named by their paths (the latest first, three
+/// at most), for a name not in the tab's own project.
+fn other_projects(scope: &Scope, places: &[String]) -> Vec<Scope> {
+    let own = root_of(scope);
+    let mut found: Vec<Scope> = Vec::new();
+    for p in places {
+        if let Some((s, _)) = elsewhere(p, scope)
+            && s.cwd != own
+            && !found.iter().any(|f| f.cwd == s.cwd)
+        {
+            found.push(s);
+            if found.len() == 3 {
+                break;
+            }
+        }
+    }
+    found
+}
+
+/// The paths (starting with / or ~/) in what a conversation said and its tools were given, the
+/// latest first: where its other projects are.
+pub fn places<'a>(texts: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for t in texts {
+        for w in t.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '=' | '(' | ')' | ',' | ';' | '<' | '>' | '|')) {
+            let w = w.trim_end_matches(['.', ':', '\\']);
+            if (w.starts_with('/') && w.len() > 2 || w.starts_with("~/")) && !["/dev/", "/proc/", "/sys/"].iter().any(|s| w.starts_with(s)) && !out.iter().any(|o| o == w) {
+                out.push(w.to_string());
+                if out.len() == 40 {
+                    return out;
+                }
+            }
+        }
+    }
+    out
 }
 
 /// A pattern's matches (any case): the files it names (with what each is for), and the
 /// definitions it names, file by file. With a `/`, it's matched against files' paths only.
-fn matching(m: &Map, pat: &str, out: &mut String) {
+fn matching(m: &Map, pat: &str, out: &mut String) -> bool {
     let p = pat.to_lowercase();
     let paths = p.contains('/');
     let mut by_file: std::collections::BTreeMap<&str, Vec<&Sym>> = std::collections::BTreeMap::new();
@@ -1575,12 +1668,14 @@ fn matching(m: &Map, pat: &str, out: &mut String) {
         // its last name is in.
         let last = p.split('/').rev().map(|w| w.trim_matches(['*', '?'])).find(|w| w.len() > 2 && !w.contains(['*', '?']));
         if paths && let Some(w) = last {
-            let near: Vec<&String> = m.files.keys().filter(|rel| rel.to_lowercase().contains(w)).take(8).collect();
+            let mut near: Vec<&String> = m.files.keys().filter(|rel| rel.to_lowercase().contains(w)).collect();
+            near.sort();
+            near.truncate(8);
             if !near.is_empty() {
                 out.push_str(&format!("  paths with {w} in them: {}\n", near.iter().map(|r| r.as_str()).collect::<Vec<_>>().join(", ")));
             }
         }
-        return;
+        return false;
     }
     let defs: usize = by_file.values().map(Vec::len).sum();
     // Not tests first, then by path.
@@ -1614,6 +1709,7 @@ fn matching(m: &Map, pat: &str, out: &mut String) {
         }
         out.push_str(&line);
     }
+    true
 }
 
 /// A definition's place and its code (a long one's start, and where the rest is).
@@ -2031,7 +2127,7 @@ mod tests {
         std::fs::write(dir.join("src/other.rs"), "struct Tab;\nimpl Tab {\n    fn new() -> Tab { Tab }\n}\n").unwrap();
         std::fs::write(dir.join(".env"), "KEY=1\n").unwrap();
         let scope = Scope { account: "t".into(), config_dir: dir.join("none"), cwd: dir.clone(), sandbox: None, sees: Arc::new(|_| true) };
-        let (a, err) = lookup(&serde_json::json!({"names": ["Pane::new", "helper", "new", "src/lib.rs", "nothing"]}), &scope);
+        let (a, err) = lookup(&serde_json::json!({"names": ["Pane::new", "helper", "new", "src/lib.rs", "nothing"]}), &scope, &[]);
         assert!(!err);
         assert!(a.contains("fn Pane::new · src/lib.rs:4-6\n    pub fn new() -> Pane {\n        Pane\n    }\n"), "{a}");
         assert!(a.contains("fn helper · src/lib.rs:8-8\nfn helper() {}\n"), "{a}");
@@ -2040,7 +2136,7 @@ mod tests {
         assert!(a.contains("nothing: no definition of it"), "{a}");
         // A change is seen at the next use.
         std::fs::write(dir.join("src/lib.rs"), "//! The library.\n\nfn helper() {}\n").unwrap();
-        let (a, _) = lookup(&serde_json::json!({"names": ["helper"]}), &scope);
+        let (a, _) = lookup(&serde_json::json!({"names": ["helper"]}), &scope, &[]);
         assert!(a.contains("src/lib.rs:3-3"), "{a}");
         let calls = [
             ("Read", serde_json::json!({"file_path": dir.join("src/other.rs").to_string_lossy()})),
@@ -2054,7 +2150,7 @@ mod tests {
         assert!(c.contains("Most active files:\nsrc/lib.rs (3 lines): The library.\n"), "{c}");
         assert!(c.ends_with("Its checks: cargo test") && !c.contains(".env"), "{c}");
         // A pattern: the files and definitions it names, file by file.
-        let (a, _) = lookup(&serde_json::json!({"names": ["*ELP*", "src/oth*", "*zzz*"]}), &scope);
+        let (a, _) = lookup(&serde_json::json!({"names": ["*ELP*", "src/oth*", "*zzz*"]}), &scope, &[]);
         assert!(a.contains("*ELP*: 1 files, 1 definitions\nsrc/lib.rs (3 lines): The library.\n  helper 3\n"), "{a}");
         assert!(a.contains("src/oth*: 1 files, 2 definitions\nsrc/other.rs (4 lines)\n  struct Tab 1 · Tab::new 3\n"), "{a}");
         // What the conversation did, for /map to say.
@@ -2075,21 +2171,35 @@ mod tests {
         std::fs::write(cpp.join("src/graph.h"), "class Graph {\n    int Get(int a);\n    int Get();\n};\n").unwrap();
         let long: String = (0..40).map(|i| format!("    x = {i};\n")).collect();
         std::fs::write(cpp.join("src/graph.cpp"), format!("int Graph::Get(int a)\n{{\n{long}}}\nint Graph::Get()\n{{\n    return 0;\n}}\n")).unwrap();
-        let (a, _) = lookup(&serde_json::json!({"names": ["Graph::Get"]}), &scope_cpp);
+        let (a, _) = lookup(&serde_json::json!({"names": ["Graph::Get"]}), &scope_cpp, &[]);
         assert!(a.contains("fn Graph::Get · src/graph.cpp:1-43\nint Graph::Get(int a)\n") && a.contains("fn Graph::Get · src/graph.cpp:44-47\n"), "{a}");
         assert!(a.ends_with("(declared at src/graph.h:2, src/graph.h:3)"), "{a}");
         // A path guessed wrong names the files its last name is in.
-        let (a, _) = lookup(&serde_json::json!({"names": ["lib/graph/*"]}), &scope_cpp);
+        let (a, _) = lookup(&serde_json::json!({"names": ["lib/graph/*"]}), &scope_cpp, &[]);
         assert!(a.ends_with("lib/graph/*: no file or definition in this project's files matches it.\n  paths with graph in them: src/graph.cpp, src/graph.h"), "{a}");
         // Another project named by its path is answered from its own map: a file, a pattern,
         // and the folder itself for its card.
         assert!(std::process::Command::new("git").args(["init", "-q"]).current_dir(&cpp).status().unwrap().success());
         let c = cpp.display();
-        let (a, _) = lookup(&serde_json::json!({"names": [format!("{c}/src/graph.h"), format!("{c}/src/*.cpp"), format!("{c}")]}), &scope);
+        let (a, _) = lookup(&serde_json::json!({"names": [format!("{c}/src/graph.h"), format!("{c}/src/*.cpp"), format!("{c}")]}), &scope, &[]);
         assert!(a.contains(&format!("{c}/src/graph.h · in {c}:\nsrc/graph.h · 4 lines")), "{a}");
         assert!(a.contains(&format!("{c}/src/*.cpp · in {c}:\nsrc/*.cpp: 1 files, 2 definitions\nsrc/graph.cpp")), "{a}");
         assert!(a.contains(&format!("{c} · in {c}:\nCrud-Code's map of this project (cpp, 2 files")), "{a}");
         assert_eq!(u.missed, ["*zzz*", "nothing"]);
+        // A name not in this project is looked for in the ones the conversation named by their
+        // paths; one still not found gets the names close to it.
+        let other = std::env::temp_dir().join(format!("crud-codemap-other-{}", std::process::id()));
+        std::fs::create_dir_all(other.join("src")).unwrap();
+        std::fs::write(other.join("src/cell.rs"), "pub struct CellProgram;\nfn get_buffer() {}\n").unwrap();
+        assert!(std::process::Command::new("git").args(["init", "-q"]).current_dir(&other).status().unwrap().success());
+        let said = places(["cd ~/x && grep -n y /dev/null", &format!("{}/src/cell.rs:2", other.display()), "'/a/b.rs'."].into_iter());
+        assert_eq!(said, ["~/x", &format!("{}/src/cell.rs:2", other.display()), "/a/b.rs"]);
+        let (a, _) = lookup(&serde_json::json!({"names": ["CellProgram"]}), &scope_cpp, &said);
+        assert!(a.starts_with(&format!("CellProgram · not in this project; in {}:\nstruct CellProgram · src/cell.rs:1", other.display())), "{a}");
+        let (a, _) = lookup(&serde_json::json!({"names": ["GetBuffer", "zzz"]}), &Scope { cwd: other.clone(), ..scope_cpp.clone() }, &[]);
+        assert!(a.contains("GetBuffer: no definition of it in this project's files; grep finds its uses.\n  close: get_buffer src/cell.rs:2\n"), "{a}");
+        assert!(a.ends_with("zzz: no definition of it in this project's files; grep finds its uses."), "{a}");
+        std::fs::remove_dir_all(&other).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

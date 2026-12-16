@@ -22,6 +22,9 @@ const MOST_NODES: usize = 500;
 const MOST_DEPTH: usize = 10;
 /// A tree taller than this many lines scrolls in a window this tall.
 const WINDOW_LINES: f32 = 28.0;
+/// The most nodes a tree shows open to start with; a larger one starts folded to the deepest
+/// level that fits (its top nodes, at least).
+const OPEN_NODES: usize = 18;
 
 pub fn definition() -> Value {
     serde_json::json!({
@@ -109,12 +112,14 @@ impl Tree {
             }
             n.top = top;
         }
-        Tree { spec: spec.clone(), title: clean(spec.get("title").and_then(Value::as_str).unwrap_or("")), nodes, more, fit: Fit::default(), view: Mutex::default() }
+        let view = View { folded: first_folds(&nodes), ..View::default() };
+        Tree { spec: spec.clone(), title: clean(spec.get("title").and_then(Value::as_str).unwrap_or("")), nodes, more, fit: Fit::default(), view: Mutex::new(view) }
     }
 
     /// Its rows before it's drawn (each node about a line and a half of the conversation's).
     pub fn guess(&self) -> usize {
-        3 + (self.nodes.len() * 3 / 2).min((WINDOW_LINES * 1.6) as usize)
+        let folded = self.view.lock().map(|v| v.folded.clone()).unwrap_or_default();
+        3 + (shown(&self.nodes, &folded).len() * 3 / 2).min((WINDOW_LINES * 1.6) as usize)
     }
 
     /// The nodes that hold others, each open to start with.
@@ -337,16 +342,7 @@ fn lay(d: &mut Desk, t: &Tree, x: f32, top: f32, w: f32, mouse: Option<(f32, f32
     let (ind, m6, t18) = (d.u(22.0), d.u(6.0), d.u(18.0));
     let mark_x = |depth: usize| ix + depth as f32 * ind + m6;
     let text_x = |depth: usize| ix + depth as f32 * ind + t18;
-    // What shows: what isn't under a folded node.
-    let mut shown = Vec::new();
-    let mut hide: Option<usize> = None;
-    for (k, n) in t.nodes.iter().enumerate() {
-        if hide.is_some_and(|dp| n.depth > dp) {
-            continue;
-        }
-        hide = (n.kids && folded.contains(&k)).then_some(n.depth);
-        shown.push(k);
-    }
+    let shown = shown(&t.nodes, &folded);
     // Siblings' notes start in one column: after the widest of their names (as far as 38% across).
     let mut cols: std::collections::HashMap<Option<usize>, f32> = std::collections::HashMap::new();
     for &k in &shown {
@@ -479,6 +475,34 @@ fn lay(d: &mut Desk, t: &Tree, x: f32, top: f32, w: f32, mouse: Option<(f32, f32
     bottom + d.u(4.0) - top
 }
 
+/// What shows: the nodes not under a folded one.
+fn shown(nodes: &[Node], folded: &[usize]) -> Vec<usize> {
+    let mut shown = Vec::new();
+    let mut hide: Option<usize> = None;
+    for (k, n) in nodes.iter().enumerate() {
+        if hide.is_some_and(|dp| n.depth > dp) {
+            continue;
+        }
+        hide = (n.kids && folded.contains(&k)).then_some(n.depth);
+        shown.push(k);
+    }
+    shown
+}
+
+/// A large tree's nodes folded to start with: those at the deepest level whose nodes (with all
+/// above them) fit in OPEN_NODES, or the top ones.
+fn first_folds(nodes: &[Node]) -> Vec<usize> {
+    if nodes.len() <= OPEN_NODES {
+        return Vec::new();
+    }
+    let deepest = nodes.iter().map(|n| n.depth).max().unwrap_or(0);
+    let mut level = 0;
+    while level < deepest && nodes.iter().filter(|n| n.depth <= level + 1).count() <= OPEN_NODES {
+        level += 1;
+    }
+    nodes.iter().enumerate().filter(|(_, n)| n.kids && n.depth == level).map(|(k, _)| k).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -541,6 +565,13 @@ mod tests {
         act(&t, Act::All);
         assert!(!scroll(&t, -1.0), "a short one doesn't scroll");
         let long = Tree::new(&serde_json::json!({"nodes": [{"text": "a", "children": (0..80).map(|k| format!("leaf {k}")).collect::<Vec<_>>()}]}));
+        assert_eq!(height(&long).2, 0, "a large tree starts folded");
+        // Three parts of four with three each: the parts and theirs open, the rest folded.
+        let leaves = |p: usize| (0..4).map(|q| serde_json::json!({"text": format!("{p}.{q}"), "children": ["x", "y", "z"]})).collect::<Vec<_>>();
+        let wide = Tree::new(&serde_json::json!({"nodes": (0..3).map(|p| serde_json::json!({"text": p.to_string(), "children": leaves(p)})).collect::<Vec<_>>()}));
+        let folded = wide.view.lock().unwrap().folded.clone();
+        assert_eq!(shown(&wide.nodes, &folded).len(), 15, "{folded:?}");
+        act(&long, Act::All);
         let (h1, _, wins) = height(&long);
         assert_eq!(wins, 1);
         assert!(scroll(&long, -3.0), "the wheel scrolls it");

@@ -1638,6 +1638,29 @@ impl Session {
         }
     }
 
+    /// Paths this conversation named (its prompts and its tools' inputs, the latest first), for
+    /// lookup to find the other projects it works in.
+    fn places(&self) -> Vec<String> {
+        let mut texts: Vec<&str> = Vec::new();
+        for b in self.blocks.iter().rev().take(400) {
+            match (&b.kind, &b.input) {
+                (Kind::User, _) => texts.push(&b.text),
+                (Kind::Tool, Some(Value::Object(o))) => {
+                    for (k, v) in o {
+                        match v {
+                            _ if matches!(k.as_str(), "content" | "old_string" | "new_string") => {}
+                            Value::String(s) => texts.push(s),
+                            Value::Array(a) => texts.extend(a.iter().filter_map(Value::as_str)),
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        crate::codemap::places(texts.into_iter())
+    }
+
     /// A hook Crud-Code registered, run: project memory's card at the conversation's first
     /// prompt (or after a /clear), and after a compaction with where what was worked on is now.
     /// Anything else, or with project memory off: nothing added.
@@ -1828,16 +1851,16 @@ impl Session {
             // Only words for Claude; a path it names must be in the tab's sandbox.
             crate::manpage::TOOL => Box::new(move || crate::manpage::run(&input, sandbox.as_deref())),
             crate::codemap::NAME => {
-                let scope = self.map_scope();
+                let (scope, places) = (self.map_scope(), self.places());
                 Box::new(move || {
-                    let (text, is_error) = crate::codemap::lookup(&input, &scope);
+                    let (text, is_error) = crate::codemap::lookup(&input, &scope, &places);
                     Done { text, is_error, panel: None }
                 })
             }
             // show_map and `/map`: a project's map as a report (this tab's, or a folder's), or
             // names looked up as Claude would be told.
             crate::codemap::MAP_COMMAND => {
-                let mut scope = self.map_scope();
+                let (mut scope, places) = (self.map_scope(), self.places());
                 // How this conversation found its way about, for the map to say.
                 let back: HashMap<&str, &str> = self.blocks.iter().filter(|b| b.kind == Kind::Result).filter_map(|b| Some((b.tool_use_id.as_deref()?, b.text.as_str()))).collect();
                 let used = crate::codemap::used(
@@ -1855,7 +1878,7 @@ impl Session {
                             None => return Done { text: format!("{f}: no such folder here."), is_error: true, panel: None },
                         },
                         None if !names.is_empty() => {
-                            let (text, is_error) = crate::codemap::lookup(&input, &scope);
+                            let (text, is_error) = crate::codemap::lookup(&input, &scope, &places);
                             return Done { text, is_error, panel: None };
                         }
                         None => {}
