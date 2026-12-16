@@ -217,7 +217,7 @@ impl Sec {
             Sec::Work => "What each account's Claude can see on this computer, and how a personal tab hands work a task.",
             Sec::Tools => "Crud-Code's own tools for Claude: each shows you something the terminal can't, or does here what would take Claude several steps.",
             Sec::Usage => "What Claude Code spends of the plan, in every account's tabs.",
-            Sec::Behaviour => "Closing the window, the mouse, notifications and sleep.",
+            Sec::Behaviour => "Closing the window, the tabs' names, the mouse, notifications and sleep.",
             Sec::Appearance => "The window's look.",
             Sec::Files => "The files behind these pages. Every write keeps the previous version as .bak.",
         }
@@ -1583,9 +1583,13 @@ impl Settings {
                 let about = format!("{} · {at} · {state}", s("account"));
                 let col = if t["asks"].as_bool() == Some(true) { COL_WARN } else { COL_DIM };
                 v.push(
-                    Row::control(s("title"), "", vec![Widget::button("Open", Act::HostOpen(hi, tab)), Widget::Button { label: "Stop".into(), act: Act::HostStop(hi, tab), tone: Tone::Danger }])
-                        .note(about, col)
-                        .after(),
+                    Row::control(
+                        crate::host::tab_title(t, self.cfg.session_names),
+                        "",
+                        vec![Widget::button("Open", Act::HostOpen(hi, tab)), Widget::Button { label: "Stop".into(), act: Act::HostStop(hi, tab), tone: Tone::Danger }],
+                    )
+                    .note(about, col)
+                    .after(),
                 );
             }
             v.push(Row::gap());
@@ -2260,6 +2264,14 @@ impl Settings {
             "Keep tabs running when the window closes",
             "keep_running: closing the window leaves Crud-Code and its working tabs running; starting Crud-Code again brings the window back as it was. Quit (Ctrl+Q) stops them.",
             vec![Widget::Toggle { on, act: Act::Usage("keep_running") }],
+        ));
+        v.push(Row::gap());
+        v.push(Row::heading("Tabs"));
+        let on = self.raw_get(&["session_names"]).and_then(Value::as_bool).unwrap_or(true);
+        v.push(Row::control(
+            "Name tabs after their session",
+            "session_names: a session named with /rename shows that name on its tab and in the sidebar. One without a name, or with this off, shows its folder's.",
+            vec![Widget::Toggle { on, act: Act::Usage("session_names") }],
         ));
         v.push(Row::gap());
         v.push(Row::heading("Mouse"));
@@ -5205,6 +5217,7 @@ pub(crate) fn check_config(v: &Value) -> Result<(), String> {
     is("notifications", Value::is_boolean)?;
     is("keep_awake", Value::is_boolean)?;
     is("auto_continue", Value::is_boolean)?;
+    is("session_names", Value::is_boolean)?;
     is("tools", |t| t.as_object().is_some_and(|t| t.values().all(Value::is_boolean)))?;
     // One's own colours: hex, #rrggbb (or #rgb).
     let colours: fn(&Value) -> bool = |x| x.as_object().is_some_and(|o| o.values().all(|c| c.as_str().is_some_and(|c| crate::theme::parse_hex(c).is_some())));
@@ -5466,6 +5479,7 @@ mod tests {
             background_compacting: false,
             background_memory: false,
             keep_running: true,
+            session_names: true,
             remotes: Vec::new(),
             computer_name: String::new(),
             tools_off: Vec::new(),
@@ -5848,6 +5862,30 @@ mod tests {
     }
 
     #[test]
+    fn session_names_are_switched_in_behaviour() {
+        let (_t, mut s) = setup("session-names");
+        let shown = |s: &Settings| {
+            s.rows_behaviour()
+                .iter()
+                .flat_map(|r| &r.widgets)
+                .find_map(|w| match w {
+                    Widget::Toggle { on, act: Act::Usage("session_names") } => Some(*on),
+                    _ => None,
+                })
+                .expect("a switch for it")
+        };
+        assert!(shown(&s), "on unless turned off");
+        let fx = s.run(Act::Usage("session_names"), How::Toggle(false));
+        assert!(fx.config_changed, "the tabs take it up right away");
+        assert!(!shown(&s) && !s.cfg.session_names);
+        let v: Value = serde_json::from_str(&fs::read_to_string(&s.paths.config).unwrap()).unwrap();
+        assert_eq!(v["session_names"], json!(false));
+        s.run(Act::Usage("session_names"), How::Toggle(true));
+        assert!(shown(&s) && s.cfg.session_names);
+        assert!(check_config(&json!({"session_names": "yes"})).is_err() && check_config(&json!({"session_names": false})).is_ok());
+    }
+
+    #[test]
     fn sandbox_reverse_scroll_theme_and_font_size_keys() {
         let (_t, mut s) = setup("sandbox");
         // Work keeps to its own folders, personal sees everything: as before, with nothing written.
@@ -6132,6 +6170,7 @@ mod tests {
             background_compacting: false,
             background_memory: false,
             keep_running: true,
+            session_names: true,
             remotes: Vec::new(),
             computer_name: String::new(),
             tools_off: Vec::new(),

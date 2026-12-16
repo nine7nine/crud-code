@@ -257,6 +257,9 @@ pub enum Msg {
     },
     /// Output of a command the engine ran itself (`<local-command-stdout>` in a user message).
     LocalOutput(String),
+    /// The conversation's own name (/rename here or in another window, or the one it was resumed
+    /// with); empty: it has none now. Titles Claude Code makes up itself aren't sent.
+    Titled(String),
     /// A message that didn't come from this window: typed in the Claude app or on claude.ai
     /// (Remote Control; `peer` None), or sent by another Claude session (`peer`: its name).
     Elsewhere {
@@ -610,6 +613,7 @@ pub fn parse(v: Value) -> Msg {
                 "status" => Msg::Status(s(&v, "status").unwrap_or_default()),
                 "thinking_tokens" => Msg::ThinkingTokens(n(&v, "estimated_tokens")),
                 "bridge_state" => Msg::Bridge(s(&v, "state").unwrap_or_default()),
+                "session_title_changed" => Msg::Titled(s(&v, "title").unwrap_or_default().trim().to_string()),
                 _ => Msg::System { subtype: sub, raw: v },
             }
         }
