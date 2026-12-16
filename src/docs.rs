@@ -24,8 +24,8 @@ pub fn definition() -> Value {
             "type": "object",
             "properties": {
                 "kind": {"type": "string", "enum": ["man", "c", "ps"]},
-                "name": {"type": "string", "description": "man: the page (printf, printf(3), systemd.unit); c: the identifier; ps: the command."},
-                "find": {"type": "string", "description": "man: an option, a word or a section, for the part about it (--sort, O_NONBLOCK, EXAMPLES); ps: a parameter."},
+                "name": {"type": "string", "description": "man: the page (printf, printf(3), systemd.unit); c: the identifier, or a prefix and * for every one, a line each (FUTEX2_*); ps: the command."},
+                "find": {"type": "string", "description": "man: sections, options or words, comma-separated, for those parts only (ERRORS, RETURN VALUE, O_NONBLOCK); ps: a parameter."},
                 "path": {"type": "string", "description": "c: a header or folder to look in instead of /usr/include; kernel: the running kernel's headers."}
             },
             "required": ["kind", "name"]
@@ -176,7 +176,7 @@ fn render(mut path: PathBuf, sandbox: Option<&[String]>) -> Result<(PathBuf, Str
         }
     }
     let cat = decompress(&path).map_or("cat".to_string(), |z| format!("{z} -dc"));
-    let script = format!("{cat} \"$1\" | groff -mandoc -t -Tutf8 -rLL=100n -rHY=0 -P -cbou");
+    let script = format!("{cat} \"$1\" | groff -mandoc -t -Tutf8 -rLL=100n -rHY=0 -dAD=l -P -cbou");
     let (out, err, ok) = crate::packages::command("sh", &["-c", &script, "sh", &path.to_string_lossy()], sandbox, None, 30, &[], false)?;
     if !ok && out.trim().is_empty() {
         let why = err.lines().next().unwrap_or("").to_string();
@@ -245,68 +245,84 @@ fn man(name: &str, find: &str, sandbox: Option<&[String]>) -> Result<String, Str
     };
     let (path, text) = render(path, sandbox)?;
     let secs = sections(&text);
-    let mut out = format!("{n}({s}) · {}", path.display());
+    let mut out = format!("{n}({s})");
     if let Some(o) = owner(&path, sandbox) {
         out.push_str(&format!(" · {o}"));
     }
     out.push('\n');
-    let others: Vec<String> = found.iter().skip(1).filter(|(x, _)| *x != s).map(|(x, _)| format!("{n}({x})")).collect();
-    if !others.is_empty() {
-        out.push_str(&format!("Also: {}.\n", others.join(", ")));
-    }
+    // A section's lines, without the page's indent.
     let whole = |out: &mut String, (h, body): &(String, Vec<String>), most: usize| {
+        let cut = body.iter().filter(|l| !l.trim().is_empty()).map(|l| l.len() - l.trim_start().len()).min().unwrap_or(0);
         out.push_str(&format!("\n{h}\n"));
         for l in body.iter().take(most) {
-            out.push_str(l);
+            out.push_str(l.get(cut..).unwrap_or(l.trim_start()));
             out.push('\n');
         }
         if body.len() > most {
-            out.push_str(&format!("     … {} more lines\n", body.len() - most));
+            out.push_str(&format!("… {} more lines\n", body.len() - most));
         }
     };
-    for x in secs.iter().filter(|(h, _)| h == "NAME" || h == "SYNOPSIS") {
-        whole(&mut out, x, 40);
-    }
-    let heads: Vec<&str> = secs.iter().map(|(h, _)| h.as_str()).filter(|h| *h != "NAME" && *h != "SYNOPSIS").collect();
-    let all: usize = secs.iter().map(|(_, b)| b.len() + 1).sum();
+    let heads: Vec<String> = secs.iter().filter(|(h, _)| h != "NAME" && h != "SYNOPSIS").map(|(h, b)| format!("{h} ({})", b.len())).collect();
     if find.is_empty() {
-        if let Some(d) = secs.iter().find(|(h, _)| h == "DESCRIPTION") {
-            whole(&mut out, d, 50);
+        let others: Vec<String> = found.iter().skip(1).filter(|(x, _)| *x != s).map(|(x, _)| format!("{n}({x})")).collect();
+        if !others.is_empty() {
+            out.push_str(&format!("Also: {}.\n", others.join(", ")));
         }
-        out.push_str(&format!("\nSections: {}. ({all} lines; find: a section, an option or a word, for that part.)\n", heads.join(", ")));
+        for x in secs.iter().filter(|(h, _)| h == "NAME" || h == "SYNOPSIS") {
+            whole(&mut out, x, 40);
+        }
+        // The description's first paragraph.
+        if let Some((h, body)) = secs.iter().find(|(h, _)| h == "DESCRIPTION") {
+            let first: Vec<String> = body.iter().take_while(|l| !l.trim().is_empty()).cloned().collect();
+            whole(&mut out, &(h.clone(), first), 15);
+        }
+        out.push_str(&format!("\nSections (lines): {}. find: sections, options or words, comma-separated, for those parts.\n", heads.join(", ")));
         return Ok(out);
     }
-    // A section by name.
-    if let Some(x) = secs.iter().find(|(h, _)| h.eq_ignore_ascii_case(find)) {
-        whole(&mut out, x, 200);
-        return Ok(out);
-    }
-    // Paragraphs that say it: as written, else in any case.
-    let paras: Vec<(&str, String)> = secs
+    let paras: Vec<(&str, Vec<String>)> = secs
         .iter()
         .filter(|(h, _)| h != "NAME" && h != "SYNOPSIS")
-        .flat_map(|(h, body)| body.split(|l| l.trim().is_empty()).filter(|p| !p.is_empty()).map(move |p| (h.as_str(), p.join("\n"))))
+        .flat_map(|(h, body)| body.split(|l| l.trim().is_empty()).filter(|p| !p.is_empty()).map(move |p| (h.as_str(), p.to_vec())))
         .collect();
-    let mut hits: Vec<&(&str, String)> = paras.iter().filter(|(_, p)| p.contains(find)).collect();
-    if hits.is_empty() {
-        let low = find.to_lowercase();
-        hits = paras.iter().filter(|(_, p)| p.to_lowercase().contains(&low)).collect();
-    }
-    if hits.is_empty() {
-        out.push_str(&format!("\n“{find}” isn't in this page. Sections: {}.\n", heads.join(", ")));
-        return Ok(out);
-    }
-    let mut last = "";
-    for (h, p) in hits.iter().take(12) {
-        if *h != last {
-            out.push_str(&format!("\n{h}\n"));
-            last = h;
+    let mut missing = Vec::new();
+    for f in find.split([',', '|']).map(str::trim).filter(|f| !f.is_empty()).take(8) {
+        // A section by name, whole.
+        if let Some(x) = secs.iter().find(|(h, _)| h.eq_ignore_ascii_case(f)) {
+            whole(&mut out, x, 200);
+            continue;
         }
-        out.push_str(p);
-        out.push_str("\n\n");
+        // Paragraphs that say it: as written, else in any case.
+        let mut hits: Vec<&(&str, Vec<String>)> = paras.iter().filter(|(_, p)| p.iter().any(|l| l.contains(f))).collect();
+        if hits.is_empty() {
+            let low = f.to_lowercase();
+            hits = paras.iter().filter(|(_, p)| p.iter().any(|l| l.to_lowercase().contains(&low))).collect();
+        }
+        if hits.is_empty() {
+            missing.push(format!("“{f}”"));
+            continue;
+        }
+        out.push_str(&format!("\n— {f}:"));
+        let mut last = "";
+        for (h, p) in hits.iter().take(8) {
+            let lines: Vec<String> = p.to_vec();
+            if *h != last {
+                whole(&mut out, &(h.to_string(), lines), 60);
+                last = h;
+            } else {
+                let cut = lines.iter().map(|l| l.len() - l.trim_start().len()).min().unwrap_or(0);
+                out.push('\n');
+                for l in &lines {
+                    out.push_str(l.get(cut..).unwrap_or(l));
+                    out.push('\n');
+                }
+            }
+        }
+        if hits.len() > 8 {
+            out.push_str(&format!("… {} more paragraphs say it.\n", hits.len() - 8));
+        }
     }
-    if hits.len() > 12 {
-        out.push_str(&format!("… {} more paragraphs say it.\n", hits.len() - 12));
+    if !missing.is_empty() {
+        out.push_str(&format!("\nNot in this page: {}. Sections (lines): {}.\n", missing.join(", "), heads.join(", ")));
     }
     Ok(out)
 }
@@ -414,6 +430,37 @@ fn comment_above(lines: &[&str], start: usize) -> Vec<String> {
 
 /// The declaration at line `i` (of kind `score`) with the comment documenting it.
 fn extract(lines: &[&str], i: usize, score: u8) -> String {
+    let (start, end) = span(lines, i, score);
+    let mut out = comment_above(lines, start);
+    // An enum's constant: which enum.
+    if score == 7
+        && let Some(e) = (i.saturating_sub(300)..i).rev().find(|&k| lines[k].contains("enum") && (lines[k].contains('{') || lines.get(k + 1).is_some_and(|n| n.trim_start().starts_with('{'))))
+    {
+        out.push(format!("{} …", lines[e].trim_end()));
+    }
+    out.extend(lines[start..=end].iter().map(|l| l.to_string()));
+    out.join("\n")
+}
+
+/// The declaration at line `i` on one line (a type: its first), comments left out.
+fn one_line(lines: &[&str], i: usize, score: u8) -> String {
+    let (start, end) = span(lines, i, score);
+    let end = if score == 9 { i.max(start) } else { end };
+    let text = lines[start..=end].join(" ");
+    let mut t = String::new();
+    let mut rest = text.as_str();
+    // Without its comments.
+    while let Some(a) = rest.find("/*") {
+        t.push_str(&rest[..a]);
+        rest = rest[a..].find("*/").map_or("", |b| &rest[a + b + 2..]);
+    }
+    t.push_str(rest.split("//").next().unwrap_or(""));
+    let t = t.replace('\\', " ").split_whitespace().collect::<Vec<_>>().join(" ");
+    if t.chars().count() > 240 { format!("{}…", t.chars().take(240).collect::<String>()) } else { t }
+}
+
+/// Where the declaration at line `i` (of kind `score`) starts and ends.
+fn span(lines: &[&str], i: usize, score: u8) -> (usize, usize) {
     let mut start = i;
     let mut end = i;
     let opens = |l: &str| l.matches('{').count() as i32 - l.matches('}').count() as i32;
@@ -461,15 +508,7 @@ fn extract(lines: &[&str], i: usize, score: u8) -> String {
         }
         _ => {}
     }
-    let mut out = comment_above(lines, start);
-    // An enum's constant: which enum.
-    if score == 7
-        && let Some(e) = (i.saturating_sub(300)..i).rev().find(|&k| lines[k].contains("enum") && (lines[k].contains('{') || lines.get(k + 1).is_some_and(|n| n.trim_start().starts_with('{'))))
-    {
-        out.push(format!("{} …", lines[e].trim_end()));
-    }
-    out.extend(lines[start..=end].iter().map(|l| l.to_string()));
-    out.join("\n")
+    (start, end)
 }
 
 fn kernel_headers() -> Result<Vec<PathBuf>, String> {
@@ -491,6 +530,12 @@ fn kernel_headers() -> Result<Vec<PathBuf>, String> {
 fn c_decl(name: &str, path: &str, cwd: &Path, sandbox: Option<&[String]>, sees: &dyn Fn(&Path) -> bool) -> Result<String, String> {
     // (A C++ name with its namespace: the name.)
     let name = name.rsplit("::").next().unwrap_or(name);
+    // FUTEX2_*: every one, a line each.
+    let prefix = name.strip_suffix('*');
+    let name = prefix.unwrap_or(name);
+    if prefix.is_some() && name.len() < 3 {
+        return Err("A prefix (FUTEX2_*) needs at least 3 characters before the *.".into());
+    }
     if !word_ok(name, "") || name.starts_with(|c: char| c.is_ascii_digit()) {
         return Err("`name` is a C or C++ identifier (a function, macro, type or constant).".into());
     }
@@ -510,9 +555,8 @@ fn c_decl(name: &str, path: &str, cwd: &Path, sandbox: Option<&[String]>, sees: 
         }
     };
     let finder = memchr::memmem::Finder::new(name.as_bytes());
-    let mut hits: Vec<(u8, PathBuf, usize, String)> = Vec::new();
-    let mut mentions: Vec<String> = Vec::new();
-    let mut searched = 0usize;
+    // The headers first (a quick walk), then read on several cores at once.
+    let mut files: Vec<PathBuf> = Vec::new();
     let mut stack: Vec<PathBuf> = roots.clone();
     while let Some(p) = stack.pop() {
         let meta = match std::fs::symlink_metadata(&p) {
@@ -524,18 +568,37 @@ fn c_decl(name: &str, path: &str, cwd: &Path, sandbox: Option<&[String]>, sees: 
             continue;
         }
         // (A link to a file counts; to a folder, it's walked where it is.)
-        if !(meta.is_file() || (meta.file_type().is_symlink() && p.is_file())) || (!is_header(&p) && !roots.contains(&p)) {
-            continue;
+        if (meta.is_file() || (meta.file_type().is_symlink() && p.is_file())) && (is_header(&p) || roots.contains(&p)) {
+            files.push(p);
         }
-        searched += 1;
-        let Ok(bytes) = std::fs::read(&p) else { continue };
+    }
+    let searched = files.len();
+    let scan = |p: &PathBuf, hits: &mut Vec<(u8, PathBuf, usize, String)>, mentions: &mut Vec<String>| {
+        let Ok(bytes) = std::fs::read(p) else { return };
         if bytes.len() > 16 << 20 || finder.find(&bytes).is_none() {
-            continue;
+            return;
         }
         let text = String::from_utf8_lossy(&bytes);
         let lines: Vec<&str> = text.lines().collect();
         for (i, l) in lines.iter().enumerate() {
             if finder.find(l.as_bytes()).is_none() {
+                continue;
+            }
+            if prefix.is_some() {
+                let b = l.as_bytes();
+                let id = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+                let mut from = 0;
+                while let Some(k) = l[from..].find(name).map(|k| k + from) {
+                    let end = k + l[k..].bytes().take_while(|c| id(*c)).count();
+                    from = end.max(k + 1);
+                    if k > 0 && id(b[k - 1]) {
+                        continue;
+                    }
+                    let sc = score(&lines, i, &l[k..end]);
+                    if sc >= 7 {
+                        hits.push((sc, p.clone(), i, one_line(&lines, i, sc)));
+                    }
+                }
                 continue;
             }
             match score(&lines, i, name) {
@@ -547,8 +610,58 @@ fn c_decl(name: &str, path: &str, cwd: &Path, sandbox: Option<&[String]>, sees: 
                 s => hits.push((s, p.clone(), i, extract(&lines, i, s))),
             }
         }
-    }
+    };
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 8);
+    let scan = &scan;
+    let (mut hits, mut mentions) = std::thread::scope(|sc| {
+        let jobs: Vec<_> = files
+            .chunks(files.len().div_ceil(threads).max(1))
+            .map(|part| {
+                sc.spawn(move || {
+                    let (mut h, mut m) = (Vec::new(), Vec::new());
+                    for p in part {
+                        scan(p, &mut h, &mut m);
+                    }
+                    (h, m)
+                })
+            })
+            .collect();
+        let (mut h, mut m) = (Vec::new(), Vec::new());
+        for j in jobs {
+            if let Ok((a, b)) = j.join() {
+                h.extend(a);
+                m.extend(b);
+            }
+        }
+        (h, m)
+    });
+    mentions.sort();
+    mentions.truncate(8);
     let wher = roots.iter().map(|r| r.display().to_string()).collect::<Vec<_>>().join(", ");
+    if prefix.is_some() {
+        hits.sort_by(|a, b| a.1.cmp(&b.1).then(a.2.cmp(&b.2)));
+        hits.dedup_by(|a, b| a.1 == b.1 && a.2 == b.2 && a.3 == b.3);
+        if hits.is_empty() {
+            return Ok(format!("Nothing starting {name} is declared in {wher} ({searched} headers)."));
+        }
+        let mut out = format!("{name}*: {} in {wher}\n", hits.len());
+        let mut file: Option<&Path> = None;
+        for (_, p, i, text) in hits.iter().take(80) {
+            if file != Some(p.as_path()) {
+                out.push_str(&format!("\n{}", p.display()));
+                if let Some(o) = owner(p, sandbox) {
+                    out.push_str(&format!(" · {o}"));
+                }
+                out.push('\n');
+                file = Some(p.as_path());
+            }
+            out.push_str(&format!("{}: {text}\n", i + 1));
+        }
+        if hits.len() > 80 {
+            out.push_str(&format!("… {} more: a longer prefix narrows it.\n", hits.len() - 80));
+        }
+        return Ok(out);
+    }
     // The best first; a type declared ahead only if there's nothing better.
     let best = hits.iter().map(|h| h.0).max().unwrap_or(0);
     hits.retain(|h| h.0 >= 7 || best < 7);
@@ -562,7 +675,7 @@ fn c_decl(name: &str, path: &str, cwd: &Path, sandbox: Option<&[String]>, sees: 
         });
     }
     let n = hits.len();
-    let mut out = format!("{name}: {} in {wher} ({searched} headers searched)\n", if n == 1 { "1 declaration".to_string() } else { format!("{n} declarations") });
+    let mut out = format!("{name}: {} in {wher}\n", if n == 1 { "1 declaration".to_string() } else { format!("{n} declarations") });
     for (_, p, i, text) in hits.iter().take(4) {
         out.push_str(&format!("\n{}:{}", p.display(), i + 1));
         if let Some(o) = owner(p, sandbox) {
@@ -653,6 +766,15 @@ mod tests {
         assert_eq!(score(&lines, 14, "later"), 3);
         assert_eq!(score(&lines, 16, "late_type"), 8);
         assert_eq!(extract(&lines, 16, 8), "extern int\nlate_type (int);");
+    }
+
+    #[test]
+    fn a_prefix_lists_one_line_each() {
+        let h = "#define FUTEX2_SIZE_U8\t\t0x00 /* u8 */\n/* wake */\nextern long futex2_wake (void *uaddr,\n\t\tint nr);\nstruct futex2_thing {\n  int a;\n};\n";
+        let lines: Vec<&str> = h.lines().collect();
+        assert_eq!(one_line(&lines, 0, 10), "#define FUTEX2_SIZE_U8 0x00");
+        assert_eq!(one_line(&lines, 2, 8), "extern long futex2_wake (void *uaddr, int nr);");
+        assert_eq!(one_line(&lines, 4, 9), "struct futex2_thing {");
     }
 
     #[test]
