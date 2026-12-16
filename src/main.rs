@@ -103,6 +103,8 @@ use ui::{Fx, Mouse, Pane};
 /// Space between the window's edges and the grid, in logical pixels.
 const PAD_X: f32 = 14.0;
 const PAD_Y: f32 = 8.0;
+/// The desktop-style text's size in points (the title bar's, and the contents' at 100%).
+const UI_PT: f32 = 10.5;
 
 struct Args {
     theme: String,
@@ -288,11 +290,11 @@ struct Wake;
 type Clicked = Arc<Mutex<Vec<(u64, Option<String>)>>>;
 
 /// The grid's place in the window: (x, y, rows, cols) for the conversation from `x`, `w` pixels
-/// wide, in a window `h` pixels tall.
-fn layout(x: f32, w: f32, h: f32, scale: f32, m: &fonts::Metrics) -> (f32, f32, i32, i32) {
-    let top = (chrome::BAR_H * scale).round() + (PAD_Y * scale).round();
-    let pad = (PAD_X * scale).round();
-    let rows = ((h - top - PAD_Y * scale) / m.ch as f32).floor().max(1.0) as i32;
+/// wide, in a window `h` pixels tall, under a title bar `bar` pixels tall, at content scale `cs`.
+fn layout(x: f32, w: f32, h: f32, bar: f32, cs: f32, m: &fonts::Metrics) -> (f32, f32, i32, i32) {
+    let top = bar + (PAD_Y * cs).round();
+    let pad = (PAD_X * cs).round();
+    let rows = ((h - top - PAD_Y * cs) / m.ch as f32).floor().max(1.0) as i32;
     let cols = ((w - 2.0 * pad) / m.cw as f32).floor().max(1.0) as i32;
     (x + pad, top, rows, cols)
 }
@@ -461,7 +463,8 @@ fn main() {
     }
 
     let scale = window.display_scale().max(0.5);
-    let fonts = Fonts::new(&a.font, a.font_pt, 10.5, scale);
+    let zoom = cfg.zoom();
+    let fonts = Fonts::new(&a.font, a.font_pt, UI_PT, scale * zoom);
     // A shadow from KWin around the borderless window (CRUD_SHADOW=0: none; never on snapshots).
     let mut _shadow = if a.snapshot.is_some() || matches!(std::env::var("CRUD_SHADOW").as_deref(), Ok("0")) { None } else { shadow::attach(&window, chrome::WINDOW_RADIUS as i32) };
     let geom: SharedGeom = Arc::new(Mutex::new(HitGeom::default()));
@@ -554,6 +557,7 @@ fn main() {
         maximized: false,
         focused: true,
         scale,
+        zoom,
         density: window.pixel_density().max(0.5),
         fonts,
         font: a.font.clone(),
@@ -710,7 +714,7 @@ fn main() {
         {
             let (pw, ph) = window.size_in_pixels();
             let (cx, cw, _) = app.content_span(pw as f32);
-            let (_, _, rows, cols) = layout(cx, cw, ph as f32, app.scale, &app.fonts.m);
+            let (_, _, rows, cols) = layout(cx, cw, ph as f32, app.bar_h(), app.cs(), &app.fonts.m);
             for p in app.panes.iter_mut() {
                 p.set_grid_size(cols, rows);
             }
@@ -1040,8 +1044,9 @@ fn main() {
         let side_hosts = if side_w > 0.0 { app.side_hosts() } else { Vec::new() };
         loop {
             r.begin(pw, ph);
-            app.chrome.draw(&mut r, &mut app.fonts, &palette, pw as f32, ph as f32, app.scale, app.maximized, &tabs, app.current, side_w);
-            let (gx, gy, rows, cols) = layout(cx, cw, ph as f32, app.scale, &app.fonts.m);
+            app.chrome.draw(&mut r, &mut app.fonts, &palette, pw as f32, ph as f32, app.scale, UI_PT / app.zoom, app.maximized, &tabs, app.current, side_w);
+            let cs = app.cs();
+            let (gx, gy, rows, cols) = layout(cx, cw, ph as f32, app.bar_h(), cs, &app.fonts.m);
             app.grid_at = (gx, gy);
             grid.resize(rows, cols);
             // Crud-Code's own pages are drawn desktop-style (desk.rs); the conversation is the grid.
@@ -1053,7 +1058,7 @@ fn main() {
             match app.page.as_mut() {
                 _ if app.keys.is_some() => {
                     grid.erase();
-                    let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), app.scale);
+                    let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), cs);
                     if let Some(k) = app.keys.as_mut() {
                         k.draw(&mut d, area, keys_bar);
                     }
@@ -1061,7 +1066,7 @@ fn main() {
                 }
                 _ if app.viewer.is_some() => {
                     grid.erase();
-                    let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), app.scale);
+                    let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), cs);
                     if let Some(v) = app.viewer.as_mut() {
                         let size = v.current().and_then(|p| app.pics.size(p.key));
                         v.draw(&mut d, area, size);
@@ -1070,19 +1075,19 @@ fn main() {
                 }
                 Some(Page::Settings(st)) => {
                     grid.erase();
-                    let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), app.scale);
+                    let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), cs);
                     st.draw(&mut d, area, now, &grid_theme.map);
                     ops = d.ops;
                 }
                 Some(Page::Launcher(l)) => {
                     grid.erase();
-                    let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), app.scale);
+                    let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), cs);
                     l.draw(&mut d, area, now);
                     ops = d.ops;
                 }
                 Some(Page::Git(g)) => {
                     grid.erase();
-                    let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), app.scale);
+                    let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), cs);
                     g.draw(&mut d, area, &grid_theme.map);
                     ops = d.ops;
                 }
@@ -1091,13 +1096,13 @@ fn main() {
                     let cell = (app.fonts.m.cw as f32, app.fonts.m.ch as f32);
                     let t = if app.terms.standard { &raw_theme } else { &grid_theme };
                     app.terms.draw(&mut grid, (gx, gy), cell, (t.fg, palette.background), app.focused);
-                    let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), app.scale);
+                    let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), cs);
                     app.terms.draw_strip(&mut d, desk::Rect::new(gx, gy, cols as f32 * cell.0, terminal::STRIP as f32 * cell.1));
                     ops = d.ops;
                 }
                 Some(Page::File(f, _)) => {
                     grid.erase();
-                    let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), app.scale);
+                    let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), cs);
                     let (mx, my, foot_h) = (d.u(28.0), d.u(18.0), d.u(46.0));
                     d.fill(desk::Rect::new(area.x, area.b() - foot_h, area.w, d.u(1.0).max(1.0)), 0.0, d.look.sep);
                     f.draw(&mut d, desk::Rect::new(area.x + mx, area.y + my, area.w - 2.0 * mx, area.h - my), now, &grid_theme.map);
@@ -1113,7 +1118,7 @@ fn main() {
             }
             // The sidebar, in its strip of tinted glass.
             if side_w > 0.0 {
-                let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), app.scale);
+                let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), cs);
                 let current = if app.page.is_none() && app.keys.is_none() && app.viewer.is_none() { app.current } else { usize::MAX };
                 app.sidebar.draw(&mut d, desk::Rect::new(0.0, bar_h, side_w, ph as f32 - bar_h), &app.cfg, &app.running.borrow(), &side_tabs, &side_hosts, current);
                 ops.extend(d.ops);
@@ -1130,7 +1135,7 @@ fn main() {
             app.refit = false;
             if app.keys.is_none() {
                 let cell = (app.fonts.m.cw as f32, app.fonts.m.ch as f32);
-                let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), app.scale);
+                let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), cs);
                 if let Some(v) = &app.viewer {
                     v.draw_pic(&mut r, &mut d, &mut app.pics);
                 } else if app.page.is_none()
@@ -1152,7 +1157,7 @@ fn main() {
             }
             if app.close_ask.is_some() {
                 let anchor = app.close_anchor();
-                let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), app.scale);
+                let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), cs);
                 if let Some(a) = app.close_ask.as_mut() {
                     a.draw(&mut d, anchor, desk::Rect::new(0.0, bar_h, pw as f32, ph as f32 - bar_h));
                 }
@@ -1375,7 +1380,10 @@ struct App {
     chrome: Chrome,
     maximized: bool,
     focused: bool,
+    /// The display's scale: the title bar's. Everything below it is drawn at `cs()`.
     scale: f32,
+    /// Settings › Appearance › Zoom, as a factor.
+    zoom: f32,
     density: f32,
     fonts: Fonts,
     font: String,
@@ -1547,7 +1555,7 @@ impl App {
                         self.density = window.pixel_density().max(0.5);
                         if (s - self.scale).abs() > 1e-3 {
                             self.scale = s;
-                            self.fonts = Fonts::new(&self.font, self.font_pt, 10.5, s);
+                            self.fonts = Fonts::new(&self.font, self.font_pt, UI_PT, s * self.zoom);
                         }
                     }
                     _ => {}
@@ -3205,11 +3213,16 @@ impl App {
             if was != (self.cfg.opacity, None) {
                 self.retheme = true;
             }
-            // The font size, right away.
+            // The font size and the zoom, right away.
             let pt = self.cfg.font_size.filter(|s| (6.0..=48.0).contains(s)).unwrap_or(12.0);
-            if !self.font_fixed && (pt - self.font_pt).abs() > 1e-3 {
-                self.font_pt = pt;
-                self.fonts = Fonts::new(&self.font, pt, 10.5, self.scale);
+            let font = !self.font_fixed && (pt - self.font_pt).abs() > 1e-3;
+            let zoom = (self.cfg.zoom() - self.zoom).abs() > 1e-3;
+            if font || zoom {
+                if font {
+                    self.font_pt = pt;
+                }
+                self.zoom = self.cfg.zoom();
+                self.fonts = Fonts::new(&self.font, self.font_pt, UI_PT, self.cs());
                 for p in &mut self.panes {
                     p.relayout();
                 }
@@ -3899,9 +3912,19 @@ impl App {
         self.set_pointer(ui::Pointer::Arrow);
     }
 
+    /// The scale everything below the title bar is drawn at: the display's, zoomed.
+    fn cs(&self) -> f32 {
+        self.scale * self.zoom
+    }
+
+    /// The title bar's height in pixels (not zoomed).
+    fn bar_h(&self) -> f32 {
+        (chrome::BAR_H * self.scale).round()
+    }
+
     /// The sidebar's next step, in a window `pw` pixels wide now.
     fn side_step(&mut self, window: &mut sdl3::video::Window, pw: f32) {
-        let w = self.sidebar.width(self.scale);
+        let w = self.sidebar.width(self.cs());
         match self.side {
             Side::Opening if self.chrome.tabs_gone() >= 1.0 => {
                 // The window grows by its width (not when it can't: maximized, or a snapshot).
@@ -3938,7 +3961,7 @@ impl App {
     /// Across a window `pw` pixels wide: where the conversation (or a page) starts and how wide it
     /// is, and the sidebar's width (0: not shown).
     fn content_span(&self, pw: f32) -> (f32, f32, f32) {
-        let w = self.sidebar.width(self.scale);
+        let w = self.sidebar.width(self.cs());
         match self.side {
             // The window resized by hand: the conversation follows it, pixel for pixel, this frame
             // (not what was kept, which catches up a step later: what's at its right would jump).
@@ -3958,7 +3981,7 @@ impl App {
         let bar = (chrome::BAR_H * self.scale).round();
         let w = self.side_w;
         let over = |x: f32, y: f32| x < w && y > bar;
-        let edge = |x: f32, y: f32| (x - w).abs() <= 4.0 * self.scale && y > bar;
+        let edge = |x: f32, y: f32| (x - w).abs() <= 4.0 * self.cs() && y > bar;
         match *inp {
             // A tab's row held: it follows the pointer and changes places with the rows it passes.
             Input::Motion { y, held, .. } if self.side_tab_drag.is_some() => {
@@ -4004,7 +4027,7 @@ impl App {
                 true
             }
             Input::Motion { x, held: true, .. } if self.side_drag => {
-                self.sidebar.drag_to(x, self.scale);
+                self.sidebar.drag_to(x, self.cs());
                 true
             }
             Input::Release { .. } | Input::Motion { held: false, .. } if self.side_drag => {
@@ -4018,7 +4041,7 @@ impl App {
                     && !self.maximized
                 {
                     let (_, hp) = window.size();
-                    let w = ((c + self.sidebar.width(self.scale)) / self.density).round() as u32;
+                    let w = ((c + self.sidebar.width(self.cs())) / self.density).round() as u32;
                     self.resize_window(window, w, hp);
                     self.side = Side::Open { content: Some(c), asked: Some(Instant::now()) };
                 }

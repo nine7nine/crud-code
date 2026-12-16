@@ -97,6 +97,8 @@ pub struct Config {
     /// The colours of one's own theme ("theme": "Custom"): background, title bar and accent.
     pub custom_theme: Option<crate::theme::Appearance>,
     pub font_size: Option<f32>,
+    /// Everything below the title bar, in percent (ZOOM's range; unset: 100).
+    pub zoom: Option<u16>,
     /// How solid the window is, in percent (unset: the theme's own).
     pub opacity: Option<u8>,
     /// The text and code colours (theme::TEXT_COLOURS) for dark themes and for light ones (unset:
@@ -228,6 +230,11 @@ pub enum Pick {
 }
 
 impl Config {
+    /// Everything below the title bar's size, as a factor (1 unset).
+    pub fn zoom(&self) -> f32 {
+        self.zoom.map_or(1.0, |z| f32::from(z) / 100.0)
+    }
+
     /// What the plan usage switches tell Claude Code, through its tabs' `--settings`.
     pub fn usage_settings(&self) -> serde_json::Map<String, serde_json::Value> {
         let mut m = serde_json::Map::new();
@@ -270,6 +277,8 @@ impl Config {
 
 /// The window's size when nothing says otherwise.
 pub const DEFAULT_WINDOW: (u32, u32) = (1180, 820);
+/// How small and how big the window's contents may be drawn, in percent (`zoom`).
+pub const ZOOM: (u16, u16) = (75, 200);
 /// The smallest it can be (the window's own minimum), and a sane largest.
 pub const MIN_WINDOW: (u32, u32) = (480, 320);
 const MAX_WINDOW: u32 = 16384;
@@ -423,6 +432,7 @@ struct Raw {
     sandbox: Option<RawSandbox>,
     theme: Option<String>,
     font_size: Option<f32>,
+    zoom: Option<u16>,
     opacity: Option<u8>,
     text_colours_dark: Option<String>,
     text_colours_light: Option<String>,
@@ -460,6 +470,7 @@ pub fn known_keys(path: &[&str]) -> Option<&'static [&'static str]> {
             "sandbox",
             "theme",
             "font_size",
+            "zoom",
             "opacity",
             "text_colours_dark",
             "text_colours_light",
@@ -661,6 +672,7 @@ impl Config {
             sandbox,
             theme: raw.theme,
             font_size: raw.font_size,
+            zoom: raw.zoom.filter(|z| (ZOOM.0..=ZOOM.1).contains(z)),
             opacity: raw.opacity.map(|o| o.clamp(crate::theme::MIN_OPACITY, 100)),
             text_colours_dark: raw.text_colours_dark,
             text_colours_light: raw.text_colours_light,
@@ -751,6 +763,7 @@ mod tests {
             sandbox: Sandbox::default(),
             theme: None,
             font_size: None,
+            zoom: None,
             opacity: None,
             reverse_scroll: false,
             notifications: true,

@@ -470,6 +470,7 @@ enum Act {
     Contrast,
     TerminalColours,
     FontSize,
+    Zoom,
     Opacity,
     ReverseScroll,
     Graphics,
@@ -2219,6 +2220,15 @@ impl Settings {
             )
             .note(if fs.is_none() { "Default" } else { "" }, COL_HINT),
         );
+        let z = self.cfg.zoom;
+        v.push(
+            Row::control(
+                "Zoom",
+                "zoom: everything below the title bar, bigger or smaller. ← → step by 5%; Del goes back to 100%.",
+                vec![Widget::Slider { value: i32::from(z.unwrap_or(100)), min: i32::from(config::ZOOM.0), max: i32::from(config::ZOOM.1), unit: "%", act: Act::Zoom }],
+            )
+            .note(if z.is_none() { "Default" } else { "" }, COL_HINT),
+        );
         let (ww, wh) = self.window_now;
         let size = self.cfg.window_size.map(|(w, h)| format!("{w} × {h}")).unwrap_or_default();
         let (dw, dh) = config::DEFAULT_WINDOW;
@@ -2631,7 +2641,7 @@ impl Settings {
         let acts: Vec<Act> = rows.get(r).map(|row| row.widgets.iter().map(|w| w.act().clone()).collect()).unwrap_or_default();
         for a in acts {
             match a {
-                Act::Cc(_) | Act::Opacity | Act::WindowSize => return self.run(a, How::Reset),
+                Act::Cc(_) | Act::Opacity | Act::Zoom | Act::WindowSize => return self.run(a, How::Reset),
                 Act::FontSize => return self.run(a, How::Text(String::new())),
                 Act::FolderRemove(_) => return self.run(a, How::Press),
                 Act::SbPath { .. } => return self.run(a, How::Press),
@@ -3480,6 +3490,26 @@ impl Settings {
                     }),
                     None => self.edit_config("font size default", |m, _| {
                         m.shift_remove("font_size");
+                        Ok(())
+                    }),
+                }
+            }
+            Act::Zoom => {
+                let (lo, hi) = config::ZOOM;
+                let cur = self.cfg.zoom.unwrap_or(100);
+                let new = match how {
+                    How::Step(d) => Some((i32::from(cur) / 5 * 5 + d * 5).clamp(i32::from(lo), i32::from(hi)) as u16),
+                    How::Pick(v) => Some((v as u16).clamp(lo, hi) / 5 * 5),
+                    How::Reset => None,
+                    _ => return SetFx::default(),
+                };
+                match new.filter(|&z| z != 100) {
+                    Some(z) => self.edit_config(&format!("zoom {z}%"), |m, _| {
+                        m.insert("zoom".into(), json!(z));
+                        Ok(())
+                    }),
+                    None => self.edit_config("zoom default", |m, _| {
+                        m.shift_remove("zoom");
                         Ok(())
                     }),
                 }
@@ -5164,6 +5194,7 @@ pub(crate) fn check_config(v: &Value) -> Result<(), String> {
     is("default_account", Value::is_string)?;
     is("theme", Value::is_string)?;
     is("font_size", Value::is_number)?;
+    is("zoom", |v| v.as_u64().is_some_and(|z| (u64::from(config::ZOOM.0)..=u64::from(config::ZOOM.1)).contains(&z)))?;
     is("window_size", |v| v.as_array().is_some_and(|a| a.len() == 2 && a.iter().all(Value::is_u64)))?;
     is("graphics", |v| v.as_str().is_some_and(|s| config::Graphics::parse(s).is_some()))?;
     is("reverse_scroll", Value::is_boolean)?;
@@ -5420,6 +5451,7 @@ mod tests {
             sandbox: crate::config::Sandbox::default(),
             theme: None,
             font_size: None,
+            zoom: None,
             opacity: None,
             reverse_scroll: false,
             notifications: true,
@@ -5848,6 +5880,16 @@ mod tests {
         assert!(check_config(&json!({"accounts": {}})).is_err());
         assert!(check_config(&json!({"font_size": "12"})).is_err());
         assert!(check_config(&v).is_ok());
+        // Zoom: steps of 5% within its range; back to 100% leaves it unset.
+        s.run(Act::Zoom, How::Step(1));
+        s.run(Act::Zoom, How::Step(1));
+        let read = |s: &Settings| serde_json::from_str::<Value>(&fs::read_to_string(&s.paths.config).unwrap()).unwrap()["zoom"].clone();
+        assert_eq!((read(&s), s.cfg.zoom()), (json!(110), 1.1));
+        s.run(Act::Zoom, How::Pick(500));
+        assert_eq!(read(&s), json!(200));
+        s.run(Act::Zoom, How::Reset);
+        assert_eq!((read(&s), s.cfg.zoom), (Value::Null, None));
+        assert!(check_config(&json!({"zoom": 50})).is_err() && check_config(&json!({"zoom": 125})).is_ok());
     }
 
     #[test]
@@ -6075,6 +6117,7 @@ mod tests {
             sandbox: crate::config::Sandbox::default(),
             theme: None,
             font_size: None,
+            zoom: None,
             opacity: None,
             reverse_scroll: false,
             notifications: true,

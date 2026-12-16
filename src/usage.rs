@@ -168,6 +168,7 @@ mod tests {
             sandbox: Default::default(),
             theme: None,
             font_size: None,
+            zoom: None,
             opacity: None,
             reverse_scroll: false,
             notifications: true,

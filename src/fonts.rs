@@ -297,24 +297,6 @@ impl Fonts {
         self.ui_glyph_face(ch, fi)
     }
 
-    /// The UI font's ascent and descent (negative) in pixels.
-    pub fn ui_metrics(&self, bold: bool) -> (f32, f32) {
-        let f = &self.faces[self.ui_face[usize::from(bold)]];
-        (f.font.ascent_unscaled() * f.k(), f.font.descent_unscaled() * f.k())
-    }
-
-    /// Width of UI text in pixels.
-    pub fn ui_width(&self, s: &str, bold: bool) -> f32 {
-        let f = &self.faces[self.ui_face[usize::from(bold)]];
-        s.chars().map(|c| f.font.h_advance_unscaled(f.font.glyph_id(c)) * f.k()).sum()
-    }
-
-    /// A UI glyph (offset from the pen on the baseline) and its advance.
-    pub fn ui_glyph(&mut self, ch: char, bold: bool) -> (Option<Glyph>, f32) {
-        let fi = self.ui_face[usize::from(bold)];
-        self.ui_glyph_face(ch, fi)
-    }
-
     fn ui_glyph_face(&mut self, ch: char, fi: usize) -> (Option<Glyph>, f32) {
         let fi = self.ui_face_for(ch, fi);
         let (id, adv) = {

@@ -197,6 +197,8 @@ pub enum Hit {
 }
 
 pub struct Chrome {
+    /// Its text's size in points (as drawn last).
+    pt: f32,
     pub buttons: Vec<Button>,
     pub left: bool,
     /// Reopening the tabs at start is on (its switch, beside the settings button, lit).
@@ -296,6 +298,7 @@ impl Chrome {
     pub fn from_system() -> Chrome {
         let (left, buttons) = kde_layout().or_else(gnome_layout).unwrap_or((true, vec![Button::Close, Button::Minimize, Button::Maximize]));
         Chrome {
+            pt: 10.5,
             buttons,
             left,
             reopen: false,
@@ -388,9 +391,12 @@ impl Chrome {
         self.hits.iter().find(|h| h.1 == Hit::Tab(i)).map(|h| h.0)
     }
 
-    /// Draw the glass and the title bar for a `w`×`h` window; record what's clickable.
+    /// Draw the glass and the title bar for a `w`×`h` window; record what's clickable. `pt`: its
+    /// text's size in points, against fonts made for the zoomed contents (so the title bar's text
+    /// stays the same size whatever the zoom).
     #[allow(clippy::too_many_arguments)]
-    pub fn draw(&mut self, r: &mut Renderer, fonts: &mut Fonts, p: &Palette, w: f32, h: f32, scale: f32, maximized: bool, tabs: &[Tab], current: usize, side_w: f32) {
+    pub fn draw(&mut self, r: &mut Renderer, fonts: &mut Fonts, p: &Palette, w: f32, h: f32, scale: f32, pt: f32, maximized: bool, tabs: &[Tab], current: usize, side_w: f32) {
+        self.pt = pt;
         self.hits.clear();
         let rad = if maximized { 0.0 } else { WINDOW_RADIUS * scale };
         let bar_h = (BAR_H * scale).round();
@@ -433,7 +439,7 @@ impl Chrome {
         }
 
         // ☰, then the tabs: after the buttons (or from the left edge when they're on the right).
-        let (asc, desc) = fonts.ui_metrics(false);
+        let (asc, desc) = fonts.ui_metrics_at(pt, false);
         let baseline = (cy + (asc + desc) / 2.0).round();
         let x = if self.left { strip_end + 14.0 * scale } else { 12.0 * scale };
         let right_end = if self.left { w - 12.0 * scale } else { w - (EDGE_MARGIN + n as f32 * DOT_SPACING) * scale };
@@ -488,17 +494,17 @@ impl Chrome {
         // The terminals: ">_", lit while they're shown.
         let term = Rect { x0: reopen.x0 - 4.0 * scale - rs, y0: gear.y0, x1: reopen.x0 - 4.0 * scale, y1: gear.y1 };
         let hot = self.hover == Some(Hit::Terminal);
-        let tw = fonts.ui_width(TERM_GLYPH, true);
+        let tw = fonts.ui_width_at(TERM_GLYPH, pt, true);
         let (tx, ty) = (((term.x0 + term.x1 - tw) / 2.0).round(), baseline - (1.0 * scale).round());
         if self.terminals_open {
             // Lit as a tab's is: on a fill of the accent, in a lighter shade of it.
             r.rounded(term.x0, term.y0, term.x1, term.y1, 5.0 * scale, rgba(p.accent, if hot || self.terminal { 0.42 } else { 0.28 }));
-            r.text(fonts, tx, ty, TERM_GLYPH, true, rgba(crate::desk::mix(p.accent, 0xffffff, 0.55), 1.0));
+            r.text_at(fonts, tx, ty, TERM_GLYPH, pt, true, rgba(crate::desk::mix(p.accent, 0xffffff, 0.55), 1.0));
         } else {
             if hot {
                 r.rounded(term.x0, term.y0, term.x1, term.y1, rs / 2.0, rgba(p.bars_fg, 0.08));
             }
-            r.text(fonts, tx, ty, TERM_GLYPH, true, rgba(p.bars_fg, 0.6));
+            r.text_at(fonts, tx, ty, TERM_GLYPH, pt, true, rgba(p.bars_fg, 0.6));
         }
         self.hits.push((term, Hit::Terminal));
 
@@ -510,7 +516,9 @@ impl Chrome {
         let natural: Vec<f32> = tabs
             .iter()
             .enumerate()
-            .map(|(i, t)| (TAB_PAD * 2.0 * scale + 10.0 * scale + 8.0 * scale + fonts.ui_width(&t.label(), i == current) + 9.0 * scale + fonts.ui_width(TERM_GLYPH, false)).min(TAB_MAX_W * scale))
+            .map(|(i, t)| {
+                (TAB_PAD * 2.0 * scale + 10.0 * scale + 8.0 * scale + fonts.ui_width_at(&t.label(), pt, i == current) + 9.0 * scale + fonts.ui_width_at(TERM_GLYPH, pt, false)).min(TAB_MAX_W * scale)
+            })
             .collect();
         let st = Strip::new(&natural, start, limit, pill_h, gap, MORE_W * scale, TAB_SQUEEZED_W * scale);
         self.view = (st.x0, st.x1);
@@ -635,7 +643,7 @@ impl Chrome {
         };
         let c = rgba(col, ca * a);
         let num = if n > 0 { n.min(99).to_string() } else { String::new() };
-        let nw = fonts.ui_width(&num, false);
+        let nw = fonts.ui_width_at(&num, self.pt, false);
         let arm = 4.0 * scale;
         let gap = if n > 0 { 5.0 * scale } else { 0.0 };
         // The chevron and the count, centred together; the chevron on its own side.
@@ -653,7 +661,7 @@ impl Chrome {
             r.rect(x - th / 2.0, cy + arm * f - th / 2.0, x + th / 2.0, cy + arm * f + th / 2.0, c);
         }
         if n > 0 {
-            r.text(fonts, tx, baseline, &num, false, c);
+            r.text_at(fonts, tx, baseline, &num, self.pt, false, c);
         }
     }
 
@@ -728,26 +736,26 @@ impl Chrome {
         let fg = if t.attention && i != current { p.accent } else { p.bars_fg };
         // The terminal button, at the end: lit in the account's colour while a terminal is open;
         // else there on the current tab and under the pointer. Its room is kept either way.
-        let gw = fonts.ui_width(TERM_GLYPH, false);
+        let gw = fonts.ui_width_at(TERM_GLYPH, self.pt, false);
         let gx = (rect.x1 - TAB_PAD * scale - gw).round();
         let tr = Rect { x0: gx - 5.0 * scale, y0: cy - 10.0 * scale, x1: gx + gw + 5.0 * scale, y1: cy + 10.0 * scale };
         // The title stops short of it: a long one is cut, with "…".
         let text_x = tx + dot + 8.0 * scale;
-        let label = elide(fonts, &label, i == current, gx - 8.0 * scale - text_x);
-        r.text(fonts, text_x, baseline, &label, i == current, rgba(fg, fg_a * fade));
+        let label = elide(fonts, &label, self.pt, i == current, gx - 8.0 * scale - text_x);
+        r.text_at(fonts, text_x, baseline, &label, self.pt, i == current, rgba(fg, fg_a * fade));
         let over_t = self.hover == Some(Hit::TabTerminal(i)) && self.drag.is_none();
         if t.terminal || i == current || hovered {
             if t.terminal {
                 // Lit: on a fill of the account's colour, in a lighter shade of it, bold (centred
                 // where the plain one sits, so nothing moves).
                 r.rounded(tr.x0, tr.y0, tr.x1, tr.y1, 5.0 * scale, rgba(tint, if over_t { 0.42 } else { 0.28 } * fade));
-                let bw = fonts.ui_width(TERM_GLYPH, true);
-                r.text(fonts, (gx + (gw - bw) / 2.0).round(), baseline, TERM_GLYPH, true, rgba(crate::desk::mix(tint, 0xffffff, 0.55), fade));
+                let bw = fonts.ui_width_at(TERM_GLYPH, self.pt, true);
+                r.text_at(fonts, (gx + (gw - bw) / 2.0).round(), baseline, TERM_GLYPH, self.pt, true, rgba(crate::desk::mix(tint, 0xffffff, 0.55), fade));
             } else {
                 if over_t {
                     r.rounded(tr.x0, tr.y0, tr.x1, tr.y1, 5.0 * scale, rgba(p.bars_fg, 0.14 * fade));
                 }
-                r.text(fonts, gx, baseline, TERM_GLYPH, false, rgba(p.bars_fg, if over_t { 1.0 } else { 0.82 } * fade));
+                r.text_at(fonts, gx, baseline, TERM_GLYPH, self.pt, false, rgba(p.bars_fg, if over_t { 1.0 } else { 0.82 } * fade));
             }
         }
         if shows(&tr) {
@@ -914,8 +922,8 @@ fn cross(r: &mut Renderer, cx: f32, cy: f32, scale: f32, c: [f32; 4]) {
 }
 
 /// `text` cut to fit `max` pixels wide, ending in "…" when it had to be cut.
-fn elide(fonts: &mut Fonts, text: &str, bold: bool, max: f32) -> String {
-    if fonts.ui_width(text, bold) <= max {
+fn elide(fonts: &mut Fonts, text: &str, pt: f32, bold: bool, max: f32) -> String {
+    if fonts.ui_width_at(text, pt, bold) <= max {
         return text.to_string();
     }
     let chars: Vec<char> = text.trim_end_matches('…').chars().collect();
@@ -923,7 +931,7 @@ fn elide(fonts: &mut Fonts, text: &str, bold: bool, max: f32) -> String {
     let (mut lo, mut hi) = (0, chars.len());
     while lo < hi {
         let mid = (lo + hi).div_ceil(2);
-        if fonts.ui_width(&cut(mid), bold) <= max {
+        if fonts.ui_width_at(&cut(mid), pt, bold) <= max {
             lo = mid;
         } else {
             hi = mid - 1;

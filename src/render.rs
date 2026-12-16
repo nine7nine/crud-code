@@ -805,19 +805,6 @@ impl Renderer {
         pen - x
     }
 
-    /// UI text (proportional, the desktop's sans) with its baseline at `y`; returns its width.
-    pub fn text(&mut self, fonts: &mut Fonts, x: f32, y: f32, s: &str, bold: bool, c: [f32; 4]) -> f32 {
-        let mut pen = x;
-        for ch in s.chars() {
-            let (g, adv) = fonts.ui_glyph(ch, bold);
-            if let Some(g) = g {
-                self.glyph(pen.round(), y, &g, c);
-            }
-            pen += adv;
-        }
-        pen - x
-    }
-
     /// Upload what changed in the atlas and draw the frame, cleared to transparent.
     pub fn end(&mut self, fonts: &mut Fonts) {
         let quads = self.v.len() / QW;
