@@ -247,12 +247,11 @@ enum Ck {
     Choice(&'static [(&'static str, &'static str)]),
     Model,
     Effort,
+    /// outputStyle: Claude Code's own, the account's, or any name.
+    Style,
     /// A whole number of at least `min` (env keys are written as strings).
     Number {
         min: i64,
-        placeholder: &'static str,
-    },
-    Text {
         placeholder: &'static str,
     },
 }
@@ -267,16 +266,26 @@ struct CcKey {
 
 const MODES: &[(&str, &str)] = &[("", "ask"), ("acceptEdits", "accept edits"), ("plan", "plan"), ("auto", "auto"), ("dontAsk", "don't ask")];
 const CHANNELS: &[(&str, &str)] = &[("", "default"), ("latest", "latest"), ("stable", "stable")];
+const TIME_FORMATS: &[(&str, &str)] = &[("", "auto"), ("12-hour", "12-hour"), ("24-hour", "24-hour"), ("24-hour-utc", "UTC")];
 /// Effort levels when no tab on the account says which its model takes.
 const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 /// Model choices when no tab on the account lists them.
 const MODEL_ALIASES: &[&str] = &["opus", "sonnet", "haiku"];
+/// Claude Code's own output styles (besides the default).
+const STYLES: &[&str] = &["Explanatory", "Learning", "Concise"];
 const OTHER: &str = "other…";
 
 /// The curated keys (the desktop settings app's list, where the names check out against the CLI).
 const CC_KEYS: &[CcKey] = &[
     CcKey { group: "Model & thinking", label: "Model", path: &["model"], kind: Ck::Model, help: "model: the default model for new sessions on this account (other… takes any model id)." },
     CcKey { group: "Model & thinking", label: "Effort", path: &["effortLevel"], kind: Ck::Effort, help: "effortLevel: how hard the model thinks by default. The biggest lever on token spend." },
+    CcKey {
+        group: "Model & thinking",
+        label: "Thinking",
+        path: &["alwaysThinkingEnabled"],
+        kind: Ck::Bool { default: true, invert: false },
+        help: "alwaysThinkingEnabled: extended thinking before Claude answers. Off: none.",
+    },
     CcKey {
         group: "Model & thinking",
         label: "Max thinking tokens",
@@ -288,8 +297,8 @@ const CC_KEYS: &[CcKey] = &[
         group: "Model & thinking",
         label: "Small/fast model",
         path: &["env", "ANTHROPIC_SMALL_FAST_MODEL"],
-        kind: Ck::Text { placeholder: "default" },
-        help: "env.ANTHROPIC_SMALL_FAST_MODEL: the model for background calls (titles, summaries). Blank: default.",
+        kind: Ck::Model,
+        help: "env.ANTHROPIC_SMALL_FAST_MODEL: the model for background calls (titles, summaries); other… takes any model id.",
     },
     CcKey {
         group: "Permissions",
@@ -304,6 +313,27 @@ const CC_KEYS: &[CcKey] = &[
         path: &["autoCompactWindow"],
         kind: Ck::Number { min: 100_000, placeholder: "the model's whole window" },
         help: "autoCompactWindow: the context size (100000 or more) every tab on this account compacts within, a terminal claude too. Smaller: cheaper turns, earlier summaries. /context 150k sets one tab.",
+    },
+    CcKey {
+        group: "Context weight",
+        label: "Auto-compact",
+        path: &["autoCompactEnabled"],
+        kind: Ck::Bool { default: true, invert: false },
+        help: "autoCompactEnabled: the conversation is summarised by itself when its context fills. Off: only /compact does.",
+    },
+    CcKey {
+        group: "Context weight",
+        label: "Auto memory",
+        path: &["autoMemoryEnabled"],
+        kind: Ck::Bool { default: true, invert: false },
+        help: "autoMemoryEnabled: Claude's memory for each project (its MEMORY.md read in with every conversation, notes written to it). Off: neither.",
+    },
+    CcKey {
+        group: "Context weight",
+        label: "Git instructions",
+        path: &["includeGitInstructions"],
+        kind: Ck::Bool { default: true, invert: false },
+        help: "includeGitInstructions: Claude Code's built-in commit and pull request instructions, sent with every request.",
     },
     CcKey {
         group: "Context weight",
@@ -331,8 +361,8 @@ const CC_KEYS: &[CcKey] = &[
         group: "Behaviour",
         label: "Output style",
         path: &["outputStyle"],
-        kind: Ck::Text { placeholder: "default" },
-        help: "outputStyle: e.g. Explanatory, Learning, Concise. Blank: the default style.",
+        kind: Ck::Style,
+        help: "outputStyle: how Claude writes its replies. Your own styles are .md files in this account's output-styles folder; other… takes any name.",
     },
     CcKey {
         group: "Behaviour",
@@ -355,6 +385,13 @@ const CC_KEYS: &[CcKey] = &[
         path: &["showMessageTimestamps"],
         kind: Ck::Bool { default: false, invert: false },
         help: "showMessageTimestamps: each of your messages and Claude's replies stamped at the right with the time it arrived (in timeFormat: 12-hour, 24-hour, 24-hour-utc or a strftime pattern).",
+    },
+    CcKey {
+        group: "Behaviour",
+        label: "Time format",
+        path: &["timeFormat"],
+        kind: Ck::Choice(TIME_FORMATS),
+        help: "timeFormat: how message times are written (a strftime pattern set in settings.json shows here too).",
     },
     CcKey {
         group: "Behaviour",
@@ -862,6 +899,8 @@ pub struct Settings {
     auth_gen: HashMap<String, u64>,
     /// Each account's settings.json (by index into `cfg.accounts`).
     user: Vec<UserFile>,
+    /// Each account's own output styles (the names in its output-styles folder).
+    styles: Vec<Vec<String>>,
     /// Each account's language servers (by index into `cfg.accounts`).
     lsp: Vec<Vec<crate::lsp::Standing>>,
     /// Crud-Code's config.json as JSON (None: no file yet; Some(Err): unreadable).
@@ -995,6 +1034,7 @@ impl Settings {
             auth: HashMap::new(),
             auth_gen: HashMap::new(),
             user: Vec::new(),
+            styles: Vec::new(),
             lsp: Vec::new(),
             raw: None,
             folders: Vec::new(),
@@ -1254,6 +1294,7 @@ impl Settings {
     /// Read everything the page shows from disk again.
     fn reload(&mut self) {
         self.user = self.cfg.accounts.iter().map(|a| read_user(&self.acct_dir(a))).collect();
+        self.styles = self.cfg.accounts.iter().map(|a| own_styles(&self.acct_dir(a).join("output-styles"))).collect();
         let dirs: Vec<PathBuf> = self.cfg.accounts.iter().map(|a| self.acct_dir(a)).collect();
         self.lsp = self.cfg.accounts.iter().zip(&dirs).map(|(a, d)| crate::lsp::standing(&self.cfg, a, d, &dirs)).collect();
         self.raw = match fs::read_to_string(&self.paths.config) {
@@ -1786,14 +1827,33 @@ impl Settings {
         ids
     }
 
-    fn model_opts(&self, ai: usize) -> Vec<String> {
+    fn model_opts(&self, ai: usize, path: &[&str]) -> Vec<String> {
         let mut v = vec!["default".to_string()];
         match self.live_for(ai).and_then(|l| l.init.as_ref()).filter(|i| !i.models.is_empty()) {
             Some(init) => v.extend(init.models.iter().map(|m| m.value.clone()).filter(|m| m != "default" && !m.starts_with("claude-"))),
             None => v.extend(MODEL_ALIASES.iter().map(|s| s.to_string())),
         }
-        if let Some(cur) = self.user_value(ai, &["model"]).and_then(|v| v.as_str().map(String::from))
+        if let Some(cur) = self.user_value(ai, path).and_then(|v| v.as_str().map(String::from))
             && !v.contains(&cur)
+        {
+            v.push(cur);
+        }
+        v.push(OTHER.into());
+        v
+    }
+
+    /// Output styles: the default, Claude Code's own, the account's, the one set if it's none
+    /// of those, and other….
+    fn style_opts(&self, ai: usize) -> Vec<String> {
+        let mut v = vec!["default".to_string()];
+        v.extend(STYLES.iter().map(|s| s.to_string()));
+        for s in self.styles.get(ai).into_iter().flatten() {
+            if !v.iter().any(|x| x.eq_ignore_ascii_case(s)) {
+                v.push(s.clone());
+            }
+        }
+        if let Some(cur) = self.user_value(ai, &["outputStyle"]).and_then(|v| v.as_str().map(String::from))
+            && !v.iter().any(|x| x.eq_ignore_ascii_case(&cur))
         {
             v.push(cur);
         }
@@ -1840,9 +1900,15 @@ impl Settings {
                 Widget::Pills { opts: labels, sel: Some(sel), act }
             }
             Ck::Model => {
-                let opts = self.model_opts(ai);
+                let opts = self.model_opts(ai, key.path);
                 let cur = file.as_ref().and_then(Value::as_str).unwrap_or("default");
                 let sel = opts.iter().position(|o| o == cur);
+                Widget::Pills { opts, sel, act }
+            }
+            Ck::Style => {
+                let opts = self.style_opts(ai);
+                let cur = file.as_ref().and_then(Value::as_str).unwrap_or("default");
+                let sel = opts.iter().position(|o| o.eq_ignore_ascii_case(cur));
                 Widget::Pills { opts, sel, act }
             }
             Ck::Effort => {
@@ -1851,14 +1917,7 @@ impl Settings {
                 let sel = opts.iter().position(|o| o == cur);
                 Widget::Pills { opts, sel, act }
             }
-            Ck::Number { placeholder, .. } | Ck::Text { placeholder } => {
-                let live_style = self.live_for(ai).and_then(|l| l.init.as_ref()).and_then(|i| i.output_style.clone()).filter(|s| !s.is_empty() && s != "default");
-                let ph = match live_style {
-                    Some(s) if key.path == ["outputStyle"] => format!("{s} (in use)"),
-                    _ => placeholder.into(),
-                };
-                Widget::field(&file.as_ref().map(plain).unwrap_or_default(), &ph, 20, act)
-            }
+            Ck::Number { placeholder, .. } => Widget::field(&file.as_ref().map(plain).unwrap_or_default(), placeholder, 20, act),
         };
         let (mut note, col) = origin_note(detail, key.path, file.is_some(), |v| fmt_val(key, Some(v)));
         // What the engine resolved the model and effort to.
@@ -4006,8 +4065,8 @@ impl Settings {
                 Some((v, _)) => Some(json!(v)),
                 None => return SetFx::default(),
             },
-            (Ck::Model, How::Pick(i)) => {
-                let opts = self.model_opts(ai);
+            (Ck::Model | Ck::Style, How::Pick(i)) => {
+                let opts = if matches!(key.kind, Ck::Style) { self.style_opts(ai) } else { self.model_opts(ai, key.path) };
                 match opts.get(i).map(String::as_str) {
                     Some(OTHER) => {
                         let cur = self.user_value(ai, key.path).and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
@@ -4024,7 +4083,7 @@ impl Settings {
                 Some(e) => Some(json!(e)),
                 None => return SetFx::default(),
             },
-            (Ck::Model | Ck::Text { .. }, How::Text(t)) => (!t.is_empty() && t != "default").then(|| json!(t)),
+            (Ck::Model | Ck::Style, How::Text(t)) => (!t.is_empty() && t != "default").then(|| json!(t)),
             (Ck::Number { min, .. }, How::Text(t)) => {
                 if t.is_empty() {
                     None
@@ -5042,6 +5101,26 @@ fn env_truthy(v: &Value) -> bool {
 }
 
 /// A key's value as the page shows it ("default" when absent).
+/// The output styles in `dir`: each .md file's `name:` (in its front matter), or its file name.
+fn own_styles(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "md"))
+        .filter_map(|p| {
+            let text = fs::read_to_string(&p).unwrap_or_default();
+            let front = text.strip_prefix("---").and_then(|t| t.split("\n---").next()).unwrap_or("");
+            let named = front.lines().find_map(|l| l.trim().strip_prefix("name:")).map(|n| n.trim().trim_matches(['"', '\'']).to_string()).filter(|n| !n.is_empty());
+            named.or_else(|| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
+        })
+        .collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
 fn fmt_val(key: &CcKey, v: Option<&Value>) -> String {
     match key.kind {
         Ck::Bool { default, invert } => if v.and_then(Value::as_bool).unwrap_or(default) != invert { "on" } else { "off" }.into(),
@@ -5775,6 +5854,19 @@ mod tests {
         // A hand-edited colour that isn't one is refused, not written.
         assert!(check_config(&json!({"custom_theme": {"accent": "orange"}})).is_err());
         assert!(check_config(&json!({"text_colours_custom_light": {"text": "#fff"}})).is_ok());
+    }
+
+    /// An account's own output styles are offered by name (front matter, else the file's).
+    #[test]
+    fn own_output_styles_are_found_by_name() {
+        let dir = std::env::temp_dir().join(format!("crud-styles-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("terse.md"), "---\nname: Terse Reviewer\ndescription: x\n---\nBe terse.").unwrap();
+        fs::write(dir.join("plain.md"), "No front matter.").unwrap();
+        fs::write(dir.join("notes.txt"), "not a style").unwrap();
+        assert_eq!(own_styles(&dir), vec!["Terse Reviewer".to_string(), "plain".to_string()]);
+        assert!(own_styles(&dir.join("missing")).is_empty());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A tab's "always" answer: saved for its account only, as Settings would, the old file kept.
