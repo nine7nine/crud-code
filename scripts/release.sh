@@ -40,9 +40,12 @@ no_attribution() {
     fi
 }
 
-# make_package DEST: the package of HEAD in DEST (emptied of packages first); prints its path.
+# make_package DEST [nocheck]: the package of HEAD in DEST (emptied of packages first); prints its
+# path. nocheck: its tests aren't run again in the build (they just passed on this commit).
 make_package() {
     dest=$1
+    check=--check
+    [ "${2:-}" = nocheck ] && check=--nocheck
     case "$dest" in /tmp/crud-pkg-*) ;; *) fail "packages go in /tmp/crud-pkg-…: $dest" ;; esac
     mkdir -p "$dest"
     find "$dest" -maxdepth 1 -name 'crud-code-*.pkg.tar.zst' -type f -delete
@@ -50,7 +53,7 @@ make_package() {
     # (makepkg writes the version it works out into the PKGBUILD: put back after, stopped or not.)
     trap 'git checkout -- packaging/arch/PKGBUILD; rm -rf -- "$build"' EXIT
     trap 'exit 1' INT TERM HUP
-    if ! (cd packaging/arch && PKGDEST="$dest" BUILDDIR="$build" makepkg -f) >"$LOGS/package.log" 2>&1; then
+    if ! (cd packaging/arch && PKGDEST="$dest" BUILDDIR="$build" makepkg -f "$check") >"$LOGS/package.log" 2>&1; then
         tail -n 25 "$LOGS/package.log" >&2
         fail "the package didn't build (all of it: $LOGS/package.log)"
     fi
@@ -64,8 +67,12 @@ make_package() {
     bsdtar -xf "$pkg" -C "$x" usr/bin/crud-code
     said=$("$x/usr/bin/crud-code" --version)
     rm -rf -- "$x"
-    tests=$(grep -E '^test result' "$LOGS/package.log" | awk '{p += $4; f += $6} END {print p " passed, " f " failed"}')
-    say "✓ package: $pkg ($said; its tests: $tests)" >&2
+    if [ "$check" = --check ]; then
+        tests=$(grep -E '^test result' "$LOGS/package.log" | awk '{p += $4; f += $6} END {print p " passed, " f " failed"}')
+        say "✓ package: $pkg ($said; its tests: $tests)" >&2
+    else
+        say "✓ package: $pkg ($said)" >&2
+    fi
     printf '%s\n' "$pkg"
 }
 
@@ -104,7 +111,7 @@ build)
     git log -1 --format=%B >"$LOGS/commit.txt"
     no_attribution "$LOGS/commit.txt"
     say "✓ commit $(git log -1 --format='%h %s') (signed)"
-    pkg=$(make_package "/tmp/crud-pkg-$v")
+    pkg=$(make_package "/tmp/crud-pkg-$v" nocheck)
     case "$(basename "$pkg")" in crud-code-"$v".r*) ;; *) fail "the package isn't $v: $pkg" ;; esac
     say "Try it, then: scripts/release.sh publish $v NOTES.md"
     ;;
