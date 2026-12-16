@@ -9,9 +9,10 @@
 //! keeps a white block for solid fills, so everything draws with one texture and one shader
 //! (CodeName's src/text.rs approach).
 
-use ab_glyph::{Font, FontVec, GlyphId, PxScale, point};
+use ab_glyph::{Font, FontRef, GlyphId, PxScale, point};
 use std::collections::HashMap;
 use std::process::Command;
+use std::sync::{Mutex, Once, OnceLock};
 
 use crate::grid::{BOLD, ITALIC};
 use crate::sprites;
@@ -38,7 +39,7 @@ pub struct Metrics {
 }
 
 struct Face {
-    font: FontVec,
+    font: FontRef<'static>,
     /// The PxScale that gives this font the configured em size.
     scale: f32,
     em: f32,
@@ -46,8 +47,7 @@ struct Face {
 
 impl Face {
     fn load(path: &str, index: u32, em_px: f32) -> Option<Face> {
-        let data = std::fs::read(path).ok()?;
-        let font = FontVec::try_from_vec_and_index(data, index).ok()?;
+        let font = FontRef::try_from_slice_and_index(file(path)?, index).ok()?;
         let upem = font.units_per_em().unwrap_or(1000.0);
         let scale = em_px * font.height_unscaled() / upem;
         Some(Face { font, scale, em: em_px })
@@ -131,25 +131,93 @@ pub struct Fonts {
     /// What the atlas holds (a new number each time it's cleared, unique to these fonts): quads
     /// kept from frames before point into it only while it's the same.
     pub generation: u64,
+    /// A character was drawn without its fallback font, the fonts not listed yet.
+    missed_early: bool,
 }
 
-/// fontconfig's pick for a pattern: (file, index) candidates, best first.
-fn fc_match(pattern: &str, sorted: bool) -> Vec<(String, u32)> {
-    let mut cmd = Command::new("fc-match");
-    if sorted {
-        cmd.arg("-s");
+type Bytes = &'static [u8];
+/// A font: its file and the index of the face in it.
+type Pick = (String, u32);
+
+/// A font file's bytes, read once a run and kept (fonts are made again when the scale or zoom
+/// changes; a fallback font can be tens of MB).
+fn file(path: &str) -> Option<&'static [u8]> {
+    static FILES: OnceLock<Mutex<HashMap<String, Option<Bytes>>>> = OnceLock::new();
+    let mut files = FILES.get_or_init(Default::default).lock().ok()?;
+    *files.entry(path.to_string()).or_insert_with(|| std::fs::read(path).ok().map(|d| &*Box::leak(d.into_boxed_slice())))
+}
+
+/// fontconfig's pick for a pattern (file, index), asked once a run (it's a process, 15–30 ms).
+fn fc_match(pattern: &str) -> Option<(String, u32)> {
+    static MATCHED: OnceLock<Mutex<HashMap<String, Option<Pick>>>> = OnceLock::new();
+    if let Some(hit) = MATCHED.get_or_init(Default::default).lock().ok()?.get(pattern) {
+        return hit.clone();
     }
-    let out = match cmd.args(["-f", "%{file}|%{index}\n", pattern]).output() {
-        Ok(o) if o.status.success() => o.stdout,
-        _ => return Vec::new(),
-    };
-    String::from_utf8_lossy(&out)
+    let hit = Command::new("fc-match")
+        .args(["-f", "%{file}|%{index}\n", pattern])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8_lossy(&o.stdout).lines().next().and_then(|l| l.rsplit_once('|').map(|(f, i)| (f.to_string(), i.trim().parse().unwrap_or(0)))));
+    if let Ok(mut m) = MATCHED.get_or_init(Default::default).lock() {
+        m.insert(pattern.to_string(), hit.clone());
+    }
+    hit
+}
+
+/// A font fontconfig has, and the characters it has (ranges, in order).
+struct Listed {
+    file: String,
+    index: u32,
+    has: Vec<(u32, u32)>,
+}
+
+impl Listed {
+    fn covers(&self, ch: char) -> bool {
+        let c = ch as u32;
+        match self.has.binary_search_by(|&(a, _)| a.cmp(&c)) {
+            Ok(_) => true,
+            Err(0) => false,
+            Err(i) => c <= self.has[i - 1].1,
+        }
+    }
+}
+
+/// What a character the fonts lack is looked for in: these patterns' fonts, best first.
+const LISTS: [&str; 2] = ["monospace", "sans-serif"];
+static LISTED: OnceLock<[Vec<Listed>; 2]> = OnceLock::new();
+
+/// fontconfig's fonts for the fallback patterns, with what each has, asked once a run on a thread
+/// of its own (a quarter of a second): drawing never waits on fontconfig. `wake` once they're in.
+pub fn start_listing(wake: Option<crate::engine::Waker>) {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let _ = std::thread::Builder::new().name("fonts".into()).spawn(move || {
+            let _ = LISTED.set(LISTS.map(list));
+            if let Some(w) = wake {
+                w();
+            }
+        });
+    });
+}
+
+fn list(pattern: &str) -> Vec<Listed> {
+    let Ok(o) = Command::new("fc-match").args(["-s", "-f", "%{file}|%{index}|%{charset}\n", pattern]).output() else { return Vec::new() };
+    String::from_utf8_lossy(&o.stdout)
         .lines()
         .filter_map(|l| {
-            let (f, i) = l.rsplit_once('|')?;
-            Some((f.to_string(), i.trim().parse().unwrap_or(0)))
+            let mut it = l.splitn(3, '|');
+            let (file, index, set) = (it.next()?, it.next()?, it.next()?);
+            let hex = |h: &str| u32::from_str_radix(h, 16).ok();
+            let has = set
+                .split_whitespace()
+                .filter_map(|r| match r.split_once('-') {
+                    Some((a, b)) => Some((hex(a)?, hex(b)?)),
+                    None => hex(r).map(|c| (c, c)),
+                })
+                .collect();
+            Some(Listed { file: file.to_string(), index: index.trim().parse().unwrap_or(0), has })
         })
-        .take(if sorted { 12 } else { 1 })
         .collect()
 }
 
@@ -180,11 +248,12 @@ impl Fonts {
             shelf_h: 0,
             overflowed: false,
             generation: crate::render::generation(),
+            missed_early: false,
         };
         let mut slots = [None; 4];
         for (n, style) in ["Regular", "Bold", "Italic", "Bold Italic"].iter().enumerate() {
             let pat = format!("{family}:style={style}");
-            slots[n] = fc_match(&pat, false).into_iter().next().and_then(|(p, i)| f.face_at(&p, i));
+            slots[n] = fc_match(&pat).and_then(|(p, i)| f.face_at(&p, i));
         }
         let regular = slots[0].or_else(|| f.face_at("/usr/share/fonts/TTF/DejaVuSansMono.ttf", 0)).unwrap_or_else(|| panic!("no usable monospace font (fc-match {family})"));
         // A style the family lacks is drawn in its regular face.
@@ -193,7 +262,7 @@ impl Fonts {
         let mut ui = [regular; 2];
         for (n, style) in ["Regular", "Bold"].iter().enumerate() {
             let pat = format!("sans-serif:style={style}");
-            if let Some((p, idx)) = fc_match(&pat, false).into_iter().next()
+            if let Some((p, idx)) = fc_match(&pat)
                 && let Some(i) = f.face_at_em(&p, idx, ui_em)
             {
                 ui[n] = i;
@@ -274,17 +343,20 @@ impl Fonts {
         if let Some(&f) = self.ui_fallback.get(&(ch, fi)) {
             return f;
         }
+        let Some(lists) = LISTED.get() else {
+            // (Not listed yet: drawn when it is.)
+            self.missed_early = true;
+            return fi;
+        };
         let em = self.faces[fi].em;
         let mut hit = fi;
-        'look: for pat in [format!("sans-serif:charset={:x}", ch as u32), format!("monospace:charset={:x}", ch as u32)] {
-            for (path, index) in fc_match(&pat, true) {
-                let Some(i) = self.face_at_em(&path, index, em) else { continue };
-                let f = &self.faces[i];
-                let id = f.font.glyph_id(ch);
-                if id != GlyphId(0) && f.font.outline(id).is_some() {
-                    hit = i;
-                    break 'look;
-                }
+        'look: for l in lists[1].iter().chain(&lists[0]).filter(|l| l.covers(ch)) {
+            let Some(i) = self.face_at_em(&l.file, l.index, em) else { continue };
+            let f = &self.faces[i];
+            let id = f.font.glyph_id(ch);
+            if id != GlyphId(0) && f.font.outline(id).is_some() {
+                hit = i;
+                break 'look;
             }
         }
         self.ui_fallback.insert((ch, fi), hit);
@@ -328,6 +400,17 @@ impl Fonts {
         (g, adv)
     }
 
+    /// Before a frame: once the fallback fonts are listed, what was drawn without them is drawn
+    /// again with them.
+    pub fn catch_up(&mut self) {
+        if self.missed_early && LISTED.get().is_some() {
+            self.missed_early = false;
+            self.fallback.clear();
+            self.ui_fallback.clear();
+            self.reset();
+        }
+    }
+
     fn reset(&mut self) {
         self.pixels.fill(0);
         for y in 0..4 {
@@ -358,10 +441,14 @@ impl Fonts {
         if let Some(&hit) = self.fallback.get(&ch) {
             return hit;
         }
-        let pat = format!("monospace:charset={:x}", ch as u32);
+        let Some(lists) = LISTED.get() else {
+            // (Not listed yet: drawn when it is.)
+            self.missed_early = true;
+            return None;
+        };
         let mut hit = None;
-        for (path, index) in fc_match(&pat, true) {
-            let Some(i) = self.face_at(&path, index) else { continue };
+        for l in lists[0].iter().filter(|l| l.covers(ch)) {
+            let Some(i) = self.face_at(&l.file, l.index) else { continue };
             // Bitmap-only fonts (colour emoji) have no outline to rasterise: skip them.
             let f = &self.faces[i];
             let id = f.font.glyph_id(ch);

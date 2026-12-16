@@ -488,6 +488,7 @@ fn main() {
             }
         })
     };
+    fonts::start_listing(Some(waker.clone()));
 
     // Later starts hand over to this one.
     let (host_tx, host_rx) = std::sync::mpsc::channel();
@@ -1044,6 +1045,7 @@ fn main() {
             Vec::new()
         };
         let side_hosts = if side_w > 0.0 { app.side_hosts() } else { Vec::new() };
+        app.fonts.catch_up();
         loop {
             r.begin(pw, ph);
             app.chrome.draw(&mut r, &mut app.fonts, &palette, pw as f32, ph as f32, app.scale, UI_PT / app.zoom, app.maximized, &tabs, app.current, side_w);
