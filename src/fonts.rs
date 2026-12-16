@@ -250,6 +250,15 @@ impl Fonts {
             generation: crate::render::generation(),
             missed_early: false,
         };
+        // What fontconfig picks for each face, asked all at once (each is a process): the first
+        // frame waits for the slowest, not for all of them in turn.
+        let patterns: Vec<String> =
+            ["Regular", "Bold", "Italic", "Bold Italic"].iter().map(|st| format!("{family}:style={st}")).chain(["Regular", "Bold"].iter().map(|st| format!("sans-serif:style={st}"))).collect();
+        std::thread::scope(|sc| {
+            for p in &patterns {
+                sc.spawn(move || fc_match(p));
+            }
+        });
         let mut slots = [None; 4];
         for (n, style) in ["Regular", "Bold", "Italic", "Bold Italic"].iter().enumerate() {
             let pat = format!("{family}:style={style}");
