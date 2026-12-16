@@ -9,7 +9,8 @@
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use serde_json::Value;
@@ -69,7 +70,7 @@ pub fn definition() -> Value {
 
 /// What Claude is told, and whether the call was wrong.
 pub fn reply(input: &Value) -> (String, bool) {
-    let g = Diagram::new(input);
+    let g = Diagram::new(input, Arc::new(|| {}));
     if g.boxes.is_empty() {
         return ("Nothing to show: give boxes.".into(), true);
     }
@@ -139,7 +140,30 @@ struct Kind {
 #[derive(Debug, Default)]
 struct View {
     copied: Option<(Instant, u8)>,
-    laid: Option<Laid>,
+    /// What's drawn: the last diagram laid whole (or, before there's one, its boxes alone).
+    shown: Option<Laid>,
+    /// Laid for the width it's drawn at now, its links being routed on a worker.
+    routing: Option<Box<Routing>>,
+}
+
+/// A diagram's boxes laid for a width, waiting on a worker for its links.
+#[derive(Debug)]
+struct Routing {
+    laid: Laid,
+    done: Arc<Mutex<Option<Routed>>>,
+    stop: Arc<AtomicBool>,
+}
+
+/// Each link's points, and where its label goes.
+type Routed = (Vec<Vec<(f32, f32)>>, Vec<Option<Rect>>);
+
+/// What wakes the window (a worker's links are routed).
+pub struct Wake(pub crate::engine::Waker);
+
+impl std::fmt::Debug for Wake {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Wake")
+    }
 }
 
 #[derive(Debug)]
@@ -155,6 +179,7 @@ pub struct Diagram {
     problems: Vec<String>,
     pub fit: Fit,
     view: Mutex<View>,
+    wake: Wake,
 }
 
 fn s(v: &Value, k: &str) -> String {
@@ -162,7 +187,8 @@ fn s(v: &Value, k: &str) -> String {
 }
 
 impl Diagram {
-    pub fn new(spec: &Value) -> Diagram {
+    /// `wake`: called when its links, routed on a worker, are ready to draw.
+    pub fn new(spec: &Value, wake: crate::engine::Waker) -> Diagram {
         let mut g = Diagram {
             spec: spec.clone(),
             title: s(spec, "title"),
@@ -173,6 +199,7 @@ impl Diagram {
             problems: Vec::new(),
             fit: Fit::default(),
             view: Mutex::new(View::default()),
+            wake: Wake(wake),
         };
         let mut more = 0;
         for v in spec.get("boxes").and_then(Value::as_array).into_iter().flatten() {
@@ -367,7 +394,7 @@ pub fn text(g: &Diagram) -> String {
 // ------------------------------------------------------------------------------- layout ---
 
 /// The layout at one width: every box's place, every link's way, the labels' places.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct Laid {
     /// What it was laid for: the width, and a unit's pixels.
     key: (u32, u32),
@@ -761,17 +788,52 @@ fn layout(d: &mut Desk, g: &Diagram, w: f32) -> Laid {
         }
     }
     laid.h = y + m;
-    route_all(d, g, &mut laid, w);
-    // Flush left, as the other panels are: the margin nothing was routed through goes.
-    let reach = d.u(5.0);
-    let left = laid.rects.iter().map(|r| r.x).chain(laid.paths.iter().flatten().map(|p| p.0 - reach)).chain(laid.labels.iter().flatten().map(|r| r.x)).fold(f32::MAX, f32::min);
-    let s = left.floor();
+    // Flush left, as the panels are, keeping a lane for links going round: rows narrower than
+    // the width were centred in it.
+    let left = laid.rects.iter().map(|r| r.x).fold(f32::MAX, f32::min);
+    let s = (left - mx).floor();
     if s.is_finite() && s > 0.0 {
         laid.rects.iter_mut().for_each(|r| r.x -= s);
-        laid.paths.iter_mut().flatten().for_each(|p| p.0 -= s);
-        laid.labels.iter_mut().flatten().for_each(|r| r.x -= s);
     }
+    laid.paths = vec![Vec::new(); g.links.len()];
+    laid.labels = vec![None; g.links.len()];
     laid
+}
+
+/// A link, for routing: from, to, from's row, to's row, its label's width (0: none).
+type RouteLink = (usize, usize, Option<usize>, Option<usize>, f32);
+
+/// What routing needs, its own (it's done on a worker): the boxes as laid, the links and their
+/// labels' widths, the desk's scale (for its units), and whether it's still wanted.
+struct RouteIn {
+    scale: f32,
+    w: f32,
+    h: f32,
+    rects: Vec<Rect>,
+    heads: Vec<(f32, f32)>,
+    rows: Vec<Vec<f32>>,
+    leaf: Vec<bool>,
+    links: Vec<RouteLink>,
+    stop: Arc<AtomicBool>,
+}
+
+impl RouteIn {
+    fn new(d: &mut Desk, g: &Diagram, laid: &Laid, w: f32, stop: Arc<AtomicBool>) -> RouteIn {
+        let links = g
+            .links
+            .iter()
+            .map(|l| {
+                let lw = if l.label.is_empty() { 0.0 } else { d.width(&plain(&l.label), desk::SMALL, true) + d.u(16.0) };
+                (l.from, l.to, l.from_row, l.to_row, lw)
+            })
+            .collect();
+        RouteIn { scale: d.s, w, h: laid.h, rects: laid.rects.clone(), heads: laid.heads.clone(), rows: laid.rows.clone(), leaf: g.boxes.iter().map(|b| b.kids.is_empty()).collect(), links, stop }
+    }
+
+    /// As the desk's `u`.
+    fn u(&self, v: f32) -> f32 {
+        (v * self.scale).round()
+    }
 }
 
 // ------------------------------------------------------------------------------ routing ---
@@ -785,12 +847,35 @@ struct Grid {
     blocked: Vec<bool>,
     extra: Vec<u32>,
     used: Vec<[u8; 2]>,
+    /// The searches' scratch, per (cell, way): cheapest cost, where from, which search set it.
+    best: Vec<u32>,
+    prev: Vec<u32>,
+    stamp: Vec<u32>,
+    stamp_now: u32,
+    /// The search's end ports, per cell: its way out of its box and what ending there costs.
+    end_stamp: Vec<u32>,
+    end_dir: Vec<u8>,
+    end_cost: Vec<u32>,
+    /// States looked at so far, by all its searches.
+    spent: usize,
 }
+
+/// How much the search's guess of what's left counts (above 1: fast, nearly the cheapest), and
+/// how many states it looks at before trying again pulled harder toward the goal.
+const GUESS: u32 = 2;
+const GUESS_HARD: u32 = 6;
+const BUDGET: usize = 20_000;
+/// States looked at for all of a diagram's links, past which each gets only a quick look (an
+/// elbow if that finds nothing): a few hundred milliseconds at most, however big it is.
+const ALL_BUDGET: usize = 1_500_000;
+
+/// How far round the two boxes (cells) a link's way is looked for first.
+const ROOM_AROUND: i32 = 16;
 
 /// Costs (× 4): a step, a turn, running along another link, crossing one.
 const STEP: u32 = 4;
 const TURN: u32 = 22;
-const ALONG: u32 = 30;
+const ALONG: u32 = 8;
 const ACROSS: u32 = 6;
 const NEAR: u32 = 3;
 const ON_EDGE: u32 = 8;
@@ -799,19 +884,35 @@ const ON_EDGE: u32 = 8;
 const DIRS: [(i32, i32); 4] = [(1, 0), (0, 1), (-1, 0), (0, -1)];
 
 impl Grid {
-    fn new(d: &Desk, g: &Diagram, laid: &Laid, w: f32) -> Grid {
-        let c = d.u(CELL).max(3.0);
-        let (nx, ny) = ((w / c).ceil() as usize + 1, (laid.h / c).ceil() as usize + 1);
-        let mut grid = Grid { c, nx, ny, blocked: vec![false; nx * ny], extra: vec![0; nx * ny], used: vec![[0, 0]; nx * ny] };
+    fn new(r: &RouteIn) -> Grid {
+        let c = r.u(CELL).max(3.0);
+        let (nx, ny) = ((r.w / c).ceil() as usize + 1, (r.h / c).ceil() as usize + 1);
+        let n = nx * ny;
+        let mut grid = Grid {
+            c,
+            nx,
+            ny,
+            blocked: vec![false; n],
+            extra: vec![0; n],
+            used: vec![[0, 0]; n],
+            best: vec![0; n * 4],
+            prev: vec![0; n * 4],
+            stamp: vec![0; n * 4],
+            stamp_now: 0,
+            end_stamp: vec![0; n],
+            end_dir: vec![0; n],
+            end_cost: vec![0; n],
+            spent: 0,
+        };
         let pad = c * 0.75;
-        for (k, b) in g.boxes.iter().enumerate() {
-            let r = laid.rects[k];
-            if b.kids.is_empty() {
+        for (k, &leaf) in r.leaf.iter().enumerate() {
+            let (heads, r) = (&r.heads, r.rects[k]);
+            if leaf {
                 grid.mark(Rect::new(r.x - pad, r.y - pad, r.w + 2.0 * pad, r.h + 2.0 * pad), |gr, i| gr.blocked[i] = true);
             } else {
                 // A group: its header is in the way; its edges cost a little to run along.
                 // (Only where its words are: a link can pass beside them.)
-                let (hh, hw) = laid.heads[k];
+                let (hh, hw) = heads[k];
                 grid.mark(Rect::new(r.x, r.y, hw.min(r.w), hh), |gr, i| gr.blocked[i] = true);
                 let e = c * 0.6;
                 for edge in [
@@ -906,65 +1007,101 @@ impl Grid {
 
     /// The cheapest way from a start port to an end one (turns, running along other links and
     /// hugging boxes cost): its cells, with the first and last ports' ways out of their boxes.
-    fn way(&self, starts: &[(usize, usize, u32)], ends: &[(usize, usize, u32)], goal: Rect) -> Option<(Vec<usize>, usize, usize)> {
-        let n = self.nx * self.ny;
-        let mut ends_at: HashMap<usize, (usize, u32)> = HashMap::new();
+    /// Looked for near the two boxes first (where nearly every way is), then anywhere.
+    fn way(&mut self, starts: &[(usize, usize, u32)], ends: &[(usize, usize, u32)], goal: Rect) -> Option<(Vec<usize>, usize, usize)> {
+        let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+        for &(i, _, _) in starts.iter().chain(ends) {
+            let (x, y) = ((i % self.nx) as i32, (i / self.nx) as i32);
+            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+        }
+        let all = (0, 0, self.nx as i32 - 1, self.ny as i32 - 1);
+        let near = (x0 - ROOM_AROUND, y0 - ROOM_AROUND, x1 + ROOM_AROUND, y1 + ROOM_AROUND);
+        let near = (near.0.max(0), near.1.max(0), near.2.min(all.2), near.3.min(all.3));
+        // Then, past its budget (corridors full, the way round long), pulled harder toward the
+        // goal: a fair way soon rather than the best one late.
+        let cells = |w: (i32, i32, i32, i32)| ((w.2 - w.0 + 1) * (w.3 - w.1 + 1)) as usize;
+        // The whole diagram's budget spent (a big one, its ways crowded): a quick look only.
+        if self.spent > ALL_BUDGET {
+            return self.search(starts, ends, goal, near, GUESS_HARD, BUDGET / 4);
+        }
+        self.search(starts, ends, goal, near, GUESS, BUDGET.min(cells(near) * 6))
+            .or_else(|| self.search(starts, ends, goal, near, GUESS_HARD, cells(near) * 2))
+            .or_else(|| if near == all { None } else { self.search(starts, ends, goal, all, GUESS_HARD, cells(all) * 2) })
+    }
+
+    /// A* over (cell, way going) within `win` (cells, both ends in it), its guess weighted
+    /// toward the goal: a way that's nearly the cheapest, found fast.
+    #[allow(clippy::too_many_arguments)]
+    fn search(&mut self, starts: &[(usize, usize, u32)], ends: &[(usize, usize, u32)], goal: Rect, win: (i32, i32, i32, i32), guess: u32, budget: usize) -> Option<(Vec<usize>, usize, usize)> {
+        // This search's marks (the scratch is the grid's, kept between links).
+        self.stamp_now = self.stamp_now.wrapping_add(1);
+        if self.stamp_now == 0 {
+            self.stamp.fill(0);
+            self.end_stamp.fill(0);
+            self.stamp_now = 1;
+        }
+        let now = self.stamp_now;
         for &(i, dir, cost) in ends {
-            let e = ends_at.entry(i).or_insert((dir, cost));
-            if cost < e.1 {
-                *e = (dir, cost);
+            if self.end_stamp[i] != now || cost < self.end_cost[i] {
+                (self.end_stamp[i], self.end_dir[i], self.end_cost[i]) = (now, dir as u8, cost);
             }
         }
+        let (c, nx) = (self.c, self.nx);
         let h = |i: usize| -> u32 {
-            let (x, y) = self.mid(i);
+            let (x, y) = (((i % nx) as f32 + 0.5) * c, ((i / nx) as f32 + 0.5) * c);
             let dx = (goal.x - x).max(x - goal.r()).max(0.0);
             let dy = (goal.y - y).max(y - goal.b()).max(0.0);
-            (((dx + dy) / self.c).max(1.0) as u32 - 1) * STEP
+            (((dx + dy) / c).max(1.0) as u32 - 1) * STEP * guess
         };
-        let mut best = vec![u32::MAX; n * 4];
-        let mut prev = vec![u32::MAX; n * 4];
+        // The queue: (cost so far + guess) above the state, smallest first.
+        let key = |f: u32, s: usize| Reverse(((f as u64) << 32) | s as u64);
         let mut heap = BinaryHeap::new();
         for &(i, dir, cost) in starts {
             let s = i * 4 + dir;
-            if cost < best[s] {
-                best[s] = cost;
-                heap.push(Reverse((cost + h(i), cost, s as u32)));
+            if self.stamp[s] != now || cost < self.best[s] {
+                (self.stamp[s], self.best[s], self.prev[s]) = (now, cost, u32::MAX);
+                heap.push(key(cost + h(i), s));
             }
         }
         let mut popped = 0usize;
-        while let Some(Reverse((_, cost, s))) = heap.pop() {
-            let s = s as usize;
-            if cost > best[s] {
+        while let Some(Reverse(k)) = heap.pop() {
+            let s = (k & 0xffff_ffff) as usize;
+            let (i, dir) = (s / 4, s % 4);
+            let cost = self.best[s];
+            // (Queued again since, cheaper: this one's stale.)
+            if (k >> 32) as u32 != cost + h(i) {
                 continue;
             }
             popped += 1;
-            if popped > n * 6 {
+            self.spent += 1;
+            if popped > budget {
                 return None;
             }
-            let (i, dir) = (s / 4, s % 4);
             // Reached only going into the box (against its port's way out): an arrowhead
             // on a line that comes in sideways reads as a broken corner.
-            if let Some(&(edir, _)) = ends_at.get(&i)
-                && dir == (edir + 2) % 4
-            {
+            if self.end_stamp[i] == now && dir == (self.end_dir[i] as usize + 2) % 4 {
                 let mut cells = vec![i];
                 let mut at = s;
-                while prev[at] != u32::MAX {
-                    at = prev[at] as usize;
+                while self.prev[at] != u32::MAX {
+                    at = self.prev[at] as usize;
                     cells.push(at / 4);
                 }
                 cells.reverse();
                 let first = starts.iter().find(|p| p.0 == cells[0]).map_or(dir, |p| p.1);
-                return Some((cells, first, edir));
+                return Some((cells, first, self.end_dir[i] as usize));
             }
             let (x, y) = ((i % self.nx) as i32, (i / self.nx) as i32);
             // A start port is left straight out, so its dot isn't on a corner.
-            let leaving = prev[s] == u32::MAX;
+            let leaving = self.prev[s] == u32::MAX;
             for (nd, &(dx, dy)) in DIRS.iter().enumerate() {
                 if nd == (dir + 2) % 4 || (leaving && nd != dir) {
                     continue;
                 }
-                let Some(j) = self.at(x + dx, y + dy) else { continue };
+                let (jx, jy) = (x + dx, y + dy);
+                if jx < win.0 || jy < win.1 || jx > win.2 || jy > win.3 {
+                    continue;
+                }
+                let j = jy as usize * self.nx + jx as usize;
                 if self.blocked[j] {
                     continue;
                 }
@@ -977,15 +1114,14 @@ impl Grid {
                 if u[1 - axis] > 0 {
                     step += ACROSS;
                 }
-                if let Some(&(_, ec)) = ends_at.get(&j) {
-                    step += ec;
+                if self.end_stamp[j] == now {
+                    step += self.end_cost[j];
                 }
                 let nc = cost + step;
                 let ns = j * 4 + nd;
-                if nc < best[ns] {
-                    best[ns] = nc;
-                    prev[ns] = s as u32;
-                    heap.push(Reverse((nc + h(j), nc, ns as u32)));
+                if self.stamp[ns] != now || nc < self.best[ns] {
+                    (self.stamp[ns], self.best[ns], self.prev[ns]) = (now, nc, s as u32);
+                    heap.push(key(nc + h(j), ns));
                 }
             }
         }
@@ -1032,27 +1168,31 @@ fn corners(pts: Vec<(f32, f32)>) -> Vec<(f32, f32)> {
     out
 }
 
-fn route_all(d: &mut Desk, g: &Diagram, laid: &mut Laid, w: f32) {
-    let mut grid = Grid::new(d, g, laid, w);
+/// Every link's way round the boxes, and its label's place; None if it stopped being wanted.
+fn route(r: &RouteIn) -> Option<Routed> {
+    let mut grid = Grid::new(r);
     let mid = |r: Rect| (r.x + r.w / 2.0, r.y + r.h / 2.0);
     // Shorter links first: the plain ones get the straight ways.
-    let mut order: Vec<usize> = (0..g.links.len()).collect();
-    let dist = |l: &Link| {
-        let (a, b) = (mid(laid.rects[l.from]), mid(laid.rects[l.to]));
+    let mut order: Vec<usize> = (0..r.links.len()).collect();
+    let dist = |k: usize| {
+        let (a, b) = (mid(r.rects[r.links[k].0]), mid(r.rects[r.links[k].1]));
         (a.0 - b.0).abs() + (a.1 - b.1).abs()
     };
-    order.sort_by(|&a, &b| dist(&g.links[a]).total_cmp(&dist(&g.links[b])));
-    laid.paths = vec![Vec::new(); g.links.len()];
+    order.sort_by(|&a, &b| dist(a).total_cmp(&dist(b)));
+    let mut paths = vec![Vec::new(); r.links.len()];
     for k in order {
-        let l = &g.links[k];
-        let (ra, rb) = (laid.rects[l.from], laid.rects[l.to]);
-        let row = |b: usize, r: Option<usize>| r.and_then(|r| laid.rows[b].get(r).copied());
-        let (rya, ryb) = (row(l.from, l.from_row), row(l.to, l.to_row));
+        if r.stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        let (from, to, from_row, to_row, _) = r.links[k];
+        let (ra, rb) = (r.rects[from], r.rects[to]);
+        let row = |b: usize, n: Option<usize>| n.and_then(|n| r.rows[b].get(n).copied());
+        let (rya, ryb) = (row(from, from_row), row(to, to_row));
         let toward_b = (rb.x + rb.w / 2.0, ryb.unwrap_or(rb.y + rb.h / 2.0));
         let toward_a = (ra.x + ra.w / 2.0, rya.unwrap_or(ra.y + ra.h / 2.0));
         let starts = grid.ports(ra, rya, toward_b);
         let ends = grid.ports(rb, ryb, toward_a);
-        let path = match grid.way(&starts, &ends, rb) {
+        paths[k] = match grid.way(&starts, &ends, rb) {
             Some((cells, out_a, out_b)) => {
                 let mut pts = vec![edge(ra, grid.mid(cells[0]), out_a)];
                 pts.extend(cells.iter().map(|&i| grid.mid(i)));
@@ -1072,58 +1212,56 @@ fn route_all(d: &mut Desk, g: &Diagram, laid: &mut Laid, w: f32) {
                 }
             }
         };
-        laid.paths[k] = path;
     }
-    place_labels(d, g, laid, w);
+    let labels = place_labels(r, &paths);
+    Some((paths, labels))
 }
 
 /// Each label beside its link's longest run that has room for it (out of every box and other
 /// label), else on its line.
-fn place_labels(d: &mut Desk, g: &Diagram, laid: &mut Laid, w: f32) {
-    let lh = d.u(20.0);
-    let mut taken: Vec<Rect> = g.boxes.iter().enumerate().filter(|(_, b)| b.kids.is_empty()).map(|(k, _)| laid.rects[k]).collect();
-    taken.extend(g.boxes.iter().enumerate().filter(|(_, b)| !b.kids.is_empty()).map(|(k, _)| Rect::new(laid.rects[k].x, laid.rects[k].y, laid.heads[k].1.min(laid.rects[k].w), laid.heads[k].0)));
-    let mut labels = vec![None; g.links.len()];
-    for (k, l) in g.links.iter().enumerate() {
-        if l.label.is_empty() {
+fn place_labels(r: &RouteIn, paths: &[Vec<(f32, f32)>]) -> Vec<Option<Rect>> {
+    let (w, lh, near) = (r.w, r.u(20.0), r.u(3.0));
+    let mut taken: Vec<Rect> = (0..r.rects.len()).filter(|&k| r.leaf[k]).map(|k| r.rects[k]).collect();
+    taken.extend((0..r.rects.len()).filter(|&k| !r.leaf[k]).map(|k| Rect::new(r.rects[k].x, r.rects[k].y, r.heads[k].1.min(r.rects[k].w), r.heads[k].0)));
+    let mut labels = vec![None; r.links.len()];
+    for (k, &(_, _, _, _, lw)) in r.links.iter().enumerate() {
+        if lw <= 0.0 {
             continue;
         }
-        let lw = d.width(&plain(&l.label), desk::SMALL, true) + d.u(16.0);
-        let path = &laid.paths[k];
-        let mut runs: Vec<((f32, f32), (f32, f32))> = path.windows(2).map(|p| (p[0], p[1])).collect();
+        let mut runs: Vec<((f32, f32), (f32, f32))> = paths[k].windows(2).map(|p| (p[0], p[1])).collect();
         runs.sort_by(|a, b| {
             let len = |r: &((f32, f32), (f32, f32))| (r.0.0 - r.1.0).abs() + (r.0.1 - r.1.1).abs();
             len(b).total_cmp(&len(a))
         });
-        let free = |r: &Rect, taken: &[Rect]| r.x >= 0.0 && r.r() <= w && taken.iter().all(|t| r.and(&t.inset(-d.u(3.0), -d.u(3.0))).w <= 0.0 || r.and(&t.inset(-d.u(3.0), -d.u(3.0))).h <= 0.0);
+        let free = |q: &Rect, taken: &[Rect]| q.x >= 0.0 && q.r() <= w && taken.iter().all(|t| q.and(&t.inset(-near, -near)).w <= 0.0 || q.and(&t.inset(-near, -near)).h <= 0.0);
         let mut at = None;
         for &(a, b) in &runs {
             let (mx, my) = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
             let cands = if (a.1 - b.1).abs() < 0.01 {
-                if (a.0 - b.0).abs() < lw + d.u(8.0) {
+                if (a.0 - b.0).abs() < lw + r.u(8.0) {
                     continue;
                 }
-                vec![Rect::new(mx - lw / 2.0, my - lh / 2.0, lw, lh), Rect::new(mx - lw / 2.0, my - lh - d.u(4.0), lw, lh)]
+                vec![Rect::new(mx - lw / 2.0, my - lh / 2.0, lw, lh), Rect::new(mx - lw / 2.0, my - lh - r.u(4.0), lw, lh)]
             } else {
-                if (a.1 - b.1).abs() < lh + d.u(6.0) {
+                if (a.1 - b.1).abs() < lh + r.u(6.0) {
                     continue;
                 }
-                vec![Rect::new(mx + d.u(6.0), my - lh / 2.0, lw, lh), Rect::new(mx - d.u(6.0) - lw, my - lh / 2.0, lw, lh), Rect::new(mx - lw / 2.0, my - lh / 2.0, lw, lh)]
+                vec![Rect::new(mx + r.u(6.0), my - lh / 2.0, lw, lh), Rect::new(mx - r.u(6.0) - lw, my - lh / 2.0, lw, lh), Rect::new(mx - lw / 2.0, my - lh / 2.0, lw, lh)]
             };
-            if let Some(r) = cands.into_iter().find(|r| free(r, &taken)) {
-                at = Some(r);
+            if let Some(q) = cands.into_iter().find(|q| free(q, &taken)) {
+                at = Some(q);
                 break;
             }
         }
-        let r = at.unwrap_or_else(|| {
+        let q = at.unwrap_or_else(|| {
             let (a, b) = runs.first().copied().unwrap_or(((0.0, 0.0), (0.0, 0.0)));
             let (mx, my) = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
             Rect::new((mx - lw / 2.0).clamp(0.0, (w - lw).max(0.0)), my - lh / 2.0, lw, lh)
         });
-        taken.push(r);
-        labels[k] = Some(r);
+        taken.push(q);
+        labels[k] = Some(q);
     }
-    laid.labels = labels;
+    labels
 }
 
 // ------------------------------------------------------------------------------ drawing ---
@@ -1231,12 +1369,56 @@ fn lay(d: &mut Desk, g: &Diagram, x: f32, top: f32, w: f32, mouse: Option<(f32, 
     copy::buttons(d, x + w, y, view.copied, mouse, false, hit);
     let oy = y + d.u(30.0) + d.u(4.0);
     let key = (w.to_bits(), d.u(100.0).to_bits());
-    if view.laid.as_ref().is_none_or(|laid| laid.key != key) {
+    // Links routed since: what's drawn now.
+    let routed = view.routing.as_ref().and_then(|r| r.done.lock().ok()?.take());
+    if let Some((paths, labels)) = routed
+        && let Some(r) = view.routing.take()
+    {
+        view.shown = Some(Laid { paths, labels, ..r.laid });
+    }
+    let wanted = view.routing.as_ref().map(|r| r.laid.key).or(view.shown.as_ref().map(|l| l.key));
+    if wanted != Some(key) {
+        // Laid for this width: its boxes now (here: they're measured in the window's fonts),
+        // its links on a worker. Until they're done the last whole diagram stays (or, the
+        // first time, its boxes alone).
+        if let Some(r) = view.routing.take() {
+            r.stop.store(true, Ordering::Relaxed);
+        }
         let mut laid = layout(d, g, w);
         laid.key = key;
-        view.laid = Some(laid);
+        if g.links.is_empty() {
+            view.shown = Some(laid);
+        } else {
+            let stop = Arc::new(AtomicBool::new(false));
+            let input = RouteIn::new(d, g, &laid, w, stop.clone());
+            let done = Arc::new(Mutex::new(None));
+            let (into, wake) = (done.clone(), g.wake.0.clone());
+            let work = move || {
+                if let Some(r) = route(&input)
+                    && let Ok(mut d) = into.lock()
+                {
+                    *d = Some(r);
+                    drop(d);
+                    wake();
+                }
+            };
+            if std::thread::Builder::new().name("diagram".into()).spawn(work).is_err() {
+                // (No thread to be had: done here.)
+                let input = RouteIn::new(d, g, &laid, w, stop.clone());
+                if let Some((paths, labels)) = route(&input) {
+                    laid.paths = paths;
+                    laid.labels = labels;
+                }
+                view.shown = Some(laid);
+            } else {
+                if view.shown.is_none() {
+                    view.shown = Some(laid.clone());
+                }
+                view.routing = Some(Box::new(Routing { laid, done, stop }));
+            }
+        }
     }
-    let Some(laid) = view.laid.as_ref() else { return d.u(40.0) };
+    let Some(laid) = view.shown.as_ref() else { return d.u(40.0) };
     let at = |r: Rect| Rect::new(x + r.x, oy + r.y, r.w, r.h);
     // What the pointer is on: the innermost box under it, and every box in that.
     let lit: Vec<usize> = mouse
@@ -1375,6 +1557,14 @@ fn lay(d: &mut Desk, g: &Diagram, x: f32, top: f32, w: f32, mouse: Option<(f32, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Laid whole, here: its boxes, then its links.
+    fn whole(d: &mut Desk, g: &Diagram, w: f32) -> Laid {
+        let mut laid = layout(d, g, w);
+        let (paths, labels) = route(&RouteIn::new(d, g, &laid, w, Arc::new(AtomicBool::new(false)))).expect("not stopped");
+        (laid.paths, laid.labels) = (paths, labels);
+        laid
+    }
     use crate::desk::Look;
 
     fn sample() -> Value {
@@ -1399,7 +1589,7 @@ mod tests {
 
     #[test]
     fn it_reads_boxes_in_boxes_and_links_by_id_title_and_row() {
-        let g = Diagram::new(&sample());
+        let g = Diagram::new(&sample(), Arc::new(|| {}));
         assert_eq!(g.boxes.iter().map(|b| b.title.as_str()).collect::<Vec<_>>(), ["Editor", "Compile worker", "Audio thread", "Clock::advance", "Plan::run", "Backends", "JACK", "offline.rs"]);
         assert_eq!((g.tops.clone(), g.boxes[2].kids.clone(), g.boxes[6].top), (vec![0, 1, 2, 5], vec![3, 4], 3));
         assert_eq!(g.links.len(), 3);
@@ -1413,7 +1603,7 @@ mod tests {
 
     #[test]
     fn copies_as_text() {
-        let g = Diagram::new(&sample());
+        let g = Diagram::new(&sample(), Arc::new(|| {}));
         let t = text(&g);
         assert!(t.starts_with("Engine\n\nEditor — UI thread\n  · Document: codename-core\n"), "{t}");
         assert!(t.contains("  Plan::run (dashed)\n") && t.contains("  Compile worker (compile()) → Plan::run: Box<Plan> [lock-free]\n") && t.contains("  JACK ↔ Clock::advance [lock-free]\n"), "{t}");
@@ -1425,11 +1615,11 @@ mod tests {
 
     #[test]
     fn boxes_are_laid_without_overlapping_and_links_go_round_them() {
-        let g = Diagram::new(&sample());
+        let g = Diagram::new(&sample(), Arc::new(|| {}));
         let mut f = desk::test_fonts();
         let mut d = Desk::new(&mut f, look(), 1.0);
         for w in [1100.0, 700.0, 380.0] {
-            let laid = layout(&mut d, &g, w);
+            let laid = whole(&mut d, &g, w);
             // Every box inside the width, inside what it's in, apart from its siblings.
             let parent = |k: usize| g.boxes.iter().position(|b| b.kids.contains(&k));
             for (k, b) in g.boxes.iter().enumerate() {
@@ -1470,17 +1660,65 @@ mod tests {
 
     #[test]
     fn it_draws_on_the_page_with_no_card_behind_it() {
-        let g = Diagram::new(&sample());
+        let woken = Arc::new(AtomicBool::new(false));
+        let w2 = woken.clone();
+        let g = Diagram::new(&sample(), Arc::new(move || w2.store(true, Ordering::SeqCst)));
         let mut f = desk::test_fonts();
         let mut d = Desk::new(&mut f, look(), 1.0);
+        // Its boxes at once; its links once a worker has routed them (the window woken).
+        let texts = |d: &Desk| -> Vec<String> { d.ops.iter().filter_map(|o| if let desk::Op::Text { s, .. } = o { Some(s.clone()) } else { None }).collect() };
+        lay(&mut d, &g, 0.0, 0.0, 900.0, None, &mut |_, _| {});
+        assert!(texts(&d).iter().any(|t| t.contains("Compile worker")) && !texts(&d).iter().any(|t| t.contains("Box<Plan>")), "boxes first, no labels yet");
+        let t0 = Instant::now();
+        while !woken.load(Ordering::SeqCst) {
+            assert!(t0.elapsed() < std::time::Duration::from_secs(10), "routed and woken");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        d.ops.clear();
         let h = lay(&mut d, &g, 0.0, 0.0, 900.0, None, &mut |_, _| {});
         assert!(h > 200.0);
-        let texts: Vec<String> = d.ops.iter().filter_map(|o| if let desk::Op::Text { s, .. } = o { Some(s.clone()) } else { None }).collect();
+        let texts = texts(&d);
         for want in ["Editor", "Compile worker", "Audio thread", "JACK", "job", "Box<Plan>", "rtrb queue"] {
             assert!(texts.iter().any(|t| t.contains(want)), "{want} in {texts:?}");
         }
         // Nothing as wide as the panel is filled behind it all.
         let wide = d.ops.iter().any(|o| matches!(o, desk::Op::Fill { r, .. } if r.w >= 880.0 && r.h >= h * 0.8));
         assert!(!wide, "a card behind the diagram");
+    }
+
+    /// How long laying out takes (its boxes, on the window's thread; its links, on a worker),
+    /// from a diagram as big as Claude might send to the most it may: run by hand, in release.
+    #[test]
+    #[ignore]
+    fn how_long_laying_out_takes() {
+        for (groups, per, links) in [(4usize, 5usize, 15usize), (6, 6, 40), (8, 6, 80), (15, 9, 200)] {
+            let mut boxes = Vec::new();
+            for gi in 0..groups {
+                let kids: Vec<serde_json::Value> = (0..per)
+                    .map(|k| serde_json::json!({"id": format!("b{gi}_{k}"), "title": format!("Service {gi}.{k}"), "note": "does a thing here", "rows": [["port", "8080 tcp"], ["db", "postgres"]]}))
+                    .collect();
+                boxes.push(serde_json::json!({"id": format!("g{gi}"), "title": format!("Group {gi}"), "boxes": kids, "row": gi / 2}));
+            }
+            let n = groups * per;
+            let ls: Vec<serde_json::Value> = (0..links)
+                .map(|i| {
+                    let a = (i * 7) % n;
+                    let b = (i * 13 + 5) % n;
+                    serde_json::json!({"from": format!("b{}_{}", a / per, a % per), "to": format!("b{}_{}", b / per, b % per), "label": if i % 3 == 0 { "calls" } else { "" }})
+                })
+                .collect();
+            let g = Diagram::new(&serde_json::json!({"title": "big", "boxes": boxes, "links": ls}), Arc::new(|| {}));
+            let mut f = desk::test_fonts();
+            let mut d = Desk::new(&mut f, look(), 1.0);
+            for w in [1400.0f32, 900.0] {
+                let t0 = std::time::Instant::now();
+                let laid = layout(&mut d, &g, w);
+                let boxes = t0.elapsed();
+                let input = RouteIn::new(&mut d, &g, &laid, w, Arc::new(AtomicBool::new(false)));
+                let t1 = std::time::Instant::now();
+                let _ = route(&input);
+                eprintln!("{} boxes {} links at {w}: boxes {boxes:?}, links {:?}", g.boxes.len(), g.links.len(), t1.elapsed());
+            }
+        }
     }
 }

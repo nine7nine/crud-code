@@ -1501,7 +1501,7 @@ impl Session {
                 && b.tool.as_deref() == Some(crate::diagram::TOOL)
                 && let Some(input) = &b.input
             {
-                b.panel = Some(std::sync::Arc::new(crate::panel::Panel::Diagram(crate::diagram::Diagram::new(input))));
+                b.panel = Some(std::sync::Arc::new(crate::panel::Panel::Diagram(crate::diagram::Diagram::new(input, self.wake.clone()))));
             }
             // So is a table given its rows (one from a file would need reading again).
             if b.kind == Kind::Result
@@ -2123,7 +2123,7 @@ impl Session {
                 let args = &m["params"]["arguments"];
                 let (text, bad) = crate::diagram::reply(args);
                 if !bad {
-                    let (key, p) = (crate::panel::key("show_diagram", args), std::sync::Arc::new(crate::panel::Panel::Diagram(crate::diagram::Diagram::new(args))));
+                    let (key, p) = (crate::panel::key("show_diagram", args), std::sync::Arc::new(crate::panel::Panel::Diagram(crate::diagram::Diagram::new(args, self.wake.clone()))));
                     self.share(&key, &p);
                     self.panels.insert(key, p);
                 }

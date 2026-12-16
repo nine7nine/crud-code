@@ -66,7 +66,7 @@ impl Panel {
             "profile" => Panel::Profile(de(d)?),
             "man" => Panel::Man(crate::manpage::Shown::new(de(d)?)),
             "tree" => Panel::Tree(crate::tree::Tree::new(d)),
-            "diagram" => Panel::Diagram(crate::diagram::Diagram::new(d)),
+            "diagram" => Panel::Diagram(crate::diagram::Diagram::new(d, wake)),
             "processes" => Panel::Processes(std::sync::Arc::new(crate::procs::Live::remote(d, fetch, wake)?)),
             _ => return None,
         })
@@ -358,7 +358,7 @@ mod tests {
         assert!(matches!(trip(&Panel::Problems(crate::problems::Shown::new(crate::problems::Found::default())), none()), Panel::Problems(_)));
         assert!(matches!(trip(&Panel::Sanitizer(crate::sanitizer::Shown::new(crate::sanitizer::Log::default())), none()), Panel::Sanitizer(_)));
         let spec = serde_json::json!({"title": "Web", "boxes": [{"id": "a", "title": "nginx"}, {"id": "b", "title": "app"}], "links": [{"from": "a", "to": "b", "label": "proxy"}]});
-        let Panel::Diagram(g) = trip(&Panel::Diagram(crate::diagram::Diagram::new(&spec)), none()) else { panic!() };
+        let Panel::Diagram(g) = trip(&Panel::Diagram(crate::diagram::Diagram::new(&spec, wake.clone())), none()) else { panic!() };
         let crate::copy::Clip::Text(text) = crate::diagram::clip(&g) else { panic!("copied as text") };
         assert!(g.spec == spec && text.contains("app") && text.contains("proxy"), "{text}");
         // Processes: what's there, then its figures asked from there while it's shown.
