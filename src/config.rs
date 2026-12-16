@@ -201,6 +201,7 @@ pub const TOOLS: &[&str] = &[
     "show_problems",
     "show_sanitizer",
     "show_profile",
+    "show_bench",
     "show_processes",
     "show_packages",
     "show_system",

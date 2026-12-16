@@ -788,7 +788,7 @@ fn val_w(d: &mut Desk, v: &Val) -> f32 {
         parts.push(d.u(16.0));
     }
     if v.bar.is_some() {
-        parts.push(d.u(64.0));
+        parts.push(d.u(CELL_BAR));
     }
     if !v.spark.is_empty() {
         parts.push(spark_w(d, v.spark.len()));
@@ -808,7 +808,7 @@ fn val_lead(d: &Desk, v: &Val) -> f32 {
         w += d.u(16.0) + gap;
     }
     if v.bar.is_some() {
-        w += d.u(64.0) + gap;
+        w += d.u(CELL_BAR) + gap;
     }
     if !v.spark.is_empty() {
         w += spark_w(d, v.spark.len()) + gap;
@@ -828,9 +828,9 @@ fn val_lines(d: &mut Desk, v: &Val, w: f32, right: bool) -> usize {
 /// A cell at x, its first line centred on `cy`, `w` wide (set right if `right` and it fits): its
 /// text wraps, a line apart.
 #[allow(clippy::too_many_arguments)]
-fn draw_val(d: &mut Desk, x: f32, cy: f32, w: f32, v: &Val, right: bool, fg: u32, bp: f32) {
+fn draw_val(d: &mut Desk, x: f32, cy: f32, w: f32, bw: f32, v: &Val, right: bool, fg: u32, bp: f32) {
     let l = d.look;
-    let need = val_w(d, v);
+    let need = val_w(d, v) + if v.bar.is_some() { bw - d.u(CELL_BAR) } else { 0.0 };
     let gap = d.u(8.0);
     let mut cx = if right && need < w { x + w - need } else { x };
     let c = v.status.map_or(l.accent, |s| s.colour(&l));
@@ -839,8 +839,8 @@ fn draw_val(d: &mut Desk, x: f32, cy: f32, w: f32, v: &Val, right: bool, fg: u32
         cx += d.u(16.0) + gap;
     }
     if let Some(f) = v.bar {
-        bar(d, cx, cy, d.u(64.0), d.u(6.0), f, c);
-        cx += d.u(64.0) + gap;
+        bar(d, cx, cy, bw, d.u(6.0), f, c);
+        cx += bw + gap;
     }
     if !v.spark.is_empty() {
         spark(d, cx, cy, d.u(16.0), &v.spark, desk::mix(c, l.card, 0.15));
@@ -1132,9 +1132,10 @@ fn lay(d: &mut Desk, rep: &Report, x: f32, top: f32, w: f32, mouse: Option<(f32,
     let mark = d.ops.len();
     let mut y = card_top;
     let mut rooms = Vec::new();
+    let cols = shared_cols(d, rep, &shown, w);
     for (j, &k) in shown.iter().enumerate() {
         let open = (alone || rep.sections[k].open) != flipped.contains(&k);
-        y = section(d, &rep.sections[k], k, HUES[j % HUES.len()], x, y, w, open.then_some(offs[k]), lead, mouse, hit, &mut rooms);
+        y = section(d, &rep.sections[k], k, HUES[j % HUES.len()], x, y, w, open.then_some(offs[k]), lead, cols[k].as_deref(), mouse, hit, &mut rooms);
     }
     if let Ok(mut v) = rep.view.lock() {
         for (k, most) in rooms {
@@ -1215,6 +1216,7 @@ fn section(
     w: f32,
     open: Option<f32>,
     lead: f32,
+    cols: Option<&[Col]>,
     mouse: Option<(f32, f32)>,
     hit: &mut dyn FnMut(Rect, Act),
     rooms: &mut Vec<(usize, f32)>,
@@ -1241,7 +1243,7 @@ fn section(
     if open {
         // (Under its title, and as far in.)
         let inset = if s.title.is_empty() { 0.0 } else { tx - ix };
-        y = contents(d, s, k, x + inset, y, w - inset, off, mouse, hit, rooms);
+        y = contents(d, s, k, x + inset, y, w - inset, off, cols, mouse, hit, rooms);
     }
     y
 }
@@ -1250,7 +1252,19 @@ fn section(
 /// and bars; a long one's in a window as tall as its first SHOWN, scrolled `off` (a table's
 /// names stay over it), how far it can go put in `rooms`. The y after it.
 #[allow(clippy::too_many_arguments)]
-fn contents(d: &mut Desk, s: &Section, k: usize, x: f32, top: f32, w: f32, off: f32, mouse: Option<(f32, f32)>, hit: &mut dyn FnMut(Rect, Act), rooms: &mut Vec<(usize, f32)>) -> f32 {
+fn contents(
+    d: &mut Desk,
+    s: &Section,
+    k: usize,
+    x: f32,
+    top: f32,
+    w: f32,
+    off: f32,
+    cols: Option<&[Col]>,
+    mouse: Option<(f32, f32)>,
+    hit: &mut dyn FnMut(Rect, Act),
+    rooms: &mut Vec<(usize, f32)>,
+) -> f32 {
     let l = d.look;
     let pad = d.u(PAD);
     let bp = pitch(d, desk::BODY);
@@ -1274,7 +1288,7 @@ fn contents(d: &mut Desk, s: &Section, k: usize, x: f32, top: f32, w: f32, off: 
     // A long table alone: its names stay put over its rows.
     let names_apart = long && s.bullets.is_empty() && !s.columns.is_empty();
     if names_apart {
-        y = table(d, s, x, y, w, true, false, 0, mouse).0;
+        y = table(d, s, cols, x, y, w, true, false, 0, mouse).0;
     }
     let win_top = y;
     let mark = d.ops.len();
@@ -1302,7 +1316,7 @@ fn contents(d: &mut Desk, s: &Section, k: usize, x: f32, top: f32, w: f32, off: 
         if !s.bullets.is_empty() {
             y += d.u(6.0);
         }
-        let (ny, at) = table(d, s, x, y, w, !names_apart, true, SHOWN.saturating_sub(count), m);
+        let (ny, at) = table(d, s, cols, x, y, w, !names_apart, true, SHOWN.saturating_sub(count), m);
         y = ny;
         cut = cut.or(at);
         count += s.rows.len();
@@ -1351,7 +1365,7 @@ fn contents(d: &mut Desk, s: &Section, k: usize, x: f32, top: f32, w: f32, off: 
             let t = d.fit(&plain(&n.text), desk::BODY, n.parent, (ix + iw - vw - d.u(16.0) - tx).max(d.u(30.0)));
             d.text(tx, cy, &t, desk::BODY, n.parent, if n.depth == 0 { l.fg } else { soft });
             if vw > 0.0 {
-                draw_val(d, ix + iw - vw, cy, vw, &n.value, true, soft, lp);
+                draw_val(d, ix + iw - vw, cy, vw, d.u(CELL_BAR), &n.value, true, soft, lp);
             }
             y += rh;
             count += 1;
@@ -1521,6 +1535,80 @@ fn col_widths(d: &mut Desk, s: &Section) -> Vec<(f32, f32)> {
     cw.into_iter().map(|(lo, hi)| (lo.min(hi), hi)).collect()
 }
 
+/// A table's column: as narrow as it goes, as wide as it'd be, and how much longer its bars are.
+type Col = (f32, f32, f32);
+
+/// A bar's length in a table cell (before any room left over).
+const CELL_BAR: f32 = 64.0;
+
+/// Each shown table's columns, by section: a column is as wide as the same column (named the same,
+/// as are the ones before it) in the report's other tables, so they line up; and a column of
+/// bars takes the room left over (as much as in every table it lines up with), its bars longer,
+/// up to a third of the width.
+fn shared_cols(d: &mut Desk, rep: &Report, shown: &[usize], w: f32) -> Vec<Option<Vec<Col>>> {
+    let mut out = vec![None; rep.sections.len()];
+    let ks: Vec<usize> = shown.iter().copied().filter(|&k| !rep.sections[k].rows.is_empty()).collect();
+    let mut cols: Vec<Vec<(f32, f32)>> = ks.iter().map(|&k| col_widths(d, &rep.sections[k])).collect();
+    let natural = cols.clone();
+    // (Tables i and j line up at column c: named the same up to it, or both without names and
+    // as many columns.)
+    let same = |i: usize, j: usize, c: usize| {
+        let (a, b) = (&rep.sections[ks[i]].columns, &rep.sections[ks[j]].columns);
+        i == j
+            || match (a.is_empty(), b.is_empty()) {
+                (true, true) => natural[i].len() == natural[j].len(),
+                (false, false) => c < a.len() && c < b.len() && a[..=c] == b[..=c],
+                _ => false,
+            }
+    };
+    for (i, col) in cols.iter_mut().enumerate() {
+        for (c, wc) in col.iter_mut().enumerate() {
+            for (j, n) in natural.iter().enumerate() {
+                if c < n.len() && same(i, j, c) {
+                    *wc = (wc.0.max(n[c].0), wc.1.max(n[c].1));
+                }
+            }
+        }
+    }
+    let (pad, gap, inset) = (d.u(PAD), d.u(COL_GAP), d.u(18.0));
+    let room: Vec<f32> = ks.iter().zip(&cols).map(|(&k, c)| w - if rep.sections[k].title.is_empty() { 0.0 } else { inset } - 2.0 * pad - gap * c.len().saturating_sub(1) as f32).collect();
+    let bars = |i: usize, c: usize| rep.sections[ks[i]].rows.iter().any(|r| r.get(c).is_some_and(|v| v.bar.is_some()));
+    // Each table's columns: the tables each lines up with, and whether any has bars in it.
+    let groups: Vec<Vec<(Vec<usize>, bool)>> = (0..ks.len())
+        .map(|i| {
+            (0..cols[i].len())
+                .map(|c| {
+                    let g: Vec<usize> = (0..ks.len()).filter(|&j| c < cols[j].len() && same(i, j, c)).collect();
+                    let barred = g.iter().any(|&j| bars(j, c));
+                    (g, barred)
+                })
+                .collect()
+        })
+        .collect();
+    // What each table has over, for each of its columns of bars.
+    let over: Vec<f32> = (0..ks.len())
+        .map(|i| {
+            let n = groups[i].iter().filter(|g| g.1).count().max(1);
+            (room[i] - cols[i].iter().map(|c| c.1).sum::<f32>()).max(0.0) / n as f32
+        })
+        .collect();
+    for (i, &k) in ks.iter().enumerate() {
+        let v = (0..cols[i].len())
+            .map(|c| {
+                let (lo, hi) = cols[i][c];
+                let (g, barred) = &groups[i][c];
+                if !barred {
+                    return (lo, hi, 0.0);
+                }
+                let extra = g.iter().map(|&j| over[j].min((room[j] / 3.0 - d.u(CELL_BAR)).max(0.0))).fold(f32::MAX, f32::min);
+                (lo + extra, hi + extra, extra)
+            })
+            .collect();
+        out[k] = Some(v);
+    }
+    out
+}
+
 /// Columns fitted to `room`: as wide as they'd be if that fits, else each as narrow as it goes
 /// and what's left shared by how much more each would take. Narrower still, figures (and other
 /// columns that don't wrap) keep their width and the rest share what's left.
@@ -1541,15 +1629,17 @@ fn fit_columns(cols: &[(f32, f32)], room: f32) -> Vec<f32> {
 /// (if `rows`). The y after it, and after its first `cut` rows (if it has more). Text too long
 /// for its column wraps.
 #[allow(clippy::too_many_arguments)]
-fn table(d: &mut Desk, s: &Section, x: f32, y: f32, w: f32, names: bool, rows: bool, cut: usize, mouse: Option<(f32, f32)>) -> (f32, Option<f32>) {
+fn table(d: &mut Desk, s: &Section, cols: Option<&[Col]>, x: f32, y: f32, w: f32, names: bool, rows: bool, cut: usize, mouse: Option<(f32, f32)>) -> (f32, Option<f32>) {
     let l = d.look;
     let bp = pitch(d, desk::BODY);
     let colgap = d.u(COL_GAP);
     let (ix, iw) = (x + d.u(PAD), w - 2.0 * d.u(PAD));
-    let cols = col_widths(d, s);
+    let cols: Vec<Col> = cols.map_or_else(|| col_widths(d, s).into_iter().map(|(lo, hi)| (lo, hi, 0.0)).collect(), <[Col]>::to_vec);
     let n = cols.len();
     let right = |c: usize| s.right.get(c).copied().unwrap_or(false);
-    let cw = fit_columns(&cols, iw - colgap * (n - 1) as f32);
+    let cw = fit_columns(&cols.iter().map(|c| (c.0, c.1)).collect::<Vec<_>>(), iw - colgap * (n - 1) as f32);
+    // Its bars' length: longer by what the column has over (less what fitting it took).
+    let bw: Vec<f32> = cols.iter().zip(&cw).map(|(&(_, hi, extra), &w)| d.u(CELL_BAR) + (extra - (hi - w).max(0.0)).max(0.0)).collect();
     let xs: Vec<f32> = cw
         .iter()
         .scan(ix, |at, w| {
@@ -1580,14 +1670,16 @@ fn table(d: &mut Desk, s: &Section, x: f32, y: f32, w: f32, names: bool, rows: b
         if k > 0 {
             d.row_line(x + d.u(1.0), x + w - d.u(1.0), y);
         }
-        let lines = row.iter().enumerate().map(|(c, v)| val_lines(d, v, cw[c], right(c))).max().unwrap_or(1);
+        let cell_bar = d.u(CELL_BAR);
+        let longer = |c: usize, v: &Val| if v.bar.is_some() { bw[c] - cell_bar } else { 0.0 };
+        let lines = row.iter().enumerate().map(|(c, v)| val_lines(d, v, cw[c] - longer(c, v), right(c))).max().unwrap_or(1);
         let rh = bp + (lines - 1) as f32 * lp + d.u(6.0);
         let q = Rect::new(x + d.u(4.0), y + d.u(2.0), w - d.u(8.0), rh - d.u(4.0));
         if mouse.is_some_and(|(mx, my)| q.contains(mx, my)) {
             d.fill(q, d.u(7.0), l.hover);
         }
         for (c, v) in row.iter().enumerate() {
-            draw_val(d, xs[c], y + d.u(3.0) + bp / 2.0, cw[c], v, right(c), if c == 0 { l.fg } else { desk::mix(l.fg, l.dim, 0.3) }, lp);
+            draw_val(d, xs[c], y + d.u(3.0) + bp / 2.0, cw[c], bw[c], v, right(c), if c == 0 { l.fg } else { desk::mix(l.fg, l.dim, 0.3) }, lp);
         }
         y += rh;
         if k + 1 == cut && cut < s.rows.len() {
@@ -1777,6 +1869,25 @@ mod tests {
         // A table's names take a line.
         let v = serde_json::json!({"sections": [{"title": "t", "columns": ["x"], "rows": [[1], [2], [3], [4], [5], [6]]}, bullets("a", 6)]});
         assert_eq!(opens(v), [false, true]);
+    }
+
+    #[test]
+    fn tables_named_alike_line_up_and_bars_take_the_room_left() {
+        let r = Report::new(&serde_json::json!({"sections": [
+            {"title": "a", "columns": ["Name", "Time"], "rows": [["x", {"text": "1 ms", "bar": 1.0}]]},
+            {"title": "b", "columns": ["Name", "Time", "Also"], "rows": [["a much longer name", {"text": "20 ms", "bar": 0.5}, "y"]]},
+            {"title": "kv", "columns": ["", ""], "rows": [["Total", "3"]]},
+            {"title": "kv2", "columns": ["", ""], "rows": [["A longer key", "4"]]}
+        ]}));
+        let mut f = desk::test_fonts();
+        let mut d = Desk::new(&mut f, desk_look(), 1.0);
+        let cols = shared_cols(&mut d, &r, &[0, 1, 2, 3], 900.0);
+        let (a, b, kv, kv2) = (cols[0].clone().unwrap(), cols[1].clone().unwrap(), cols[2].clone().unwrap(), cols[3].clone().unwrap());
+        assert_eq!((a[0], a[1]), (b[0], b[1]), "the same columns, as wide: {a:?} {b:?}");
+        assert!(a[1].2 > 0.0 && a[1].2 <= 900.0 / 3.0, "its bars longer, within a third: {a:?}");
+        assert_eq!(kv[0], kv2[0], "tables without names line up too");
+        let lone = shared_cols(&mut d, &r, &[0], 900.0);
+        assert!(lone[0].as_ref().unwrap()[0].1 < a[0].1, "alone, a column is its own width");
     }
 
     #[test]

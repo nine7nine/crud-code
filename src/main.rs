@@ -15,6 +15,7 @@
 mod about;
 mod ask;
 mod bars;
+mod bench;
 mod browse;
 mod browser;
 mod checks;

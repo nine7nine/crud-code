@@ -5162,6 +5162,7 @@ pub(crate) fn tool_about(name: &str) -> (&'static str, &'static str, &'static st
         "show_problems" => ("Problems", "a build's, a check's or a test run's problems read from its log, and PowerShell scripts checked without running them.", "build it and show me what's wrong"),
         "show_sanitizer" => ("Sanitizer logs", "AddressSanitizer, ThreadSanitizer, UBSan and Valgrind findings, each problem once, with its stacks.", "run the tests under ASan"),
         "show_profile" => ("CPU profiles", "a perf recording or folded stacks as a flame graph, with the hottest functions.", "profile it and show me where the time goes"),
+        "show_bench" => ("Benchmarks", "a benchmark run's results: each one's time and spread, and against an earlier run what got faster or slower beyond the noise.", "benchmark it against main"),
         "show_processes" => ("Processes", "running processes or threads, live: CPU, memory, threads and scheduling.", "what's using my CPU?"),
         "show_packages" => (
             "Packages",

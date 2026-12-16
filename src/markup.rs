@@ -936,6 +936,7 @@ fn tool(o: &mut Out, b: &Block, expand: bool) {
         crate::tree::TOOL => named(&mut head, "Tree", &sanitize(&crate::tree::title(&input))),
         crate::sanitizer::TOOL => named(&mut head, "Sanitizer log", &sanitize(&crate::config::tilde(std::path::Path::new(&s("path"))))),
         crate::problems::TOOL => named(&mut head, "Problems", &sanitize(&crate::problems::summary(&input))),
+        crate::bench::TOOL => named(&mut head, "Benchmarks", &sanitize(&crate::bench::summary(&input))),
         crate::packages::TOOL => named(&mut head, "Packages", &sanitize(&crate::packages::summary(&input))),
         crate::system::TOOL => named(&mut head, "System", &sanitize(&crate::system::summary(&input))),
         crate::network::TOOL => named(&mut head, "Network", &sanitize(&crate::network::summary(&input))),

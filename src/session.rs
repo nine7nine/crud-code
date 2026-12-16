@@ -150,9 +150,10 @@ struct ToolJob {
 }
 
 /// The display tools whose panels are worked out (off the window's thread).
-const PANEL_TOOLS: [&str; 14] = [
+const PANEL_TOOLS: [&str; 15] = [
     "show_sanitizer",
     "show_problems",
+    "show_bench",
     "show_processes",
     "show_table",
     "show_github",
@@ -268,6 +269,7 @@ pub fn only_shows(tool: &str) -> bool {
             | crate::github::TOOL
             | crate::table::TOOL
             | crate::problems::TOOL
+            | crate::bench::TOOL
             | crate::packages::TOOL
             | crate::system::TOOL
             | crate::network::TOOL
@@ -1836,6 +1838,10 @@ impl Session {
                 let (text, is_error, r) = crate::network::run(&input, sandbox.as_deref());
                 Done { text, is_error, panel: r.map(Panel::Report) }
             }),
+            "show_bench" => Box::new(move || {
+                let (text, is_error, r) = crate::bench::run(&input, &cwd, sandbox.as_deref());
+                Done { text, is_error, panel: r.map(Panel::Report) }
+            }),
             "show_json" => Box::new(move || {
                 let (text, is_error, r) = crate::jsonview::run(&input, &cwd, sandbox.as_deref());
                 Done { text, is_error, panel: r.map(Panel::Report) }
@@ -2031,6 +2037,7 @@ impl Session {
                     crate::github::definition(),
                     crate::table::definition(),
                     crate::problems::definition(),
+                    crate::bench::definition(),
                 ];
                 if crate::packages::available() {
                     tools.push(crate::packages::definition());

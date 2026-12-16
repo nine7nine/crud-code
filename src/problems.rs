@@ -478,7 +478,7 @@ fn clean(text: &str) -> Vec<String> {
 }
 
 /// `s` without its escape sequences: colours (CSI), links (OSC 8) and the rest.
-fn strip_escapes(s: &str) -> String {
+pub(crate) fn strip_escapes(s: &str) -> String {
     if !s.contains('\x1b') {
         return s.to_string();
     }
