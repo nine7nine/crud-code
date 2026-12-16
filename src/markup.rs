@@ -688,6 +688,10 @@ fn result(o: &mut Out, b: &Block, expand: bool) {
             o.panel(p.fit.rows(|| p.guess()));
             return;
         }
+        Some(crate::panel::Panel::Tree(t)) => {
+            o.panel(t.fit.rows(|| t.guess()));
+            return;
+        }
         Some(crate::panel::Panel::Processes(live)) => {
             o.panel(live.height());
             return;
@@ -929,6 +933,7 @@ fn tool(o: &mut Out, b: &Block, expand: bool) {
         "Skill" => named(&mut head, "Skill", &s("skill")),
         crate::thumbs::SHOW_TOOL => named(&mut head, "Show files", &sanitize(&crate::thumbs::summary(&input))),
         crate::report::TOOL => named(&mut head, "Report", &sanitize(&crate::report::title(&input))),
+        crate::tree::TOOL => named(&mut head, "Tree", &sanitize(&crate::tree::title(&input))),
         crate::sanitizer::TOOL => named(&mut head, "Sanitizer log", &sanitize(&crate::config::tilde(std::path::Path::new(&s("path"))))),
         crate::problems::TOOL => named(&mut head, "Problems", &sanitize(&crate::problems::summary(&input))),
         crate::packages::TOOL => named(&mut head, "Packages", &sanitize(&crate::packages::summary(&input))),

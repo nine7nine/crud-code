@@ -123,7 +123,7 @@ impl Status {
             _ => return None,
         })
     }
-    fn mark(self) -> &'static str {
+    pub(crate) fn mark(self) -> &'static str {
         match self {
             Status::Ok => "✓",
             Status::Warn => "!",
@@ -170,7 +170,7 @@ pub(crate) fn clean(s: &str) -> String {
 }
 
 /// One line of text without its ** and ` marks (where they'd show as such).
-fn plain(s: &str) -> String {
+pub(crate) fn plain(s: &str) -> String {
     runs(s).into_iter().map(|(t, _)| t).collect()
 }
 
@@ -579,14 +579,14 @@ impl Report {
 // ---------------------------------------------------------------------------- text, marks ---
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Ink {
+pub(crate) enum Ink {
     Plain,
     Bold,
     Code,
 }
 
 /// `s` in runs, its **bold** and `code` apart.
-fn runs(s: &str) -> Vec<(String, Ink)> {
+pub(crate) fn runs(s: &str) -> Vec<(String, Ink)> {
     let ch: Vec<char> = clean(s).chars().collect();
     let mut out: Vec<(String, Ink)> = Vec::new();
     let mut cur = String::new();
@@ -627,7 +627,7 @@ fn runs(s: &str) -> Vec<(String, Ink)> {
 }
 
 /// A laid-out line: its pieces, each at its x from the line's start.
-type Line = Vec<(f32, String, Ink)>;
+pub(crate) type Line = Vec<(f32, String, Ink)>;
 
 fn code_pad(d: &Desk) -> f32 {
     d.u(4.0)
@@ -638,7 +638,7 @@ fn piece_w(d: &mut Desk, t: &str, ink: Ink, pt: f32) -> f32 {
 }
 
 /// `s` wrapped to `max` pixels at `pt` (a word too long for a line cut short).
-fn wrap(d: &mut Desk, s: &str, pt: f32, max: f32) -> Vec<Line> {
+pub(crate) fn wrap(d: &mut Desk, s: &str, pt: f32, max: f32) -> Vec<Line> {
     let space = d.width(" ", pt, false);
     let mut lines: Vec<Line> = Vec::new();
     let mut line: Line = Vec::new();
@@ -697,12 +697,12 @@ fn words(s: &str) -> Vec<Vec<(String, Ink)>> {
 }
 
 /// A line's width.
-fn line_w(d: &mut Desk, line: &Line, pt: f32) -> f32 {
+pub(crate) fn line_w(d: &mut Desk, line: &Line, pt: f32) -> f32 {
     line.last().map_or(0.0, |(x, t, ink)| x + piece_w(d, t, *ink, pt))
 }
 
 /// A line of pieces at (x, cy): plain and bold in `fg`, code on a pill in the accent.
-fn draw_line(d: &mut Desk, x: f32, cy: f32, line: &Line, pt: f32, fg: u32) {
+pub(crate) fn draw_line(d: &mut Desk, x: f32, cy: f32, line: &Line, pt: f32, fg: u32) {
     let l = d.look;
     // Words of one ink in a row as one piece of text (spaced as they were laid out).
     let mut joined: Vec<(f32, String, Ink)> = Vec::new();
@@ -735,7 +735,7 @@ fn draw_line(d: &mut Desk, x: f32, cy: f32, line: &Line, pt: f32, fg: u32) {
 }
 
 /// A wrapped line's pitch: closer than lines apart, so a wrapped cell or bullet reads as one.
-fn tight(d: &mut Desk) -> f32 {
+pub(crate) fn tight(d: &mut Desk) -> f32 {
     (d.line_h(desk::BODY) * 1.02).round()
 }
 
@@ -861,7 +861,7 @@ pub(crate) fn under_card(d: &mut Desk, mark: usize, r: Rect) {
 // -------------------------------------------------------------------------------- copying ---
 
 /// Its ** and ` marks as HTML: bold, and code in a monospaced font on a grey ground.
-fn marks_html(s: &str) -> String {
+pub(crate) fn marks_html(s: &str) -> String {
     runs(s)
         .into_iter()
         .map(|(t, ink)| match ink {

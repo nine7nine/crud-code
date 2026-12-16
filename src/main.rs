@@ -78,6 +78,7 @@ mod terminal;
 mod textarea;
 mod theme;
 mod thumbs;
+mod tree;
 mod ui;
 mod usage;
 mod worktree;

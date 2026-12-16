@@ -27,6 +27,8 @@ pub enum Panel {
     Problems(crate::problems::Shown),
     /// `/man`: a man page.
     Man(crate::manpage::Shown),
+    /// show_tree: a hierarchy.
+    Tree(crate::tree::Tree),
 }
 
 impl Panel {
@@ -42,6 +44,7 @@ impl Panel {
             Panel::Profile(p) => serde_json::json!({"profile": to(serde_json::to_value(p))?}),
             Panel::Processes(l) => serde_json::json!({"processes": l.wire()}),
             Panel::Man(m) => serde_json::json!({"man": to(serde_json::to_value(&m.page))?}),
+            Panel::Tree(t) => serde_json::json!({"tree": t.spec}),
         })
     }
 
@@ -59,6 +62,7 @@ impl Panel {
             "problems" => Panel::Problems(crate::problems::Shown::new(de(d)?)),
             "profile" => Panel::Profile(de(d)?),
             "man" => Panel::Man(crate::manpage::Shown::new(de(d)?)),
+            "tree" => Panel::Tree(crate::tree::Tree::new(d)),
             "processes" => Panel::Processes(std::sync::Arc::new(crate::procs::Live::remote(d, fetch, wake)?)),
             _ => return None,
         })
@@ -152,6 +156,7 @@ impl Panel {
             Panel::Github(g) => g.fit.changes(),
             Panel::Table(t) => t.fit.changes(),
             Panel::Problems(p) => p.fit.changes(),
+            Panel::Tree(t) => t.fit.changes(),
             Panel::Processes(_) | Panel::Profile(_) | Panel::Man(_) => 0,
         }
     }
@@ -221,6 +226,11 @@ pub fn draw(
                 }
             }
             Some(Panel::Man(m)) => crate::manpage::draw(d, band, m, at, cell, mouse, &mut hits),
+            Some(Panel::Tree(t)) => {
+                if let Some(rows) = crate::tree::draw(d, band, t, at, cell, mouse, &mut hits) {
+                    refit |= t.fit.found(rows);
+                }
+            }
             None => {}
         }
     }
@@ -239,6 +249,7 @@ pub fn act(blocks: &[crate::session::Block], h: &Hit) {
         Some(Panel::Report(r)) => crate::report::act(r, h.act),
         Some(Panel::Problems(p)) => crate::problems::act(p, h.act),
         Some(Panel::Man(m)) => crate::manpage::act(m, h.act),
+        Some(Panel::Tree(t)) => crate::tree::act(t, h.act),
         _ => {}
     }
 }
@@ -252,6 +263,7 @@ pub fn scroll(blocks: &[crate::session::Block], h: &Hit, lines: f32) -> bool {
         Some(Panel::Table(t)) => crate::table::scroll(t, lines),
         Some(Panel::Github(g)) => crate::github::scroll(g, lines),
         Some(Panel::Man(m)) => crate::manpage::scroll(m, lines),
+        Some(Panel::Tree(t)) => crate::tree::scroll(t, lines),
         _ => false,
     }
 }
@@ -264,6 +276,7 @@ pub fn copy(blocks: &[crate::session::Block], h: &Hit) -> Option<crate::copy::Cl
         Some(Panel::Report(r)) => Some(crate::report::clip(r, k)),
         Some(Panel::Problems(p)) => Some(crate::problems::clip(p, k)),
         Some(Panel::Man(m)) => Some(crate::manpage::clip(m)),
+        Some(Panel::Tree(t)) => Some(crate::tree::clip(t, k)),
         _ => None,
     }
 }
