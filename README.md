@@ -2,7 +2,7 @@
 
 A desktop app for the official **Claude Code** CLI. Your personal and work accounts sit side by
 side in tabs. Conversations are drawn terminal-style; everything around them is drawn like a
-desktop app. Written in Rust on SDL3, with Vulkan (OpenGL as a fallback), on Wayland.
+desktop app. Written in Rust on SDL3, with OpenGL (or Vulkan), on Wayland.
 
 > Unofficial, third-party project — not affiliated with or endorsed by Anthropic. It runs your
 > existing Claude Code installation through the official `claude` CLI.

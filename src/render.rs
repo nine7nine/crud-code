@@ -7,8 +7,8 @@
 //! clear outside its rounded corners. Pictures (pics.rs) are textures of their own: each is drawn
 //! in a run of its own, with its texture bound beside the atlas.
 //!
-//! Two backends draw the same quads with the same shader: SDL's GPU API on Vulkan (gpu.rs), and
-//! OpenGL 3.3 (gl.rs) where Vulkan can't start or the settings ask for it (`graphics`).
+//! Two backends draw the same quads with the same shader: OpenGL 3.3 (gl.rs), and SDL's GPU API on
+//! Vulkan (gpu.rs) when the settings ask for it (`graphics`) and it starts.
 //!
 //! Each quad goes to the GPU once, as an instance (52 bytes: where, what shape, its colours), not
 //! as four vertices: the vertex shader makes its corners. What's built, copied and uploaded each

@@ -153,7 +153,8 @@ pub struct Config {
     pub graphics: Graphics,
 }
 
-/// What draws the window (`graphics`): `auto`, Vulkan where it starts, else OpenGL; or either.
+/// What draws the window (`graphics`): `auto`, OpenGL (it resizes faster than Vulkan, and doesn't
+/// stall on big diagrams); or either.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Graphics {
     #[default]

@@ -2248,7 +2248,7 @@ impl Settings {
         v.push(
             Row::control(
                 "Graphics",
-                "graphics: what draws the window. Automatic is Vulkan, or OpenGL where Vulkan can't start. Takes effect the next time Crud-Code opens.",
+                "graphics: what draws the window. Automatic is OpenGL; Vulkan, where it can't start, is OpenGL too. Takes effect the next time Crud-Code opens.",
                 vec![Widget::Pills { opts: config::Graphics::ALL.iter().map(|g| g.label().to_string()).collect(), sel: config::Graphics::ALL.iter().position(|&x| x == g), act: Act::Graphics }],
             )
             .note(crate::render::now().map(|n| format!("Now: {n}")).unwrap_or_default(), COL_HINT),

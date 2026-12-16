@@ -404,15 +404,15 @@ fn main() {
         }
         _ => size,
     };
-    // What draws: Vulkan unless the settings (or CRUD_GRAPHICS) ask for OpenGL, and OpenGL where
+    // What draws: OpenGL unless the settings (or CRUD_GRAPHICS) ask for Vulkan, and OpenGL where
     // Vulkan can't start (why shows in Settings). A Vulkan window can't take OpenGL, so falling
     // back makes the window again: it's shown only once something draws it.
     let graphics = std::env::var("CRUD_GRAPHICS").ok().and_then(|g| config::Graphics::parse(&g)).unwrap_or(cfg.graphics);
     let no_vulkan = |e: String| if e.trim().is_empty() { "Vulkan couldn't start".to_string() } else { format!("Vulkan couldn't start: {}", e.trim()) };
     let mut why_not = None;
     let device = match graphics {
-        config::Graphics::OpenGl => None,
-        _ => render::gpu_device().map_err(|e| why_not = Some(no_vulkan(e))).ok(),
+        config::Graphics::Vulkan => render::gpu_device().map_err(|e| why_not = Some(no_vulkan(e))).ok(),
+        config::Graphics::Auto | config::Graphics::OpenGl => None,
     };
     let make_window = |vulkan: bool| {
         let mut b = video.window("Crud-Code", size.0, size.1);
