@@ -175,8 +175,8 @@ pub struct McpCall {
     pub model: Option<String>,
 }
 
-/// Crud-Code's tools the window answers (what it can do and how it stands, a scratch tab's
-/// answer): not on a host's tabs, whose engine has no window.
+/// Crud-Code's own tools: what it can do and how it stands (answered by the window, or a host for
+/// its tabs), and a scratch tab's answer (a window's tabs only).
 pub const ABOUT_TOOL: &str = "crud_code";
 pub const SCRATCH_TOOL: &str = "ask_scratch";
 
@@ -570,8 +570,10 @@ pub struct Session {
     sandbox_said: bool,
     /// `ask_work` and `ask_scratch` calls for the window to handle.
     pub mcp_calls: Vec<McpCall>,
-    /// Offer the tools the window answers (ABOUT_TOOL, SCRATCH_TOOL): a window's own tabs.
+    /// Offer SCRATCH_TOOL, which the window answers: a window's own tabs.
     pub window_tools: bool,
+    /// Offer ABOUT_TOOL (answered by the window, or a host for its tabs).
+    pub about_tool: bool,
     /// `crud_code` calls for the window to answer: the request, the call's id, its view.
     pub about_calls: Vec<(String, Value, String)>,
     /// The git page Claude asked to show the user (show_git): the folder, and its changes first.
@@ -693,6 +695,7 @@ impl Session {
             sandbox_said: false,
             mcp_calls: Vec::new(),
             window_tools: false,
+            about_tool: false,
             about_calls: Vec::new(),
             git_wanted: None,
             check_failed: None,
@@ -1800,12 +1803,12 @@ impl Session {
                     tools.push(crate::packages::definition());
                 }
                 tools.extend([crate::system::definition(), crate::network::definition(), crate::jsonview::definition()]);
-                if self.window_tools {
+                if self.about_tool {
                     tools.push(about_tool());
-                    // (Not from a scratch tab: one doesn't make more.)
-                    if !self.scratch {
-                        tools.push(ask_scratch_tool());
-                    }
+                }
+                // (Not from a scratch tab: one doesn't make more.)
+                if self.window_tools && !self.scratch {
+                    tools.push(ask_scratch_tool());
                 }
                 tools.retain(|t| !self.tool_off(t["name"].as_str().unwrap_or("")));
                 if self.handoff_tool {
@@ -1866,7 +1869,7 @@ impl Session {
                 return;
             }
             // The window knows: answered from there.
-            ("tools/call", Some(rpc_id)) if m["params"]["name"] == ABOUT_TOOL && self.window_tools => {
+            ("tools/call", Some(rpc_id)) if m["params"]["name"] == ABOUT_TOOL && self.about_tool => {
                 let view = m["params"]["arguments"]["view"].as_str().unwrap_or("features").to_string();
                 self.about_calls.push((request_id, rpc_id.clone(), view));
                 self.version += 1;
@@ -2978,6 +2981,7 @@ mod tests {
     fn a_tool_switched_off_is_left_out_refused_and_told_to_the_engine() {
         let mut s = sinking();
         s.window_tools = true;
+        s.about_tool = true;
         let call = |s: &mut Session, method: &str, params: Value| -> Value {
             s.mcp("r1".into(), HANDOFF_SERVER.into(), serde_json::json!({"jsonrpc": "2.0", "id": 4, "method": method, "params": params}));
             s.sink.as_mut().unwrap().pop().unwrap()
@@ -3023,9 +3027,10 @@ mod tests {
             s.sink.as_mut().unwrap().pop()
         };
         let names = |v: &Value| -> Vec<String> { v["response"]["response"]["mcp_response"]["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect() };
-        // A host's tab (no window): neither.
+        // A host's tab: crud_code only (there's no window to open a scratch tab).
+        s.about_tool = true;
         let all = names(&call(&mut s, "tools/list", Value::Null).unwrap());
-        assert!(!all.iter().any(|n| n == ABOUT_TOOL || n == SCRATCH_TOOL), "{all:?}");
+        assert!(all.iter().any(|n| n == ABOUT_TOOL) && !all.iter().any(|n| n == SCRATCH_TOOL), "{all:?}");
         s.window_tools = true;
         let all = names(&call(&mut s, "tools/list", Value::Null).unwrap());
         assert!(all.iter().any(|n| n == ABOUT_TOOL) && all.iter().any(|n| n == SCRATCH_TOOL), "{all:?}");

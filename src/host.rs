@@ -940,6 +940,11 @@ impl Host {
         let mut out = Vec::new();
         for t in &mut self.tabs {
             t.s.pump();
+            // Claude asked what Crud-Code can do, or how it stands here.
+            for (req, rpc, view) in std::mem::take(&mut t.s.about_calls) {
+                let text = if view == "status" { crate::about::status(&self.cfg, None, &t.s) } else { crate::about::features() };
+                t.s.mcp_answer(&req, &rpc, &text, false);
+            }
             // A scratch chat's sessions written down as they get ids (to delete with it).
             if t.s.scratch && !t.s.kept && !t.s.session_id.is_empty() && !t.s.scratch_ids.contains(&t.s.session_id) {
                 t.s.scratch_ids.push(t.s.session_id.clone());

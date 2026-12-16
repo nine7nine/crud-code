@@ -29,8 +29,8 @@ pub fn features() -> String {
     t
 }
 
-/// How it stands, as tab `s` sees it.
-pub fn status(cfg: &Config, hosts: &[Arc<Remote>], s: &Session) -> String {
+/// How it stands, as tab `s` sees it: a window's tab (`hosts`: its computers), or a host's (None).
+pub fn status(cfg: &Config, hosts: Option<&[Arc<Remote>]>, s: &Session) -> String {
     let mut t = format!("Crud-Code {}. Its settings: {}; its state: {}.\n", env!("CARGO_PKG_VERSION"), tilde(&config::config_path()), tilde(&config::state_dir()));
     let sandbox = |a: &config::Account| match cfg.sandbox_for(a).mode {
         SandboxMode::Off => "not sandboxed",
@@ -54,6 +54,21 @@ pub fn status(cfg: &Config, hosts: &[Arc<Remote>], s: &Session) -> String {
     }
     t.push_str(&tab);
     t.push_str(".\n");
+    if hosts.is_none() {
+        let _ = writeln!(t, "It runs under the host on {} (Crud-Control), opened from a window there or on another computer.", crate::host::own_name());
+    }
+    // Language servers (Claude Code's LSP tool), and a C or C++ folder clangd would guess at.
+    let dirs: Vec<std::path::PathBuf> = cfg.accounts.iter().map(config::Account::dir).collect();
+    let servers = crate::lsp::standing(cfg, &s.account, &s.account.dir(), &dirs);
+    if !servers.is_empty() {
+        let _ = writeln!(t, "Language servers for this account (Settings › Claude Code):");
+        for l in &servers {
+            let _ = writeln!(t, "- {} ({}): {}", l.server.id, l.server.programs.join(", "), crate::lsp::say(l));
+        }
+    }
+    if crate::lsp::no_compile_commands(&s.cwd) {
+        t.push_str("This folder is C or C++ with no compile_commands.json (in it, build/ or builddir/): clangd guesses the compiler flags without one.\n");
+    }
     // Accounts and folders.
     t.push_str("\nAccounts:\n");
     for a in &cfg.accounts {
@@ -67,7 +82,10 @@ pub fn status(cfg: &Config, hosts: &[Arc<Remote>], s: &Session) -> String {
         }
     }
     // Computers.
-    t.push_str("\nComputers (Settings › Hosts):\n");
+    let hosts = hosts.unwrap_or_default();
+    if !hosts.is_empty() {
+        t.push_str("\nComputers (Settings › Hosts):\n");
+    }
     for r in hosts {
         let standing = match r.standing() {
             Standing::Up => "connected".to_string(),
@@ -88,7 +106,7 @@ pub fn status(cfg: &Config, hosts: &[Arc<Remote>], s: &Session) -> String {
             }
         }
     }
-    if hosts.iter().all(|r| r.ssh.is_none()) {
+    if !hosts.is_empty() && hosts.iter().all(|r| r.ssh.is_none()) {
         t.push_str("- no other computer added\n");
     }
     // What's off.
@@ -123,8 +141,10 @@ mod tests {
         let cfg = Config::load_from(std::path::Path::new("/nonexistent/config.json"));
         let a = cfg.accounts[0].clone();
         let s = Session::new(a.clone(), "/tmp".into(), "true".into(), Arc::new(|| {}));
-        let t = status(&cfg, &[], &s);
+        let t = status(&cfg, Some(&[]), &s);
         assert!(t.contains(&format!("This tab: the {} account", a.name)), "{t}");
-        assert!(t.contains("no other computer added") && t.contains("switched off: none"), "{t}");
+        assert!(t.contains("switched off: none") && !t.contains("under the host"), "{t}");
+        // A host's tab says so.
+        assert!(status(&cfg, None, &s).contains("under the host on"));
     }
 }

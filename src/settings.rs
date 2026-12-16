@@ -436,6 +436,8 @@ enum Act {
     CcAccount,
     Cc(usize),
     Plugin(String),
+    /// Install language server plugin n (of the account's list) for account `ai`, in a terminal.
+    LspInstall(usize, usize),
     OpenSettings,
     Handoff(&'static str),
     HandoffReturns,
@@ -855,6 +857,8 @@ pub struct Settings {
     auth_gen: HashMap<String, u64>,
     /// Each account's settings.json (by index into `cfg.accounts`).
     user: Vec<UserFile>,
+    /// Each account's language servers (by index into `cfg.accounts`).
+    lsp: Vec<Vec<crate::lsp::Standing>>,
     /// Crud-Code's config.json as JSON (None: no file yet; Some(Err): unreadable).
     raw: Option<Result<Value, String>>,
     /// The folder mappings as written (key, account).
@@ -986,6 +990,7 @@ impl Settings {
             auth: HashMap::new(),
             auth_gen: HashMap::new(),
             user: Vec::new(),
+            lsp: Vec::new(),
             raw: None,
             folders: Vec::new(),
             files: Vec::new(),
@@ -1056,6 +1061,9 @@ impl Settings {
                     if let Err(e) = res {
                         self.say(e, COL_ERR);
                     }
+                    // (An install may have been what it ran.)
+                    let dirs: Vec<PathBuf> = self.cfg.accounts.iter().map(|a| self.acct_dir(a)).collect();
+                    self.lsp = self.cfg.accounts.iter().zip(&dirs).map(|(a, d)| crate::lsp::standing(&self.cfg, a, d, &dirs)).collect();
                     self.auth.remove(&account);
                     if let Some(i) = self.cfg.accounts.iter().position(|a| a.name == account) {
                         self.check_auth(i);
@@ -1241,6 +1249,8 @@ impl Settings {
     /// Read everything the page shows from disk again.
     fn reload(&mut self) {
         self.user = self.cfg.accounts.iter().map(|a| read_user(&self.acct_dir(a))).collect();
+        let dirs: Vec<PathBuf> = self.cfg.accounts.iter().map(|a| self.acct_dir(a)).collect();
+        self.lsp = self.cfg.accounts.iter().zip(&dirs).map(|(a, d)| crate::lsp::standing(&self.cfg, a, d, &dirs)).collect();
         self.raw = match fs::read_to_string(&self.paths.config) {
             Ok(s) => Some(serde_json::from_str::<Value>(&s).map_err(|e| format!("not valid JSON ({e})")).and_then(|v| if v.is_object() { Ok(v) } else { Err("not a JSON object".into()) })),
             Err(e) if e.kind() == ErrorKind::NotFound => None,
@@ -1342,6 +1352,30 @@ impl Settings {
         };
         self.auth.insert(a.name.clone(), AuthState::Terminal(what));
         self.say(format!("{what} for {} is open in {}; this updates when it's done.", a.name, term[0]), COL_DIM);
+        self.spawn_terminal(term, script, a.name);
+    }
+
+    /// Install account `ai`'s language server plugin `n`, in a terminal (its marketplace added
+    /// first if the account doesn't know it); the list is read again when it's done.
+    fn install_lsp(&mut self, ai: usize, n: usize) {
+        let (Some(a), Some(l)) = (self.cfg.accounts.get(ai).cloned(), self.lsp.get(ai).and_then(|v| v.get(n)).cloned()) else { return };
+        let dirs: Vec<PathBuf> = self.cfg.accounts.iter().map(|a| self.acct_dir(a)).collect();
+        let Some(cmds) = crate::lsp::install_script(&self.paths.bin, &dirs, &self.acct_dir(&a), &l.server.id) else {
+            return self.say(format!("Where {} comes from isn't known here.", l.server.id), COL_ERR);
+        };
+        let Some(term) = find_terminal() else {
+            return self.say("No terminal found: set $TERMINAL.", COL_ERR);
+        };
+        let mut script = format!("unset {};", SCRUBBED_ENV.join(" "));
+        match &a.config_dir {
+            Some(d) => script.push_str(&format!(" export CLAUDE_CONFIG_DIR={};", sh_quote(&d.to_string_lossy()))),
+            None => script.push_str(" unset CLAUDE_CONFIG_DIR;"),
+        }
+        script.push_str(&format!(
+            " echo {}; echo; {cmds}; echo; printf '%s' {}; read _",
+            sh_quote(&format!("Crud-Code: {} for the {} account", l.server.id, a.name)),
+            sh_quote("Done. Press Enter to close this window. ")
+        ));
         self.spawn_terminal(term, script, a.name);
     }
 
@@ -1705,6 +1739,19 @@ impl Settings {
                     Row::control(short, format!("enabledPlugins.{id}: its skills and agents are described in every request."), vec![Widget::Toggle { on, act: Act::Plugin(id.clone()) }])
                         .note(note, col),
                 );
+            }
+        }
+        // Language servers to act on: one to install (its program is here), or one whose program
+        // its tabs can't reach. (Those that work, or are switched off, are under Plugins.)
+        let servers: Vec<(usize, &crate::lsp::Standing)> = self.lsp.get(ai).into_iter().flatten().enumerate().filter(|(_, l)| !l.installed || (l.enabled && !l.works())).collect();
+        if !servers.is_empty() {
+            v.push(Row::gap());
+            v.push(Row::heading("Language servers"));
+            for (n, l) in servers {
+                let short = l.server.id.split('@').next().unwrap_or(&l.server.id).to_string();
+                let (buttons, col) = if l.installed { (Vec::new(), COL_WARN) } else { (vec![Widget::button("Install", Act::LspInstall(ai, n))], COL_DIM) };
+                let note = if l.installed { crate::lsp::say(l) } else { "not installed".into() };
+                v.push(Row::control(short, format!("{} · {}", l.server.programs.join(", "), l.server.endings.join(" ")), buttons).note(note, col));
             }
         }
         v.push(Row::gap());
@@ -3130,6 +3177,10 @@ impl Settings {
             }
             Act::Login(i) => {
                 self.open_terminal(i, "login");
+                SetFx::default()
+            }
+            Act::LspInstall(ai, n) => {
+                self.install_lsp(ai, n);
                 SetFx::default()
             }
             Act::Logout(i) => {

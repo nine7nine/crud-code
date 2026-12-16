@@ -42,6 +42,7 @@ mod keymap;
 mod keys;
 mod launcher;
 mod links;
+mod lsp;
 mod markup;
 mod network;
 mod packages;
@@ -1279,8 +1280,9 @@ fn prepare(s: &mut Session, cfg: &config::Config) {
         s.worktree = worktree::detect(&s.cwd);
     }
     s.handoff_tool = !s.account.is_work() && handoff::available(cfg);
-    // (A host's tabs have no window to answer them.)
+    // (A host's tabs have no window to open a scratch tab; the host answers crud_code.)
     s.window_tools = s.log.is_none();
+    s.about_tool = true;
     s.suggestions = cfg.prompt_suggestions;
     s.usage = cfg.usage_settings();
     s.set_tools_off(&cfg.tools_off);
@@ -3526,7 +3528,7 @@ impl App {
         // Claude asked what Crud-Code can do, or how it stands.
         for i in 0..self.panes.len() {
             for (req, rpc, view) in std::mem::take(&mut self.panes[i].s.about_calls) {
-                let text = if view == "status" { about::status(&self.cfg, &self.hosts, &self.panes[i].s) } else { about::features() };
+                let text = if view == "status" { about::status(&self.cfg, Some(&self.hosts), &self.panes[i].s) } else { about::features() };
                 self.panes[i].s.mcp_answer(&req, &rpc, &text, false);
             }
         }
