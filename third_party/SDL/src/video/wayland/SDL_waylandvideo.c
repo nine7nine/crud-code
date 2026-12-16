@@ -712,6 +712,7 @@ static SDL_VideoDevice *Wayland_CreateDevice(bool require_preferred_protocols)
     device->Vulkan_CreateSurface = Wayland_Vulkan_CreateSurface;
     device->Vulkan_DestroySurface = Wayland_Vulkan_DestroySurface;
     device->Vulkan_GetPresentationSupport = Wayland_Vulkan_GetPresentationSupport;
+    device->Vulkan_CropSurface = Wayland_Vulkan_CropSurface;
 #endif
 
     device->free = Wayland_DeleteDevice;

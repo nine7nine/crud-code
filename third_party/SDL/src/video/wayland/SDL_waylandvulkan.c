@@ -34,6 +34,7 @@
 #include "SDL_waylandwindow.h"
 
 #include "SDL_waylandvulkan.h"
+#include "viewporter-client-protocol.h"
 
 #ifdef SDL_PLATFORM_OPENBSD
 #define DEFAULT_VULKAN "libvulkan.so"
@@ -205,6 +206,23 @@ bool Wayland_Vulkan_GetPresentationSupport(SDL_VideoDevice *_this,
     return vkGetPhysicalDeviceWaylandPresentationSupportKHR(physicalDevice,
                                                             queueFamilyIndex,
                                                             _this->internal->display);
+}
+
+/* Crud-Code: the window's viewport shows the buffer's top-left w x h (scaled to the window as
+ * before), from the next commit: the one presenting the next buffer. */
+bool Wayland_Vulkan_CropSurface(SDL_VideoDevice *_this, SDL_Window *window, int w, int h)
+{
+    SDL_WindowData *data = window->internal;
+
+    if (!data || !data->viewport) {
+        return false;
+    }
+    if (w > 0 && h > 0) {
+        wp_viewport_set_source(data->viewport, wl_fixed_from_int(0), wl_fixed_from_int(0), wl_fixed_from_int(w), wl_fixed_from_int(h));
+    } else {
+        wp_viewport_set_source(data->viewport, wl_fixed_from_int(-1), wl_fixed_from_int(-1), wl_fixed_from_int(-1), wl_fixed_from_int(-1));
+    }
+    return true;
 }
 
 #endif

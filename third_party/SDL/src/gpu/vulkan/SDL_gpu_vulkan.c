@@ -698,6 +698,17 @@ typedef struct WindowData
     Uint32 width;
     Uint32 height;
 
+    /* Crud-Code: the images can be bigger than the window (width x height), cropped to it by
+     * Vulkan_CropSurface. While the window is being resized they're made with room to spare, so
+     * most new sizes only crop them; once it's still, they're made to fit it again. */
+    Uint32 imageWidth;
+    Uint32 imageHeight;
+    int canCrop; // 0: not known yet, 1: it can, -1: it can't
+    bool resized;
+    bool dragging; // the last size came soon after the one before
+    bool cropPending; // the crop to set before the next present
+    Uint64 resizedNS;
+
     // Synchronization primitives
     VkSemaphore imageAvailableSemaphore[MAX_FRAMES_IN_FLIGHT];
     VkSemaphore *renderFinishedSemaphore;
@@ -4625,6 +4636,10 @@ static bool VULKAN_INTERNAL_VerifySwapPresentMode(
  */
 #define VULKAN_INTERNAL_TRY_AGAIN 2
 
+// Crud-Code: the room left around a window that's being resized, and how long it's been still.
+#define SWAPCHAIN_ROOM 256
+#define SWAPCHAIN_STILL_NS SDL_MS_TO_NS(500)
+
 static Uint32 VULKAN_INTERNAL_CreateSwapchain(
     VulkanRenderer *renderer,
     WindowData *windowData)
@@ -4721,6 +4736,20 @@ static Uint32 VULKAN_INTERNAL_CreateSwapchain(
         swapchainSupportDetails.capabilities.maxImageExtent.height);
 #endif
 
+    windowData->imageWidth = windowData->width;
+    windowData->imageHeight = windowData->height;
+    if (windowData->canCrop == 0) {
+        SDL_VideoDevice *videoDevice = SDL_GetVideoDevice();
+        windowData->canCrop = videoDevice && videoDevice->Vulkan_CropSurface && videoDevice->Vulkan_CropSurface(videoDevice, windowData->window, 0, 0) ? 1 : -1;
+    }
+    if (windowData->canCrop == 1) {
+        if (windowData->dragging && SDL_GetTicksNS() - windowData->resizedNS < SWAPCHAIN_STILL_NS) {
+            windowData->imageWidth = SDL_min(windowData->width + SWAPCHAIN_ROOM, swapchainSupportDetails.capabilities.maxImageExtent.width);
+            windowData->imageHeight = SDL_min(windowData->height + SWAPCHAIN_ROOM, swapchainSupportDetails.capabilities.maxImageExtent.height);
+        }
+        windowData->cropPending = true;
+    }
+
     if (swapchainSupportDetails.capabilities.maxImageCount > 0 &&
         requestedImageCount > swapchainSupportDetails.capabilities.maxImageCount) {
         requestedImageCount = swapchainSupportDetails.capabilities.maxImageCount;
@@ -4766,8 +4795,8 @@ static Uint32 VULKAN_INTERNAL_CreateSwapchain(
     swapchainCreateInfo.minImageCount = requestedImageCount;
     swapchainCreateInfo.imageFormat = windowData->format;
     swapchainCreateInfo.imageColorSpace = windowData->colorSpace;
-    swapchainCreateInfo.imageExtent.width = windowData->width;
-    swapchainCreateInfo.imageExtent.height = windowData->height;
+    swapchainCreateInfo.imageExtent.width = windowData->imageWidth;
+    swapchainCreateInfo.imageExtent.height = windowData->imageHeight;
     swapchainCreateInfo.imageArrayLayers = 1;
     swapchainCreateInfo.imageUsage =
         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
@@ -9806,7 +9835,10 @@ static bool VULKAN_INTERNAL_OnWindowResize(void *userdata, SDL_Event *e)
     WindowData *data;
     if (e->type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED && e->window.windowID == SDL_GetWindowID(w)) {
         data = VULKAN_INTERNAL_FetchWindowData(w);
-        data->needsSwapchainRecreate = true;
+        Uint64 now = SDL_GetTicksNS();
+        data->resized = true;
+        data->dragging = data->resizedNS != 0 && now - data->resizedNS < SWAPCHAIN_STILL_NS;
+        data->resizedNS = now;
         data->swapchainCreateWidth = e->window.data1;
         data->swapchainCreateHeight = e->window.data2;
     }
@@ -10019,6 +10051,14 @@ static void VULKAN_ReleaseWindow(
         }
     }
 
+    // Crud-Code: the window shows whole buffers again (whatever draws in it next).
+    if (windowData->canCrop == 1) {
+        SDL_VideoDevice *videoDevice = SDL_GetVideoDevice();
+        if (videoDevice && videoDevice->Vulkan_CropSurface) {
+            videoDevice->Vulkan_CropSurface(videoDevice, window, 0, 0);
+        }
+    }
+
     VULKAN_INTERNAL_DestroySwapchain(
         (VulkanRenderer *)driverData,
         windowData);
@@ -10043,6 +10083,38 @@ static void VULKAN_ReleaseWindow(
 
     SDL_ClearProperty(SDL_GetWindowProperties(window), WINDOW_PROPERTY_DATA);
     SDL_RemoveWindowEventWatch(SDL_WINDOW_EVENT_WATCH_NORMAL, VULKAN_INTERNAL_OnWindowResize, window);
+}
+
+/* Crud-Code: the window's new size shown by cropping the images it has, when they're big enough
+ * and not far too big (and nothing else asks for new ones). */
+static bool VULKAN_INTERNAL_CropSwapchain(
+    VulkanRenderer *renderer,
+    WindowData *windowData)
+{
+    Uint32 w = windowData->swapchainCreateWidth;
+    Uint32 h = windowData->swapchainCreateHeight;
+
+    if (windowData->canCrop != 1 || windowData->needsSwapchainRecreate || windowData->needsSurfaceRecreate ||
+        windowData->swapchain == VK_NULL_HANDLE || windowData->textureContainers == NULL ||
+        w == 0 || h == 0 || w > windowData->imageWidth || h > windowData->imageHeight ||
+        windowData->imageWidth - w > 2 * SWAPCHAIN_ROOM || windowData->imageHeight - h > 2 * SWAPCHAIN_ROOM) {
+        return false;
+    }
+    if (w == windowData->width && h == windowData->height) {
+        return true;
+    }
+    for (Uint32 i = 0; i < windowData->imageCount; i += 1) {
+        // (Framebuffers are made for a size; those for the last one go once nothing uses them.)
+        VULKAN_INTERNAL_RemoveFramebuffersContainingView(
+            renderer,
+            windowData->textureContainers[i].activeTexture->subresources[0].renderTargetViews[0]);
+        windowData->textureContainers[i].header.info.width = w;
+        windowData->textureContainers[i].header.info.height = h;
+    }
+    windowData->width = w;
+    windowData->height = h;
+    windowData->cropPending = true;
+    return true;
 }
 
 static Uint32 VULKAN_INTERNAL_RecreateSwapchain(
@@ -10150,6 +10222,18 @@ static bool VULKAN_INTERNAL_AcquireSwapchainTexture(
                 &windowData->surface)) {
             SET_STRING_ERROR_AND_RETURN("Failed to recreate Vulkan surface!", false);
         }
+    }
+
+    // Crud-Code: a new size cropped if it can be; else new images. Still again: images that fit.
+    if (windowData->resized) {
+        windowData->resized = false;
+        if (!VULKAN_INTERNAL_CropSwapchain(renderer, windowData)) {
+            windowData->needsSwapchainRecreate = true;
+        }
+    } else if (windowData->canCrop == 1 &&
+               (windowData->imageWidth != windowData->width || windowData->imageHeight != windowData->height) &&
+               SDL_GetTicksNS() - windowData->resizedNS >= SWAPCHAIN_STILL_NS) {
+        windowData->needsSwapchainRecreate = true;
     }
 
     // If window data marked as needing swapchain recreate, try to recreate
@@ -10873,9 +10957,25 @@ static bool VULKAN_Submit(
         presentInfo.pImageIndices = &presentData->swapchainImageIndex;
         presentInfo.pResults = NULL;
 
+        // Crud-Code: the crop goes with the buffer presented (the commit presenting it applies it).
+        SDL_VideoDevice *videoDevice = SDL_GetVideoDevice();
+        WindowData *cropped = presentData->windowData;
+        bool whole = cropped->width == cropped->imageWidth && cropped->height == cropped->imageHeight;
+        if (cropped->cropPending && videoDevice && videoDevice->Vulkan_CropSurface) {
+            videoDevice->Vulkan_CropSurface(videoDevice, cropped->window, whole ? 0 : (int)cropped->width, whole ? 0 : (int)cropped->height);
+            cropped->cropPending = false;
+        }
+
         presentResult = renderer->vkQueuePresentKHR(
             renderer->unifiedQueue,
             &presentInfo);
+
+        if (cropped->canCrop == 1 && presentResult != VK_SUCCESS && presentResult != VK_SUBOPTIMAL_KHR && videoDevice && videoDevice->Vulkan_CropSurface) {
+            /* Not presented: none, so a commit before the next can't show a buffer from before
+             * smaller than the crop (the next present sets it again). */
+            videoDevice->Vulkan_CropSurface(videoDevice, cropped->window, 0, 0);
+            cropped->cropPending = true;
+        }
 
         if (presentResult == VK_SUCCESS || presentResult == VK_SUBOPTIMAL_KHR || presentResult == VK_ERROR_OUT_OF_DATE_KHR) {
             // If presenting, the swapchain is using the in-flight fence

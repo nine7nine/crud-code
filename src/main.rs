@@ -698,6 +698,10 @@ fn main() {
     // the title bar's button does; CRUD_TERMINAL=tab: the tab's own, as its terminal button does;
     // CRUD_TERMINAL=home: one in your home folder started, the tab left in front.
     let mut terminal_shown = std::env::var_os("CRUD_TERMINAL").is_none();
+    // CRUD_RESIZE_RUN=<frames>: resizing timed. Five seconds in, the window narrows and widens a
+    // few pixels a frame for that many frames, as a drag does; then the frames' times are written
+    // out and it quits.
+    let mut resize_run = std::env::var("CRUD_RESIZE_RUN").ok().and_then(|v| v.parse().ok()).map(ResizeRun::new);
     while !app.quit {
         // Settings offers this window's size as the one to open at.
         if let Some(Page::Settings(st)) = &mut app.page {
@@ -1173,7 +1177,11 @@ fn main() {
             }
             app.fonts.overflowed = false;
         }
+        let ending = resize_run.is_some().then(Instant::now);
         r.end(&mut app.fonts);
+        if let (Some(run), Some(at)) = (&mut resize_run, ending) {
+            run.drawn(at, window.size_in_pixels().0);
+        }
         if let Ok(mut g) = geom.lock() {
             // The bar's clickable things (and the keys sheet's search box there) don't move the window.
             let mut controls = app.chrome.controls();
@@ -1255,6 +1263,10 @@ fn main() {
             return;
         }
         r.present(&window);
+        if let Some(run) = &mut resize_run {
+            app.quit |= run.next(&mut window);
+            app.dirty = true;
+        }
     }
     app.quit_scratch();
     pics::forget_spilled();
@@ -1504,6 +1516,65 @@ enum Side {
         asked: Instant,
         content: f32,
     },
+}
+
+/// CRUD_RESIZE_RUN's frames: each one's time from being asked for a size to drawn, and the part
+/// of it in drawing (Renderer::end: the GPU's image waited for, and handed over).
+struct ResizeRun {
+    left: usize,
+    start: Instant,
+    from: Option<(u32, u32)>,
+    step: u32,
+    asked: Option<Instant>,
+    frames: Vec<(Duration, Duration)>,
+    widths: std::collections::HashSet<u32>,
+}
+
+impl ResizeRun {
+    fn new(frames: usize) -> ResizeRun {
+        ResizeRun { left: frames, start: Instant::now(), from: None, step: 0, asked: None, frames: Vec::new(), widths: Default::default() }
+    }
+
+    fn drawn(&mut self, ending: Instant, width: u32) {
+        if let Some(asked) = self.asked.take() {
+            self.frames.push((asked.elapsed(), ending.elapsed()));
+            self.widths.insert(width);
+        }
+    }
+
+    /// The next size asked for; true when it's over (the times written out).
+    fn next(&mut self, window: &mut sdl3::video::Window) -> bool {
+        if self.start.elapsed() < Duration::from_secs(5) {
+            return false;
+        }
+        let (w, h) = *self.from.get_or_insert(window.size());
+        if self.left == 0 {
+            let pick = |f: &dyn Fn(&(Duration, Duration)) -> Duration| {
+                let mut v: Vec<f64> = self.frames.iter().map(|t| f(t).as_secs_f64() * 1e3).collect();
+                v.sort_by(f64::total_cmp);
+                let at = |q: f64| v.get(((v.len() as f64 - 1.0) * q).round() as usize).copied().unwrap_or(0.0);
+                format!("median {:.1} ms, p90 {:.1}, max {:.1}", at(0.5), at(0.9), at(1.0))
+            };
+            let all: Duration = self.frames.iter().map(|t| t.0).sum();
+            eprintln!(
+                "crud-code: resized {} frames ({} widths) at {:.1} a second\n  frame: {}\n  drawing before the GPU: {}\n  the GPU's part: {}",
+                self.frames.len(),
+                self.widths.len(),
+                self.frames.len() as f64 / all.as_secs_f64().max(1e-9),
+                pick(&|t| t.0),
+                pick(&|t| t.0.saturating_sub(t.1)),
+                pick(&|t| t.1)
+            );
+            return true;
+        }
+        self.left -= 1;
+        self.step += 1;
+        let k = self.step % 100;
+        let off = if k < 50 { k } else { 100 - k };
+        let _ = window.set_size(w.saturating_sub(off * 6).max(400), h);
+        self.asked = Some(Instant::now());
+        false
+    }
 }
 
 /// How long the window has to take a size Crud-Code asked for (else it's refused).

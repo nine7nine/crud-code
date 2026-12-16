@@ -342,6 +342,9 @@ struct SDL_VideoDevice
     bool (*Vulkan_CreateSurface)(SDL_VideoDevice *_this, SDL_Window *window, VkInstance instance, const struct VkAllocationCallbacks *allocator, VkSurfaceKHR *surface);
     void (*Vulkan_DestroySurface)(SDL_VideoDevice *_this, VkInstance instance, VkSurfaceKHR surface, const struct VkAllocationCallbacks *allocator);
     bool (*Vulkan_GetPresentationSupport)(SDL_VideoDevice *_this, VkInstance instance, VkPhysicalDevice physicalDevice, Uint32 queueFamilyIndex);
+    /* Crud-Code: from the next buffer presented, show only its top-left w x h (0 x 0: all of it),
+     * for a swapchain bigger than the window. False: the window can't. */
+    bool (*Vulkan_CropSurface)(SDL_VideoDevice *_this, SDL_Window *window, int w, int h);
 
     /* * * */
     /*

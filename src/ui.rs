@@ -217,6 +217,19 @@ struct Cached {
     /// Claude's words still coming in, laid out a piece at a time: how far that's settled (none:
     /// laid out whole).
     grown: Option<markup::Grown>,
+    /// What the view needs of the block, kept here: going to every block for it each frame is
+    /// most of a long conversation's frame. Its kind, whether it's a subagent's, and its tool
+    /// call's id hashed (none: 0).
+    kind: Kind,
+    nested: bool,
+    tool: u64,
+}
+
+impl Cached {
+    fn new(b: &Block, key: CacheKey, lines: Vec<Line>, grown: Option<markup::Grown>) -> Cached {
+        let tool = b.tool_use_id.as_deref().map_or(0, |id| id.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, c| (h ^ c as u64).wrapping_mul(0x100_0000_01b3)) | 1);
+        Cached { key, lines, grown, kind: b.kind, nested: b.parent.is_some(), tool }
+    }
 }
 
 /// A transcript line to keep at a body row through the next layout.
@@ -1621,13 +1634,14 @@ impl Pane {
                 // Coming in: what's settled is kept; only the rest is laid out again. (Another
                 // width, or laid out whole before: from the start.)
                 let same = |c: &Cached| (c.key.1, c.key.2, c.key.3, c.key.4) == (key.1, key.2, key.3, key.4) && c.grown.is_some();
-                let mut c = self.cache[i].take().filter(same).unwrap_or(Cached { key, lines: Vec::new(), grown: None });
+                let mut c = self.cache[i].take().filter(same).unwrap_or_else(|| Cached::new(&self.s.blocks[i], key, Vec::new(), None));
                 markup::grow_lines(&self.s.blocks[i], w, &mut c.lines, &mut c.grown);
                 c.key = key;
                 c.grown.get_or_insert_default();
                 self.cache[i] = Some(c);
             } else {
-                self.cache[i] = Some(Cached { key, lines: markup::block_lines_on(&self.s.blocks[i], w, ex, self.s.account.is_work()), grown: None });
+                let b = &self.s.blocks[i];
+                self.cache[i] = Some(Cached::new(b, key, markup::block_lines_on(b, w, ex, self.s.account.is_work()), None));
             }
         }
         self.cache[i].as_ref().map_or(0, |c| c.lines.len())
@@ -1667,7 +1681,9 @@ impl Pane {
                 }
             }
         }
-        // Catch up, nearest the end first.
+        // Catch up, nearest the end first. (Not while the width changes, as it does every frame
+        // of a resize: the next would lay it all out again. The frame after the last does.)
+        let budget = if w == self.laid_w { budget } else { Duration::ZERO };
         let deadline = Instant::now() + budget;
         self.stale = false;
         for i in (0..n).rev() {
@@ -1688,25 +1704,19 @@ impl Pane {
         self.view.clear();
         self.starts.clear();
         self.starts.resize(n, usize::MAX);
-        let blocks = &self.s.blocks;
         let mut prev_visible = false;
-        let mut prev_tool: Option<&str> = None;
-        for (i, b) in blocks.iter().enumerate() {
-            let n = self.cache[i].as_ref().map_or(0, |c| c.lines.len());
-            if n == 0 {
-                continue;
-            }
+        let mut prev_tool = 0;
+        for (i, c) in self.cache.iter().enumerate() {
+            let Some(c) = c.as_ref().filter(|c| !c.lines.is_empty()) else { continue };
             // A blank line between blocks; a subagent's calls stay grouped under its Task.
-            let hugs = b.kind == Kind::Result && prev_tool.is_some() && prev_tool == b.tool_use_id.as_deref();
-            if prev_visible && b.parent.is_none() && !hugs {
+            let hugs = c.kind == Kind::Result && prev_tool != 0 && prev_tool == c.tool;
+            if prev_visible && !c.nested && !hugs {
                 self.view.push(ViewRef::Sep);
             }
             self.starts[i] = self.view.len();
-            for k in 0..n {
-                self.view.push(ViewRef::Line(i, k));
-            }
+            self.view.extend((0..c.lines.len()).map(|k| ViewRef::Line(i, k)));
             prev_visible = true;
-            prev_tool = if b.kind == Kind::Tool { b.tool_use_id.as_deref() } else { None };
+            prev_tool = if c.kind == Kind::Tool { c.tool } else { 0 };
         }
         // What was typed during the turn and isn't read yet: last, until Claude takes it in.
         self.waiting_lines = self
@@ -7119,6 +7129,25 @@ mod bench {
             let t = std::time::Instant::now();
             let n: usize = blocks.iter().map(|b| crate::markup::block_lines(b, w, false).len()).sum();
             eprintln!("layout at {w}: {n} lines in {:?}", t.elapsed());
+        } // A window's edge dragged: a frame at each width, as it goes.
+        let account = crate::config::Account { name: "personal".into(), config_dir: Some("/nonexistent".into()), work: false };
+        let mut s = crate::session::Session::new(account, "/tmp".into(), "true".into(), std::sync::Arc::new(|| {}));
+        s.blocks = blocks;
+        let mut p = super::Pane::bare(s, std::sync::Arc::new(|| {}));
+        let mut g = crate::grid::Grid::new(50, 160);
+        let now = std::time::Instant::now();
+        p.draw(&mut g, now);
+        while p.stale {
+            p.draw(&mut g, now);
         }
+        let mut times = Vec::new();
+        for w in (100..160).rev() {
+            g.resize(50, w);
+            let t = std::time::Instant::now();
+            p.draw(&mut g, now);
+            times.push(t.elapsed());
+        }
+        times.sort();
+        eprintln!("a frame while resizing: median {:?}, slowest {:?}", times[times.len() / 2], times[times.len() - 1]);
     }
 }

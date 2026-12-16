@@ -198,10 +198,18 @@ fn put_range(out: &mut Vec<Cell>, c: &[char], a: usize, b: usize, st: Sty) {
 /// Text made safe to draw: tabs expanded (stops every 4 columns), terminal escape sequences and
 /// other control characters dropped. Newlines are kept.
 pub fn sanitize(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+    sanitize_upto(s, usize::MAX)
+}
+
+/// The same, stopped once it's longer than `limit` bytes (for what's cut there anyway).
+fn sanitize_upto(s: &str, limit: usize) -> String {
+    let mut out = String::with_capacity(s.len().min(limit.saturating_add(4)));
     let mut col = 0;
     let mut it = s.chars().peekable();
     while let Some(c) = it.next() {
+        if out.len() > limit {
+            break;
+        }
         match c {
             '\n' => {
                 out.push('\n');
@@ -648,9 +656,9 @@ pub fn result_hidden(b: &Block) -> bool {
 }
 
 fn result(o: &mut Out, b: &Block, expand: bool) {
-    let mut text = sanitize(&b.text);
     // The C capped what it stored at 4000 bytes; we keep it all and cap what we lay out.
     let cap = if expand { 200_000 } else { 4000 };
+    let mut text = sanitize_upto(&b.text, cap);
     if text.len() > cap {
         let mut cut = cap - 40;
         while !text.is_char_boundary(cut) {
@@ -805,9 +813,30 @@ fn stock() -> bool {
     STOCK.with(std::cell::Cell::get)
 }
 
+/// A JSON value written out compactly, stopped after `limit` bytes.
+fn json_start(v: &Value, limit: usize) -> String {
+    struct Upto(Vec<u8>, usize);
+    impl std::io::Write for Upto {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.0.len() >= self.1 {
+                return Err(std::io::ErrorKind::WriteZero.into());
+            }
+            self.0.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut w = Upto(Vec::new(), limit);
+    let _ = serde_json::to_writer(&mut w, v);
+    String::from_utf8_lossy(&w.0).into_owned()
+}
+
 fn tool(o: &mut Out, b: &Block, expand: bool) {
     let name = b.tool.clone().unwrap_or_else(|| b.text.clone());
-    let input = b.input.clone().unwrap_or(Value::Null);
+    static NULL: Value = Value::Null;
+    let input = b.input.as_ref().unwrap_or(&NULL);
     let s = |k: &str| sanitize(input.get(k).and_then(Value::as_str).unwrap_or(""));
     let nested = b.parent.is_some();
     let st = stock();
@@ -912,22 +941,22 @@ fn tool(o: &mut Out, b: &Block, expand: bool) {
         }
         "TodoWrite" => named(&mut head, "Update todos", ""),
         "ExitPlanMode" => named(&mut head, "Exit plan mode", ""),
-        "AskUserQuestion" => named(&mut head, "Asked", &crate::ask::summary(&input)),
+        "AskUserQuestion" => named(&mut head, "Asked", &crate::ask::summary(input)),
         "Skill" => named(&mut head, "Skill", &s("skill")),
-        crate::thumbs::SHOW_TOOL => named(&mut head, "Show files", &sanitize(&crate::thumbs::summary(&input))),
-        crate::report::TOOL => named(&mut head, "Report", &sanitize(&crate::report::title(&input))),
-        crate::tree::TOOL => named(&mut head, "Tree", &sanitize(&crate::tree::title(&input))),
-        crate::diagram::TOOL => named(&mut head, "Diagram", &sanitize(&crate::diagram::title(&input))),
+        crate::thumbs::SHOW_TOOL => named(&mut head, "Show files", &sanitize(&crate::thumbs::summary(input))),
+        crate::report::TOOL => named(&mut head, "Report", &sanitize(&crate::report::title(input))),
+        crate::tree::TOOL => named(&mut head, "Tree", &sanitize(&crate::tree::title(input))),
+        crate::diagram::TOOL => named(&mut head, "Diagram", &sanitize(&crate::diagram::title(input))),
         crate::sanitizer::TOOL => named(&mut head, "Sanitizer log", &sanitize(&crate::config::tilde(std::path::Path::new(&s("path"))))),
-        crate::problems::TOOL => named(&mut head, "Problems", &sanitize(&crate::problems::summary(&input))),
-        crate::bench::TOOL => named(&mut head, "Benchmarks", &sanitize(&crate::bench::summary(&input))),
-        crate::packages::TOOL => named(&mut head, "Packages", &sanitize(&crate::packages::summary(&input))),
-        crate::system::TOOL => named(&mut head, "System", &sanitize(&crate::system::summary(&input))),
-        crate::network::TOOL => named(&mut head, "Network", &sanitize(&crate::network::summary(&input))),
-        crate::jsonview::TOOL => named(&mut head, "JSON", &sanitize(&crate::jsonview::summary(&input))),
-        crate::docs::TOOL => named(&mut head, "Docs", &sanitize(&crate::docs::summary(&input))),
-        crate::codemap::TOOL => named(&mut head, "Lookup", &sanitize(&crate::codemap::summary(&input))),
-        crate::codemap::MAP_TOOL => named(&mut head, "Map", &sanitize(&crate::codemap::summary(&input))),
+        crate::problems::TOOL => named(&mut head, "Problems", &sanitize(&crate::problems::summary(input))),
+        crate::bench::TOOL => named(&mut head, "Benchmarks", &sanitize(&crate::bench::summary(input))),
+        crate::packages::TOOL => named(&mut head, "Packages", &sanitize(&crate::packages::summary(input))),
+        crate::system::TOOL => named(&mut head, "System", &sanitize(&crate::system::summary(input))),
+        crate::network::TOOL => named(&mut head, "Network", &sanitize(&crate::network::summary(input))),
+        crate::jsonview::TOOL => named(&mut head, "JSON", &sanitize(&crate::jsonview::summary(input))),
+        crate::docs::TOOL => named(&mut head, "Docs", &sanitize(&crate::docs::summary(input))),
+        crate::codemap::TOOL => named(&mut head, "Lookup", &sanitize(&crate::codemap::summary(input))),
+        crate::codemap::MAP_TOOL => named(&mut head, "Map", &sanitize(&crate::codemap::summary(input))),
         "mcp__crud__man_page" => named(&mut head, "Man", &s("name")),
         crate::table::TOOL => {
             let what = [s("title"), s("path")].into_iter().find(|v| !v.is_empty()).unwrap_or_else(|| "a table".into());
@@ -938,13 +967,14 @@ fn tool(o: &mut Out, b: &Block, expand: bool) {
             named(&mut head, "GitHub", &sanitize(&what))
         }
         crate::profile::TOOL => named(&mut head, "Profile", &sanitize(&crate::config::tilde(std::path::Path::new(&s("path"))))),
-        crate::procs::TOOL => named(&mut head, "Processes", &sanitize(&crate::procs::Spec::from(&input, None).phrase(true))),
+        crate::procs::TOOL => named(&mut head, "Processes", &sanitize(&crate::procs::Spec::from(input, None).phrase(true))),
         crate::gitview::GIT_TOOL => {
             let what = if input.get("changes").and_then(Value::as_bool) == Some(true) { "Show changes" } else { "Show git history" };
             named(&mut head, what, &sanitize(&crate::config::tilde(std::path::Path::new(&s("path")))))
         }
         _ => {
-            let j = sanitize(&input.to_string()).replace('\n', " ");
+            // (Only its start is shown: no more of it written out than that.)
+            let j = sanitize(&json_start(input, 2048)).replace('\n', " ");
             let j = if input.is_null() {
                 String::new()
             } else if j.chars().count() > 160 {
@@ -3873,6 +3903,33 @@ mod tests {
     fn copy_all(lines: &[Line]) -> String {
         let rows: Vec<Option<&Line>> = lines.iter().map(Some).collect();
         copy_text(&rows, 0, i32::MAX)
+    }
+
+    #[test]
+    fn another_tools_header_shows_the_start_of_a_big_input() {
+        let big = serde_json::json!({ "rows": vec!["ünïcödé row\u{7f}"; 5000] });
+        let j = sanitize(&big.to_string());
+        let start = format!("{}…", j.chars().take(160).collect::<String>());
+        let mut b = Block::new(Kind::Tool, String::new());
+        b.tool = Some("mcp__x__y".into());
+        b.input = Some(big);
+        let shown = copy_all(&block_lines(&b, 400, false));
+        assert!(shown.contains(&start), "{shown}");
+    }
+
+    #[test]
+    fn a_long_result_is_cleaned_only_as_far_as_it_is_shown() {
+        let text = "\x1b[31mred\x1b[0m\tcol\x07é\n".repeat(2000);
+        let whole = sanitize(&text);
+        for limit in [0, 1, 7, 100, 3999, 4000, 4001, whole.len(), usize::MAX] {
+            let part = sanitize_upto(&text, limit);
+            assert!(whole.starts_with(&part), "{limit}");
+            assert!(part.len() > limit || part == whole, "{limit}");
+        }
+        let mut b = Block::new(Kind::Result, text);
+        b.tool = Some("Bash".into());
+        let shown = copy_all(&block_lines(&b, 120, false));
+        assert!(shown.contains("red colé") && !shown.contains('\x1b'), "{shown}");
     }
 
     #[test]

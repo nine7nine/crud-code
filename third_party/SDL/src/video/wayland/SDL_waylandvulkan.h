@@ -49,6 +49,7 @@ extern bool Wayland_Vulkan_GetPresentationSupport(SDL_VideoDevice *_this,
                                                VkInstance instance,
                                                VkPhysicalDevice physicalDevice,
                                                Uint32 queueFamilyIndex);
+extern bool Wayland_Vulkan_CropSurface(SDL_VideoDevice *_this, SDL_Window *window, int w, int h);
 
 #endif
 
