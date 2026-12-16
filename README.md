@@ -21,7 +21,10 @@ desktop app. Written in Rust on SDL3, with Vulkan (OpenGL as a fallback), on Way
   - a search of past conversations;
   - each account's plan usage.
 - **Scratch chats:** each runs in a throwaway folder that's deleted on close, unless you `/keep`
-  it.
+  it. Claude can hand a task to one and get its answer back.
+- **Other computers:** tabs that run on another of your computers over SSH and keep running when
+  this one closes or loses its connection. Their files, git, terminals and panels are that
+  computer's. Crud-Code finds a computer again when its address changes.
 - **Terminals:** the title bar's >_ is yours, in your home folder; each tab's >_ is its own, in
   its folder and its account's sandbox. A shell code block's >_ puts its command at that
   terminal's prompt, for you to run (sudo and the like).
@@ -31,12 +34,19 @@ desktop app. Written in Rust on SDL3, with Vulkan (OpenGL as a fallback), on Way
   - config files checked as you type, with Claude Code's own check of settings.json.
 - **Panels:** Claude can show these in the conversation. Tables and reports copy cleanly into
   email and Teams. Each can be switched off in Settings → Built-in tools.
-  - reports and tables
-  - live processes
-  - perf profiles
-  - sanitizer logs
+  - reports, tables and trees
+  - live processes, perf profiles and sanitizer logs
   - build, lint and test problems, from any compiler's or test runner's log; PowerShell scripts checked without running them (PSScriptAnalyzer, commands and parameters, Graph scopes)
   - git history, GitHub stats and files
+  - Arch packages, the system (disks, the journal, services), the network, a JSON file's shape
+  - this computer's own documentation (man pages, C and C++ headers, PowerShell help), looked up
+    before searching online; `/man <page>` shows a man page
+- **Project memory:** a map of the project's files kept in memory. Claude gets a short card of it
+  at the start and after a compaction, and `lookup` gives where a name is with its code, a file's
+  outline or a document's section in one call (in other projects the conversation names, too).
+  `/map` shows it.
+- **Commands that open panels without asking Claude:** `/ps`, `/system`, `/net`, `/pkg`, and
+  `/check`, which runs the folder's checks and shows what failed.
 - **Nothing of Claude's on your commits:** Co-Authored-By lines and session links stay off unless
   an account turns them on.
 - **The rest of Claude Code:** Remote Control, worktree tabs, `/mcp`, `/memory`, the status line,
