@@ -515,6 +515,8 @@ pub struct Pane {
     pub redraw_until: Option<Instant>,
     /// The prompt cache's time left as last drawn (drawn again when the minute changes).
     cache_was: Option<(String, u32)>,
+    /// The header's times until the plan's windows reset, as last drawn.
+    resets_was: [String; 2],
     /// A slow job's progress ("reading sessions…"), shown on the spinner row.
     status_line: Option<String>,
     /// The working line, while it shows.
@@ -587,15 +589,17 @@ fn now_epoch() -> i64 {
     SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
-/// "4h" / "4d" until a reset (C fmt_reset), "" when past.
+/// "4d" / "4h" / "35m" until a reset, "" when past.
 fn fmt_reset(at: i64) -> String {
     let rem = at - now_epoch();
     if at == 0 || rem <= 0 {
         String::new()
     } else if rem >= 86_400 {
         format!("{}d", rem / 86_400)
-    } else {
+    } else if rem > 3600 {
         format!("{}h", (rem + 3599) / 3600)
+    } else {
+        format!("{}m", (rem + 59) / 60)
     }
 }
 
@@ -1126,6 +1130,7 @@ impl Pane {
             toast: None,
             redraw_until: None,
             cache_was: None,
+            resets_was: Default::default(),
             status_line: None,
             working: None,
             arrivals: None,
@@ -1760,12 +1765,14 @@ impl Pane {
         Some(if left <= 0 { ("cache gone".into(), COL_HINT) } else { (format!("cache {}m", (left + 59) / 60), if left <= (ttl / 5).min(600) { COL_WARN } else { COL_DIM }) })
     }
 
-    /// Whether the footer's cache time has changed since it was drawn (the minute, or it ran
-    /// out): checked while idle, so it counts down with nothing else happening.
+    /// Whether the footer's cache time, or the header's time until a reset, has changed since
+    /// it was drawn (the minute, or it ran out): checked while idle, so they count down with
+    /// nothing else happening.
     pub fn cache_tick(&mut self) -> bool {
         let now = self.cache_left(crate::session::now_secs());
-        let moved = now != self.cache_was;
-        self.cache_was = now;
+        let resets = [self.s.five_hour, self.s.seven_day].map(|w| w.map(|w| fmt_reset(w.resets_at)).unwrap_or_default());
+        let moved = now != self.cache_was || resets != self.resets_was;
+        (self.cache_was, self.resets_was) = (now, resets);
         moved
     }
 
@@ -5841,6 +5848,13 @@ mod tests {
         assert!(shrink_image(b"not a picture").is_none());
     }
     use super::*;
+
+    #[test]
+    fn a_reset_says_minutes_in_its_last_hour() {
+        let at = |s: i64| fmt_reset(now_epoch() + s);
+        assert_eq!((at(3 * 86_400 + 60), at(4 * 3600 - 30), at(3600 + 120)), ("3d".to_string(), "4h".to_string(), "2h".to_string()));
+        assert_eq!((at(35 * 60 - 10), at(20), at(-5), fmt_reset(0)), ("35m".to_string(), "1m".to_string(), String::new(), String::new()));
+    }
 
     #[test]
     fn the_light_sweeps_left_to_right_then_rests() {
