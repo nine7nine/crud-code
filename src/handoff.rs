@@ -7,7 +7,8 @@
 //! - **The `ask_work` tool** Claude has in personal tabs: the user approves the task (and picks
 //!   the work tab) before it goes, and work's answer before it becomes the tool's result.
 //! - **The `ask_scratch` tool**: the task goes to a new scratch tab on the asking tab's own
-//!   account (Claude Code asks for the call as for any tool), and its answer comes straight back.
+//!   account (Claude Code asks for the call as for any tool), or one open that it names, and its
+//!   answer comes straight back.
 //!
 //! Only the user sends between accounts: Claude's only tool for it goes personal → work, so a
 //! work engine has no way to reach personal on its own. An answer coming into a work tab from
@@ -159,6 +160,23 @@ fn summary(text: &str) -> String {
 
 fn pane_by_id(panes: &mut [Pane], id: u64) -> Option<&mut Pane> {
     panes.iter_mut().find(|p| p.id == id)
+}
+
+/// The open scratch tab on `account` named `name` (not tab `from`; the last used of two), or why
+/// there's none, naming those that are open.
+fn scratch_named<'a>(panes: &'a [Pane], mru: &[u64], from: u64, account: &Account, name: &str) -> Result<&'a Pane, String> {
+    let open: Vec<&Pane> = panes.iter().filter(|p| p.s.scratch && p.id != from && p.s.account.name == account.name).collect();
+    let named = |p: &&Pane| [p.s.own_title(), p.s.plain_title()].iter().any(|t| t.trim().eq_ignore_ascii_case(name.trim()));
+    let last = |p: &&Pane| mru.iter().position(|id| *id == p.id);
+    if let Some(p) = open.iter().copied().filter(named).max_by_key(last) {
+        return Ok(p);
+    }
+    let names: Vec<String> = open.iter().map(|p| format!("“{}”", p.s.own_title())).collect();
+    Err(if names.is_empty() {
+        format!("No scratch tab named “{name}” is open (none is): leave tab out for a new one.")
+    } else {
+        format!("No scratch tab named “{name}” is open. Open ones: {}.", names.join(", "))
+    })
 }
 
 /// How a target reads in the picker: which account, folder and tab, and what that tab is about.
@@ -348,9 +366,19 @@ impl Handoffs {
             let calls = std::mem::take(&mut panes[i].s.mcp_calls);
             for call in calls {
                 let from = (panes[i].id, panes[i].s.account.clone());
-                // A scratch tab: on this tab's account, sent now (Claude Code asked for the call).
+                // A scratch tab: on this tab's account, sent now (Claude Code asked for the call); a
+                // new one, or one open that it names.
                 if call.scratch {
-                    let to = vec![Target::Scratch(from.1.clone())];
+                    let to = match &call.tab {
+                        None => vec![Target::Scratch(from.1.clone())],
+                        Some(name) => match scratch_named(panes, mru, from.0, &from.1, name) {
+                            Ok(p) => vec![Target::Tab(p.id, p.s.account.clone(), p.s.cwd.clone())],
+                            Err(why) => {
+                                panes[i].s.mcp_result(&call, &why, true);
+                                continue;
+                            }
+                        },
+                    };
                     let id = self.add(from, call.task.clone(), Some(call), to, 0);
                     audit("requested", self.get(id).unwrap(), Some(&panes[i].s), json!({"task": self.get(id).unwrap().task, "scratch": true}));
                     open.extend(self.send(id, 0, panes, false));
@@ -647,20 +675,35 @@ impl Handoffs {
             _ => (String::new(), "nothing"),
         };
         let h = self.get(id).unwrap();
-        let Some(p) = pane_by_id(panes, h.from) else { return };
+        if pane_by_id(panes, h.from).is_none() {
+            return;
+        }
         match &h.call {
             Some(call) => {
-                let (body, is_err) = if choice >= 2 { ("The user chose not to share the work session's answer.".to_string(), true) } else { (out.clone(), err) };
+                let (mut body, is_err) = if choice >= 2 { ("The user chose not to share the work session's answer.".to_string(), true) } else { (out.clone(), err) };
+                // A scratch tab's, under its name: what `tab` takes to go on there.
+                if call.scratch
+                    && let Some(t) = h.to.and_then(|t| panes.iter().find(|q| q.id == t))
+                {
+                    body = format!("[Scratch tab “{}”]\n\n{body}", t.s.own_title());
+                }
+                let Some(p) = pane_by_id(panes, h.from) else { return };
                 p.s.mcp_result(call, &body, is_err);
                 let whence = if call.scratch { "the scratch tab" } else { "work" };
                 p.s.note(Kind::Sys, format!("⇄ returned {what} from {whence} ({} chars)", if choice >= 2 { 0 } else { out.chars().count() }));
             }
             None if choice < 2 => {
+                let Some(p) = pane_by_id(panes, h.from) else { return };
                 p.queue_context(&format!("[The answer from my {} Claude Code session to \"{}\"]\n{out}\n\n", h.account.name, h.task));
                 p.s.note(Kind::Sys, format!("⇄ Claude gets {what} with your next message"));
             }
-            None => p.s.note(Kind::Sys, "⇄ kept here only; Claude doesn't see it"),
+            None => {
+                if let Some(p) = pane_by_id(panes, h.from) {
+                    p.s.note(Kind::Sys, "⇄ kept here only; Claude doesn't see it");
+                }
+            }
         }
+        let Some(p) = panes.iter().find(|p| p.id == h.from) else { return };
         audit("returned", h, Some(&p.s), json!({"returned": what, "text": if choice >= 2 { String::new() } else { out.clone() }}));
     }
 }
@@ -755,7 +798,8 @@ mod tests {
         let cfg = Config::load_from(std::path::Path::new("/nonexistent/config.json"));
         let mut panes = vec![tab("work", true, "/tmp")];
         panes[0].s.sink = Some(Vec::new());
-        let call = McpCall { request_id: "r9".into(), rpc_id: json!(7), task: "find out".into(), folder: None, scratch: true, model: Some("haiku".into()), topic: Some("finding out".into()) };
+        let call =
+            McpCall { request_id: "r9".into(), rpc_id: json!(7), task: "find out".into(), folder: None, scratch: true, model: Some("haiku".into()), topic: Some("finding out".into()), tab: None };
         panes[0].s.mcp_calls.push(call);
         let mut h = Handoffs::new();
         // Sent now, nothing asked: a new scratch tab on the asking tab's account and its model.
@@ -775,8 +819,35 @@ mod tests {
         let sent = panes[0].s.sink.take().unwrap();
         let r = &sent.last().unwrap()["response"]["response"]["mcp_response"];
         assert_eq!((r["id"].clone(), r["result"]["isError"].clone()), (json!(7), json!(true)));
-        assert_eq!(r["result"]["content"][0]["text"], "half of it\n\nand the rest");
+        assert_eq!(r["result"]["content"][0]["text"], "[Scratch tab “scratch”]\n\nhalf of it\n\nand the rest");
         assert!(h.list.is_empty());
+    }
+
+    #[test]
+    fn more_goes_on_in_a_scratch_tab_named() {
+        let cfg = Config::load_from(std::path::Path::new("/nonexistent/config.json"));
+        let mut panes = vec![tab("personal", false, "/tmp"), tab("personal", false, "/tmp/s1"), tab("work", true, "/tmp/s2")];
+        panes[0].s.sink = Some(Vec::new());
+        (panes[1].s.scratch, panes[1].s.topic) = (true, Some("Disk survey".into()));
+        (panes[2].s.scratch, panes[2].s.topic) = (true, Some("Work survey".into()));
+        let call =
+            |tab: &str| McpCall { request_id: "r1".into(), rpc_id: json!(3), task: "and the logs".into(), folder: None, scratch: true, model: None, topic: Some("logs".into()), tab: Some(tab.into()) };
+        let mut h = Handoffs::new();
+        // Named (in any case): the task goes on there, no new tab.
+        panes[0].s.mcp_calls.push(call("disk SURVEY"));
+        assert!(h.pump(&cfg, &mut panes, &[]).is_empty());
+        let id = h.list[0].id;
+        assert_eq!(h.list[0].to, Some(panes[1].id));
+        assert!(panes[1].s.blocks.iter().any(|b| b.kind == Kind::User && b.text.ends_with("and the logs")));
+        panes[1].s.tagged_done.push((id, "found them".into(), false));
+        h.pump(&cfg, &mut panes, &[]);
+        let r = |panes: &mut Vec<Pane>| panes[0].s.sink.as_ref().unwrap().last().unwrap()["response"]["response"]["mcp_response"]["result"].clone();
+        assert_eq!(r(&mut panes)["content"][0]["text"], "[Scratch tab “Disk survey”]\n\nfound them");
+        // Another account's, or one not open: refused, naming those that are.
+        panes[0].s.mcp_calls.push(call("Work survey"));
+        assert!(h.pump(&cfg, &mut panes, &[]).is_empty() && h.list.is_empty());
+        assert_eq!(r(&mut panes)["isError"], json!(true));
+        assert_eq!(r(&mut panes)["content"][0]["text"], "No scratch tab named “Work survey” is open. Open ones: “Disk survey”.");
     }
 
     #[test]

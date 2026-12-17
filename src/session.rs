@@ -194,6 +194,8 @@ pub struct McpCall {
     pub model: Option<String>,
     /// ask_scratch's topic: the scratch tab's name.
     pub topic: Option<String>,
+    /// ask_scratch's tab: an open scratch tab's name, to go on in its conversation.
+    pub tab: Option<String>,
 }
 
 /// Crud-Code's own tools: what it can do and how it stands (answered by the window, or a host for
@@ -218,12 +220,13 @@ fn about_tool() -> Value {
 fn ask_scratch_tool() -> Value {
     serde_json::json!({
         "name": SCRATCH_TOOL,
-        "description": "Hand a task (research, a long investigation) to a new scratch tab: a fresh Claude Code conversation on this account, in a throwaway folder, that the user can watch and steer; its final answer comes back as the result. Use it instead of a sub-agent when the user asks for a scratch tab, or wants to follow the work. It can't see this conversation: put everything it needs in task.",
+        "description": "Hand a task (research, a long investigation) to a new scratch tab: a fresh Claude Code conversation on this account, in a throwaway folder, that the user can watch and steer; its final answer comes back as the result, headed with the tab's name. Use it instead of a sub-agent when the user asks for a scratch tab, or wants to follow the work. It can't see this conversation: put everything it needs in task. With tab, the task goes on in a scratch tab that's open: it has what it was told and found there.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "task": {"type": "string", "description": "The complete, self-contained request."},
-                "topic": {"type": "string", "description": "The task's topic in two to four words: the tab's name."},
+                "task": {"type": "string", "description": "The complete, self-contained request (with tab: what to do next)."},
+                "topic": {"type": "string", "description": "The task's topic in two to four words: a new tab's name."},
+                "tab": {"type": "string", "description": "An open scratch tab's name, to go on in its conversation; left out: a new scratch tab."},
                 "model": {"type": "string", "description": "Its model (sonnet, haiku, opus or a full id); left out: the account's."}
             },
             "required": ["task", "topic"]
@@ -2215,7 +2218,8 @@ impl Session {
                 if let Some(why) = bad {
                     reply(serde_json::json!({"content": [{"type": "text", "text": why}], "isError": true}))
                 } else {
-                    self.mcp_calls.push(McpCall { request_id, rpc_id: rpc_id.clone(), task, folder: None, scratch: true, model, topic });
+                    let tab = args["tab"].as_str().map(str::trim).filter(|t| !t.is_empty()).map(String::from);
+                    self.mcp_calls.push(McpCall { request_id, rpc_id: rpc_id.clone(), task, folder: None, scratch: true, model, topic, tab });
                     self.status = "handoff".into();
                     self.version += 1;
                     return;
@@ -2255,7 +2259,7 @@ impl Session {
                 } else {
                     let folder = args.get("folder").and_then(Value::as_str).map(str::trim).filter(|f| !f.is_empty()).map(String::from);
                     let topic = args.get("topic").and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()).map(String::from);
-                    self.mcp_calls.push(McpCall { request_id, rpc_id: rpc_id.clone(), task, folder, scratch: false, model: None, topic });
+                    self.mcp_calls.push(McpCall { request_id, rpc_id: rpc_id.clone(), task, folder, scratch: false, model: None, topic, tab: None });
                     self.status = "handoff".into();
                     self.version += 1;
                     return;
