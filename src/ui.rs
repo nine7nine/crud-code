@@ -5119,7 +5119,7 @@ impl Pane {
                 self.note(
                     Kind::Sys,
                     format!(
-                        "This session\n  duration: {}m {:02}s (wall)\n  context:  {} tokens\n  turns:    {turns}\nOn a plan, messages have no price of their own: /usage shows how much of the plan is used (every account's: the Sessions page, Plan usage).",
+                        "This session\n  duration: {}m {:02}s (wall)\n  context:  {} tokens\n  turns:    {turns}\nOn a plan, messages have no price of their own: /usage shows how much of the plan is used.",
                         s / 60,
                         s % 60,
                         fmt_k(self.s.context_tokens as f64)

@@ -84,7 +84,6 @@ mod theme;
 mod thumbs;
 mod tree;
 mod ui;
-mod usage;
 mod worktree;
 
 use std::path::{Path, PathBuf};

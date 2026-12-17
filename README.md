@@ -22,10 +22,10 @@ desktop app. Written in Rust on SDL3, with OpenGL (or Vulkan), on Wayland.
   it goes.
 - **Launcher and sessions:**
   - recent folders from both accounts, and a folder browser;
-  - every past session by name, last used first (Settings → Behaviour turns it on);
+  - every past session by name, last used first (where it opens; Settings → Behaviour can turn
+    it off);
   - sessions already running elsewhere;
-  - a search of past conversations;
-  - each account's plan usage.
+  - a search of past conversations.
 - **Scratch chats:** each runs in a throwaway folder that's deleted on close, unless you `/keep`
   it. Claude can hand a task to one and get its answer back.
 - **Other computers:** tabs that run on another of your computers over SSH and keep running when

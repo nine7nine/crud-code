@@ -189,7 +189,7 @@ static SESSIONS: Section = Section {
     hue: hue::MINT,
     title: "Sessions page",
     rows: &[
-        (&["Ctrl+Tab"], "the next view: Folders, Sessions (if it's on: Settings › Behaviour), Running, Search, Plan usage"),
+        (&["Ctrl+Tab"], "the next view: Sessions (unless it's off: Settings › Behaviour), Folders, Running, Search"),
         (&["Type"], "find a folder (or a path: ~/…), a session by name or folder, or words said in one"),
         (&["Enter"], "open it"),
         (&["Tab", "Shift+Tab"], "Folders: which account"),
@@ -200,7 +200,7 @@ static SESSIONS: Section = Section {
         (&["Ctrl+Home", "Ctrl+End"], "the first or last"),
         (&["Ctrl+W", "Ctrl+Backspace"], "delete a word of what's typed"),
         (&["Ctrl+U"], "clear what's typed"),
-        (&["Ctrl+R", "F5"], "Sessions, Running and Plan usage: look again"),
+        (&["Ctrl+R", "F5"], "Sessions and Running: look again"),
         (&["Esc"], "clear what's typed, then back to the tab"),
     ],
 };

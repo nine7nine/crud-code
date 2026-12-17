@@ -3253,7 +3253,6 @@ fn usage_text(body: &Value, five: Option<Window>, week: Option<Window>) -> Strin
     if let (Some(added), Some(removed)) = (sess.get("total_lines_added").and_then(Value::as_u64), sess.get("total_lines_removed").and_then(Value::as_u64)) {
         m.push_str(&format!("\n  this session      +{added} -{removed} lines"));
     }
-    m.push_str("\n  Every account's: the Sessions page (Ctrl+T), Plan usage.");
     m
 }
 

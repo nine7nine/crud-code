@@ -10,8 +10,9 @@
 //! `claude agents --json` on each account (running.rs). Enter goes to the one that's a Crud-Code
 //! tab, or opens a copy of another (a fork: the original keeps running).
 //!
-//! Its "Sessions" tab (Settings › Behaviour; off unless turned on) lists every past conversation
-//! by name, on each account, the last used first (sessions.rs). Enter goes on with it in its
+//! Its "Sessions" tab (Settings › Behaviour; on unless turned off), the one it opens on unless
+//! Folders is chosen, lists every past conversation by name, on each account, the last used first
+//! (sessions.rs). Enter goes on with it in its
 //! folder, on the account it's saved under: in its tab if it's open, as a copy if it's running
 //! here or on another computer connected.
 
@@ -291,26 +292,26 @@ pub struct LaunchFx {
     pub start_on: Option<StartOn>,
 }
 
-/// The New tab page's tabs: folders to open a session in, past conversations by name (if turned
-/// on), the sessions already running on this computer, past conversations by what was said in them, or each account's plan usage.
+/// The New tab page's tabs: past conversations by name (unless turned off), folders to open a
+/// session in, the sessions already running on this computer, or past conversations by what was
+/// said in them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum View {
-    Folders,
     Sessions,
+    Folders,
     Running,
     Search,
-    Usage,
 }
 
 impl View {
     /// The next tab (Ctrl+Tab); `sessions`: the page has a Sessions tab.
     fn next(self, sessions: bool) -> View {
         match self {
-            View::Folders if sessions => View::Sessions,
-            View::Folders | View::Sessions => View::Running,
+            View::Sessions => View::Folders,
+            View::Folders => View::Running,
             View::Running => View::Search,
-            View::Search => View::Usage,
-            View::Usage => View::Folders,
+            View::Search if sessions => View::Sessions,
+            View::Search => View::Folders,
         }
     }
 
@@ -320,13 +321,9 @@ impl View {
             View::Sessions => "sessions",
             View::Running => "running",
             View::Search => "search",
-            View::Usage => "plan usage",
         }
     }
 }
-
-/// How long a plan usage check stays fresh enough not to ask again when the tab opens.
-const PLANS_FRESH: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// A row in the list: a known folder or a directory under a typed path, or the scratch chat.
 #[derive(Clone)]
@@ -522,9 +519,6 @@ impl Launcher {
                 let i = crate::place::read_info(&v);
                 Said::Info { accounts: i.accounts, default: i.default, folders: i.folders, entries: entries_from_wire(&i.entries), home: i.home }
             });
-            if self.view == View::Usage {
-                self.view = View::Folders;
-            }
         }
         self.run_gen = u64::MAX;
         match self.view {
@@ -717,18 +711,6 @@ impl Launcher {
                 self.found_sel = 0;
                 self.search_now();
             }
-            View::Usage => {
-                // (Plans are the accounts', read here.)
-                if self.away.is_some() {
-                    self.view = View::Folders;
-                    self.pick_computer(0);
-                    self.view = View::Usage;
-                }
-                let at = self.run.borrow().plans_at;
-                if at.is_none_or(|t| t.elapsed() > PLANS_FRESH) {
-                    self.load_plans();
-                }
-            }
         }
     }
 
@@ -862,10 +844,6 @@ impl Launcher {
     /// Enter on a past conversation (one whose folder is gone can't go on).
     fn open_past(&mut self) -> LaunchFx {
         self.lit_past().filter(|p| !p.gone).map(|p| self.go_on(p.account, p.cwd, p.id)).unwrap_or_default()
-    }
-
-    fn load_plans(&mut self) {
-        self.run.borrow_mut().load_plans(&self.cfg, &self.bin, self.wake.clone());
     }
 
     /// The tab a running session is open in, if it's one of Crud-Code's.
@@ -1186,7 +1164,6 @@ impl Launcher {
             (View::Running, Some(c)) => format!("Claude sessions running on {c}, on each account."),
             (View::Search, None) => "Find a past conversation, on any account, by what was said in it.".to_string(),
             (View::Search, Some(c)) => format!("Find a past conversation on {c}, on any account, by what was said in it."),
-            (View::Usage, _) => "How much of each account's plan is used, and when it resets.".to_string(),
         };
         d.text(x0, sub_y, &sub, BODY, false, l.dim);
         let bh = d.u(36.0);
@@ -1206,7 +1183,7 @@ impl Launcher {
         // The page's tabs: what's listed.
         let mut tx = x0;
         let ty = y + d.u(10.0);
-        for (label, v) in [("Folders", View::Folders), ("Sessions", View::Sessions), ("Running", View::Running), ("Search", View::Search), ("Plan usage", View::Usage)] {
+        for (label, v) in [("Sessions", View::Sessions), ("Folders", View::Folders), ("Running", View::Running), ("Search", View::Search)] {
             if v == View::Sessions && !self.cfg.sessions_tab {
                 continue;
             }
@@ -1221,7 +1198,7 @@ impl Launcher {
             tx += tw + d.u(28.0);
         }
         // Which computer: this one, or another's host (right of the tabs).
-        if !self.computers.is_empty() && self.view != View::Usage {
+        if !self.computers.is_empty() {
             let picked = self.away.as_ref().map_or(0, |a| a.at + 1);
             let names: Vec<String> = std::iter::once("This computer".to_string()).chain(self.computers.iter().map(|c| c.name.clone())).collect();
             let widths: Vec<f32> = names.iter().enumerate().map(|(i, n)| d.chip_rect(0.0, 0.0, false, n, i == picked, 0.0).w).collect();
@@ -1236,7 +1213,6 @@ impl Launcher {
         y = ty + d.u(19.0) + d.u(18.0);
         match self.view {
             View::Running => return self.draw_running(d, area, x0, x1, y),
-            View::Usage => return self.draw_usage(d, area, x0, x1, y),
             View::Search => return self.draw_search(d, area, x0, x1, y),
             View::Sessions => return self.draw_past(d, area, x0, x1, y),
             View::Folders => {}
@@ -1485,116 +1461,6 @@ impl Launcher {
             _ => "open a copy here",
         };
         let mut hints = vec![("Enter", enter), ("↑ ↓", "move"), ("Ctrl+R", "refresh"), ("Ctrl+Tab", self.next_view().label())];
-        hints.push(if self.closable { ("Esc", "back") } else { ("Ctrl+Q", "quit") });
-        hints.push(("F1", "all keys"));
-        d.key_hints(x0, hy, &hints, x1);
-    }
-
-    /// The "Plan usage" tab, from `y` down: a card per account, a bar per limit, and when the
-    /// check was.
-    fn draw_usage(&mut self, d: &mut Desk, area: Rect, x0: f32, x1: f32, y: f32) {
-        let l = d.look;
-        let w = x1 - x0;
-        let hint_h = d.u(40.0);
-        let view = Rect::new(x0, y, w, (area.b() - hint_h - d.u(10.0) - y).max(d.u(60.0)));
-        self.list_view = view;
-        let (plans, at, loading) = {
-            let r = self.run.borrow();
-            (r.plans.clone(), r.plans_at, r.plans_loading())
-        };
-        let (title_h, gap, edge, row_h) = (d.u(30.0), d.u(18.0), d.u(1.0), d.u(48.0));
-        self.row_h = row_h;
-        let n = self.cfg.accounts.len();
-        let plan_of = |i: usize| plans.iter().find(|p| p.account == i);
-        let rows = |i: usize| plan_of(i).map_or(1, |p| p.windows.len().max(1));
-        let foot_h = d.u(46.0);
-        let total: f32 = (0..n).map(|i| title_h + rows(i) as f32 * row_h + 2.0 * edge + gap).sum::<f32>() + foot_h;
-        self.scroll = self.scroll.clamp(0.0, (total - view.h).max(0.0));
-        d.clip(Some(view));
-        let mut top = view.y - self.scroll;
-        let pad = d.u(18.0);
-        for i in 0..n {
-            let a = &self.cfg.accounts[i];
-            let p = plan_of(i);
-            // The title: the account's dot, its name, its plan.
-            let ty = top + d.u(12.0);
-            let c = self.colour(i, d);
-            let rdot = d.u(5.0);
-            d.fill(Rect::new(x0 + d.u(2.0), ty - rdot, rdot * 2.0, rdot * 2.0), rdot, c);
-            let nx = x0 + d.u(2.0) + rdot * 2.0 + d.u(10.0);
-            let nw = d.text(nx, ty, &a.name, BODY, true, l.fg);
-            if let Some(p) = p.filter(|p| !p.plan.is_empty()) {
-                let team = ["Team", "Enterprise"].iter().any(|k| p.plan.contains(k)) && !p.org.is_empty();
-                let what = if team { format!("{} · {}", p.plan, p.org) } else { p.plan.clone() };
-                let what = d.fit(&what, BODY, false, x1 - nx - nw - d.u(12.0));
-                d.text(nx + nw + d.u(10.0), ty, &what, BODY, false, l.dim);
-            }
-            let card = Rect::new(x0, top + title_h, w, rows(i) as f32 * row_h + 2.0 * edge);
-            d.card(card);
-            let windows = p.map(|p| p.windows.clone()).unwrap_or_default();
-            if windows.is_empty() {
-                let say = match p.and_then(|p| p.error.clone()) {
-                    Some(e) => format!("Couldn't check: {e}"),
-                    None if loading => "Checking…".to_string(),
-                    None => "Not checked yet: Ctrl+R checks.".to_string(),
-                };
-                let say = d.fit(&say, BODY, false, card.w - 2.0 * pad);
-                d.text(card.x + pad, card.y + edge + row_h / 2.0, &say, BODY, false, l.dim);
-            }
-            let label_w = d.u(170.0);
-            for (k, (label, win)) in windows.iter().enumerate() {
-                let ry = card.y + edge + k as f32 * row_h;
-                let cy = ry + row_h / 2.0;
-                if k > 0 {
-                    d.row_line(card.x + pad, card.r() - pad, ry);
-                }
-                let label = d.fit(label, BODY, false, label_w - d.u(10.0));
-                d.text(card.x + pad, cy, &label, BODY, false, l.fg);
-                let pct = (win.used * 100.0).clamp(0.0, 999.0);
-                let col = if pct > 85.0 {
-                    l.err
-                } else if pct > 60.0 {
-                    l.warn
-                } else {
-                    l.ok
-                };
-                // Fixed columns, so the figures line up from row to row and card to card.
-                let reset = if win.resets_at > 0 { format!("resets in {}", crate::session::until(win.resets_at)) } else { String::new() };
-                let rx = card.r() - pad - d.width("resets in 00d 00h", SMALL, false);
-                d.text(rx, cy, &reset, SMALL, false, l.faint);
-                let pct_s = format!("{pct:.0}%");
-                let pw = d.width("100%", BODY, true);
-                let px = rx - d.u(20.0) - pw;
-                d.text_right(px + pw, cy, &pct_s, BODY, true, col);
-                let (bx0, bx1) = (card.x + pad + label_w, px - d.u(16.0));
-                if bx1 - bx0 > d.u(40.0) {
-                    let bh = d.u(8.0);
-                    let track = Rect::new(bx0, cy - bh / 2.0, bx1 - bx0, bh);
-                    d.fill(track, bh / 2.0, l.switch_off);
-                    let fw = (track.w * (pct as f32 / 100.0).clamp(0.0, 1.0)).max(if pct > 0.0 { bh } else { 0.0 });
-                    if fw > 0.0 {
-                        d.fill(Rect::new(track.x, track.y, fw, bh), bh / 2.0, col);
-                    }
-                }
-            }
-            top = card.b() + gap;
-        }
-        // When, and what checking does.
-        let when = match at {
-            _ if loading => "Checking now…".to_string(),
-            Some(t) if t.elapsed().as_secs() < 60 => "Checked just now.".to_string(),
-            Some(t) => format!("Checked {} min ago.", t.elapsed().as_secs() / 60),
-            None => String::new(),
-        };
-        let note = format!("{when} Checking starts each account's Claude Code for a moment, with no prompt: it uses none of the plan.");
-        for (k, line) in d.wrap(note.trim(), SMALL, false, w - d.u(4.0)).iter().take(2).enumerate() {
-            d.text(x0 + d.u(2.0), top + d.u(4.0) + k as f32 * d.u(20.0), line, SMALL, false, l.faint);
-        }
-        d.clip(None);
-        d.scrollbar(view, total, view.h, self.scroll);
-
-        let hy = area.b() - hint_h / 2.0 - d.u(4.0);
-        let mut hints = vec![("Ctrl+R", "check again"), ("Ctrl+Tab", self.next_view().label())];
         hints.push(if self.closable { ("Esc", "back") } else { ("Ctrl+Q", "quit") });
         hints.push(("F1", "all keys"));
         d.key_hints(x0, hy, &hints, x1);
@@ -1923,22 +1789,6 @@ impl Launcher {
         LaunchFx::default()
     }
 
-    /// Keys on the "Plan usage" tab.
-    fn key_usage(&mut self, k: Key, m: Mods) -> LaunchFx {
-        match k {
-            Key::Esc if self.closable => return LaunchFx { close: true, ..LaunchFx::default() },
-            Key::Tab if m.ctrl => self.show(self.next_view()),
-            Key::Char('r') if m.ctrl => self.load_plans(),
-            Key::F(5) => self.load_plans(),
-            Key::Up => self.scroll -= self.row_h,
-            Key::Down => self.scroll += self.row_h,
-            Key::PgUp => self.scroll -= self.list_view.h,
-            Key::PgDown => self.scroll += self.list_view.h,
-            _ => {}
-        }
-        LaunchFx::default()
-    }
-
     /// One row of the Running tab, in `rr`.
     fn draw_item(&mut self, d: &mut Desk, rr: Rect, view: Rect, k: usize, first: bool, last: bool) {
         let Some(lv) = self.live_rows.get(k).and_then(|&i| self.live(i)) else { return };
@@ -2043,7 +1893,7 @@ impl Launcher {
 
     pub fn key(&mut self, k: Key, m: Mods) -> LaunchFx {
         // Ctrl+E: the next computer (Shift: the one before).
-        if k == Key::Char('e') && m.ctrl && !self.computers.is_empty() && self.view != View::Usage {
+        if k == Key::Char('e') && m.ctrl && !self.computers.is_empty() {
             let (n, cur) = (self.computers.len() + 1, self.away.as_ref().map_or(0, |a| a.at + 1));
             self.pick_computer(if m.shift { (cur + n - 1) % n } else { (cur + 1) % n });
             return LaunchFx::default();
@@ -2061,7 +1911,6 @@ impl Launcher {
         }
         match self.view {
             View::Running => return self.key_running(k, m),
-            View::Usage => return self.key_usage(k, m),
             View::Search => return self.key_search(k, m),
             View::Sessions => return self.key_past(k, m),
             View::Folders => {}
@@ -2200,9 +2049,6 @@ impl Launcher {
         }
         let t: String = t.chars().filter(|c| !c.is_control()).collect();
         if t.is_empty() {
-            return;
-        }
-        if self.view == View::Usage {
             return;
         }
         // "~" alone starts a path; so does "/".
@@ -2344,8 +2190,8 @@ mod tests {
         assert_eq!(fx.copy, Some((cfg.accounts[1].clone(), PathBuf::from("/w/app"), "s1".to_string())));
         l.key(Key::Down, Mods::default());
         assert_eq!(l.key(Key::Enter, Mods::default()).switch_to, Some(3));
-        // Typing filters by name or folder; Ctrl+Tab goes on to search, then plan usage (where
-        // typing does nothing), then back to the folders, with the filter empty.
+        // Typing filters by name or folder; Ctrl+Tab goes on to search, then back to the folders,
+        // with the filter empty.
         l.text("site");
         assert_eq!(l.live_rows, vec![1]);
         // The list read again without the lit one (its tab closed, its engine gone): no row
@@ -2368,9 +2214,6 @@ mod tests {
         assert_eq!(l.live_rows, vec![1]);
         l.key(Key::Tab, Mods { ctrl: true, ..Mods::default() });
         assert_eq!((l.view, l.query.as_str()), (View::Search, ""));
-        l.key(Key::Tab, Mods { ctrl: true, ..Mods::default() });
-        l.text("x");
-        assert_eq!((l.view, l.query.as_str()), (View::Usage, ""));
         l.key(Key::Tab, Mods { ctrl: true, ..Mods::default() });
         assert_eq!((l.view, l.query.as_str()), (View::Folders, ""));
     }
@@ -2470,7 +2313,7 @@ mod tests {
     const CTRL: Mods = Mods { ctrl: true, alt: false, shift: false, sup: false };
 
     #[test]
-    fn the_sessions_tab_is_there_when_its_turned_on_and_first_if_chosen() {
+    fn the_sessions_tab_is_there_and_first_unless_turned_off() {
         let mut cfg = with_sessions();
         let new = |cfg: &Config| Launcher::new(cfg, None, true, std::sync::Arc::new(|| {}), "/nonexistent/claude", Vec::new(), asked(), Vec::new());
         let round = |cfg: &Config| {
@@ -2482,16 +2325,18 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        assert_eq!(round(&cfg), [View::Sessions, View::Running, View::Search, View::Usage, View::Folders]);
+        assert_eq!(new(&cfg).view, View::Sessions);
+        assert_eq!(round(&cfg), [View::Folders, View::Running, View::Search, View::Sessions, View::Folders]);
+        cfg.opens_on_sessions = false;
         assert_eq!(new(&cfg).view, View::Folders);
         cfg.opens_on_sessions = true;
-        assert_eq!(new(&cfg).view, View::Sessions);
         // Asked for on an account ("New work tab"): a new conversation, so its folder.
         let mut l = new(&cfg);
         l.prefer("work");
         assert_eq!((l.view, l.manual), (View::Folders, Some(1)));
         (cfg.sessions_tab, cfg.opens_on_sessions) = (false, false);
-        assert_eq!(round(&cfg), [View::Running, View::Search, View::Usage, View::Folders, View::Running]);
+        assert_eq!(new(&cfg).view, View::Folders);
+        assert_eq!(round(&cfg), [View::Running, View::Search, View::Folders, View::Running, View::Search]);
     }
 
     #[test]

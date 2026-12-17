@@ -16,8 +16,8 @@
 //!   "auto_continue": false,
 //!   "prompt_suggestions": false,
 //!   "session_names": true,
-//!   "sessions_tab": false,
-//!   "page_opens_on": "folders",
+//!   "sessions_tab": true,
+//!   "page_opens_on": "sessions",
 //!   "theme": "Custom",
 //!   "custom_theme": { "background": "#1b2b4a", "bars": "#111a2c", "accent": "#62a0ea" },
 //!   "text_colours_dark": "Custom",
@@ -152,10 +152,10 @@ pub struct Config {
     /// Tabs show their session's name once it has one (/rename), not their folder's
     /// (`session_names`). On unless turned off.
     pub session_names: bool,
-    /// The New tab page has a Sessions tab: past conversations by name (`sessions_tab`). Off
-    /// unless turned on.
+    /// The New tab page has a Sessions tab: past conversations by name (`sessions_tab`). On
+    /// unless turned off.
     pub sessions_tab: bool,
-    /// … and opens on it, not on Folders (`"page_opens_on": "sessions"`).
+    /// … and opens on it, unless on Folders (`"page_opens_on": "folders"`).
     pub opens_on_sessions: bool,
     /// Other computers whose hosts Settings › Hosts lists: addresses as ssh takes them
     /// (`remotes`).
@@ -797,8 +797,8 @@ impl Config {
             background_memory: raw.background_memory.unwrap_or(false),
             keep_running: raw.keep_running.unwrap_or(true),
             session_names: raw.session_names.unwrap_or(true),
-            sessions_tab: raw.sessions_tab.unwrap_or(false),
-            opens_on_sessions: raw.sessions_tab == Some(true) && raw.page_opens_on.as_deref() == Some("sessions"),
+            sessions_tab: raw.sessions_tab.unwrap_or(true),
+            opens_on_sessions: raw.sessions_tab != Some(false) && raw.page_opens_on.as_deref() != Some("folders"),
             remotes: raw.remotes.unwrap_or_default(),
             computer_name: raw.computer_name.map(|n| n.trim().to_string()).unwrap_or_default(),
             tools_off: raw.tools.unwrap_or_default().into_iter().filter(|(name, on)| !on && TOOLS.contains(&name.as_str())).map(|(name, _)| name).collect(),
@@ -886,8 +886,8 @@ mod tests {
             background_memory: false,
             keep_running: true,
             session_names: true,
-            sessions_tab: false,
-            opens_on_sessions: false,
+            sessions_tab: true,
+            opens_on_sessions: true,
             remotes: Vec::new(),
             computer_name: String::new(),
             tools_off: Vec::new(),
@@ -1001,7 +1001,7 @@ mod tests {
     }
 
     #[test]
-    fn the_sessions_tab_is_off_unless_turned_on() {
+    fn the_sessions_tab_is_on_and_first_unless_turned_off() {
         let dir = std::env::temp_dir().join(format!("crud-cfg-sessions-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("config.json");
@@ -1014,12 +1014,13 @@ mod tests {
             load("{}"),
             load(r#"{"sessions_tab": true}"#),
             load(r#"{"sessions_tab": true, "page_opens_on": "sessions"}"#),
-            load(r#"{"sessions_tab": true, "page_opens_on": "folders"}"#),
+            load(r#"{"page_opens_on": "folders"}"#),
+            load(r#"{"sessions_tab": false}"#),
             // A page can't open on a tab it doesn't have.
-            load(r#"{"page_opens_on": "sessions"}"#),
+            load(r#"{"sessions_tab": false, "page_opens_on": "sessions"}"#),
         ];
         std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(got, [(false, false), (true, false), (true, true), (true, false), (false, false)]);
+        assert_eq!(got, [(true, true), (true, true), (true, true), (true, false), (false, false), (false, false)]);
         for k in ["sessions_tab", "page_opens_on"] {
             assert!(known_keys(&[]).unwrap().contains(&k), "the editor knows {k}");
         }

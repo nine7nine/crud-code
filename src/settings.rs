@@ -2357,18 +2357,18 @@ impl Settings {
         ));
         v.push(Row::gap());
         v.push(Row::heading("New tab page"));
-        let on = self.raw_get(&["sessions_tab"]).and_then(Value::as_bool).unwrap_or(false);
+        let on = self.raw_get(&["sessions_tab"]).and_then(Value::as_bool).unwrap_or(true);
         v.push(Row::control(
             "Sessions tab",
             "sessions_tab: beside Folders, every past conversation on each account, last used first, found by its name or folder. Enter opens it in its folder, on its account.",
             vec![Widget::Toggle { on, act: Act::Usage("sessions_tab") }],
         ));
         if on {
-            let first = usize::from(self.raw_get(&["page_opens_on"]).and_then(Value::as_str) == Some("sessions"));
+            let first = usize::from(self.raw_get(&["page_opens_on"]).and_then(Value::as_str) == Some("folders"));
             v.push(Row::control(
                 "Opens on",
                 "page_opens_on: the tab the page shows first, from + or Ctrl+T.",
-                vec![Widget::Pills { opts: vec!["Folders".into(), "Sessions".into()], sel: Some(first), act: Act::PageOpensOn }],
+                vec![Widget::Pills { opts: vec!["Sessions".into(), "Folders".into()], sel: Some(first), act: Act::PageOpensOn }],
             ));
         }
         v.push(Row::gap());
@@ -3674,16 +3674,16 @@ impl Settings {
             }
             Act::PageOpensOn => {
                 let sessions = match how {
-                    How::Pick(i) => i == 1,
-                    How::Reset => false,
+                    How::Pick(i) => i == 0,
+                    How::Reset => true,
                     _ => return SetFx::default(),
                 };
                 self.edit_config(&format!("opens on {}", if sessions { "sessions" } else { "folders" }), |m, _| {
-                    // Folders is the default: no key.
+                    // Sessions is the default: no key.
                     if sessions {
-                        m.insert("page_opens_on".into(), json!("sessions"));
-                    } else {
                         m.shift_remove("page_opens_on");
+                    } else {
+                        m.insert("page_opens_on".into(), json!("folders"));
                     }
                     Ok(())
                 })
@@ -6089,7 +6089,7 @@ mod tests {
     }
 
     #[test]
-    fn the_sessions_tab_is_switched_in_behaviour_and_can_open_first() {
+    fn the_sessions_tab_is_switched_in_behaviour_and_opens_first_unless_not() {
         let (_t, mut s) = setup("sessions-tab");
         // (The switch, and the choice of tab to open on if it's there.)
         let shown = |s: &Settings| {
@@ -6100,18 +6100,19 @@ mod tests {
             (on, first)
         };
         let read = |s: &Settings| serde_json::from_str::<Value>(&fs::read_to_string(&s.paths.config).unwrap()).unwrap();
-        assert_eq!(shown(&s), (Some(false), None), "off unless turned on, and nothing to choose");
-        assert!(s.run(Act::Usage("sessions_tab"), How::Toggle(true)).config_changed);
-        assert_eq!(read(&s)["sessions_tab"], json!(true));
-        assert_eq!(shown(&s), (Some(true), Some(("Folders Sessions".into(), Some(0)))));
+        assert_eq!(shown(&s), (Some(true), Some(("Sessions Folders".into(), Some(0)))), "on, and first, unless turned off");
         s.run(Act::PageOpensOn, How::Pick(1));
-        assert_eq!(read(&s)["page_opens_on"], json!("sessions"));
-        assert_eq!(shown(&s).1, Some(("Folders Sessions".into(), Some(1))));
-        assert!(s.cfg.sessions_tab && s.cfg.opens_on_sessions);
-        // Folders is the default: no key.
+        assert_eq!(read(&s)["page_opens_on"], json!("folders"));
+        assert_eq!(shown(&s).1, Some(("Sessions Folders".into(), Some(1))));
+        assert!(s.cfg.sessions_tab && !s.cfg.opens_on_sessions);
+        // Sessions is the default: no key.
         s.run(Act::PageOpensOn, How::Pick(0));
         assert!(read(&s).get("page_opens_on").is_none());
-        assert!(!s.cfg.opens_on_sessions);
+        assert!(s.cfg.opens_on_sessions);
+        assert!(s.run(Act::Usage("sessions_tab"), How::Toggle(false)).config_changed);
+        assert_eq!(read(&s)["sessions_tab"], json!(false));
+        assert_eq!(shown(&s), (Some(false), None), "nothing to choose without it");
+        assert!(!s.cfg.sessions_tab && !s.cfg.opens_on_sessions);
         assert!(check_config(&json!({"sessions_tab": 1})).is_err());
         assert!(check_config(&json!({"page_opens_on": "running"})).is_err());
         assert!(check_config(&json!({"sessions_tab": true, "page_opens_on": "sessions"})).is_ok() && check_config(&json!({"page_opens_on": "folders"})).is_ok());

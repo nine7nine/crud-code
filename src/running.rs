@@ -35,10 +35,6 @@ pub struct Running {
     pub live_errors: Vec<String>,
     live_loading: Option<Receiver<(Vec<Live>, Vec<String>)>>,
     pub live_loaded: bool,
-    /// Each account's plan usage (usage.rs), when it was asked, and the ask under way.
-    pub plans: Vec<crate::usage::Plan>,
-    pub plans_at: Option<Instant>,
-    plans_loading: Option<Receiver<Vec<crate::usage::Plan>>>,
     /// Full-text search of past conversations: what was found for which words, the index (kept
     /// while the window runs; a search reads only what's new), the search under way, and the
     /// words typed since it began.
@@ -200,25 +196,6 @@ impl Running {
         self.version += 1;
     }
 
-    pub fn plans_loading(&self) -> bool {
-        self.plans_loading.is_some()
-    }
-
-    /// Ask every account for its plan usage (again), unless that's under way.
-    pub fn load_plans(&mut self, cfg: &crate::config::Config, bin: &str, wake: Waker) {
-        if self.plans_loading.is_some() {
-            return;
-        }
-        let (tx, rx) = channel();
-        let (cfg, bin) = (cfg.clone(), bin.to_string());
-        std::thread::spawn(move || {
-            let _ = tx.send(crate::usage::ask_all(&cfg, &bin));
-            wake();
-        });
-        self.plans_loading = Some(rx);
-        self.version += 1;
-    }
-
     /// Take what has arrived. True if anything changed.
     pub fn pump(&mut self) -> bool {
         let mut changed = false;
@@ -251,20 +228,6 @@ impl Running {
             }
             Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
                 self.searching = None;
-                changed = true;
-            }
-            _ => {}
-        }
-        match self.plans_loading.as_ref().map(|rx| rx.try_recv()) {
-            Some(Ok(p)) => {
-                self.plans = p;
-                self.plans_at = Some(Instant::now());
-                self.plans_loading = None;
-                self.version += 1;
-                changed = true;
-            }
-            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
-                self.plans_loading = None;
                 changed = true;
             }
             _ => {}
