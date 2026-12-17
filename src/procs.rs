@@ -1162,14 +1162,13 @@ pub fn draw(r: &mut Renderer, d: &mut Desk, band: &Band, live: &Arc<Live>, at: (
         d.text(right - sw, cy, state, desk::SMALL, false, l.dim);
         r.circle(right - sw - d.u(8.0), cy, d.u(3.5), rgba(dot, 1.0));
         right -= sw + d.u(26.0);
-        // The last minute of CPU: a bar a second, the tallest the busiest moment (a core's worth at least).
+        // The last minute of CPU: a bar a second, the graph's height the whole CPU.
         let gw = (w * 0.22).clamp(d.u(60.0), d.u(180.0));
         let graph = Rect::new(right - gw, head.y + d.u(7.0), gw, head.h - d.u(14.0));
         r.rounded(graph.x, graph.y, graph.r(), graph.b(), d.u(4.0), rgba(l.bg, 0.6));
-        let peak = v.history.iter().copied().fold(100.0 / v.cores.max(1) as f64, f64::max);
         let slot = graph.w / HISTORY as f32;
         for (k, &c) in v.history.iter().enumerate() {
-            let bh = ((c / peak) as f32 * (graph.h - d.u(2.0))).max(if c > 0.0 { 1.0 } else { 0.0 });
+            let bh = ((c / 100.0).min(1.0) as f32 * (graph.h - d.u(2.0))).max(if c > 0.0 { 1.0 } else { 0.0 });
             let bx = graph.r() - (v.history.len() - k) as f32 * slot;
             r.rect(bx + slot * 0.15, graph.b() - d.u(1.0) - bh, bx + slot * 0.85, graph.b() - d.u(1.0), rgba(l.accent, 0.85));
         }
