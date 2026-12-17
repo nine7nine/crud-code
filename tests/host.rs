@@ -630,9 +630,10 @@ fn a_host_tabs_question_is_in_every_window_showing_it_until_one_answers() {
     assert_eq!(asked(&old).map(|q| q["id"].clone()), Some(q["id"].clone()));
     // One says no: gone from every window, and Claude's told.
     b.ask(json!({"op": "handoff", "tab": tab, "handoff": q["id"], "choice": 2, "show": false}));
-    a.until("the question gone", gone);
+    // (Claude's told in the same line as the question going, when the host is slow, or later.)
+    let line = a.until("the question gone", gone);
     c.until("the question gone, in the late one", gone);
-    let said = a.until("Claude told", |v| tool_result(v, tab).is_some());
+    let said = if tool_result(&line, tab).is_some() { line } else { a.until("Claude told", |v| tool_result(v, tab).is_some()) };
     assert_eq!(tool_result(&said, tab).unwrap(), "The user declined to send this task to the work session.");
     // The other window's answer, too late, does nothing.
     assert!(a.ask(json!({"op": "handoff", "tab": tab, "handoff": q["id"], "choice": 0, "show": true}))["show"].is_null());
