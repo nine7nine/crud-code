@@ -458,6 +458,13 @@ impl Renderer {
         self.push([x0 + hw, y0 + hh], [hw + 1.0, hh + 1.0], [hw, hh], radius, kind, 0.0, [w[0], w[1], w[0], w[1]], [p, p]);
     }
 
+    /// A line from (x0, y0) to (x1, y1), `w` wide, its ends round.
+    pub fn segment(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, w: f32, c: [f32; 4]) {
+        let (dx, dy) = (x1 - x0, y1 - y0);
+        let half = w / 2.0;
+        self.rounded_turned((x0 + x1) / 2.0, (y0 + y1) / 2.0, dx.hypot(dy) / 2.0 + half, half, half, dy.atan2(dx), c, 1.0);
+    }
+
     /// A rounded box turned `angle` radians about its middle (cx, cy), `hw` by `hh` from it;
     /// `kind` as rounded_kind's (1 filled, 4 + w an outline w pixels wide).
     #[allow(clippy::too_many_arguments)]

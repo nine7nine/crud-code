@@ -639,6 +639,11 @@ fn draw_mark(d: &mut Desk, m: &Mark, act: crate::chrome::Activity, hue: Option<u
                 match part {
                     DotPart::Disc { r, a } => d.fill_a(Rect::new(cx - r, cy - r, r * 2.0, r * 2.0), r, *c, a),
                     DotPart::Ring { r, w, a } => d.ring_a(cx, cy, r, w, *c, a),
+                    DotPart::Zig { pts, w, a } => {
+                        for s in pts.windows(2) {
+                            d.segment_a([cx + s[0][0], cy + s[0][1]], [cx + s[1][0], cy + s[1][1]], w, *c, a);
+                        }
+                    }
                 }
             }
         }

@@ -66,7 +66,7 @@ pub struct Tab {
     pub account: String,
     /// Marked in the work colour rather than the accent.
     pub work: bool,
-    /// A scratch tab not kept (deleted when it closes): its dot is hollow.
+    /// A scratch tab not kept (deleted when it closes): its mark is a zig-zag.
     pub scratch: bool,
     /// Name the account too: its colour doesn't say which (two accounts of the same kind).
     pub named: bool,
@@ -103,25 +103,41 @@ impl Activity {
     }
 }
 
-/// One shape of a tab's dot: a disc or a ring (`w` wide) of radius `r`, at `a` opacity.
+/// One shape of a tab's dot: a disc or a ring (`w` wide) of radius `r`, at `a` opacity; or a
+/// scratch tab's zig-zag, its points (from its middle) joined by lines `w` wide.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum DotPart {
     Disc { r: f32, a: f32 },
     Ring { r: f32, w: f32, a: f32 },
+    Zig { pts: [[f32; 2]; 6], w: f32, a: f32 },
 }
 
-/// A tab's dot, of radius `r` (`hollow`: a ring, for a scratch chat), showing `act` at `t` seconds
-/// on the clock; `px` a pixel at this scale.
-pub fn dot_parts(act: Activity, hollow: bool, r: f32, t: f32, px: f32) -> Vec<DotPart> {
+/// A scratch tab's mark: a scribble, as by hand (uneven, not a letter's shape), `r` from its middle
+/// across; its points at `k` of their height (a wave runs through them while Claude works).
+fn zig(r: f32, k: [f32; 6], px: f32, a: f32) -> DotPart {
+    const SCRIBBLE: [[f32; 2]; 6] = [[-1.2, 0.15], [-0.78, -0.5], [-0.32, 0.42], [0.1, -0.32], [0.62, 0.55], [1.2, -0.22]];
+    let mut pts = SCRIBBLE;
+    for (p, k) in pts.iter_mut().zip(k) {
+        *p = [p[0] * r, p[1] * r * k];
+    }
+    DotPart::Zig { pts, w: 1.6 * px, a }
+}
+
+/// A tab's dot, of radius `r` (`scratch`: a zig-zag, for a scratch chat), showing `act` at `t`
+/// seconds on the clock; `px` a pixel at this scale.
+pub fn dot_parts(act: Activity, scratch: bool, r: f32, t: f32, px: f32) -> Vec<DotPart> {
     use std::f32::consts::TAU;
-    let body = |r: f32, a: f32| if hollow { DotPart::Ring { r, w: 2.0 * px, a } } else { DotPart::Disc { r, a } };
+    // A scratch tab's zig-zag wriggles while Claude works: a wave along it.
+    let wave = |i: usize| if act == Activity::Working { 0.55 + 0.45 * (t / 1.1 * TAU - i as f32 * 0.9).sin() } else { 1.0 };
+    let body = |r: f32, a: f32| if scratch { zig(r, [0, 1, 2, 3, 4, 5].map(wave), px, a) } else { DotPart::Disc { r, a } };
     let out = |q: f32| 1.0 - (1.0 - q).powi(2);
     match act {
         Activity::Still => vec![body(r, 1.0)],
         Activity::Working => {
             let breath = 0.5 + 0.5 * (t / 2.2 * TAU).sin();
             let q = (t / 2.2).fract();
-            vec![DotPart::Ring { r: r * (1.0 + 0.8 * out(q)), w: 1.2 * px, a: 0.45 * (1.0 - q).powf(1.6) }, body(r * (0.9 + 0.1 * breath), 0.6 + 0.4 * breath)]
+            let (size, a) = if scratch { (r, 1.0) } else { (r * (0.9 + 0.1 * breath), 0.6 + 0.4 * breath) };
+            vec![DotPart::Ring { r: r * (1.0 + 0.8 * out(q)), w: 1.2 * px, a: 0.45 * (1.0 - q).powf(1.6) }, body(size, a)]
         }
         Activity::Needs => {
             let q = (t / 1.3).fract();
@@ -723,6 +739,11 @@ impl Chrome {
                 match part {
                     DotPart::Disc { r: rad, a } => r.circle(dcx, cy, rad, rgba(mark, a * fade)),
                     DotPart::Ring { r: rad, w, a } => r.ring(dcx, cy, rad, w, rgba(mark, a * fade)),
+                    DotPart::Zig { pts, w, a } => {
+                        for s in pts.windows(2) {
+                            r.segment(dcx + s[0][0], cy + s[0][1], dcx + s[1][0], cy + s[1][1], w, rgba(mark, a * fade));
+                        }
+                    }
                 }
             }
         }
@@ -965,7 +986,14 @@ mod tests {
         }
         assert!(!Activity::Done.moves() && !Activity::Still.moves());
         // A scratch chat's is hollow.
-        assert!(matches!(dot_parts(Activity::Still, true, 5.0, 0.0, 1.0)[0], DotPart::Ring { .. }));
+        assert!(matches!(dot_parts(Activity::Still, true, 5.0, 0.0, 1.0)[0], DotPart::Zig { .. }));
+        // A scratch tab's zig-zag wriggles while Claude works, and is still otherwise.
+        let peaks = |act, t| match dot_parts(act, true, 5.0, t, 1.0).last() {
+            Some(DotPart::Zig { pts, .. }) => pts.map(|p| p[1]),
+            _ => panic!("a zig-zag"),
+        };
+        assert_ne!(peaks(Activity::Working, 0.0), peaks(Activity::Working, 0.3));
+        assert_eq!(peaks(Activity::Still, 0.0), peaks(Activity::Still, 0.3));
     }
 
     #[test]

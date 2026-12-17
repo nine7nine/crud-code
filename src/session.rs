@@ -321,7 +321,8 @@ fn ask_work_tool() -> Value {
             "type": "object",
             "properties": {
                 "task": {"type": "string", "description": "The complete, self-contained request for the work session."},
-                "folder": {"type": "string", "description": "The folder to run it in (default: the open work tab, else a new work scratch tab)."}
+                "folder": {"type": "string", "description": "The folder to run it in (default: the open work tab, else a new work scratch tab)."},
+                "topic": {"type": "string", "description": "The task's topic in two to four words: a new work scratch tab's name."}
             },
             "required": ["task"]
         }
@@ -2253,7 +2254,8 @@ impl Session {
                     reply(serde_json::json!({"content": [{"type": "text", "text": why}], "isError": true}))
                 } else {
                     let folder = args.get("folder").and_then(Value::as_str).map(str::trim).filter(|f| !f.is_empty()).map(String::from);
-                    self.mcp_calls.push(McpCall { request_id, rpc_id: rpc_id.clone(), task, folder, scratch: false, model: None, topic: None });
+                    let topic = args.get("topic").and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()).map(String::from);
+                    self.mcp_calls.push(McpCall { request_id, rpc_id: rpc_id.clone(), task, folder, scratch: false, model: None, topic });
                     self.status = "handoff".into();
                     self.version += 1;
                     return;

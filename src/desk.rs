@@ -82,6 +82,14 @@ pub enum Op {
         c: u32,
         a: f32,
     },
+    /// A line, its ends round.
+    Seg {
+        a: [f32; 2],
+        b: [f32; 2],
+        w: f32,
+        c: u32,
+        al: f32,
+    },
     /// Text in the terminal's cell font, one character per cell (two for wide ones), with the
     /// row's top at `top`.
     Mono {
@@ -239,6 +247,13 @@ impl<'a> Desk<'a> {
     pub fn ring_a(&mut self, cx: f32, cy: f32, r: f32, w: f32, c: u32, a: f32) {
         if a > 0.0 {
             self.ops.push(Op::Ring { cx, cy, r, w, c, a });
+        }
+    }
+
+    /// A line from `a` to `b`, `w` wide, at `al` opacity.
+    pub fn segment_a(&mut self, a: [f32; 2], b: [f32; 2], w: f32, c: u32, al: f32) {
+        if al > 0.0 {
+            self.ops.push(Op::Seg { a, b, w, c, al });
         }
     }
 
@@ -594,6 +609,7 @@ pub fn play(ops: &[Op], r: &mut Renderer, fonts: &mut Fonts) {
                 r.text_at(fonts, *x, *base, s, *pt, *bold, rgba(*c, *a));
             }
             Op::Ring { cx, cy, r: rad, w, c, a } => r.ring(*cx, *cy, *rad, *w, rgba(*c, *a)),
+            Op::Seg { a, b, w, c, al } => r.segment(a[0], a[1], b[0], b[1], *w, rgba(*c, *al)),
             Op::Clip(c) => r.clip(c.map(|q| [q.x, q.y, q.r(), q.b()])),
             Op::Mono { x, top, s, c, st } => {
                 let cw = fonts.m.cw as f32;
