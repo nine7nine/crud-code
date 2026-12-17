@@ -321,7 +321,7 @@ fn ask_work_tool() -> Value {
             "type": "object",
             "properties": {
                 "task": {"type": "string", "description": "The complete, self-contained request for the work session."},
-                "folder": {"type": "string", "description": "The work folder to run it in (default: the open work tab, else the work account's folder)."}
+                "folder": {"type": "string", "description": "The folder to run it in (default: the open work tab, else a new work scratch tab)."}
             },
             "required": ["task"]
         }

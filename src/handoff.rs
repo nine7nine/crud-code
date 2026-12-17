@@ -12,8 +12,8 @@
 //! Only the user sends between accounts: Claude's only tool for it goes personal → work, so a
 //! work engine has no way to reach personal on its own. An answer coming into a work tab from
 //! another tab is always shown for approval before Claude there gets it. Every step is
-//! written to an audit log (`~/.local/state/crud-code/handoffs.jsonl`). A task runs only in a tab
-//! the user opened or a folder mapped to an account.
+//! written to an audit log (`~/.local/state/crud-code/handoffs.jsonl`). A task runs where the user
+//! approves: an open tab, a folder, or a new scratch tab; never in another account's folder.
 
 use std::path::PathBuf;
 use std::time::SystemTime;
@@ -190,8 +190,9 @@ impl Handoffs {
     }
 
     /// Where a task can go, and which one is the default. Claude's (`Who::Tool`): the open work
-    /// tabs (most recently used first), then the folders mapped to a work account that no work tab
-    /// has open; a folder it named must be one of those (never a personal folder). The user's
+    /// tabs (most recently used first), the folders mapped to a work account that no work tab has
+    /// open, then a new work scratch tab; a folder it named, if work may have it (never a personal
+    /// folder or another account's). The user's
     /// (`Who::User`): every other open tab, then the mapped folders with no tab, narrowed by `only`.
     fn targets(cfg: &Config, panes: &[Pane], mru: &[u64], who: Who) -> Result<(Vec<Target>, usize), String> {
         let tool = matches!(who, Who::Tool(_));
@@ -230,6 +231,10 @@ impl Handoffs {
                 }
             }
         }
+        let work = cfg.accounts.iter().find(|a| a.is_work()).cloned();
+        if tool && let Some(w) = &work {
+            v.push(Target::Scratch(w.clone()));
+        }
         let mut pick = 0;
         if let Who::Tool(Some(f)) = who {
             let path = config::expand(f);
@@ -241,13 +246,10 @@ impl Handoffs {
             match at {
                 Some(i) => pick = i,
                 None => {
-                    let mapped = cfg.account_for(&path);
-                    if path.is_dir() && mapped.is_work() && cfg.folders.iter().any(|(m, _)| path.starts_with(m)) {
-                        v.push(Target::Folder(mapped.clone(), path));
-                        pick = v.len() - 1;
-                    } else {
-                        return Err(format!("{} isn't a work folder: work tasks run only in an open work tab or a folder mapped to the work account (Settings → Folders).", tilde(&path)));
-                    }
+                    let Some(w) = work.filter(|_| path.is_dir()) else { return Err(format!("{} isn't a folder.", tilde(&path))) };
+                    crate::sandbox::may_add(cfg, &w, &path)?;
+                    v.push(Target::Folder(w, path));
+                    pick = v.len() - 1;
                 }
             }
         }
@@ -690,6 +692,7 @@ pub fn available(cfg: &Config) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     fn tab(name: &str, work: bool, cwd: &str) -> Pane {
         let a = Account { name: name.into(), config_dir: Some("/nonexistent".into()), work };
@@ -732,7 +735,15 @@ mod tests {
         assert!(user(3, Some("side")).unwrap_err().contains("No other side tab"));
         // Claude's ask_work still only reaches work, from wherever.
         let tool = Handoffs::targets(&cfg, &panes, &[], Who::Tool(None)).map(|(v, _)| names(&v, &panes)).unwrap();
-        assert_eq!(tool, vec!["work tab 2".to_string(), acme]);
+        assert_eq!(tool, vec!["work tab 2".to_string(), acme, "work scratch".into()]);
+        // A folder it names: any work may have, never a personal one.
+        let named = |f: &Path| Handoffs::targets(&cfg, &panes, &[], Who::Tool(Some(&f.to_string_lossy()))).map(|(v, i)| names(&v, &panes)[i].clone());
+        assert_eq!(named(&dir).unwrap(), format!("work in {}", dir.display()));
+        assert!(named(&crate::config::home()).unwrap_err().contains("the personal account's Claude folder"));
+        assert!(named(Path::new("/nonexistent-crud")).is_err());
+        // With nothing open: a scratch tab.
+        let none = Handoffs::targets(&cfg, &[], &[], Who::Tool(None)).map(|(v, _)| names(&v, &[])).unwrap();
+        assert_eq!(none, vec![format!("work in {}", mapped.display()), "work scratch".into()]);
         // The @ menu: the accounts, then the other tabs.
         let peers: Vec<String> = peers(&cfg, &panes, ids[0]).into_iter().map(|(n, _)| n).collect();
         assert_eq!(peers, vec!["@personal", "@side", "@work", "@2", "@3", "@4"]);
