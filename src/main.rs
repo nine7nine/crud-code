@@ -3579,7 +3579,7 @@ impl App {
         if t.changed && shown {
             self.dirty = true;
         }
-        if shown && self.terms.shown().is_none() {
+        if shown && (t.back || self.terms.shown().is_none()) {
             self.page = None;
             self.dirty = true;
         }
@@ -3859,14 +3859,14 @@ impl App {
         let door::Asked { door: id, account, what, reply, done } = a;
         let door::What::Root { argv, cwd } = what else { return };
         let from = match self.panes.iter().find(|p| p.s.door.as_ref().is_some_and(|d| d.id == id)) {
-            Some(p) => Some(Some(p.id)),
-            None => self.terms.tabs.iter().find(|t| t.door.as_ref().is_some_and(|d| d.id == id)).map(|t| t.owner),
+            Some(p) => Some((Some(p.id), true)),
+            None => self.terms.tabs.iter().find(|t| t.door.as_ref().is_some_and(|d| d.id == id)).map(|t| (t.owner, false)),
         };
-        let (Some(owner), Some(acct), Some(done)) = (from, self.cfg.account(&account).cloned(), done) else {
+        let (Some((owner, back)), Some(acct), Some(done)) = (from, self.cfg.account(&account).cloned(), done) else {
             let _ = reply.send(false);
             return;
         };
-        match self.terms.open_outside(&acct, &cwd, owner, &argv, done) {
+        match self.terms.open_outside(&acct, &cwd, owner, &argv, done, back) {
             Ok(()) => {
                 let _ = reply.send(true);
                 self.show_terminals();

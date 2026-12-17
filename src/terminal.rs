@@ -208,10 +208,12 @@ pub struct Shell {
     born: Instant,
     /// On another computer (ssh): see Launch::remote.
     remote: bool,
-    /// A sandbox's root command run outside (door.rs): its exit status goes back there, and the
-    /// terminal stays (what it said is still on screen) until it's closed.
+    /// A sandbox's root command run outside (door.rs): its exit status goes back there. Done, it
+    /// closes (`back`: to its tab's conversation, where it was asked); failed, it stays with what
+    /// it said until it's closed.
     done: Option<std::sync::mpsc::Sender<i32>>,
     held: bool,
+    back: bool,
 }
 
 /// How long a new shell gets to come up before a command is put at its prompt, if it doesn't say
@@ -306,6 +308,7 @@ impl Shell {
             remote,
             done: None,
             held: false,
+            back: false,
         })
     }
 
@@ -366,7 +369,8 @@ impl Shell {
                     if let Some(d) = self.done.take() {
                         let _ = d.send(code);
                     }
-                    self.title = format!("{} · {}", self.title, if code == 0 { "done".to_string() } else { format!("exit {code}") });
+                    self.exited = code == 0;
+                    self.title = format!("{} · exit {code}", self.title);
                 }
                 Event::Exit | Event::ChildExit(_) => self.exited |= !self.held,
                 _ => {}
@@ -503,6 +507,8 @@ pub struct Pumped {
     pub copy: Option<String>,
     /// Shells that ended (their tabs closed).
     pub ended: usize,
+    /// A root command run from a tab's conversation is done: back to it.
+    pub back: bool,
 }
 
 impl Terminals {
@@ -566,8 +572,9 @@ impl Terminals {
     }
 
     /// A sandbox's root command (sudo's arguments), outside, in a terminal of its own in front:
-    /// the command as typed, then sudo. `done` hears its exit status.
-    pub fn open_outside(&mut self, account: &Account, cwd: &Path, owner: Option<u64>, argv: &[String], done: std::sync::mpsc::Sender<i32>) -> Result<(), String> {
+    /// the command as typed, then sudo. `done` hears its exit status; `back`: asked in a tab's
+    /// conversation (it goes back there once done).
+    pub fn open_outside(&mut self, account: &Account, cwd: &Path, owner: Option<u64>, argv: &[String], done: std::sync::mpsc::Sender<i32>, back: bool) -> Result<(), String> {
         let mut args: Vec<String> = SCRUBBED_ENV.iter().flat_map(|k| ["-u".to_string(), k.to_string()]).collect();
         args.extend(["/bin/sh".into(), "-c".into(), "printf '$ %s\\n' \"$0\"; exec sudo \"$@\"".into(), crate::door::What::command(argv)]);
         args.extend(argv.iter().cloned());
@@ -576,7 +583,7 @@ impl Terminals {
         let cell = (self.cell.0.round().max(1.0) as u16, self.cell.1.round().max(1.0) as u16);
         let mut sh = Shell::start(owner, account.clone(), dir, l, self.size, cell, self.wake.clone()).map_err(|e| format!("sudo didn't start: {e}"))?;
         sh.title = format!("sudo {}", argv.iter().find(|a| !a.starts_with('-')).map(|a| a.rsplit('/').next().unwrap_or(a)).unwrap_or(""));
-        (sh.done, sh.held) = (Some(done), true);
+        (sh.done, sh.held, sh.back) = (Some(done), true, back);
         self.tabs.push(sh);
         self.group = owner;
         self.focus(self.tabs.len() - 1);
@@ -691,6 +698,7 @@ impl Terminals {
         if self.tabs.iter().any(|t| t.exited) {
             let front = self.shown().map(|t| t.id);
             let before = self.tabs.len();
+            out.back = self.tabs.iter().any(|t| t.exited && t.back);
             self.tabs.retain(|t| !t.exited);
             out.ended = before - self.tabs.len();
             out.changed = true;
