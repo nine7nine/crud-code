@@ -264,11 +264,13 @@ impl Grid {
 
     /// The panels from the `from`th on are over what was drawn before them (a menu, a note): the
     /// spinners under them go, and the lights along a row are cut back to what's beside them.
-    /// (Those are drawn after the cells, so they'd show through.)
+    /// (Those are drawn after the cells, so they'd show through.) A row they cross is drawn where
+    /// it's counted, not lower: what's drawn on it now is theirs, and they aren't moved.
     pub fn cover(&mut self, from: usize) {
         let over = &self.panels[from.min(self.panels.len())..];
         let covers = |p: &Panel, y: i32, x0: i32, x1: i32| p.y0 < (y + 1) as f32 && p.y1 > y as f32 && p.x0 < x1 as f32 && p.x1 > x0 as f32;
         self.spinners.retain(|s| !over.iter().any(|p| covers(p, s.y, s.x, s.x + 1)));
+        self.nudges.retain(|n| !over.iter().any(|p| p.y0 < (n.0 + 1) as f32 && p.y1 > n.0 as f32));
         for p in over {
             for s in self.sheens.iter_mut().filter(|s| covers(p, s.y, s.x0, s.x1)) {
                 // What's left of it on either side; the wider, if the panel is in the middle.
@@ -475,6 +477,18 @@ mod tests {
         assert_eq!(g.cell(0, 4).ch, 'c');
         assert_eq!(g.put_str_yx(1, 4, "xyz"), 2);
         assert_eq!(g.cell(1, 5).fg.get(), Some(0x112233));
+    }
+
+    #[test]
+    fn a_row_a_menu_covers_is_drawn_where_its_counted() {
+        let mut g = Grid::new(6, 10);
+        // The working line, lower than its row; then a menu over rows 2..5.
+        g.nudge(4, 0.5);
+        g.nudge(0, 0.22);
+        let under = g.panels().len();
+        g.panel(Panel { y0: 2.0, x0: 0.0, y1: 5.0, x1: 10.0, fill: 0, border: None, shadow: false, radius: 0.3 });
+        g.cover(under);
+        assert_eq!((g.nudged(4), g.nudged(0)), (0.0, 0.22), "the menu's text and its highlight stay together");
     }
 
     #[test]
