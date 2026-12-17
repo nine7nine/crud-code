@@ -15,7 +15,7 @@
 //! - Root: `sudo` in there is Crud-Code too. No sandbox can become root (the kernel won't let a
 //!   process with no new privileges gain them), so it asks, always, showing the command; run, it
 //!   runs outside, in a terminal of its own beside the asker's (sudo asks for your password
-//!   there), and its exit status comes back as the stand-in's.
+//!   there); what it printed and its exit status come back as the stand-in's.
 //!
 //! The desktop's own openers (kde-open, gio) would start a browser inside the sandbox, with an
 //! empty profile, so the sandbox doesn't say which desktop it's on: xdg-open's script (npm's
@@ -62,8 +62,9 @@ pub struct Asked {
     pub account: String,
     pub what: What,
     pub reply: Sender<bool>,
-    /// A root command's exit status, once it's run (dropped unsent: it didn't finish).
-    pub done: Option<Sender<i32>>,
+    /// A root command's exit status and what it printed, once it's run (dropped unsent: it
+    /// didn't finish).
+    pub done: Option<Sender<(i32, String)>>,
 }
 
 /// Where asks go: set by the window (`serve`); a host has none, so its tabs get no door.
@@ -107,7 +108,7 @@ fn ask(door: u64, account: &str, what: What) -> bool {
     ask_with(door, account, what, None)
 }
 
-fn ask_with(door: u64, account: &str, what: What, done: Option<Sender<i32>>) -> bool {
+fn ask_with(door: u64, account: &str, what: What, done: Option<Sender<(i32, String)>>) -> bool {
     let Some((tx, wake)) = PORTAL.get() else { return false };
     let (reply, answer) = channel();
     let sent = tx.lock().map(|t| t.send(Asked { door, account: account.to_string(), what, reply, done }).is_ok()).unwrap_or(false);
@@ -268,7 +269,13 @@ fn serve_links(l: UnixListener, id: u64, account: &str, stop: &AtomicBool) {
             let _ = std::thread::Builder::new().name(format!("door-{id}-root")).stack_size(128 * 1024).spawn(move || {
                 let _ = c.set_read_timeout(None);
                 let (tx, rx) = channel();
-                let answer = if ask_with(id, &account, What::Root { argv, cwd }, Some(tx)) { format!("exit {}\n", rx.recv().unwrap_or(1)) } else { "no\n".into() };
+                // Its status, then what it printed.
+                let answer = if ask_with(id, &account, What::Root { argv, cwd }, Some(tx)) {
+                    let (code, out) = rx.recv().unwrap_or((1, String::new()));
+                    format!("exit {code}\n{out}")
+                } else {
+                    "no\n".into()
+                };
                 let _ = c.write_all(answer.as_bytes());
             });
             continue;
@@ -395,8 +402,15 @@ fn sudo() -> ! {
     let door = inside(rustix::process::getuid().as_raw()).join("door");
     let answer = UnixStream::connect(&door).ok().and_then(|mut c| {
         c.write_all(format!("root {req}\n").as_bytes()).ok()?;
+        let mut r = BufReader::new(c);
         let mut answer = String::new();
-        BufReader::new(c).read_line(&mut answer).ok()?;
+        r.read_line(&mut answer).ok()?;
+        // What it printed, as if it had run here.
+        let mut out = String::new();
+        let _ = std::io::Read::read_to_string(&mut r, &mut out);
+        if !out.is_empty() {
+            println!("{out}");
+        }
         Some(answer.trim().to_string())
     });
     match answer.as_deref().and_then(|a| a.strip_prefix("exit ")).and_then(|n| n.parse::<i32>().ok()) {

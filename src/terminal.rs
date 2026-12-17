@@ -172,6 +172,19 @@ pub fn launch(cfg: &Config, account: &Account, cwd: &Path, policy: Option<&Polic
     }
 }
 
+/// A root command's screen, as its output: the command line shown first and sudo's own prompts
+/// gone, no trailing blanks, the last 64 KB at most.
+fn out_of_sudo(screen: &str) -> String {
+    let lines: Vec<&str> = screen.lines().skip(1).map(str::trim_end).filter(|l| !(l.starts_with("[sudo] ") || l.starts_with("Sorry, try again."))).collect();
+    let mut s = lines.join("\n").trim_end().to_string();
+    if s.len() > 64 * 1024 {
+        let cut = s.len() - 64 * 1024;
+        let at = (cut..s.len()).find(|&i| s.is_char_boundary(i)).unwrap_or(cut);
+        s.drain(..at);
+    }
+    s
+}
+
 /// The user's shell.
 pub fn user_shell() -> String {
     std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/bash".into())
@@ -211,9 +224,11 @@ pub struct Shell {
     /// A sandbox's root command run outside (door.rs): its exit status goes back there. Done, it
     /// closes (`back`: to its tab's conversation, where it was asked); failed, it stays with what
     /// it said until it's closed.
-    done: Option<std::sync::mpsc::Sender<i32>>,
+    done: Option<std::sync::mpsc::Sender<(i32, String)>>,
     held: bool,
     back: bool,
+    /// Its exit status, once it's ended (the screen's last output is read in after).
+    code: Option<i32>,
 }
 
 /// How long a new shell gets to come up before a command is put at its prompt, if it doesn't say
@@ -274,7 +289,7 @@ impl Shell {
         let base = |p: &str| Path::new(p).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let idle = [base(&launch.program)].into_iter().chain(launch.args.last().map(|a| base(a))).collect();
         let remote = launch.remote;
-        let opts = tty::Options { shell: Some(tty::Shell::new(launch.program, launch.args)), working_directory: Some(launch.dir.unwrap_or_else(|| cwd.clone())), drain_on_exit: false, env };
+        let opts = tty::Options { shell: Some(tty::Shell::new(launch.program, launch.args)), working_directory: Some(launch.dir.unwrap_or_else(|| cwd.clone())), drain_on_exit: true, env };
         let pty = tty::new(&opts, window_size(size, cell), 0)?;
         let master = pty.file().try_clone().ok();
         let (etx, rx) = mpsc::channel();
@@ -309,6 +324,7 @@ impl Shell {
             done: None,
             held: false,
             back: false,
+            code: None,
         })
     }
 
@@ -364,10 +380,12 @@ impl Shell {
                     self.send(reply(Rgb { r: (c >> 16) as u8, g: (c >> 8) as u8, b: c as u8 }).into_bytes());
                 }
                 Event::TextAreaSizeRequest(reply) => self.send(reply(window_size(self.size, self.cell)).into_bytes()),
-                Event::ChildExit(st) if self.held => {
-                    let code = st.code().unwrap_or(1);
+                Event::ChildExit(st) if self.held => self.code = Some(st.code().unwrap_or(1)),
+                // (After its last output.)
+                Event::Exit if self.held => {
+                    let code = self.code.unwrap_or(1);
                     if let Some(d) = self.done.take() {
-                        let _ = d.send(code);
+                        let _ = d.send((code, self.output()));
                     }
                     self.exited = code == 0;
                     self.title = format!("{} · exit {code}", self.title);
@@ -377,6 +395,15 @@ impl Shell {
             }
         }
         (changed, copy)
+    }
+
+    /// What a root command run outside printed, for whoever asked: its screen and scrollback,
+    /// without the command line shown first or sudo's password prompts.
+    fn output(&self) -> String {
+        let t = self.term.lock();
+        let g = t.grid();
+        let text = t.bounds_to_string(Point::new(g.topmost_line(), Column(0)), Point::new(g.bottommost_line(), g.last_column()));
+        out_of_sudo(&text)
     }
 
     /// Back to the bottom of the screen, nothing selected (typing does this).
@@ -574,7 +601,7 @@ impl Terminals {
     /// A sandbox's root command (sudo's arguments), outside, in a terminal of its own in front:
     /// the command as typed, then sudo. `done` hears its exit status; `back`: asked in a tab's
     /// conversation (it goes back there once done).
-    pub fn open_outside(&mut self, account: &Account, cwd: &Path, owner: Option<u64>, argv: &[String], done: std::sync::mpsc::Sender<i32>, back: bool) -> Result<(), String> {
+    pub fn open_outside(&mut self, account: &Account, cwd: &Path, owner: Option<u64>, argv: &[String], done: std::sync::mpsc::Sender<(i32, String)>, back: bool) -> Result<(), String> {
         let mut args: Vec<String> = SCRUBBED_ENV.iter().flat_map(|k| ["-u".to_string(), k.to_string()]).collect();
         args.extend(["/bin/sh".into(), "-c".into(), "printf '$ %s\\n' \"$0\"; exec sudo \"$@\"".into(), crate::door::What::command(argv)]);
         args.extend(argv.iter().cloned());
@@ -1245,6 +1272,13 @@ pub fn key_bytes(k: Key, m: Mods, app_cursor: bool) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_root_commands_output_is_what_it_printed() {
+        let screen = "$ sudo pacman -S x\n[sudo] password for me:   \nSorry, try again.\n[sudo] password for me:\nresolving dependencies...\ninstalled x  \n\n\n";
+        assert_eq!(out_of_sudo(screen), "resolving dependencies...\ninstalled x");
+        assert_eq!(out_of_sudo("$ sudo true\n\n"), "");
+    }
 
     #[test]
     fn a_dropped_path_is_one_word_to_the_shell() {
