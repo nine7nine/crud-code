@@ -404,6 +404,11 @@ fn main() {
     // --size, else the size set in Settings, else the default: never bigger than the screen's
     // usable area (less room for the title bar and the window's shadow).
     let size = if a.size_given { a.size } else { cfg.window_size.unwrap_or(a.size) };
+    // The sidebar as it was left: shown, the window starts wider by it (the conversation keeps its
+    // size, as when it's opened).
+    let (side_w, side_open) = sidebar::saved();
+    let side_open = side_open && a.snapshot.is_none();
+    let size = if side_open { (size.0 + (side_w * cfg.zoom()).round() as u32, size.1) } else { size };
     let size = match video.get_primary_display().and_then(|d| d.get_usable_bounds()) {
         Ok(r) if !a.size_given && r.width() > 0 && r.height() > 0 => {
             (size.0.min(r.width().saturating_sub(24)).max(config::MIN_WINDOW.0), size.1.min(r.height().saturating_sub(48)).max(config::MIN_WINDOW.1))
@@ -597,7 +602,7 @@ fn main() {
         mru: Vec::new(),
         tab_drag: None,
         side_tab_drag: None,
-        sidebar: sidebar::Sidebar::new(sidebar::saved_width()),
+        sidebar: sidebar::Sidebar::new(side_w),
         side: Side::Closed,
         side_w: 0.0,
         side_drag: false,
@@ -652,7 +657,13 @@ fn main() {
     {
         p.toast_for(t, Duration::from_secs(120));
     }
-    if a.sidebar {
+    if side_open {
+        // Shown from the start, in the room the window was given for it.
+        let (pw, _) = window.size_in_pixels();
+        app.side = Side::Open { content: Some((pw as f32 - app.sidebar.width(app.cs())).max(1.0)), asked: None };
+        app.chrome.put_away_now();
+        app.running.borrow_mut().load_live(&app.bin, &app.cfg.accounts, app.waker.clone());
+    } else if a.sidebar {
         // Shown from the start: the tabs are already away.
         app.toggle_sidebar(&mut window);
         app.chrome.put_away_now();
@@ -4136,6 +4147,10 @@ impl App {
             // Waiting on the window: a moment.
             Side::Growing { .. } | Side::Shrinking { .. } => {}
         }
+        // Kept for next time (not a snapshot's).
+        if self.record {
+            sidebar::save(self.sidebar.width_pt, matches!(self.side, Side::Opening | Side::Growing { .. } | Side::Open { .. }));
+        }
         self.dirty = true;
     }
 
@@ -4348,7 +4363,7 @@ impl App {
                 self.side_drag = false;
                 // Kept for next time (not a snapshot's).
                 if self.record {
-                    sidebar::save_width(self.sidebar.width_pt);
+                    sidebar::save(self.sidebar.width_pt, true);
                 }
                 // The window follows, so the conversation keeps its size.
                 if let Side::Open { content: Some(c), .. } = self.side

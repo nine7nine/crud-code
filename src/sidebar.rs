@@ -72,31 +72,32 @@ pub struct HostTab {
     pub pid: u32,
 }
 
-/// Where the width it was last left at is kept.
-fn width_file() -> PathBuf {
+/// Where how it was last left is kept.
+fn saved_file() -> PathBuf {
     crate::config::state_dir().join("sidebar.json")
 }
 
-/// The width it was last left at (points), else the default.
-pub fn saved_width() -> f32 {
-    read_width(&width_file())
+/// How it was last left: its width (points), else the default, and whether it was shown.
+pub fn saved() -> (f32, bool) {
+    read_saved(&saved_file())
 }
 
-/// Keep `w` (points) for next time.
-pub fn save_width(w: f32) {
-    write_width(&width_file(), w);
+/// Keep its width `w` (points) and whether it's shown for next time.
+pub fn save(w: f32, open: bool) {
+    write_saved(&saved_file(), w, open);
 }
 
-fn read_width(path: &Path) -> f32 {
-    std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|v| v.get("width").and_then(Value::as_f64)).map_or(DEFAULT, |w| (w as f32).clamp(MIN, MAX))
+fn read_saved(path: &Path) -> (f32, bool) {
+    let v = std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or_default();
+    (v.get("width").and_then(Value::as_f64).map_or(DEFAULT, |w| (w as f32).clamp(MIN, MAX)), v.get("open").and_then(Value::as_bool).unwrap_or(false))
 }
 
-fn write_width(path: &Path, w: f32) {
+fn write_saved(path: &Path, w: f32, open: bool) {
     if let Some(d) = path.parent() {
         let _ = std::fs::create_dir_all(d);
     }
     let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    if std::fs::write(&tmp, json!({ "width": w.round() }).to_string()).is_ok() {
+    if std::fs::write(&tmp, json!({ "width": w.round(), "open": open }).to_string()).is_ok() {
         let _ = std::fs::rename(&tmp, path);
     }
 }
@@ -140,6 +141,7 @@ pub enum Act {
 enum Mark {
     Dot(u32),
     Ring(u32),
+    Scratch(u32),
     Plus,
 }
 
@@ -435,7 +437,7 @@ impl Sidebar {
                 let hot_t = self.hover == Some(Act::Terminal(*i));
                 if *live || over || *current {
                     let tint = match mark {
-                        Mark::Dot(c) | Mark::Ring(c) => *c,
+                        Mark::Dot(c) | Mark::Ring(c) | Mark::Scratch(c) => *c,
                         Mark::Plus => l.accent,
                     };
                     if *live {
@@ -479,7 +481,7 @@ impl Sidebar {
             // (What it's doing is its dot's to show.)
             v.push(Entry::Row {
                 act: Act::Tab(i),
-                mark: if t.scratch { Mark::Ring(c) } else { Mark::Dot(c) },
+                mark: if t.scratch { Mark::Scratch(c) } else { Mark::Dot(c) },
                 name: t.title.clone(),
                 sub,
                 badge: String::new(),
@@ -633,9 +635,15 @@ fn draw_mark(d: &mut Desk, m: &Mark, act: crate::chrome::Activity, hue: Option<u
     let r = d.u(5.0);
     match m {
         // As the tab bar's: what the tab is doing.
-        Mark::Dot(c) | Mark::Ring(c) => {
+        Mark::Dot(c) | Mark::Ring(c) | Mark::Scratch(c) => {
+            use crate::chrome::Shape;
             let c = &hue.unwrap_or(*c);
-            for part in crate::chrome::dot_parts(act, matches!(m, Mark::Ring(_)), r, crate::chrome::clock(), d.u(1.0)) {
+            let shape = match m {
+                Mark::Ring(_) => Shape::Hollow,
+                Mark::Scratch(_) => Shape::Scribble,
+                _ => Shape::Dot,
+            };
+            for part in crate::chrome::dot_parts(act, shape, r, crate::chrome::clock(), d.u(1.0)) {
                 match part {
                     DotPart::Disc { r, a } => d.fill_a(Rect::new(cx - r, cy - r, r * 2.0, r * 2.0), r, *c, a),
                     DotPart::Ring { r, w, a } => d.ring_a(cx, cy, r, w, *c, a),
@@ -660,17 +668,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_width_it_was_left_at_is_kept() {
+    fn how_it_was_left_is_kept() {
         let dir = std::env::temp_dir().join(format!("crud-sidewidth-{}", std::process::id()));
         let f = dir.join("sidebar.json");
-        assert_eq!(read_width(&f), DEFAULT);
-        write_width(&f, 333.4);
-        assert_eq!(read_width(&f), 333.0);
-        // Out of bounds (edited by hand): held at them; damaged: the default.
+        assert_eq!(read_saved(&f), (DEFAULT, false));
+        write_saved(&f, 333.4, true);
+        assert_eq!(read_saved(&f), (333.0, true));
+        write_saved(&f, 333.0, false);
+        assert_eq!(read_saved(&f), (333.0, false));
+        // Out of bounds (edited by hand): held at them; damaged: the default, hidden.
         std::fs::write(&f, r#"{"width": 9000}"#).unwrap();
-        assert_eq!(read_width(&f), MAX);
+        assert_eq!(read_saved(&f), (MAX, false));
         std::fs::write(&f, "nope").unwrap();
-        assert_eq!(read_width(&f), DEFAULT);
+        assert_eq!(read_saved(&f), (DEFAULT, false));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
