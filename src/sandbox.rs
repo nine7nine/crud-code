@@ -446,15 +446,14 @@ pub fn describe(p: &Policy) -> String {
     let list = |v: &[PathBuf]| v.iter().map(|x| tilde(x)).collect::<Vec<_>>().join(", ");
     match p.kind {
         Kind::Allow => format!(
-            "sandboxed: of your files this engine sees only {} (read-write) and {} toolchain/config paths (read-only); {}, and the rest of home, /tmp and other processes are hidden.{}{} More in Settings → Sandbox & handoffs.",
+            "sandboxed: of your files this engine sees only {} (read-write) and {} toolchain/config paths (read-only); {}, and the rest of home, /tmp and other processes are hidden.{} More in Settings → Sandbox & handoffs.",
             list(&p.rw),
             p.ro.len(),
             match p.home.as_deref().filter(|h| h.is_dir()) {
                 Some(h) => format!("its home is its own ({})", tilde(h)),
                 None => "its home is empty".into(),
             },
-            if p.gpg.is_some() { " Commits are signed by your gpg-agent outside (the key stays out)." } else { "" },
-            if p.shared.ns.is_some() { " Its keyring, /tmp and /run/user are its account's, shared by its tabs and terminals." } else { "" }
+            if p.gpg.is_some() { " Commits are signed by your gpg-agent outside (the key stays out)." } else { "" }
         ),
         Kind::Hide => format!("sandboxed: work's files are hidden from this engine ({})", list(&p.hide)),
     }

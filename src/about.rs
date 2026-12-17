@@ -37,12 +37,9 @@ pub fn status(cfg: &Config, hosts: Option<&[Arc<Remote>]>, s: &Session) -> Strin
         match sb.mode {
             SandboxMode::Off => "not sandboxed".to_string(),
             SandboxMode::HideOthers => "sandboxed: everything but the other accounts' folders".to_string(),
-            SandboxMode::OwnFolders => format!(
-                "sandboxed: only its own folders, its home its own ({}), its keyring and /tmp shared by its tabs and terminals; links to the browser: {}, windows: {}; sudo asks",
-                tilde(&a.home_dir()),
-                sb.links.key(),
-                sb.windows.key()
-            ),
+            SandboxMode::OwnFolders => {
+                format!("sandboxed: only its own folders, its home its own ({}); links to the browser: {}, windows: {}; sudo asks", tilde(&a.home_dir()), sb.links.key(), sb.windows.key())
+            }
         }
     };
     // This tab.
