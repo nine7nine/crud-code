@@ -28,11 +28,14 @@ cargo test --quiet
 if [ $sanitizers = 1 ]; then
     trap 'rm -rf -- target/asan target/tsan' EXIT
     trap 'exit 1' INT TERM HUP
+    # Tests that time something (a first frame's budget, the project card's wait) run several
+    # times slower under the sanitizers: left to the run above.
+    timed="--skip resizing_keeps_the_top_line_and_catches_up_later --skip project_memorys_card_comes_at_the_first_prompt"
     echo "== tests under AddressSanitizer"
     RUSTFLAGS="-Zsanitizer=address" ASAN_OPTIONS="detect_leaks=1:abort_on_error=1" \
-        cargo +nightly test --quiet -Zbuild-std --target x86_64-unknown-linux-gnu --target-dir target/asan
+        cargo +nightly test --quiet -Zbuild-std --target x86_64-unknown-linux-gnu --target-dir target/asan -- $timed
     echo "== tests under ThreadSanitizer"
     RUSTFLAGS="-Zsanitizer=thread" TSAN_OPTIONS="halt_on_error=1:second_deadlock_stack=1" \
-        cargo +nightly test --quiet -Zbuild-std --target x86_64-unknown-linux-gnu --target-dir target/tsan
+        cargo +nightly test --quiet -Zbuild-std --target x86_64-unknown-linux-gnu --target-dir target/tsan -- $timed
 fi
 echo "== all good"
