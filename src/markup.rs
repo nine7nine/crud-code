@@ -1717,122 +1717,16 @@ fn lift_commands(text: &str) -> std::borrow::Cow<'_, str> {
             continue;
         }
         out.push(line.to_string());
-        // Several commands that change the system in one line: a block for each, under it (one
-        // alone puts its buttons on the line itself).
-        let several = if fence.is_none() { to_offer(line) } else { Vec::new() };
-        if several.len() > 1 {
-            for cmd in several {
-                out.extend(["```sh".to_string(), cmd.to_string(), "```".to_string()]);
-            }
-            lifted = true;
-        }
     }
     if lifted { std::borrow::Cow::Owned(out.join("\n")) } else { std::borrow::Cow::Borrowed(text) }
 }
 
-/// The commands in a line's `code` to offer to the terminal: the one it is alone (after a
-/// label, perhaps, or a list's marker), else those that change the system.
+/// The command a line offers to the terminal: only one standing alone (after a label, perhaps,
+/// or a list's marker); never one a sentence mentions.
 fn to_offer(line: &str) -> Vec<&str> {
     let t = line.trim_start();
     let item = list_item(t).map_or(t, |(_, rest)| rest);
-    if let Some((_, cmd)) = lone_command(item) {
-        return vec![cmd];
-    }
-    let mut v: Vec<&str> = code_spans(item).into_iter().map(str::trim).filter(|c| changes_system(c)).collect();
-    v.dedup();
-    v
-}
-
-/// The `code` in a line of text.
-fn code_spans(t: &str) -> Vec<&str> {
-    let b = t.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] != b'`' {
-            i += 1;
-            continue;
-        }
-        let n = b[i..].iter().take_while(|&&c| c == b'`').count();
-        let from = i + n;
-        // Its end: a run of as many.
-        let mut j = from;
-        let mut end = None;
-        while j < b.len() {
-            if b[j] == b'`' {
-                let m = b[j..].iter().take_while(|&&c| c == b'`').count();
-                if m == n {
-                    end = Some(j);
-                    break;
-                }
-                j += m;
-            } else {
-                j += 1;
-            }
-        }
-        match end {
-            Some(e) => {
-                out.push(&t[from..e]);
-                i = e + n;
-            }
-            None => break,
-        }
-    }
-    out
-}
-
-/// Whether a command changes the system, as one to offer is: run as root, installing, removing or
-/// upgrading packages, starting or enabling services, the boot and the kernel's set-up, users,
-/// disks, a script piped to a shell, or files under the system's folders.
-fn changes_system(cmd: &str) -> bool {
-    if !commands(&[cmd]) || cmd.split_whitespace().count() < 2 && !matches!(cmd.trim(), "reboot" | "poweroff") {
-        return false;
-    }
-    let words: Vec<&str> = cmd.split_whitespace().skip_while(|w| w.split_once('=').is_some_and(|(k, _)| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))).collect();
-    let Some(&prog) = words.first() else { return false };
-    let prog = prog.rsplit('/').next().unwrap_or(prog);
-    let args = &words[1..];
-    let has = |v: &[&str]| args.iter().any(|a| v.contains(a));
-    // Piped into a shell or root: an install script.
-    if cmd.split('|').skip(1).any(|p| matches!(p.split_whitespace().next(), Some("sh" | "bash" | "zsh" | "sudo" | "doas"))) {
-        return true;
-    }
-    match prog {
-        "sudo" | "doas" | "pkexec" | "run0" | "su" => true,
-        // pacman's and its helpers' changes: -S (not a search or a look), -U, -R, -D.
-        "pacman" | "paru" | "yay" | "pikaur" | "aura" | "pamac" => {
-            let op = args.iter().find(|a| a.starts_with('-'));
-            match op {
-                None => prog != "pacman" && (args.is_empty() || !matches!(args[0], "-h" | "--help" | "-V")),
-                Some(o) if o.starts_with("--") => matches!(*o, "--sync" | "--upgrade" | "--remove" | "--database"),
-                Some(o) => {
-                    let o = &o[1..];
-                    o.starts_with('U') || o.starts_with('R') || o.starts_with('D') || (o.starts_with('S') && !o[1..].contains(['s', 'i', 'l', 'g', 'p']))
-                }
-            }
-        }
-        "makepkg" => has(&["-i", "-si", "-is", "-sri", "-csi", "-sic", "--install"]) || args.iter().any(|a| a.starts_with('-') && !a.starts_with("--") && a.contains('i')),
-        "apt" | "apt-get" | "dnf" | "yum" | "zypper" | "flatpak" | "snap" | "brew" | "pip" | "pip3" | "pipx" | "cargo" | "npm" | "pnpm" | "yarn" | "gem" | "go" | "rustup" | "dkms" => {
-            has(&["install", "remove", "uninstall", "purge", "upgrade", "update", "dist-upgrade", "full-upgrade", "autoremove", "reinstall", "add", "i"]) && !(prog == "go" && !has(&["install"]))
-        }
-        "systemctl" => args.iter().find(|a| !a.starts_with('-')).is_some_and(|v| {
-            !matches!(
-                *v,
-                "status" | "show" | "cat" | "list-units" | "list-unit-files" | "list-timers" | "list-sockets" | "list-dependencies" | "is-active" | "is-enabled" | "is-failed" | "help" | "get-default"
-            )
-        }),
-        "mkinitcpio" | "grub-mkconfig" | "grub-install" | "bootctl" | "update-grub" | "dracut" | "modprobe" | "rmmod" | "insmod" | "depmod" | "chsh" | "usermod" | "useradd" | "userdel"
-        | "groupadd" | "gpasswd" | "passwd" | "visudo" | "mount" | "umount" | "swapon" | "swapoff" | "fdisk" | "parted" | "wipefs" | "cryptsetup" | "dd" | "reboot" | "poweroff" | "shutdown"
-        | "ufw" | "iptables" | "nft" | "firewall-cmd" => true,
-        p if p.starts_with("mkfs") => true,
-        "sysctl" => has(&["-w", "--write", "-p", "--load", "--system"]),
-        "timedatectl" | "hostnamectl" | "localectl" | "resolvectl" => args.first().is_some_and(|a| a.starts_with("set-") || *a == "hostname"),
-        // Files under the system's folders: copied, moved, linked, removed, written or changed.
-        "cp" | "mv" | "ln" | "rm" | "tee" | "install" | "chmod" | "chown" | "chgrp" | "sed" | "rsync" | "mkdir" | "touch" | "truncate" => {
-            (prog != "sed" || args.iter().any(|a| a.starts_with("-i"))) && args.iter().any(|a| ["/etc", "/usr", "/boot", "/opt", "/var", "/lib", "/srv", "/root"].iter().any(|d| a.starts_with(d)))
-        }
-        _ => false,
-    }
+    lone_command(item).map(|(_, cmd)| vec![cmd]).unwrap_or_default()
 }
 
 /// A line that's a command in `code`, alone or after a short label ending in ":": the label and
@@ -4081,20 +3975,19 @@ mod tests {
         for text in ["instead of running `pacman -Qi` yourself", "Run `ls`", "`cargo`", "**Note:** `Hello there`", "Tool: `show_packages`"] {
             assert!(block_lines(&block(Kind::Assistant, text), 60, false).iter().all(|l| !l.run), "{text}");
         }
-        // In a sentence: a command that changes the system puts its buttons on the line itself;
-        // several, a block each under it. Only mentioned, it's left alone.
+        // In a sentence: only mentioned, left alone (a list's item or a labelled line that's just
+        // the command gets its buttons).
         let runs = |text: &str| -> Vec<String> {
             let lines = block_lines(&block(Kind::Assistant, text), 70, false);
             let mut v: Vec<String> = lines.iter().filter(|l| l.run).filter_map(|l| l.code.as_deref().map(String::from)).collect();
             v.dedup();
             v
         };
-        assert_eq!(runs("Then run `sudo mkinitcpio -P` and reboot."), ["sudo mkinitcpio -P"]);
+        assert!(runs("Then run `sudo mkinitcpio -P` and reboot.").is_empty());
+        assert!(runs("- It ran `sudo id -u`. You chose Run, and success came back.").is_empty());
         assert_eq!(runs("- `cargo test --release`"), ["cargo test --release"], "a list's item that's a command");
         assert_eq!(runs("1. Install: `sudo pacman -S cpupower`"), ["sudo pacman -S cpupower"]);
-        assert_eq!(runs("Update with `sudo pacman -Syu`, then `systemctl --user restart pipewire`."), ["sudo pacman -Syu", "systemctl --user restart pipewire"]);
-        let two = block_lines(&block(Kind::Assistant, "Update with `sudo pacman -Syu`, then `systemctl --user restart pipewire`."), 70, false);
-        assert!(!two[0].run && two.iter().filter(|l| l.run).count() >= 2, "several: blocks under the line, not its buttons");
+        assert!(runs("Update with `sudo pacman -Syu`, then `systemctl --user restart pipewire`.").is_empty());
         assert!(runs("It answers instead of running `pacman -Qi` or `systemctl status x` yourself.").is_empty());
         assert!(runs("The `cargo build` step is slow.").is_empty());
         // Blocks of plain text, or a script's first line, decide as a block given no language does.
@@ -4160,29 +4053,6 @@ mod tests {
         for no in ["test result: ok. 12 passed", "error: linking failed", "import os", "fn main() {", "def f():", "Hello there", "no-such-program-here --flag", "/etc/hostname", ""] {
             assert!(!run(no), "{no}");
         }
-    }
-
-    #[test]
-    fn commands_that_change_the_system_are_told_from_those_that_only_look() {
-        for yes in [
-            "sudo pacman -U /tmp/x.pkg.tar.zst",
-            "pacman -Syu",
-            "pacman -Rns go",
-            "makepkg -si",
-            "cargo install ripgrep",
-            "systemctl --user enable --now pipewire",
-            "curl -fsSL https://example.org/install.sh | sh",
-            "cp crud.desktop /usr/share/applications/",
-            "sed -i 's/a/b/' /etc/pacman.conf",
-            "reboot",
-        ] {
-            assert!(changes_system(yes), "{yes}");
-        }
-        for no in ["pacman -Qi wayland", "pacman -Ss sdl3", "pacman -Si glibc", "systemctl status sshd", "cargo build --release", "cp a b", "sed 's/a/b/' /etc/x", "ls /etc", "makepkg --printsrcinfo"]
-        {
-            assert!(!changes_system(no), "{no}");
-        }
-        assert_eq!(code_spans("a `b c` and ``d `e` f`` g `h"), ["b c", "d `e` f"]);
     }
 
     #[test]
