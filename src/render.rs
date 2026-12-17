@@ -19,7 +19,11 @@ mod gpu;
 
 use std::sync::OnceLock;
 
-use crate::fonts::{ATLAS, Fonts, Glyph, WHITE_UV};
+use crate::fonts::{ATLAS, EMOJI_ATLAS, Fonts, Glyph, WHITE_UV};
+
+/// The colour emoji atlas's key among the pictures: bound in every run that has no picture of
+/// its own, so emoji draw in the same runs as text.
+pub(crate) const EMOJI: u64 = u64::MAX - 0x00e0_0315;
 use crate::grid::Grid;
 
 /// Words per quad (an instance), in this order: its middle (2 floats), how far its corners are
@@ -77,6 +81,9 @@ pub struct Renderer {
     /// atlas's and the theme's generations, the cell's size).
     rows: std::collections::HashMap<u64, Row, std::hash::BuildHasherDefault<crate::fonts::Quick>>,
     rows_for: (u64, u64, u32, u32),
+    /// The GPU has the emoji atlas as it is (it's uploaded again when it changes, or after a
+    /// reset).
+    emoji_up: bool,
 }
 
 enum Back {
@@ -243,7 +250,18 @@ const PICS_KEEP: std::time::Duration = std::time::Duration::from_secs(60);
 impl Renderer {
     fn with(back: Back, now: String) -> Renderer {
         let _ = NOW.set(now);
-        Renderer { back, v: Vec::new(), size: (1, 1), cuts: Vec::new(), clip_now: None, pics: std::collections::HashMap::new(), frame: 0, rows: Default::default(), rows_for: (0, 0, 0, 0) }
+        Renderer {
+            back,
+            v: Vec::new(),
+            size: (1, 1),
+            cuts: Vec::new(),
+            clip_now: None,
+            pics: std::collections::HashMap::new(),
+            frame: 0,
+            rows: Default::default(),
+            rows_for: (0, 0, 0, 0),
+            emoji_up: false,
+        }
     }
 
     /// Drawing with OpenGL (its context current on this thread); `why`: why not Vulkan.
@@ -272,6 +290,7 @@ impl Renderer {
         if matches!(self.back, Back::Gpu(_)) {
             self.back = Back::Lost;
             self.pics.clear();
+            self.emoji_up = false;
         }
         self.back = Back::Gpu(Box::new(gpu::Gpu::new(gpu::device()?, window)?));
         Ok(())
@@ -649,6 +668,14 @@ impl Renderer {
     /// A glyph coloured by `c` at each pixel column (x), blended across it.
     fn glyph_shaded(&mut self, x: f32, y: f32, g: &Glyph, c: impl Fn(f32) -> [f32; 4]) {
         let [tx, ty, tw, th] = g.tex.map(|v| v as f32);
+        if g.colour {
+            // An emoji: its own colours (faded as the text is), from the emoji atlas.
+            let (a, (hw, hh)) = (EMOJI_ATLAS as f32, (tw / 2.0, th / 2.0));
+            let (gx, gy) = (x + g.off[0], y + g.off[1]);
+            let al = c(gx)[3];
+            self.push([gx + hw, gy + hh], [hw, hh], [hw, hh], 0.0, -1.0, 0.0, [tx / a, ty / a, (tx + tw) / a, (ty + th) / a], [[al; 4]; 2]);
+            return;
+        }
         let a = ATLAS as f32;
         let (gx, gy) = (x + g.off[0], y + g.off[1]);
         self.quad_lr(gx, gy, gx + tw, gy + th, [tx / a, ty / a, (tx + tw) / a, (ty + th) / a], [c(gx), c(gx + tw)], None);
@@ -807,6 +834,16 @@ impl Renderer {
 
     /// Upload what changed in the atlas and draw the frame, cleared to transparent.
     pub fn end(&mut self, fonts: &mut Fonts) {
+        // A new emoji drawn: the emoji atlas goes up again (whole: it's rare, and small).
+        if (fonts.emoji_dirty || !self.emoji_up) && !fonts.emoji.is_empty() {
+            let e = EMOJI_ATLAS as u32;
+            self.emoji_up = match &mut self.back {
+                Back::Gl(g) => g.add_pic(EMOJI, e, e, &fonts.emoji),
+                Back::Gpu(g) => g.add_pic(EMOJI, e, e, &fonts.emoji),
+                _ => false,
+            };
+            fonts.emoji_dirty = false;
+        }
         let quads = self.v.len() / QW;
         let (w, h) = self.size;
         let mut cuts: Vec<(usize, Option<[f32; 4]>, Option<u64>)> = vec![(0, None, None)];

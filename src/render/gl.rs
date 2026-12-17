@@ -169,7 +169,8 @@ impl Gl {
                     }
                     None => gl.disable(glow::SCISSOR_TEST),
                 }
-                if let Some(tex) = pic.and_then(|k| self.pics.get(&k)) {
+                // (No picture of its own: the emoji atlas, for its emoji.)
+                if let Some(tex) = self.pics.get(&pic.unwrap_or(super::EMOJI)) {
                     gl.active_texture(glow::TEXTURE1);
                     gl.bind_texture(glow::TEXTURE_2D, Some(*tex));
                     gl.active_texture(glow::TEXTURE0);

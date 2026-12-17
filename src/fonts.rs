@@ -7,7 +7,9 @@
 //!
 //! Glyphs are rasterised on demand (ab_glyph) into one R8 atlas the renderer samples. The atlas
 //! keeps a white block for solid fills, so everything draws with one texture and one shader
-//! (CodeName's src/text.rs approach).
+//! (CodeName's src/text.rs approach). Emoji come in colour from a colour emoji font's pictures
+//! (Noto Color Emoji's PNGs), shrunk to their cells into a small RGBA atlas of their own, made
+//! when the first one is drawn; the renderer draws them as it draws pictures.
 
 use ab_glyph::{Font, FontRef, GlyphId, PxScale, point};
 use std::collections::HashMap;
@@ -18,6 +20,8 @@ use crate::grid::{BOLD, ITALIC};
 use crate::sprites;
 
 pub const ATLAS: usize = 2048;
+/// The colour emoji atlas's side (RGBA): a few hundred emoji at text sizes.
+pub const EMOJI_ATLAS: usize = 512;
 /// The white block for solid fills sits at the atlas origin.
 pub const WHITE_UV: [f32; 2] = [1.5 / ATLAS as f32, 1.5 / ATLAS as f32];
 const PAD: usize = 1;
@@ -28,6 +32,8 @@ pub struct Glyph {
     pub tex: [u16; 4],
     /// Offset of the bitmap's top-left from the cell's top-left, in pixels.
     pub off: [f32; 2],
+    /// In the colour emoji atlas (premultiplied RGBA, drawn as it is), not the R8 one.
+    pub colour: bool,
 }
 
 /// Cell size and baseline in pixels.
@@ -92,6 +98,8 @@ enum Key {
     Sprite(char, u8),
     /// UI text: (face index, glyph id).
     Ui(u16, u16),
+    /// A colour emoji: (char, cells).
+    Emoji(char, u8),
 }
 
 pub struct Fonts {
@@ -133,6 +141,11 @@ pub struct Fonts {
     pub generation: u64,
     /// A character was drawn without its fallback font, the fonts not listed yet.
     missed_early: bool,
+    /// The colour emoji atlas (EMOJI_ATLAS² RGBA; empty until an emoji is drawn), whether it
+    /// changed since it was last uploaded, and its shelf (x, y, height).
+    pub emoji: Vec<u8>,
+    pub emoji_dirty: bool,
+    emoji_shelf: [usize; 3],
 }
 
 type Bytes = &'static [u8];
@@ -249,6 +262,9 @@ impl Fonts {
             overflowed: false,
             generation: crate::render::generation(),
             missed_early: false,
+            emoji: Vec::new(),
+            emoji_dirty: false,
+            emoji_shelf: [0; 3],
         };
         // What fontconfig picks for each face, asked all at once (each is a process): the first
         // frame waits for the slowest, not for all of them in turn.
@@ -435,6 +451,73 @@ impl Fonts {
         self.shelf_y = 0;
         self.shelf_h = 4;
         self.dirty = Some((0, ATLAS));
+        if !self.emoji.is_empty() {
+            self.emoji.fill(0);
+            self.emoji_dirty = true;
+        }
+        self.emoji_shelf = [0; 3];
+    }
+
+    /// The colour font that has `ch` as a picture, if one is installed.
+    fn colour_face_for(&mut self, ch: char) -> Option<usize> {
+        let Some(lists) = LISTED.get() else {
+            self.missed_early = true;
+            return None;
+        };
+        for l in lists[0].iter().chain(&lists[1]).filter(|l| l.covers(ch)) {
+            let Some(i) = self.face_at(&l.file, l.index) else { continue };
+            let f = &self.faces[i];
+            let id = f.font.glyph_id(ch);
+            if id != GlyphId(0) && f.font.glyph_raster_image2(id, 64).is_some_and(|g| matches!(g.format, ab_glyph::GlyphImageFormat::Png)) {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    /// `ch`'s picture from colour font `fi`, shrunk to fit `cells` cells (centred), into the
+    /// emoji atlas.
+    fn colour_glyph(&mut self, fi: usize, ch: char, cells: u8) -> Option<Glyph> {
+        let (w, h) = (self.m.cw as usize * cells as usize, self.m.ch as usize);
+        let f = &self.faces[fi];
+        let img = f.font.glyph_raster_image2(f.font.glyph_id(ch), h as u16)?;
+        let (iw, ih, px) = crate::pics::png_rgba(img.data).ok()?;
+        let k = (w as f32 / iw as f32).min(h as f32 * 0.9 / ih as f32);
+        let (tw, th) = (((iw as f32 * k).round() as usize).clamp(1, w), ((ih as f32 * k).round() as usize).clamp(1, h));
+        let bmp = crate::pics::shrink(iw as usize, ih as usize, &px, tw, th);
+        let off = [((w - tw) / 2) as f32, ((h - th) / 2) as f32];
+        self.place_colour(&bmp, tw, th, off, true)
+    }
+
+    /// Copy a premultiplied RGBA bitmap into the emoji atlas (made now if it isn't yet); a full
+    /// atlas starts every atlas over.
+    fn place_colour(&mut self, bmp: &[u8], w: usize, h: usize, off: [f32; 2], again: bool) -> Option<Glyph> {
+        const E: usize = EMOJI_ATLAS;
+        if w + PAD >= E || h + PAD >= E {
+            return None;
+        }
+        if self.emoji.is_empty() {
+            self.emoji = vec![0; E * E * 4];
+        }
+        let [mut x, mut y, mut sh] = self.emoji_shelf;
+        if x + w + PAD > E {
+            (x, y, sh) = (0, y + sh + PAD, 0);
+        }
+        if y + h + PAD > E {
+            if !again {
+                return None;
+            }
+            self.reset();
+            self.overflowed = true;
+            return self.place_colour(bmp, w, h, off, false);
+        }
+        for r in 0..h {
+            let at = ((y + r) * E + x) * 4;
+            self.emoji[at..at + w * 4].copy_from_slice(&bmp[r * w * 4..(r + 1) * w * 4]);
+        }
+        self.emoji_shelf = [x + w + PAD, y, sh.max(h)];
+        self.emoji_dirty = true;
+        Some(Glyph { tex: [x as u16, y as u16, w as u16, h as u16], off, colour: true })
     }
 
     /// The face that draws `ch` in `styles`: the family's styled face, else its regular one, else
@@ -503,6 +586,17 @@ impl Fonts {
             let g = sprites::draw(ch, w, h).and_then(|bmp| self.place(&bmp, w, h, [0.0, 0.0]));
             self.glyphs.insert(key, g);
             return g;
+        }
+        // An emoji: in colour, if a colour font has it.
+        if is_emoji(ch) {
+            let key = Key::Emoji(ch, cells);
+            if let Some(&g) = self.glyphs.get(&key) {
+                return g;
+            }
+            if let Some(g) = self.colour_face_for(ch).and_then(|fi| self.colour_glyph(fi, ch, cells)) {
+                self.glyphs.insert(key, Some(g));
+                return Some(g);
+            }
         }
         let Some(fi) = self.face_for(ch, styles) else {
             // No installed font has it: a box, as terminals show.
@@ -577,13 +671,98 @@ impl Fonts {
             Some((a, z)) => (a.min(y0), z.max(y0 + h)),
             None => (y0, y0 + h),
         });
-        Some(Glyph { tex: [x0 as u16, y0 as u16, w as u16, h as u16], off })
+        Some(Glyph { tex: [x0 as u16, y0 as u16, w as u16, h as u16], off, colour: false })
     }
+}
+
+/// Whether `ch` shows as an emoji unless asked otherwise (Unicode's Emoji_Presentation, closely):
+/// the pictographs, and the older symbols that are emoji by default (✅ ❌ ⭐ ⚡…), not those that
+/// are text (✓ ⚠ ★).
+pub fn is_emoji(ch: char) -> bool {
+    const BMP: &[(u32, u32)] = &[
+        (0x231A, 0x231B),
+        (0x23E9, 0x23EC),
+        (0x23F0, 0x23F0),
+        (0x23F3, 0x23F3),
+        (0x25FD, 0x25FE),
+        (0x2614, 0x2615),
+        (0x2648, 0x2653),
+        (0x267F, 0x267F),
+        (0x2693, 0x2693),
+        (0x26A1, 0x26A1),
+        (0x26AA, 0x26AB),
+        (0x26BD, 0x26BE),
+        (0x26C4, 0x26C5),
+        (0x26CE, 0x26CE),
+        (0x26D4, 0x26D4),
+        (0x26EA, 0x26EA),
+        (0x26F2, 0x26F3),
+        (0x26F5, 0x26F5),
+        (0x26FA, 0x26FA),
+        (0x26FD, 0x26FD),
+        (0x2705, 0x2705),
+        (0x270A, 0x270B),
+        (0x2728, 0x2728),
+        (0x274C, 0x274C),
+        (0x274E, 0x274E),
+        (0x2753, 0x2755),
+        (0x2757, 0x2757),
+        (0x2795, 0x2797),
+        (0x27B0, 0x27B0),
+        (0x27BF, 0x27BF),
+        (0x2B1B, 0x2B1C),
+        (0x2B50, 0x2B50),
+        (0x2B55, 0x2B55),
+    ];
+    const WIDE: &[(u32, u32)] = &[
+        (0x1F004, 0x1F004),
+        (0x1F0CF, 0x1F0CF),
+        (0x1F18E, 0x1F18E),
+        (0x1F191, 0x1F19A),
+        (0x1F1E6, 0x1F1FF),
+        (0x1F201, 0x1F201),
+        (0x1F21A, 0x1F21A),
+        (0x1F22F, 0x1F22F),
+        (0x1F232, 0x1F236),
+        (0x1F238, 0x1F23A),
+        (0x1F250, 0x1F251),
+        (0x1F300, 0x1F64F),
+        (0x1F680, 0x1F6FF),
+        (0x1F7E0, 0x1F7EB),
+        (0x1F7F0, 0x1F7F0),
+        (0x1F90C, 0x1F9FF),
+        (0x1FA70, 0x1FAFF),
+    ];
+    let c = ch as u32;
+    let table = if c < 0x10000 { BMP } else { WIDE };
+    c >= 0x231A && table.iter().any(|&(a, b)| (a..=b).contains(&c))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With a colour emoji font installed: an emoji comes in colour, from the emoji atlas, inside
+    /// its cells; text and text-style symbols don't.
+    #[test]
+    fn emoji_come_in_colour() {
+        let _ = LISTED.set(LISTS.map(list));
+        let mut f = Fonts::new("monospace", 12.0, 10.5, 1.0);
+        assert!(f.glyph('a', 0, 1).is_some_and(|g| !g.colour));
+        assert!(!is_emoji('✓') && !is_emoji('⚠') && !is_emoji('a') && is_emoji('✅') && is_emoji('👍') && is_emoji('🟢'));
+        let Some(g) = f.glyph('👍', 0, 2).filter(|g| g.colour) else {
+            eprintln!("no colour emoji font here");
+            return;
+        };
+        let [x, y, w, h] = g.tex.map(usize::from);
+        assert!(w <= 2 * f.m.cw as usize && h <= f.m.ch as usize && f.emoji_dirty);
+        let lit = (y..y + h).flat_map(|r| (x..x + w).map(move |c| (r, c))).filter(|&(r, c)| f.emoji[(r * EMOJI_ATLAS + c) * 4 + 3] > 0).count();
+        assert!(lit > w * h / 3, "{lit} of {}", w * h);
+        // Asked again: the same, from the cache.
+        assert_eq!(f.glyph('👍', BOLD, 2).map(|g| g.tex), Some(g.tex));
+        f.reset();
+        assert!(f.emoji.iter().all(|&b| b == 0) && f.emoji_dirty);
+    }
 
     #[test]
     fn a_cells_glyph_is_the_same_asked_again_or_after_the_atlas_fills() {

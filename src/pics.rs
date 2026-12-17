@@ -338,7 +338,7 @@ fn to_rgba(buf: &[u8], n: usize, f: impl Fn(&[u8]) -> [u8; 4]) -> Vec<u8> {
     out
 }
 
-fn png_rgba(b: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+pub(crate) fn png_rgba(b: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     let mut d = png::Decoder::new_with_limits(std::io::Cursor::new(b), png::Limits { bytes: MOST_BYTES });
     d.set_transformations(png::Transformations::normalize_to_color8());
     let mut r = d.read_info().map_err(|e| e.to_string())?;
@@ -403,7 +403,7 @@ fn webp_rgba(b: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
 }
 
 /// Straight RGBA `w`×`h` → premultiplied `tw`×`th` (each pixel the average of what it covers).
-fn shrink(w: usize, h: usize, px: &[u8], tw: usize, th: usize) -> Vec<u8> {
+pub(crate) fn shrink(w: usize, h: usize, px: &[u8], tw: usize, th: usize) -> Vec<u8> {
     let mut out = vec![0u8; tw * th * 4];
     let spans: Vec<(usize, usize)> = (0..tw)
         .map(|x| {

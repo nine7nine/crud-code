@@ -267,7 +267,8 @@ impl Gpu {
                     continue;
                 }
                 pass.set_scissor(sdl3::rect::Rect::new(x0, y0, (x1 - x0) as u32, (y1 - y0) as u32));
-                let pic = pic.and_then(|k| self.pics.get(&k)).unwrap_or(&self.blank);
+                // (No picture of its own: the emoji atlas, for its emoji.)
+                let pic = self.pics.get(&pic.unwrap_or(super::EMOJI)).unwrap_or(&self.blank);
                 pass.bind_fragment_samplers(
                     0,
                     &[TextureSamplerBinding::new().with_texture(&self.atlas).with_sampler(&self.nearest), TextureSamplerBinding::new().with_texture(pic).with_sampler(&self.linear)],
