@@ -120,6 +120,9 @@ fn picks(cfg: &Config, only: &str, a: &Account, n: Option<usize>) -> bool {
     }
 }
 
+/// This process is a host (`crud-code --host`): its handoffs' audit lines say so.
+pub static ON_HOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn audit_path() -> PathBuf {
     state_dir().join("handoffs.jsonl")
 }
@@ -133,6 +136,7 @@ fn audit(event: &str, h: &Handoff, from: Option<&Session>, extra: Value) {
         "by": if h.call.is_some() { "claude" } else { "you" },
         "to": {"account": h.account.name, "folder": h.folder.to_string_lossy()},
         "from_account": h.from_account.name,
+        "on": if ON_HOST.load(std::sync::atomic::Ordering::Relaxed) { "host" } else { "window" },
     });
     if let Some(s) = from {
         line["from"] = json!({"account": s.account.name, "folder": s.cwd.to_string_lossy(), "session": s.session_id});
@@ -144,9 +148,10 @@ fn audit(event: &str, h: &Handoff, from: Option<&Session>, extra: Value) {
     if let Some(d) = path.parent() {
         let _ = std::fs::create_dir_all(d);
     }
+    // (One write: a window's and its computer's host's lines never come apart.)
     use std::io::Write;
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = writeln!(f, "{line}");
+        let _ = f.write_all(format!("{line}\n").as_bytes());
     }
 }
 
@@ -312,6 +317,12 @@ impl Handoffs {
 
     fn get(&self, id: u64) -> Option<&Handoff> {
         self.list.iter().find(|h| h.id == id)
+    }
+
+    /// Is handoff `id` asking a question of kind `kind` now (where to send it, or whether its
+    /// answer goes back)?
+    pub fn asking(&self, id: u64, kind: AskKind) -> bool {
+        self.get(id).is_some_and(|h| matches!((h.state, kind), (State::AskOut, AskKind::Out) | (State::AskBack, AskKind::Back)))
     }
 
     /// `/send` alone in tab `from`: say where its next message would go, in the tab's input box,
@@ -864,14 +875,14 @@ mod tests {
         panes.push(tab("work", true, "/tmp/scratch"));
         let to = panes[1].id;
         h.started(id, &mut panes, to);
-        assert!(matches!(panes[0].s.events.as_slice(), [crate::ipc::Event::Opened(t)] if *t == to), "the asking tab's told it's open");
+        assert!(matches!(panes[0].s.events.as_slice(), [(crate::ipc::Event::Opened(t), false)] if *t == to), "the asking tab's told it's open");
         panes[0].s.events.clear();
         // It waits for the user: the tab that asked says so, once (it shows it if it's in front).
         let perm = crate::protocol::PermissionRequest { request_id: "p1".into(), tool: "Bash".into(), input: json!({}), description: String::new(), suggestions: Vec::new() };
         panes[1].s.perm = Some(perm);
         h.pump(&cfg, &mut panes, &[]);
         h.pump(&cfg, &mut panes, &[]);
-        assert!(matches!(panes[0].s.events.as_slice(), [crate::ipc::Event::Waiting(t)] if *t == to));
+        assert!(matches!(panes[0].s.events.as_slice(), [(crate::ipc::Event::Waiting(t), false)] if *t == to));
         assert_eq!(panes[0].s.blocks.iter().filter(|b| b.text == "⇄ “scratch” is waiting for you").count(), 1);
         panes[1].s.perm = None;
         // It finished, not cleanly: back whole as it is, with no prompt in between.
@@ -901,10 +912,12 @@ mod tests {
         let mut h = Handoffs::new();
         h.pump(&cfg, &mut panes, &[]);
         assert!(panes[0].handoff.as_ref().is_some_and(|a| a.kind == AskKind::Out), "asked where to");
+        let id = h.list[0].id;
+        assert!(h.asking(id, AskKind::Out) && !h.asking(id, AskKind::Back) && !h.asking(id + 1, AskKind::Out));
         // Its engine started again (the call's gone with the old one): the question goes, said.
         panes[0].s.engine_gen += 1;
         h.pump(&cfg, &mut panes, &[]);
-        assert!(panes[0].handoff.is_none() && h.list.is_empty());
+        assert!(panes[0].handoff.is_none() && h.list.is_empty() && !h.asking(id, AskKind::Out));
         assert!(panes[0].s.blocks.iter().any(|b| b.text.starts_with("⇄ handoff cancelled (the engine started again)")));
         // One called by the engine running now goes on.
         let call = McpCall { request_id: "r2".into(), rpc_id: json!(2), task: "look".into(), folder: None, scratch: false, model: None, topic: None, tab: None, engine: 1 };

@@ -299,6 +299,10 @@ impl crate::ipc::Tab for Tab {
     const NUMBERED: bool = false;
 }
 
+/// ask_work in a tab shown only in a window from before an update.
+const OLD_WINDOW: &str =
+    "Crud-Code was updated, and the window showing this tab is still the one from before: it can't show ask_work's questions. Restart Crud-Code (close and open its window), then ask again.";
+
 struct Host {
     cfg: crate::config::Config,
     bin: String,
@@ -329,11 +333,15 @@ struct Host {
     handoffs: crate::handoff::Handoffs,
     /// The tabs by when a window last sent to them, the latest last (where a handoff goes first).
     mru: Vec<u64>,
+    /// Connections from windows that show what a tab's told (crate::ipc): one from before can't
+    /// show a handoff's questions.
+    tells: HashSet<u64>,
 }
 
 /// `crud-code --host`: serve until stopped (`handover`: taking over from the host before it,
 /// its socket on stdin). The exit status.
 pub fn run(bin: String, handover: Option<String>) -> i32 {
+    crate::handoff::ON_HOST.store(true, std::sync::atomic::Ordering::Relaxed);
     // Found again by its id when its address changes (another network, DHCP).
     crate::find::answer();
     let path = socket_path();
@@ -412,6 +420,7 @@ pub fn run(bin: String, handover: Option<String>) -> i32 {
         conn_last,
         handoffs: crate::handoff::Handoffs::new(),
         mru: Vec::new(),
+        tells: HashSet::new(),
     };
     if let Some(v) = saved {
         h.carry_on(&v);
@@ -504,6 +513,7 @@ impl Host {
         self.conns.remove(&id);
         self.relayed.remove(&id);
         self.greeted.remove(&id);
+        self.tells.remove(&id);
         for t in &mut self.tabs {
             t.subs.retain(|&c| c != id);
         }
@@ -537,6 +547,10 @@ impl Host {
         let t = self.tabs.iter_mut().find(|t| t.id == tab);
         match v["op"].as_str().unwrap_or("") {
             "hello" => {
+                // (A window that shows the host's questions: one older doesn't.)
+                if v["tells"] == true {
+                    self.tells.insert(c);
+                }
                 let accounts: Vec<&str> = self.cfg.accounts.iter().map(|a| a.name.as_str()).collect();
                 set_own_name(&crate::config::Config::load());
                 Some(json!({"ev": "hello", "version": VERSION, "conn": c, "name": own_name(), "id": computer_id(), "boot": self.boot, "accounts": accounts}))
@@ -573,7 +587,9 @@ impl Host {
                     t.subs.push(c);
                 }
                 let lines: Vec<Value> = t.log.iter().filter(|e| e["n"].as_u64().unwrap_or(0) >= from).cloned().collect();
-                Some(json!({"ev": "log", "tab": tab, "lines": lines, "old": true}))
+                // From the start: what was there before the window opened the tab. From further on:
+                // what it missed while its link was down, new to it.
+                Some(json!({"ev": "log", "tab": tab, "lines": lines, "old": from == 0}))
             }
             // What the New tab page needs to start tabs here: the accounts, the folder mappings and
             // the folders worth offering.
@@ -723,6 +739,11 @@ impl Host {
             // it went to in front: said back, with what it is).
             "handoff" => {
                 let (id, choice, show) = (v["handoff"].as_u64().unwrap_or(0), v["choice"].as_u64().unwrap_or(0) as usize, v["show"] == true);
+                // (Answered elsewhere meanwhile, and asking something else now: not this answer's.)
+                let kind = serde_json::from_value::<crate::ui::AskKind>(v["kind"].clone()).ok();
+                if kind.is_some_and(|k| !self.handoffs.asking(id, k)) {
+                    return Some(json!({"ev": "handoff"}));
+                }
                 let open = self.handoffs.answer(&self.cfg, &mut self.tabs, id, choice, show);
                 self.open_for_handoffs(open);
                 match self.handoffs.switch_to.take().filter(|&t| t != u64::MAX) {
@@ -846,7 +867,7 @@ impl Host {
             .map(|t| {
                 let o = &t.s.opts;
                 json!({"id": t.id, "seq": t.seq, "account": t.s.account.name, "cwd": t.s.cwd, "session": t.s.session_id, "name": t.s.name,
-                    "scratch": t.s.scratch, "kept": t.s.kept, "scratch_name": t.s.scratch_name, "scratch_ids": t.s.scratch_ids,
+                    "scratch": t.s.scratch, "kept": t.s.kept, "scratch_name": t.s.scratch_name, "scratch_ids": t.s.scratch_ids, "topic": t.s.topic,
                     "model": o.model, "effort": o.effort, "add_dirs": o.add_dirs, "autocompact": o.autocompact, "mode": t.s.permission_mode, "remote": t.s.remote.kept()})
             })
             .collect();
@@ -893,6 +914,8 @@ impl Host {
             s.scratch = t["scratch"] == true;
             s.kept = t["kept"] == true;
             s.scratch_name = t["scratch_name"].as_str().map(String::from);
+            // (A handoff's scratch tab: named for its task, which ask_scratch's `tab` goes by.)
+            s.topic = t["topic"].as_str().map(String::from);
             s.scratch_ids = t["scratch_ids"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
             s.opts.model = t["model"].as_str().map(String::from);
             s.opts.effort = t["effort"].as_str().map(String::from);
@@ -1076,6 +1099,19 @@ impl Host {
             if t.s.scratch && !t.s.kept && !t.s.session_id.is_empty() && !t.s.scratch_ids.contains(&t.s.session_id) {
                 t.s.scratch_ids.push(t.s.session_id.clone());
                 crate::scratch::add_session(&t.s.cwd, &t.s.session_id);
+            }
+        }
+        // A tab shown only in windows from before Crud-Code was updated here: they can't show
+        // ask_work's questions, so Claude's told why rather than left waiting. (ask_scratch asks
+        // nothing.)
+        for t in &mut self.tabs {
+            if t.s.mcp_calls.iter().all(|c| c.scratch) || t.subs.is_empty() || t.subs.iter().any(|c| self.tells.contains(c)) {
+                continue;
+            }
+            let (keep, refused): (Vec<_>, Vec<_>) = std::mem::take(&mut t.s.mcp_calls).into_iter().partition(|c| c.scratch);
+            t.s.mcp_calls = keep;
+            for c in refused {
+                t.s.mcp_result(&c, OLD_WINDOW, true);
             }
         }
         // Handoffs: new calls, cancelled ones, finished turns (what they tell goes in the logs).
@@ -1570,7 +1606,7 @@ impl Remote {
             });
         }
         let mut br = BufReader::new(r);
-        let _ = w.write_all(b"{\"op\":\"hello\"}\n").and_then(|_| w.flush());
+        let _ = w.write_all(b"{\"op\":\"hello\",\"tells\":true}\n").and_then(|_| w.flush());
         // (Anything before the hello isn't for this window yet.)
         let mut hello = None;
         for _ in 0..64 {

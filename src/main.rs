@@ -1427,6 +1427,12 @@ enum HostDone {
         before: Option<Option<String>>,
         blocks: Vec<session::Block>,
     },
+    /// The answer to tab `pane`'s host's question `ask` didn't get there (`error`): asked again.
+    Unsent {
+        pane: u64,
+        ask: u64,
+        error: String,
+    },
     /// A host opened tab `tab` for a tab's handoff (what it is): opened here too (`front`: and
     /// shown; else behind).
     Behind {
@@ -3066,6 +3072,12 @@ impl App {
         }
         while let Ok(d) = self.host_rx.try_recv() {
             match d {
+                HostDone::Unsent { pane, ask, error } => {
+                    if let Some(p) = self.panes.iter_mut().find(|p| p.id == pane) {
+                        ipc::unsent(p, ask);
+                    }
+                    self.host_error(&error);
+                }
                 HostDone::Behind { host, tab, info, front } => {
                     if let Some(r) = self.remote(&host) {
                         self.open_host_tab(&r, tab, &info, front);
@@ -3556,14 +3568,16 @@ impl App {
             } else if let Some(p) = self.panes.get_mut(tab).filter(|p| p.host_ask)
                 && let Some((r, t)) = p.s.link().map(|l| (l.remote.clone(), l.tab))
             {
-                // Its host's: answered there (the next question, if any, comes from there).
+                // Its host's: answered there (the next question, if any, comes from there; which one
+                // this answers is said, for one answered elsewhere meanwhile).
+                let kind = p.handoff.as_ref().map(|h| h.kind);
                 ipc::answered(p);
-                let (tx, wake, host) = (self.host_tx.clone(), self.waker.clone(), r.ssh.clone());
-                r.ask(serde_json::json!({"op": "handoff", "tab": t, "handoff": id, "choice": choice, "show": show}), move |a| {
+                let (tx, wake, host, pane) = (self.host_tx.clone(), self.waker.clone(), r.ssh.clone(), p.id);
+                r.ask(serde_json::json!({"op": "handoff", "tab": t, "handoff": id, "kind": kind, "choice": choice, "show": show}), move |a| {
                     let v = match a {
                         Ok(v) => v,
                         Err(e) => {
-                            let _ = tx.send(HostDone::Failed(e));
+                            let _ = tx.send(HostDone::Unsent { pane, ask: id, error: e });
                             wake();
                             return;
                         }

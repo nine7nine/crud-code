@@ -104,10 +104,19 @@ impl Rig {
 
     /// A window's connection, greeted.
     fn window(&self) -> (Conn, Value) {
+        self.window_saying(json!({"op": "hello", "tells": true}))
+    }
+
+    /// A window from before tabs told it things (crate::ipc): it can't show a handoff's questions.
+    fn window_from_before(&self) -> (Conn, Value) {
+        self.window_saying(json!({"op": "hello"}))
+    }
+
+    fn window_saying(&self, hello: Value) -> (Conn, Value) {
         let s = UnixStream::connect(self.socket().expect("the host's socket")).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
         let mut c = Conn { r: BufReader::new(s.try_clone().unwrap()), w: s, n: 0 };
-        let hello = c.ask(json!({"op": "hello"}));
+        let hello = c.ask(hello);
         (c, hello)
     }
 
@@ -561,6 +570,34 @@ fn a_host_tabs_handoffs_are_handed_over_there_and_asked_in_its_windows() {
     assert_eq!(tool_result(&said, tab).unwrap(), "ok");
     assert!(w.tabs().iter().any(|t| t["tab"].as_u64() == Some(to) && t["account"] == "work"));
     assert!(w.tabs().iter().any(|t| t["tab"].as_u64() == Some(tab) && t["asks"] == false));
+
+    // Shown only in a window from before (Crud-Code updated, that window not restarted yet): it
+    // can't show ask_work's questions, so Claude's told why at once. ask_scratch asks nothing.
+    drop(w);
+    let (mut old, _) = rig.window_from_before();
+    old.ask(json!({"op": "attach", "tab": tab, "from": 0}));
+    old.send(json!({"op": "send", "tab": tab, "line": message(r#"crud ask_work {"task": "check it again"}"#)}));
+    let said = old.until("why not", |v| tool_result(v, tab).is_some_and(|t| t.starts_with("Crud-Code was updated")));
+    assert!(tool_result(&said, tab).unwrap().contains("Restart Crud-Code"));
+    old.send(json!({"op": "send", "tab": tab, "line": message(r#"crud ask_scratch {"task": "count them again", "tab": "Log count"}"#)}));
+    let said = old.until("the scratch tab's second answer", |v| tool_result(v, tab).is_some_and(|t| t.starts_with("[Scratch")));
+    assert_eq!(tool_result(&said, tab).unwrap(), "[Scratch tab “Log count”]\n\nok");
+
+    // Crud-Code updated here: the host hands over, and the scratch tab keeps its name (what
+    // ask_scratch's `tab` goes by).
+    rig.update();
+    let until = Instant::now() + Duration::from_secs(30);
+    while old.next().is_some() {
+        assert!(Instant::now() < until, "no hand-over: {}", rig.said());
+    }
+    let (mut w, _) = rig.window();
+    let s = w.tabs().into_iter().find(|t| t["tab"].as_u64() == Some(scratch)).expect("the scratch tab carried on");
+    assert_eq!((s["title"].as_str(), s["topic"].as_str()), (Some("Log count"), Some("Log count")));
+    // A window coming back after its link went: what it missed is new to it (the tab opened for a
+    // handoff opens there too), not from before it opened the tab.
+    let from = w.ask(json!({"op": "attach", "tab": tab, "from": 0}))["lines"].as_array().map_or(0, |l| l.len() as u64);
+    let again = w.ask(json!({"op": "attach", "tab": tab, "from": from.max(1)}));
+    assert_eq!(again["old"], false);
 }
 
 #[test]

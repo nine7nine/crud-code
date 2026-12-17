@@ -638,8 +638,9 @@ pub struct Session {
     /// Offer SCRATCH_TOOL (handed over where the engine runs: by the window, or a host for its
     /// tabs).
     pub scratch_tool: bool,
-    /// What `tell` leaves for the tab's holder (a question, a tab opened for it).
-    pub events: Vec<Event>,
+    /// What `tell` leaves for the tab's holder (a question, a tab opened for it), and whether its
+    /// host told it (its tab ids are the host's) or this window did.
+    pub events: Vec<(Event, bool)>,
     /// Offer ABOUT_TOOL (answered by the window, or a host for its tabs).
     pub about_tool: bool,
     /// `crud_code` calls for the window to answer: the request, the call's id, its view.
@@ -1342,12 +1343,12 @@ impl Session {
         {
             l.push(serde_json::json!({"tell": v}));
         }
-        self.told(e, false);
+        self.told(e, false, false);
     }
 
     /// `e` shown here (`old`: from before this window opened the tab, so nothing pops up for it
-    /// and no tab is opened for it).
-    pub(crate) fn told(&mut self, e: Event, old: bool) {
+    /// and no tab is opened for it; `host`: its host told it).
+    pub(crate) fn told(&mut self, e: Event, old: bool, host: bool) {
         match e {
             Event::Note(kind, text) => self.note(kind, text),
             Event::Notice(..) | Event::Opened(_) | Event::Waiting(_) if old => {}
@@ -1355,7 +1356,7 @@ impl Session {
                 self.notice = Some((title, line));
                 self.attention = true;
             }
-            e => self.events.push(e),
+            e => self.events.push((e, host)),
         }
         self.version += 1;
     }
@@ -1674,7 +1675,7 @@ impl Session {
                 Ev::Restart => {
                     // (What its host asked for the engine before is gone with it: a host taking
                     // over doesn't ask again.)
-                    self.events.push(Event::Ask(None));
+                    self.events.push((Event::Ask(None), true));
                     self.pending.clear();
                     self.reset_turns();
                     self.alive = true;
@@ -1714,7 +1715,7 @@ impl Session {
                         self.version += 1;
                     }
                 }
-                Ev::Tell(e, old) => self.told(e, old),
+                Ev::Tell(e, old) => self.told(e, old, true),
                 Ev::Junk => {}
                 Ev::Closed => self.engine_closed(),
             }
@@ -2240,7 +2241,8 @@ impl Session {
                 self.version += 1;
                 return;
             }
-            ("tools/call", Some(rpc_id)) if m["params"]["name"] == SCRATCH_TOOL && self.scratch_tool && !self.scratch => {
+            // (A host's tab: handed over there; this window only shows it.)
+            ("tools/call", Some(rpc_id)) if m["params"]["name"] == SCRATCH_TOOL && self.scratch_tool && !self.scratch && self.hosted.is_none() => {
                 let args = &m["params"]["arguments"];
                 let task = args["task"].as_str().unwrap_or("").trim().to_string();
                 let model = args["model"].as_str().map(str::trim).filter(|m| !m.is_empty()).map(String::from);
@@ -2293,8 +2295,9 @@ impl Session {
                 let args = &m["params"]["arguments"];
                 let name = m["params"]["name"].as_str().unwrap_or("");
                 let task = args.get("task").and_then(Value::as_str).unwrap_or("").trim().to_string();
-                if name != "ask_work" || task.is_empty() || !self.handoff_tool {
-                    let why = if name != "ask_work" || !self.handoff_tool { format!("no tool {name}") } else { "`task` is empty".into() };
+                let offered = self.handoff_tool && self.hosted.is_none();
+                if name != "ask_work" || task.is_empty() || !offered {
+                    let why = if name != "ask_work" || !offered { format!("no tool {name}") } else { "`task` is empty".into() };
                     reply(serde_json::json!({"content": [{"type": "text", "text": why}], "isError": true}))
                 } else {
                     let folder = args.get("folder").and_then(Value::as_str).map(str::trim).filter(|f| !f.is_empty()).map(String::from);
@@ -3416,6 +3419,22 @@ mod tests {
         s.alive = true;
         s.caps = vec!["interrupt_cancel_queued_v1".into()];
         s
+    }
+
+    #[test]
+    fn a_hosts_tab_hands_nothing_over_in_a_window() {
+        // A window showing a host's tab: handoffs run on the host (which answers), never here too.
+        let mut s = sinking();
+        (s.scratch_tool, s.handoff_tool, s.hosted) = (true, true, Some(true));
+        for (name, args) in [(SCRATCH_TOOL, serde_json::json!({"task": "count"})), ("ask_work", serde_json::json!({"task": "check"}))] {
+            s.mcp("r1".into(), HANDOFF_SERVER.into(), serde_json::json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": name, "arguments": args}}));
+        }
+        assert!(s.mcp_calls.is_empty() && s.sink.as_ref().unwrap().is_empty());
+        // Its own: handed over, by the engine running now.
+        s.hosted = None;
+        s.engine_gen = 3;
+        s.mcp("r2".into(), HANDOFF_SERVER.into(), serde_json::json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "ask_work", "arguments": {"task": "check"}}}));
+        assert!(matches!(s.mcp_calls.as_slice(), [c] if c.task == "check" && c.engine == 3));
     }
 
     #[test]

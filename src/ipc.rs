@@ -43,32 +43,46 @@ pub fn take(p: &mut crate::ui::Pane, in_front: bool) -> Vec<Follow> {
     // (Not while the user's typing there: what they type stays where it is.)
     let looking = in_front && p.ed.is_empty();
     let mut out = Vec::new();
-    for e in std::mem::take(&mut p.s.events) {
+    for (e, from_host) in std::mem::take(&mut p.s.events) {
         match e {
             // Its host's question now (None: it's gone), in place of the one it had.
-            Event::Ask(a) if hosted => {
+            Event::Ask(a) if from_host && hosted => {
                 if p.host_ask {
                     (p.handoff, p.host_ask) = (None, false);
                 }
-                p.host_q = a;
+                (p.host_q, p.host_sent) = (a, None);
             }
-            Event::Opened(t) if hosted => out.push(Follow::Open(t, false)),
+            // (One of this window's own: it opened it already.)
+            Event::Opened(t) if from_host && hosted => out.push(Follow::Open(t, false)),
             // The tab doing its task waits for the user, who's looking at this one waiting on it.
-            Event::Waiting(t) if looking => out.push(if hosted { Follow::Open(t, true) } else { Follow::Show(t) }),
+            Event::Waiting(t) if looking && from_host && hosted => out.push(Follow::Open(t, true)),
+            Event::Waiting(t) if looking && !from_host => out.push(Follow::Show(t)),
             _ => {}
         }
     }
     if p.handoff.is_none()
-        && let Some(q) = p.host_q.clone()
+        && let Some(q) = p.host_q.clone().filter(|q| p.host_sent != Some(q.id))
     {
         (p.handoff, p.host_ask) = (Some(q), true);
     }
     out
 }
 
-/// Tab `p`'s host's question was answered here: gone (the next one, if any, comes from there).
+/// Tab `p`'s host's question was answered here: put away while the answer goes there (the next
+/// question, if any, comes from there; `unsent` puts it back).
 pub fn answered(p: &mut crate::ui::Pane) {
-    (p.handoff, p.host_ask, p.host_q) = (None, false, None);
+    if let Some(a) = p.handoff.take() {
+        p.host_sent = Some(a.id);
+    }
+    p.host_ask = false;
+}
+
+/// The answer to tab `p`'s host's question `id` didn't get there: asked again.
+pub fn unsent(p: &mut crate::ui::Pane, id: u64) {
+    if p.host_sent == Some(id) {
+        p.host_sent = None;
+        take(p, false);
+    }
 }
 
 /// A tab, a window's or a host's.
@@ -133,21 +147,40 @@ mod tests {
     #[test]
     fn a_hosts_question_is_shown_in_its_tab_and_goes_when_its_host_says() {
         let mut p = pane(true);
-        p.s.events.push(Event::Ask(Some(ask(1, AskKind::Out))));
+        p.s.events.push((Event::Ask(Some(ask(1, AskKind::Out))), true));
         assert!(take(&mut p, true).is_empty());
         assert!(p.host_ask && p.handoff.as_ref().is_some_and(|a| a.id == 1));
         // The next one (its answer, to let back) in its place; then none.
-        p.s.events.push(Event::Ask(Some(ask(2, AskKind::Back))));
+        p.s.events.push((Event::Ask(Some(ask(2, AskKind::Back))), true));
         take(&mut p, true);
         assert!(p.handoff.as_ref().is_some_and(|a| a.id == 2 && a.kind == AskKind::Back));
-        p.s.events.push(Event::Ask(None));
+        p.s.events.push((Event::Ask(None), true));
         take(&mut p, true);
         assert!(p.handoff.is_none() && !p.host_ask && p.host_q.is_none());
-        // Answered here: gone at once (the host says what's next).
-        p.s.events.push(Event::Ask(Some(ask(3, AskKind::Out))));
+        // Answered here: gone at once, and not shown again while its answer goes (the host says
+        // what's next).
+        p.s.events.push((Event::Ask(Some(ask(3, AskKind::Out))), true));
         take(&mut p, true);
         answered(&mut p);
-        assert!(p.handoff.is_none() && !p.host_ask && p.host_q.is_none());
+        assert!(p.handoff.is_none() && !p.host_ask);
+        take(&mut p, true);
+        assert!(p.handoff.is_none());
+        // The answer didn't get there: asked again (another id's failure changes nothing).
+        unsent(&mut p, 9);
+        assert!(p.handoff.is_none());
+        unsent(&mut p, 3);
+        assert!(p.host_ask && p.handoff.as_ref().is_some_and(|a| a.id == 3));
+        // It got there: the host's next one is shown.
+        answered(&mut p);
+        p.s.events.push((Event::Ask(Some(ask(4, AskKind::Back))), true));
+        take(&mut p, true);
+        assert!(p.host_ask && p.handoff.as_ref().is_some_and(|a| a.id == 4) && p.host_sent.is_none());
+        // Or none: nothing's left.
+        answered(&mut p);
+        p.s.events.push((Event::Ask(None), true));
+        take(&mut p, true);
+        unsent(&mut p, 4);
+        assert!(p.handoff.is_none() && p.host_q.is_none());
     }
 
     #[test]
@@ -155,7 +188,7 @@ mod tests {
         let mut p = pane(true);
         // A /send of the user's asking where to, here.
         p.handoff = Some(ask(10, AskKind::Out));
-        p.s.events.push(Event::Ask(Some(ask(1, AskKind::Out))));
+        p.s.events.push((Event::Ask(Some(ask(1, AskKind::Out))), true));
         take(&mut p, true);
         assert!(p.handoff.as_ref().is_some_and(|a| a.id == 10) && !p.host_ask, "the one asked here stays");
         // Answered: the host's comes up.
@@ -165,7 +198,7 @@ mod tests {
         // Its host's gone meanwhile: nothing of it is left.
         p.handoff = Some(ask(11, AskKind::Back));
         p.host_ask = false;
-        p.s.events.push(Event::Ask(None));
+        p.s.events.push((Event::Ask(None), true));
         take(&mut p, true);
         assert!(p.handoff.as_ref().is_some_and(|a| a.id == 11) && p.host_q.is_none());
     }
@@ -174,23 +207,41 @@ mod tests {
     fn a_tab_waited_on_is_shown_only_to_who_is_looking_and_not_typing() {
         // A window's own tab: its own tab in front.
         let mut p = pane(false);
-        p.s.events.push(Event::Waiting(5));
+        p.s.events.push((Event::Waiting(5), false));
         assert_eq!(take(&mut p, true), vec![Follow::Show(5)]);
         // Not in front (another tab, the window not focused, a page over it): nothing moves.
-        p.s.events.push(Event::Waiting(5));
+        p.s.events.push((Event::Waiting(5), false));
         assert!(take(&mut p, false).is_empty());
         // Typing there: what they type stays where it is.
         p.ed.insert("half a thought");
-        p.s.events.push(Event::Waiting(5));
+        p.s.events.push((Event::Waiting(5), false));
         assert!(take(&mut p, true).is_empty());
         // A host's tab: its host's tab opened in front; opened for it, behind (a window's own tab
         // opened its own already).
         let mut h = pane(true);
-        h.s.events.extend([Event::Opened(7), Event::Waiting(7)]);
+        h.s.events.extend([(Event::Opened(7), true), (Event::Waiting(7), true)]);
         assert_eq!(take(&mut h, true), vec![Follow::Open(7, false), Follow::Open(7, true)]);
         let mut own = pane(false);
-        own.s.events.push(Event::Opened(7));
+        own.s.events.push((Event::Opened(7), false));
         assert!(take(&mut own, true).is_empty() && own.s.events.is_empty());
+    }
+
+    #[test]
+    fn a_host_tabs_own_events_and_its_hosts_are_told_apart() {
+        // A host's tab whose window opened a tab itself (a /send of the user's, here): that one's
+        // this window's, already open; one waiting is shown as any of this window's.
+        let mut h = pane(true);
+        h.s.events.extend([(Event::Opened(7), false), (Event::Waiting(7), false)]);
+        assert_eq!(take(&mut h, true), vec![Follow::Show(7)]);
+        // This window's own question isn't taken for its host's, nor its host's id for one here.
+        h.s.events.push((Event::Ask(Some(ask(2, AskKind::Out))), false));
+        take(&mut h, true);
+        assert!(h.handoff.is_none() && h.host_q.is_none());
+        // A window's own tab given its host's events (it has none): nothing comes of them.
+        let mut own = pane(false);
+        own.s.events.extend([(Event::Ask(Some(ask(1, AskKind::Out))), true), (Event::Opened(3), true), (Event::Waiting(3), true)]);
+        assert!(take(&mut own, true).is_empty());
+        assert!(own.handoff.is_none() && own.host_q.is_none() && !own.host_ask);
     }
 
     #[test]
@@ -209,19 +260,19 @@ mod tests {
         // A window showing it then: the same, as its own.
         let mut win = session();
         for e in wire.clone() {
-            win.told(e, false);
+            win.told(e, false, true);
         }
         assert!(win.blocks.iter().any(|b| b.kind == Kind::Sys && b.text == "⇄ sent"));
         assert!(win.attention && win.notice.as_ref().is_some_and(|n| n.0 == "Handoff waiting"));
-        assert!(matches!(win.events.as_slice(), [Event::Ask(Some(a)), Event::Opened(4), Event::Waiting(4)] if a.id == 7 && a.body == "the task"));
+        assert!(matches!(win.events.as_slice(), [(Event::Ask(Some(a)), true), (Event::Opened(4), true), (Event::Waiting(4), true)] if a.id == 7 && a.body == "the task"));
         // One opening it later: its notes and the question still waiting, but nothing pops up, and
         // no tab opens or comes to the front.
         let mut late = session();
         for e in wire {
-            late.told(e, true);
+            late.told(e, true, true);
         }
         assert!(late.blocks.iter().any(|b| b.text == "⇄ sent"));
         assert!(!late.attention && late.notice.is_none());
-        assert!(matches!(late.events.as_slice(), [Event::Ask(Some(_))]));
+        assert!(matches!(late.events.as_slice(), [(Event::Ask(Some(_)), true)]));
     }
 }

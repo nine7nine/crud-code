@@ -75,11 +75,13 @@ pub struct Note {
 }
 
 /// A key's newest notification: its id at the server (the next one replaces it), and its
-/// `notify-send`, waiting for a click until it's closed, replaced or its tab is.
+/// `notify-send` while it waits for a click (until it's closed, replaced, or its tab is). Its
+/// thread owns it: it takes its pid out of here before it reaps it, so a pid in here is never
+/// another process's.
 #[cfg(target_os = "linux")]
 struct Shown {
     id: Option<u32>,
-    child: Option<std::process::Child>,
+    pid: Option<u32>,
     /// Which `notify` it's from (a newer one for the key takes over).
     seq: u64,
 }
@@ -101,22 +103,22 @@ pub fn notify(n: Note, clicked: impl FnOnce(Option<String>) + Send + 'static) {
 /// waiting for a click.
 #[cfg(target_os = "linux")]
 pub fn notify_forget(key: u64) {
-    let gone = SHOWN.lock().ok().and_then(|mut g| g.as_mut()?.1.remove(&key)?.child);
-    if let Some(c) = gone {
-        stop(c);
+    if let Ok(mut g) = SHOWN.lock()
+        && let Some(pid) = g.as_mut().and_then(|(_, m)| m.remove(&key)?.pid)
+    {
+        stop(pid);
     }
 }
 
 #[cfg(not(target_os = "linux"))]
 pub fn notify_forget(_: u64) {}
 
-/// A `notify-send` stopped and reaped (off the caller's thread).
+/// A waiting `notify-send` stopped (called with SHOWN held: its thread reaps it).
 #[cfg(target_os = "linux")]
-fn stop(mut c: std::process::Child) {
-    std::thread::spawn(move || {
-        let _ = c.kill();
-        let _ = c.wait();
-    });
+fn stop(pid: u32) {
+    if let Some(p) = rustix::process::Pid::from_raw(pid as i32) {
+        let _ = rustix::process::kill_process(p, rustix::process::Signal::TERM);
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -127,20 +129,15 @@ fn notify_with(program: std::ffi::OsString, n: Note, clicked: impl FnOnce(Option
     use std::process::{Command, Stdio};
 
     std::thread::spawn(move || {
-        // The one it replaces: its id, and its notify-send stopped (it would wait for ever, on a
-        // notification that's this one now).
-        let Some((replace, old, seq)) = SHOWN.lock().ok().map(|mut g| {
+        let Some((replace, seq)) = SHOWN.lock().ok().map(|mut g| {
             let (next, m) = g.get_or_insert_with(Default::default);
             *next += 1;
-            let e = m.entry(n.key).or_insert(Shown { id: None, child: None, seq: 0 });
+            let e = m.entry(n.key).or_insert(Shown { id: None, pid: None, seq: 0 });
             e.seq = *next;
-            (e.id, e.child.take(), *next)
+            (e.id, *next)
         }) else {
             return;
         };
-        if let Some(c) = old {
-            stop(c);
-        }
         // The activation token arrives on its own pipe (fd 3 in notify-send).
         let Ok((rd, wr)) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC) else { return };
         let wr_raw = wr.as_raw_fd();
@@ -160,22 +157,28 @@ fn notify_with(program: std::ffi::OsString, n: Note, clicked: impl FnOnce(Option
                 if ok < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
             });
         }
+        // (Not started: the one before, if any, stays as it was.)
         let Ok(mut child) = cmd.spawn() else { return };
         drop(wr);
-        let out = child.stdout.take();
-        // Kept where a newer one, or its tab closing, can stop it; one newer already: stopped now.
-        let mut child = Some(child);
-        if let Ok(mut g) = SHOWN.lock()
-            && let Some(e) = g.as_mut().and_then(|(_, m)| m.get_mut(&n.key)).filter(|e| e.seq == seq)
-        {
-            e.child = child.take();
-        }
-        if let Some(c) = child {
-            stop(c);
+        let me = child.id();
+        // Ours now. The one it replaces stops waiting: it's this one now. One it doesn't (its id
+        // wasn't known yet: two at once) stays, a notification of its own. One newer than this
+        // already: this one's stopped.
+        let mine = SHOWN.lock().ok().and_then(|mut g| {
+            let e = g.as_mut()?.1.get_mut(&n.key).filter(|e| e.seq == seq)?;
+            if let Some(old) = e.pid.filter(|_| replace.is_some()) {
+                stop(old);
+            }
+            e.pid = Some(me);
+            Some(())
+        });
+        if mine.is_none() {
+            let _ = child.kill();
+            let _ = child.wait();
             return;
         }
         let mut chosen = false;
-        if let Some(out) = out {
+        if let Some(out) = child.stdout.take() {
             for (i, line) in BufReader::new(out).lines().map_while(Result::ok).enumerate() {
                 let line = line.trim().to_string();
                 if i == 0 {
@@ -189,11 +192,13 @@ fn notify_with(program: std::ffi::OsString, n: Note, clicked: impl FnOnce(Option
                 }
             }
         }
-        // Closed or clicked: reaped here (stopped, it was reaped by whoever stopped it).
-        let mine = SHOWN.lock().ok().and_then(|mut g| g.as_mut()?.1.get_mut(&n.key).filter(|e| e.seq == seq)?.child.take());
-        if let Some(mut c) = mine {
-            let _ = c.wait();
+        // Done (closed, clicked or stopped): out of the map, then reaped.
+        if let Ok(mut g) = SHOWN.lock()
+            && let Some(e) = g.as_mut().and_then(|(_, m)| m.get_mut(&n.key)).filter(|e| e.pid == Some(me))
+        {
+            e.pid = None;
         }
+        let _ = child.wait();
         if chosen {
             let mut token = String::new();
             let _ = std::fs::File::from(rd).read_to_string(&mut token);
@@ -655,7 +660,7 @@ mod tests {
     fn shown_pid(key: u64, not: Option<u32>) -> Option<u32> {
         let end = Instant::now() + Duration::from_secs(2);
         while Instant::now() < end {
-            let pid = SHOWN.lock().unwrap().as_ref().and_then(|(_, m)| m.get(&key)?.child.as_ref().map(|c| c.id()));
+            let pid = SHOWN.lock().unwrap().as_ref().and_then(|(_, m)| m.get(&key)?.pid);
             if pid.is_some() && pid != not {
                 return pid;
             }
@@ -666,7 +671,12 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     fn gone(pid: u32) -> bool {
-        let end = Instant::now() + Duration::from_secs(5);
+        gone_within(pid, Duration::from_secs(5))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn gone_within(pid: u32, wait: Duration) -> bool {
+        let end = Instant::now() + wait;
         while Instant::now() < end {
             if !Path::new(&format!("/proc/{pid}")).exists() {
                 return true;
@@ -701,6 +711,33 @@ mod tests {
         notify_forget(key);
         assert!(gone(second), "its tab closed: stopped");
         assert!(SHOWN.lock().unwrap().as_ref().is_some_and(|(_, m)| !m.contains_key(&key)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_notification_shown_before_the_last_ones_id_came_is_left_to_the_user() {
+        // A server that never says the id: the next one can't replace it, so it's a notification
+        // of its own, left waiting (stopping it would take it off the screen unasked).
+        let dir = std::env::temp_dir().join(format!("crud-code-notify-noid-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("notify-send");
+        std::fs::write(&fake, "#!/bin/sh\nexec sleep 60\n").unwrap();
+        std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let key = 9_100_000 + u64::from(std::process::id());
+        let show = |t: &str, not: Option<u32>| {
+            (0..5).find_map(|_| {
+                notify_with(fake.clone().into(), Note { key, title: t.into(), body: String::new() }, |_| {});
+                shown_pid(key, not)
+            })
+        };
+        let first = show("first", None).expect("the first one waiting");
+        let second = show("second", Some(first)).expect("the second one waiting");
+        assert!(!gone_within(first, Duration::from_millis(300)), "the first one's left");
+        notify_forget(key);
+        assert!(gone(second), "its tab closed: the one it knows stopped");
+        stop(first);
+        assert!(gone(first));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

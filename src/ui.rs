@@ -474,6 +474,8 @@ pub struct Pane {
     pub host_ask: bool,
     /// Its host's question now (shown once nothing else is asked here).
     pub host_q: Option<HandoffAsk>,
+    /// The host's question answered here, while the answer's on its way (not shown again).
+    pub host_sent: Option<u64>,
     /// Claude's questions (a pending AskUserQuestion), answered in the prompt panel.
     ask: Option<ask::Ask>,
     /// /rewind's target: the prompt's message id and its text.
@@ -1105,6 +1107,7 @@ impl Pane {
             handoff: None,
             host_ask: false,
             host_q: None,
+            host_sent: None,
             ask: None,
             rewind_to: None,
             wt_line: None,
