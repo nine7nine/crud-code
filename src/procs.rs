@@ -634,7 +634,7 @@ pub struct Row {
     pub depth: u8,
     pub name: String,
     pub cmd: String,
-    /// Percent of one core, now.
+    /// Percent of the whole CPU (all its cores), now.
     pub cpu: f64,
     /// Its share (PSS) if it could be read, else RSS; none for a kernel thread.
     pub mem: u64,
@@ -700,10 +700,25 @@ struct Before {
     pool: usize,
 }
 
+/// The computer's cores (those online, not just the ones this process may run on).
+fn cores() -> usize {
+    let online = std::fs::read_to_string("/sys/devices/system/cpu/online").unwrap_or_default();
+    let n: usize = online
+        .trim()
+        .split(',')
+        .filter_map(|part| match part.split_once('-') {
+            Some((a, b)) => Some(b.parse::<usize>().ok()? + 1 - a.parse::<usize>().ok()?),
+            None => part.parse::<usize>().ok().map(|_| 1),
+        })
+        .sum();
+    if n > 0 { n } else { std::thread::available_parallelism().map_or(1, |n| n.get()) }
+}
+
 fn sample(spec: &Spec, before: &mut Before, view: &mut View, me: u32) {
     let now = Instant::now();
     let secs = before.at.map_or(0.0, |t| now.duration_since(t).as_secs_f64());
     let hz = ticks_per_sec();
+    let cores = cores();
     let ns = spec.root.is_some();
     let ranked = spec.ranked();
     // Choosing by priority, real-time or state needs each process's threads looked at.
@@ -751,7 +766,7 @@ fn sample(spec: &Spec, before: &mut Before, view: &mut View, me: u32) {
     let ticks = &before.ticks;
     let cpu_of = |p: &Proc| -> f64 {
         match ticks.get(&p.pid) {
-            Some(&t) if secs > 0.05 => (p.ticks.saturating_sub(t) as f64 / hz / secs * 100.0).max(0.0),
+            Some(&t) if secs > 0.05 => (p.ticks.saturating_sub(t) as f64 / hz / secs * 100.0 / cores as f64).max(0.0),
             _ => 0.0,
         }
     };
@@ -827,7 +842,7 @@ fn sample(spec: &Spec, before: &mut Before, view: &mut View, me: u32) {
     view.show_mem = !spec.threads && rows.iter().any(|r| !r.kernel);
     view.show_sched = spec.realtime || spec.sort == Sort::Priority || rows.iter().any(|r| !r.sched.is_empty());
     view.rows = rows;
-    view.cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    view.cores = cores;
     view.title = spec.title();
     (view.threads, view.ranked, view.pool, view.me) = (spec.threads, ranked, before.pool, me);
     if before.at.is_some() {
@@ -994,7 +1009,7 @@ impl Live {
             (false, Mem::Rss) => format!(", {} of memory (RSS)", bytes(v.mem)),
             (false, Mem::Mixed) => format!(", {} of memory (PSS where it can be read, else RSS)", bytes(v.mem)),
         };
-        let mut s = format!("Shown to the user, live (it updates every second while it's on screen): {}{of}{mem}, {} of one CPU core now ({} cores).", v.title, percent(v.cpu), v.cores);
+        let mut s = format!("Shown to the user, live (it updates every second while it's on screen): {}{of}{mem}, {} of the CPU now (all {} cores).", v.title, percent(v.cpu), v.cores);
         for r in &v.rows {
             s.push_str(&format!("\n{}{} {}", "  ".repeat(r.depth as usize), r.name, r.shown_pid));
             if let Some((p, id)) = &r.process {
@@ -1147,11 +1162,11 @@ pub fn draw(r: &mut Renderer, d: &mut Desk, band: &Band, live: &Arc<Live>, at: (
         d.text(right - sw, cy, state, desk::SMALL, false, l.dim);
         r.circle(right - sw - d.u(8.0), cy, d.u(3.5), rgba(dot, 1.0));
         right -= sw + d.u(26.0);
-        // The last minute of CPU: a bar a second, the tallest the busiest moment (a core at least).
+        // The last minute of CPU: a bar a second, the tallest the busiest moment (a core's worth at least).
         let gw = (w * 0.22).clamp(d.u(60.0), d.u(180.0));
         let graph = Rect::new(right - gw, head.y + d.u(7.0), gw, head.h - d.u(14.0));
         r.rounded(graph.x, graph.y, graph.r(), graph.b(), d.u(4.0), rgba(l.bg, 0.6));
-        let peak = v.history.iter().copied().fold(100.0f64, f64::max);
+        let peak = v.history.iter().copied().fold(100.0 / v.cores.max(1) as f64, f64::max);
         let slot = graph.w / HISTORY as f32;
         for (k, &c) in v.history.iter().enumerate() {
             let bh = ((c / peak) as f32 * (graph.h - d.u(2.0))).max(if c > 0.0 { 1.0 } else { 0.0 });
@@ -1178,7 +1193,7 @@ pub fn draw(r: &mut Renderer, d: &mut Desk, band: &Band, live: &Arc<Live>, at: (
             d.text(cx, cy, &count, desk::SMALL, false, l.dim);
         }
 
-        // The columns: the process (or thread), whose, its priority, CPU (a bar of one core),
+        // The columns: the process (or thread), whose, its priority, CPU (a bar of the whole),
         // memory (a bar of the biggest), threads, age; those with nothing to say left out.
         let narrow = w < d.u(640.0);
         let mut right = x + w - d.u(14.0);
@@ -1308,7 +1323,7 @@ pub fn draw(r: &mut Renderer, d: &mut Desk, band: &Band, live: &Arc<Live>, at: (
                 };
                 let picked = if v.ranked { "  ·  picked when shown" } else { "" };
                 let when = if stopped { "stopped: Resume carries on" } else { "every second while it's on screen" };
-                format!("{more}CPU is percent of one core ({} cores){mem}{picked}  ·  {when}", v.cores)
+                format!("{more}CPU is percent of all {} cores{mem}{picked}  ·  {when}", v.cores)
             }
         };
         let foot = d.fit(&foot, desk::SMALL, false, w - d.u(28.0));
