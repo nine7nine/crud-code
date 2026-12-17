@@ -152,7 +152,7 @@ pub fn launch(cfg: &Config, account: &Account, cwd: &Path, policy: Option<&Polic
             a.extend(["--setenv", "DISABLE_AUTOUPDATER", "1", "--chdir"].map(String::from));
             a.push(s(cwd));
             a.push(shell.to_string());
-            Launch { program: "bwrap".into(), args: a, sandboxed: true, dir: None, remote: false }
+            Launch { program: sandbox::program(&a).into(), args: a, sandboxed: true, dir: None, remote: false }
         }
         None => {
             // env(1): the variables gone first, then those set, then the shell.
@@ -208,6 +208,10 @@ pub struct Shell {
     born: Instant,
     /// On another computer (ssh): see Launch::remote.
     remote: bool,
+    /// A sandbox's root command run outside (door.rs): its exit status goes back there, and the
+    /// terminal stays (what it said is still on screen) until it's closed.
+    done: Option<std::sync::mpsc::Sender<i32>>,
+    held: bool,
 }
 
 /// How long a new shell gets to come up before a command is put at its prompt, if it doesn't say
@@ -300,6 +304,8 @@ impl Shell {
             queued: None,
             born: Instant::now(),
             remote,
+            done: None,
+            held: false,
         })
     }
 
@@ -355,7 +361,14 @@ impl Shell {
                     self.send(reply(Rgb { r: (c >> 16) as u8, g: (c >> 8) as u8, b: c as u8 }).into_bytes());
                 }
                 Event::TextAreaSizeRequest(reply) => self.send(reply(window_size(self.size, self.cell)).into_bytes()),
-                Event::Exit | Event::ChildExit(_) => self.exited = true,
+                Event::ChildExit(st) if self.held => {
+                    let code = st.code().unwrap_or(1);
+                    if let Some(d) = self.done.take() {
+                        let _ = d.send(code);
+                    }
+                    self.title = format!("{} · {}", self.title, if code == 0 { "done".to_string() } else { format!("exit {code}") });
+                }
+                Event::Exit | Event::ChildExit(_) => self.exited |= !self.held,
                 _ => {}
             }
         }
@@ -546,6 +559,24 @@ impl Terminals {
         let cell = (self.cell.0.round().max(1.0) as u16, self.cell.1.round().max(1.0) as u16);
         let mut sh = Shell::start(owner, account.clone(), cwd.to_path_buf(), l, self.size, cell, self.wake.clone()).map_err(|e| format!("the shell didn't start: {e}"))?;
         sh.door = door;
+        self.tabs.push(sh);
+        self.group = owner;
+        self.focus(self.tabs.len() - 1);
+        Ok(())
+    }
+
+    /// A sandbox's root command (sudo's arguments), outside, in a terminal of its own in front:
+    /// the command as typed, then sudo. `done` hears its exit status.
+    pub fn open_outside(&mut self, account: &Account, cwd: &Path, owner: Option<u64>, argv: &[String], done: std::sync::mpsc::Sender<i32>) -> Result<(), String> {
+        let mut args: Vec<String> = SCRUBBED_ENV.iter().flat_map(|k| ["-u".to_string(), k.to_string()]).collect();
+        args.extend(["/bin/sh".into(), "-c".into(), "printf '$ %s\\n' \"$0\"; exec sudo \"$@\"".into(), crate::door::What::command(argv)]);
+        args.extend(argv.iter().cloned());
+        let dir = if cwd.is_dir() { cwd.to_path_buf() } else { crate::config::home() };
+        let l = Launch { program: "env".into(), args, sandboxed: false, dir: Some(dir.clone()), remote: false };
+        let cell = (self.cell.0.round().max(1.0) as u16, self.cell.1.round().max(1.0) as u16);
+        let mut sh = Shell::start(owner, account.clone(), dir, l, self.size, cell, self.wake.clone()).map_err(|e| format!("sudo didn't start: {e}"))?;
+        sh.title = format!("sudo {}", argv.iter().find(|a| !a.starts_with('-')).map(|a| a.rsplit('/').next().unwrap_or(a)).unwrap_or(""));
+        (sh.done, sh.held) = (Some(done), true);
         self.tabs.push(sh);
         self.group = owner;
         self.focus(self.tabs.len() - 1);
@@ -1279,7 +1310,7 @@ mod tests {
         assert_eq!(l.args.last().map(String::as_str), Some("/bin/bash"));
         // Work, sandboxed: bwrap with the engines' mounts, its own session kept (a shell needs its
         // terminal), its account's directory and GitHub login, started in the folder.
-        let p = Policy { kind: sandbox::Kind::Allow, rw: vec![PathBuf::from("/h/job")], ro: Vec::new(), hide: Vec::new(), gpg: None, home: None };
+        let p = Policy { kind: sandbox::Kind::Allow, rw: vec![PathBuf::from("/h/job")], ro: Vec::new(), hide: Vec::new(), gpg: None, home: None, shared: Default::default() };
         let l = launch(&cfg, &work, Path::new("/h/job"), Some(&p), None, "/bin/bash");
         assert_eq!(l.program, "bwrap");
         assert!(l.sandboxed);

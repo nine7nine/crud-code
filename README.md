@@ -15,7 +15,9 @@ desktop app. Written in Rust on SDL3, with OpenGL (or Vulkan), on Wayland.
   own folders, everything but the other accounts, or everything. Kept to its own folders, an
   account has a home of its own, so what it logs into stays logged in, apart from yours; the links
   its programs open (`az login`, `gcloud auth login`…) and their windows come out through
-  Crud-Code, asked about in the tab or terminal first.
+  Crud-Code, asked about in the tab or terminal first. An account's tabs and terminals share one
+  kernel keyring, `/tmp` and `/run/user` (a vault unlocked in its terminal is unlocked for its
+  Claude), and `sudo` in them asks, then runs outside in a terminal of its own.
 - **Handoffs:** `/send` passes a message to another tab, across accounts, and you see it before
   it goes.
 - **Launcher and sessions:**

@@ -12,6 +12,11 @@
 //!   compositor, file descriptors and all. Always binds the compositor's own socket in; never,
 //!   nothing.
 //!
+//! - Root: `sudo` in there is Crud-Code too. No sandbox can become root (the kernel won't let a
+//!   process with no new privileges gain them), so it asks, always, showing the command; run, it
+//!   runs outside, in a terminal of its own beside the asker's (sudo asks for your password
+//!   there), and its exit status comes back as the stand-in's.
+//!
 //! The desktop's own openers (kde-open, gio) would start a browser inside the sandbox, with an
 //! empty profile, so the sandbox doesn't say which desktop it's on: xdg-open's script (npm's
 //! `open` carries its own copy) falls back to `$BROWSER`.
@@ -36,6 +41,18 @@ pub enum What {
     Link(String),
     /// Its programs' windows on the desktop.
     Window,
+    /// A command run as root (sudo's arguments), outside, from this folder.
+    Root { argv: Vec<String>, cwd: PathBuf },
+}
+
+impl What {
+    /// A root command as it would be typed.
+    pub fn command(argv: &[String]) -> String {
+        let quote = |a: &String| {
+            if !a.is_empty() && a.chars().all(|c| c.is_ascii_alphanumeric() || "-_./=:,+@%".contains(c)) { a.clone() } else { format!("'{}'", a.replace('\'', "'\\''")) }
+        };
+        std::iter::once("sudo".to_string()).chain(argv.iter().map(quote)).collect::<Vec<_>>().join(" ")
+    }
 }
 
 /// An ask, for the window to answer (`reply`: whether it's let through; for a link, the window
@@ -45,6 +62,8 @@ pub struct Asked {
     pub account: String,
     pub what: What,
     pub reply: Sender<bool>,
+    /// A root command's exit status, once it's run (dropped unsent: it didn't finish).
+    pub done: Option<Sender<i32>>,
 }
 
 /// Where asks go: set by the window (`serve`); a host has none, so its tabs get no door.
@@ -85,9 +104,13 @@ pub fn serve(wake: Waker) -> Receiver<Asked> {
 }
 
 fn ask(door: u64, account: &str, what: What) -> bool {
+    ask_with(door, account, what, None)
+}
+
+fn ask_with(door: u64, account: &str, what: What, done: Option<Sender<i32>>) -> bool {
     let Some((tx, wake)) = PORTAL.get() else { return false };
     let (reply, answer) = channel();
-    let sent = tx.lock().map(|t| t.send(Asked { door, account: account.to_string(), what, reply }).is_ok()).unwrap_or(false);
+    let sent = tx.lock().map(|t| t.send(Asked { door, account: account.to_string(), what, reply, done }).is_ok()).unwrap_or(false);
     if !sent {
         return false;
     }
@@ -161,8 +184,11 @@ impl Door {
         if let Some(exe) = exe() {
             let shim = at.join("xdg-open");
             a.extend(["--ro-bind".into(), s(&exe), s(&shim), "--setenv".into(), "BROWSER".into(), s(&shim)]);
-            if let Some(sys) = crate::sandbox::which("xdg-open").and_then(|p| std::fs::canonicalize(p).ok()) {
-                a.extend(["--ro-bind".into(), s(&exe), s(&sys)]);
+            // And as sudo.
+            for name in ["xdg-open", "sudo"] {
+                if let Some(sys) = crate::sandbox::which(name).and_then(|p| std::fs::canonicalize(p).ok()) {
+                    a.extend(["--ro-bind".into(), s(&exe), s(&sys)]);
+                }
             }
         }
         for k in ["XDG_CURRENT_DESKTOP", "XDG_SESSION_DESKTOP", "DESKTOP_SESSION", "KDE_FULL_SESSION", "KDE_SESSION_VERSION", "GNOME_DESKTOP_SESSION_ID", "MATE_DESKTOP_SESSION_ID"] {
@@ -236,12 +262,31 @@ fn serve_links(l: UnixListener, id: u64, account: &str, stop: &AtomicBool) {
         let _ = c.set_read_timeout(Some(Duration::from_secs(5)));
         let mut line = String::new();
         let read = BufReader::new(&c).take_line(&mut line);
+        // A root command waits on you, then on itself: its own thread, so links still come through.
+        if let Some((argv, cwd)) = line.strip_prefix("root ").filter(|_| read).and_then(root_request) {
+            let account = account.to_string();
+            let _ = std::thread::Builder::new().name(format!("door-{id}-root")).stack_size(128 * 1024).spawn(move || {
+                let _ = c.set_read_timeout(None);
+                let (tx, rx) = channel();
+                let answer = if ask_with(id, &account, What::Root { argv, cwd }, Some(tx)) { format!("exit {}\n", rx.recv().unwrap_or(1)) } else { "no\n".into() };
+                let _ = c.write_all(answer.as_bytes());
+            });
+            continue;
+        }
         let yes = match (read, line.strip_prefix("open ").and_then(web_link)) {
             (true, Some(url)) => ask(id, account, What::Link(url.to_string())),
             _ => false,
         };
         let _ = c.write_all(if yes { b"yes\n" } else { b"no\n" });
     }
+}
+
+/// A root request's command and folder: `{"args": [...], "cwd": "..."}`.
+fn root_request(json: &str) -> Option<(Vec<String>, PathBuf)> {
+    let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    let argv: Vec<String> = v.get("args")?.as_array()?.iter().map(|a| a.as_str().map(String::from)).collect::<Option<_>>()?;
+    let cwd = PathBuf::from(v.get("cwd")?.as_str()?);
+    (!argv.is_empty() && cwd.is_absolute()).then_some((argv, cwd))
 }
 
 trait TakeLine {
@@ -324,9 +369,50 @@ fn pump(from: &UnixStream, to: &UnixStream) {
     let _ = to.shutdown(std::net::Shutdown::Both);
 }
 
-/// Crud-Code run as `xdg-open` (or `$BROWSER`) inside a sandbox: hand the link to the window
-/// through the door. Its exit status is xdg-open's: 0 opened, 4 not (refused, or no window).
+/// Crud-Code run as `xdg-open` (or `$BROWSER`), or as `sudo`, inside a sandbox.
 pub fn shim() -> ! {
+    if called() == Some("sudo".into()) {
+        sudo()
+    }
+    xdg_open()
+}
+
+/// sudo: the command to the window through the door, to run outside once you say so; its exit
+/// status back. What can't ask you (`-n`) fails as sudo would without a password; what only
+/// minds sudo's own login (`-v`, `-k`) has nothing to do.
+fn sudo() -> ! {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let opts: Vec<&str> = argv.iter().map(String::as_str).take_while(|a| a.starts_with('-')).collect();
+    if opts.iter().any(|o| *o == "-n" || *o == "--non-interactive") {
+        eprintln!("sudo: a password is required");
+        std::process::exit(1);
+    }
+    if argv.is_empty() || (opts.len() == argv.len() && opts.iter().all(|o| ["-v", "-k", "-K", "--validate", "--reset-timestamp", "--remove-timestamp"].contains(o))) {
+        std::process::exit(if argv.is_empty() { 1 } else { 0 });
+    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+    let req = serde_json::json!({ "args": argv, "cwd": cwd.to_string_lossy() });
+    let door = inside(rustix::process::getuid().as_raw()).join("door");
+    let answer = UnixStream::connect(&door).ok().and_then(|mut c| {
+        c.write_all(format!("root {req}\n").as_bytes()).ok()?;
+        let mut answer = String::new();
+        BufReader::new(c).read_line(&mut answer).ok()?;
+        Some(answer.trim().to_string())
+    });
+    match answer.as_deref().and_then(|a| a.strip_prefix("exit ")).and_then(|n| n.parse::<i32>().ok()) {
+        Some(n) => std::process::exit(n),
+        None if answer.is_some() => {
+            eprintln!("sudo: not allowed");
+            std::process::exit(1);
+        }
+        None => {
+            eprintln!("sudo: Crud-Code isn't there to ask");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn xdg_open() -> ! {
     let arg = std::env::args().nth(1).unwrap_or_default();
     let Some(url) = web_link(&arg) else {
         eprintln!("xdg-open: only web links (http, https) open from this sandbox: {arg}");
@@ -349,9 +435,14 @@ pub fn shim() -> ! {
     }
 }
 
-/// Whether this process was started as the stand-in (by its name).
+/// The name this process was started by.
+fn called() -> Option<String> {
+    std::env::args_os().next().and_then(|a| Path::new(&a).file_name().map(|n| n.to_string_lossy().into_owned()))
+}
+
+/// Whether this process was started as a stand-in (by its name).
 pub fn is_shim() -> bool {
-    std::env::args_os().next().is_some_and(|a| Path::new(&a).file_name().is_some_and(|n| n == "xdg-open"))
+    called().is_some_and(|n| n == "xdg-open" || n == "sudo")
 }
 
 #[cfg(test)]
@@ -366,6 +457,16 @@ mod tests {
             assert_eq!(web_link(bad), None, "{bad}");
         }
         assert_eq!(web_link(&format!("https://a/{}", "x".repeat(LINK_MAX))), None);
+    }
+
+    #[test]
+    fn a_root_command_is_asked_about_as_typed() {
+        let argv: Vec<String> = ["pacman", "-S", "bitwarden-cli", "it's here"].map(String::from).to_vec();
+        assert_eq!(What::command(&argv), "sudo pacman -S bitwarden-cli 'it'\\''s here'");
+        assert_eq!(root_request(r#"{"args":["pacman","-Syu"],"cwd":"/home/x"}"#), Some((vec!["pacman".into(), "-Syu".into()], PathBuf::from("/home/x"))));
+        for bad in [r#"{"args":[],"cwd":"/"}"#, r#"{"args":["a"],"cwd":"rel"}"#, r#"{"args":[1],"cwd":"/"}"#, "nope"] {
+            assert_eq!(root_request(bad), None, "{bad}");
+        }
     }
 
     #[test]

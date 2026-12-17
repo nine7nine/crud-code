@@ -1327,6 +1327,8 @@ fn door_prompt(a: &door::Asked) -> (String, String, Vec<String>) {
         // (The link itself under it, on one line: ui.rs.)
         door::What::Link(url) => (format!("▌ Open {}?", door::link_host(url)), url.clone(), opts("Open")),
         door::What::Window => ("▌ Allow windows?".into(), String::new(), opts("Allow")),
+        // Every time: never saved.
+        door::What::Root { argv, .. } => ("▌ Run as root?".into(), door::What::command(argv), vec!["Run".into(), "No".into()]),
     }
 }
 
@@ -3752,7 +3754,7 @@ impl App {
                 (Some(p), _) => {
                     let p = &mut self.panes[p];
                     if p.handoff.is_none() {
-                        let tints = vec![Some(work), Some(work), None];
+                        let tints = if options.len() == 2 { vec![Some(work), None] } else { vec![Some(work), Some(work), None] };
                         p.s.notice = Some(("Waiting for you".into(), question.clone()));
                         p.handoff = Some(ui::HandoffAsk { id, kind: ui::AskKind::Door, question, body, options, sel: 0, tints });
                         p.s.attention = true;
@@ -3765,7 +3767,10 @@ impl App {
                         if let Some(owner) = self.terms.tabs[t].owner.and_then(|o| self.panes.iter_mut().find(|p| p.id == o)) {
                             owner.s.attention = true;
                         }
-                        let question = question.trim_start_matches("▌ ").to_string();
+                        let question = match &self.door_asks[i].1.what {
+                            door::What::Root { .. } => format!("Run as root: {body}?"),
+                            _ => question.trim_start_matches("▌ ").to_string(),
+                        };
                         self.terms.ask = Some(terminal::TermAsk { id, shell, question, options, at: Instant::now() });
                         self.dirty = true;
                     }
@@ -3790,6 +3795,7 @@ impl App {
         match a.what {
             door::What::Link(_) => sb.links,
             door::What::Window => sb.windows,
+            door::What::Root { .. } => config::Grant::Ask,
         }
     }
 
@@ -3806,10 +3812,18 @@ impl App {
         self.dirty = true;
         let Some(at) = self.door_asks.iter().position(|(i, _)| *i == id) else { return };
         let (_, a) = self.door_asks.remove(at);
+        if let door::What::Root { .. } = a.what {
+            if choice == 0 {
+                self.run_outside(a);
+            } else {
+                let _ = a.reply.send(false);
+            }
+            return;
+        }
         if choice == 1 {
             let key = match a.what {
                 door::What::Link(_) => "links",
-                door::What::Window => "windows",
+                _ => "windows",
             };
             match settings::set_grant(&config::config_path(), &self.cfg, &a.account, key, config::Grant::Always) {
                 Ok(()) => {
@@ -3836,6 +3850,33 @@ impl App {
             door_let(a);
         } else {
             let _ = a.reply.send(false);
+        }
+    }
+
+    /// A sandbox's root command let through: run outside, in a terminal beside where it came from
+    /// (its tab's terminals, or the asking terminal's), shown.
+    fn run_outside(&mut self, a: door::Asked) {
+        let door::Asked { door: id, account, what, reply, done } = a;
+        let door::What::Root { argv, cwd } = what else { return };
+        let from = match self.panes.iter().find(|p| p.s.door.as_ref().is_some_and(|d| d.id == id)) {
+            Some(p) => Some(Some(p.id)),
+            None => self.terms.tabs.iter().find(|t| t.door.as_ref().is_some_and(|d| d.id == id)).map(|t| t.owner),
+        };
+        let (Some(owner), Some(acct), Some(done)) = (from, self.cfg.account(&account).cloned(), done) else {
+            let _ = reply.send(false);
+            return;
+        };
+        match self.terms.open_outside(&acct, &cwd, owner, &argv, done) {
+            Ok(()) => {
+                let _ = reply.send(true);
+                self.show_terminals();
+            }
+            Err(e) => {
+                let _ = reply.send(false);
+                if let Some(p) = self.panes.get_mut(self.current) {
+                    p.toast(e);
+                }
+            }
         }
     }
 

@@ -3489,7 +3489,7 @@ mod tests {
         assert_eq!(s.git_wanted, None);
         // Sandboxed (work): not told whether something outside it exists; the page (git run in
         // the sandbox) shows the user what it can.
-        s.sandbox = Some(crate::sandbox::Policy { kind: crate::sandbox::Kind::Allow, rw: vec![], ro: vec![], hide: vec![], gpg: None, home: None });
+        s.sandbox = Some(crate::sandbox::Policy { kind: crate::sandbox::Kind::Allow, rw: vec![], ro: vec![], hide: vec![], gpg: None, home: None, shared: Default::default() });
         let said = call(&mut s, "tools/call", show("/nonexistent/repo", false));
         assert!(!said.contains("Not found"), "{said}");
         assert_eq!(s.git_wanted.take(), Some(("/nonexistent/repo".into(), false)));

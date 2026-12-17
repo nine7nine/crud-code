@@ -3,7 +3,7 @@
 //! Each account picks how much its engine sees (config.rs: `sandbox`). In `own_folders` (work
 //! accounts' default) its engine runs on an allowlist: the system read-only; its own home as `$HOME`
 //! (`<account dir>/home`, kept between tabs: what it logs into stays logged in, apart from yours);
-//! empty, throwaway `/tmp` and `/run/user/<uid>`; then, bound back in, its own config directory, the tab's folder
+//! the account's own `/tmp` and `/run/user/<uid>`; then, bound back in, its own config directory, the tab's folder
 //! (and `--add-dir`s), the folders mapped to it and `sandbox.allow` read-write, and toolchains, git's
 //! config and `sandbox.allow_ro` read-only. Its processes get their own PID namespace: without it,
 //! `/proc/<pid>/cwd` of a personal engine would reach past the mounts.
@@ -14,6 +14,11 @@
 //! secret keys never enter the sandbox, and the extra socket can't export or change them.
 //! The session bus and ssh-agent stay out (so does the keyring behind them). Links and windows
 //! go through Crud-Code (door.rs).
+//!
+//! An account's sandboxes are one place, as long as Crud-Code runs: its engines and terminals share
+//! one user namespace (so one kernel keyring: a vault unlocked in its terminal is unlocked for its
+//! Claude), and an allowlist's `/tmp` and `/run/user/<uid>` are the account's own folders, not
+//! each process's (an agent started in one is reached from the others). See [`Shared`].
 //!
 //! In `hide_others` an engine sees everything but the other accounts' directories and folders
 //! (and its own `hide` list); in `off` (personal accounts' default), everything.
@@ -97,6 +102,81 @@ pub struct Policy {
     pub gpg: Option<Gpg>,
     /// Its own home, shown as `$HOME` (an allowlist's; else `$HOME` is empty).
     pub home: Option<PathBuf>,
+    /// What it shares with its account's other sandboxes.
+    pub shared: Shared,
+}
+
+/// What an account's sandboxes share (each part only if it could be made; else that part is each
+/// sandbox's own, as before).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Shared {
+    /// Its user namespace, as a path Crud-Code's own descriptor of it is opened by
+    /// (`/proc/<pid>/fd/<n>`): bwrap joins it rather than making one of its own.
+    pub ns: Option<String>,
+    /// Its `/tmp` (in the system's /tmp: gone at a restart) and `/run/user/<uid>` (in yours).
+    pub tmp: Option<PathBuf>,
+    pub run: Option<PathBuf>,
+}
+
+/// The namespaces made so far, by account: kept open while Crud-Code runs (a namespace lives as
+/// long as something holds it, so its keyring does too).
+static NAMESPACES: std::sync::Mutex<Vec<(String, std::fs::File)>> = std::sync::Mutex::new(Vec::new());
+
+/// Where bwrap is given the namespace to join.
+const NS_FD: &str = "9";
+
+/// A user namespace of its own for `account`'s sandboxes, made once: bwrap makes it (as it would
+/// for one sandbox) with a shell that says its pid and waits; Crud-Code opens the namespace and
+/// lets the shell go.
+fn namespace(account: &str) -> Option<String> {
+    use std::io::BufRead;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
+    use std::process::{Command, Stdio};
+    let mut held = NAMESPACES.lock().ok()?;
+    let path = |f: &std::fs::File| format!("/proc/{}/fd/{}", std::process::id(), f.as_raw_fd());
+    if let Some((_, f)) = held.iter().find(|(a, _)| a == account) {
+        return Some(path(f));
+    }
+    let mut c = Command::new("bwrap")
+        .args(["--unshare-user", "--die-with-parent", "--ro-bind", "/", "/", "/bin/sh", "-c", "echo $$; read x"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut line = String::new();
+    let _ = c.stdout.take().map(|o| std::io::BufReader::new(o).read_line(&mut line));
+    // (The shell is waiting on its input, so its pid is still its own.)
+    let ns = line.trim().parse::<u32>().ok().and_then(|pid| std::fs::File::open(format!("/proc/{pid}/ns/user")).ok());
+    drop(c.stdin.take());
+    let _ = c.wait();
+    let mine = std::fs::metadata("/proc/self/ns/user").ok()?.ino();
+    let f = ns.filter(|f| f.metadata().is_ok_and(|m| m.ino() != mine))?;
+    let p = path(&f);
+    held.push((account.to_string(), f));
+    Some(p)
+}
+
+/// `account`'s shared `/tmp` and `/run/user/<uid>` folders, made if they aren't there (only
+/// yours). /tmp is everyone's, so its `crud-code-<uid>` must already be yours if it's there.
+fn shared_dirs(account: &str) -> (Option<PathBuf>, Option<PathBuf>) {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    let name: String = account.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+    let uid = uid();
+    let top = PathBuf::from(format!("/tmp/crud-code-{uid}"));
+    let _ = std::fs::DirBuilder::new().mode(0o700).create(&top);
+    let ours = std::fs::symlink_metadata(&top).is_ok_and(|m| m.is_dir() && m.uid() == uid && m.mode() & 0o077 == 0);
+    let tmp = Some(top.join(&name)).filter(|d| ours && crate::door::make_private(d).is_ok());
+    let run =
+        std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|d| d.is_absolute()).map(|d| d.join("crud-code").join("accounts").join(&name)).filter(|d| crate::door::make_private(d).is_ok());
+    (tmp, run)
+}
+
+/// The program that starts a sandbox with `args` ([`bwrap_args`]): bwrap, or a shell that opens
+/// the account's namespace for it first.
+pub fn program(args: &[String]) -> &'static str {
+    if args.first().is_some_and(|a| a == "-c") { "/bin/sh" } else { "bwrap" }
 }
 
 impl Policy {
@@ -232,6 +312,10 @@ pub fn policy(cfg: &Config, account: &Account, cwd: &Path, add_dirs: &[String]) 
     {
         p.home = None;
     }
+    p.shared.ns = namespace(&account.name);
+    if p.kind == Kind::Allow {
+        (p.shared.tmp, p.shared.run) = shared_dirs(&account.name);
+    }
     Some(p)
 }
 
@@ -260,7 +344,7 @@ fn policy_in(cfg: &Config, account: &Account, cwd: &Path, add_dirs: &[String], h
             hide.extend(sb.hide);
             hide.retain(|f| !f.starts_with(home));
             let gpg = if sb.sign_commits { gpg() } else { None };
-            Some(Policy { kind: Kind::Allow, rw: existing(rw), ro: existing(ro), hide: existing(hide), gpg, home: Some(account.home_dir()) })
+            Some(Policy { kind: Kind::Allow, rw: existing(rw), ro: existing(ro), hide: existing(hide), gpg, home: Some(account.home_dir()), shared: Shared::default() })
         }
         SandboxMode::HideOthers => {
             let mut hide = Vec::new();
@@ -280,23 +364,33 @@ fn policy_in(cfg: &Config, account: &Account, cwd: &Path, add_dirs: &[String], h
             if hide.is_empty() {
                 return None;
             }
-            Some(Policy { kind: Kind::Hide, rw: Vec::new(), ro: Vec::new(), hide, gpg: None, home: None })
+            Some(Policy { kind: Kind::Hide, rw: Vec::new(), ro: Vec::new(), hide, gpg: None, home: None, shared: Shared::default() })
         }
     }
 }
 
-/// `bwrap` arguments (before the engine's command) for `p`.
+/// The arguments (before the engine's command) for `p`'s sandbox, to [`program`]: bwrap's, after
+/// a shell's that give it the account's namespace when there is one.
 pub fn bwrap_args(p: &Policy, home: &Path, uid: u32) -> Vec<String> {
     let s = |p: &Path| p.to_string_lossy().into_owned();
-    let mut a: Vec<String> = vec!["--die-with-parent".into(), "--unshare-pid".into(), "--new-session".into()];
+    let mut a: Vec<String> = match &p.shared.ns {
+        Some(ns) => vec!["-c".into(), format!("exec bwrap \"$@\" {NS_FD}<\"$0\""), ns.clone(), "--userns".into(), NS_FD.into()],
+        None => Vec::new(),
+    };
+    a.extend(["--die-with-parent".into(), "--unshare-pid".into(), "--new-session".into()]);
     // Mounts go parents first, so a folder bound inside another lands on top of it.
     let depth = |p: &Path| p.components().count();
     match p.kind {
         Kind::Allow => {
-            a.extend(["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"].map(String::from));
+            a.extend(["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"].map(String::from));
+            // The account's own /tmp and /run/user (or empty ones).
             let run = PathBuf::from(format!("/run/user/{uid}"));
-            if run.is_dir() {
-                a.extend(["--tmpfs".into(), s(&run)]);
+            for (own, at) in [(&p.shared.tmp, Some(PathBuf::from("/tmp"))), (&p.shared.run, run.is_dir().then_some(run))] {
+                let Some(at) = at else { continue };
+                match own.as_deref().filter(|d| d.is_dir()) {
+                    Some(d) => a.extend(["--bind".into(), s(d), s(&at)]),
+                    None => a.extend(["--tmpfs".into(), s(&at)]),
+                }
             }
             // Its own home, or an empty one. (What's bound inside it below gets an empty folder or
             // file there to be bound on: bwrap makes them.)
@@ -352,14 +446,15 @@ pub fn describe(p: &Policy) -> String {
     let list = |v: &[PathBuf]| v.iter().map(|x| tilde(x)).collect::<Vec<_>>().join(", ");
     match p.kind {
         Kind::Allow => format!(
-            "sandboxed: of your files this engine sees only {} (read-write) and {} toolchain/config paths (read-only); {}, and the rest of home, /tmp and other processes are hidden.{} More in Settings → Sandbox & handoffs.",
+            "sandboxed: of your files this engine sees only {} (read-write) and {} toolchain/config paths (read-only); {}, and the rest of home, /tmp and other processes are hidden.{}{} More in Settings → Sandbox & handoffs.",
             list(&p.rw),
             p.ro.len(),
             match p.home.as_deref().filter(|h| h.is_dir()) {
                 Some(h) => format!("its home is its own ({})", tilde(h)),
                 None => "its home is empty".into(),
             },
-            if p.gpg.is_some() { " Commits are signed by your gpg-agent outside (the key stays out)." } else { "" }
+            if p.gpg.is_some() { " Commits are signed by your gpg-agent outside (the key stays out)." } else { "" },
+            if p.shared.ns.is_some() { " Its keyring, /tmp and /run/user are its account's, shared by its tabs and terminals." } else { "" }
         ),
         Kind::Hide => format!("sandboxed: work's files are hidden from this engine ({})", list(&p.hide)),
     }
@@ -440,7 +535,7 @@ mod tests {
     fn run(p: &Policy, home: &Path, script: &str) -> (bool, String) {
         let mut args = bwrap_args(p, home, uid());
         args.extend(["/bin/sh".into(), "-c".into(), script.into()]);
-        let o = Command::new("bwrap").args(&args).env("HOME", home).output().unwrap();
+        let o = Command::new(program(&args)).args(&args).env("HOME", home).output().unwrap();
         (o.status.success(), String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr))
     }
 
@@ -543,6 +638,35 @@ mod tests {
         assert!(!home.exists());
     }
 
+    /// Two sandboxes of an account, one after the other: what the first saves in the kernel
+    /// keyring (as a vault's unlock tool does) and in /tmp, the second finds; a sandbox of its own
+    /// doesn't.
+    #[test]
+    fn an_accounts_sandboxes_share_its_keyring_and_tmp() {
+        if !available() || which("keyctl").is_none() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("crud-shared-{}", std::process::id()));
+        let tmp = root.join("tmp");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let ns = namespace("crud-test").expect("a namespace");
+        assert_eq!(namespace("crud-test").as_deref(), Some(ns.as_str()), "made once");
+        let shared = Shared { ns: Some(ns), tmp: Some(tmp.clone()), run: None };
+        let p = Policy { kind: Kind::Allow, rw: vec![], ro: vec![], hide: vec![], gpg: None, home: None, shared };
+        let a = bwrap_args(&p, &root, 7);
+        assert_eq!(program(&a), "/bin/sh");
+        assert!(a.join(" ").contains(&format!("--userns 9 --die-with-parent --unshare-pid --new-session --ro-bind / / --dev /dev --proc /proc --bind {} /tmp", tmp.display())), "{a:?}");
+        let save = "keyctl session - sh -c 'k=$(keyctl add user crud-test secret @s) && keyctl setperm $k 0x3f3f0000 && keyctl link $k @u && keyctl unlink $k @s' >/dev/null && echo left > /tmp/note";
+        let (ok, out) = run(&p, &root, save);
+        assert!(ok, "{out}");
+        let (ok, out) = run(&p, &root, "keyctl pipe $(keyctl search @u user crud-test) && echo && cat /tmp/note");
+        assert!(ok && out.contains("secret") && out.contains("left"), "{out}");
+        let own = Policy { shared: Shared::default(), ..p.clone() };
+        let (ok, _) = run(&own, &root, "keyctl search @u user crud-test || cat /tmp/note");
+        assert!(!ok, "a sandbox of its own sees the account's");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn signing_binds_the_restricted_socket_and_public_files_only() {
         let g = Gpg {
@@ -551,7 +675,7 @@ mod tests {
             socket: "/run/user/7/gnupg/S.gpg-agent".into(),
             extra: "/run/user/7/gnupg/S.gpg-agent.extra".into(),
         };
-        let p = Policy { kind: Kind::Allow, rw: vec![], ro: vec![], hide: vec![], gpg: Some(g), home: None };
+        let p = Policy { kind: Kind::Allow, rw: vec![], ro: vec![], hide: vec![], gpg: Some(g), home: None, shared: Shared::default() };
         let a = bwrap_args(&p, Path::new("/h"), 7).join(" ");
         assert!(a.contains("--perms 0700 --dir /h/.gnupg --perms 0700 --dir /run/user/7/gnupg"), "{a}");
         assert!(a.contains("--ro-bind /h/.gnupg/pubring.kbx /h/.gnupg/pubring.kbx"));

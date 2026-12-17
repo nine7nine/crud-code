@@ -2844,7 +2844,7 @@ impl Pane {
             // A sandbox's link (thousands of characters for a sign-in) on one line: the question
             // names its host.
             let body = match h.kind {
-                AskKind::Door if str_width(&h.body) > w - 4 => format!("{}…", h.body.chars().take((w - 5).max(1) as usize).collect::<String>()),
+                AskKind::Door if h.body.starts_with("http") && str_width(&h.body) > w - 4 => format!("{}…", h.body.chars().take((w - 5).max(1) as usize).collect::<String>()),
                 _ => h.body.clone(),
             };
             lines = markup::block_lines(&Block::new(Kind::Sys, body), w, true);
@@ -6215,7 +6215,7 @@ mod tests {
         assert_eq!(p.images.len(), 1);
         assert_eq!(p.images[0].media_type, "image/png");
         // A sandbox kept to the folder can't see a file elsewhere in home: said, not mentioned.
-        p.s.sandbox = Some(crate::sandbox::Policy { kind: crate::sandbox::Kind::Allow, rw: vec![dir.join("my docs")], ro: vec![], hide: vec![], gpg: None, home: None });
+        p.s.sandbox = Some(crate::sandbox::Policy { kind: crate::sandbox::Kind::Allow, rw: vec![dir.join("my docs")], ro: vec![], hide: vec![], gpg: None, home: None, shared: Default::default() });
         let before = p.ed.text().to_string();
         let home = crate::config::home().join(".bashrc-not-bound");
         p.drop_path(&home);

@@ -65,7 +65,7 @@ impl SpawnOpts {
     pub fn claude_command(&self) -> Command {
         let mut cmd = match &self.sandbox {
             Some(b) => {
-                let mut c = Command::new("bwrap");
+                let mut c = Command::new(crate::sandbox::program(b));
                 c.args(b).arg(&self.bin);
                 c.env("DISABLE_AUTOUPDATER", "1");
                 c
@@ -189,7 +189,7 @@ impl Engine {
     pub fn spawn(o: &SpawnOpts, wake: Waker) -> std::io::Result<Engine> {
         let mut cmd = match &o.sandbox {
             Some(b) => {
-                let mut c = Command::new("bwrap");
+                let mut c = Command::new(crate::sandbox::program(b));
                 c.args(b).arg(&o.bin);
                 // It can't update itself in there (and shouldn't try).
                 c.env("DISABLE_AUTOUPDATER", "1");
