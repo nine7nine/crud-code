@@ -4942,6 +4942,8 @@ impl App {
         }
         let p = self.panes.remove(i);
         let gone = p.id;
+        // Its notification (if one's still up) no longer brings it forward.
+        platform::notify_forget(gone);
         let wt = p.s.worktree.clone().filter(|w| w.created && w.path.is_dir() && !self.panes.iter().any(|q| q.s.cwd == w.path));
         forget_scratch(p);
         // Its conversation is gone: what it took goes back to the system.

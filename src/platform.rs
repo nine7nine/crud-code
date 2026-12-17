@@ -74,25 +74,77 @@ pub struct Note {
     pub body: String,
 }
 
+/// A key's newest notification: its id at the server (the next one replaces it), and its
+/// `notify-send`, waiting for a click until it's closed, replaced or its tab is.
+#[cfg(target_os = "linux")]
+struct Shown {
+    id: Option<u32>,
+    child: Option<std::process::Child>,
+    /// Which `notify` it's from (a newer one for the key takes over).
+    seq: u64,
+}
+
+#[cfg(target_os = "linux")]
+type ShownMap = std::sync::Mutex<Option<(u64, std::collections::HashMap<u64, Shown>)>>;
+
+#[cfg(target_os = "linux")]
+static SHOWN: ShownMap = std::sync::Mutex::new(None);
+
 /// Show `n`; `clicked` runs (on another thread) if the user clicks it, with an activation token
 /// when the notification server gave one.
 #[cfg(target_os = "linux")]
 pub fn notify(n: Note, clicked: impl FnOnce(Option<String>) + Send + 'static) {
-    use std::collections::HashMap;
+    notify_with("notify-send".into(), n, clicked);
+}
+
+/// Key `key`'s notification isn't wanted any more (its tab closed): its `notify-send` stops
+/// waiting for a click.
+#[cfg(target_os = "linux")]
+pub fn notify_forget(key: u64) {
+    let gone = SHOWN.lock().ok().and_then(|mut g| g.as_mut()?.1.remove(&key)?.child);
+    if let Some(c) = gone {
+        stop(c);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn notify_forget(_: u64) {}
+
+/// A `notify-send` stopped and reaped (off the caller's thread).
+#[cfg(target_os = "linux")]
+fn stop(mut c: std::process::Child) {
+    std::thread::spawn(move || {
+        let _ = c.kill();
+        let _ = c.wait();
+    });
+}
+
+#[cfg(target_os = "linux")]
+fn notify_with(program: std::ffi::OsString, n: Note, clicked: impl FnOnce(Option<String>) + Send + 'static) {
     use std::io::{BufRead, BufReader, Read};
     use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
-    use std::sync::Mutex;
-    /// The server's id for each key's newest notification, so the next one replaces it.
-    static IDS: Mutex<Option<HashMap<u64, u32>>> = Mutex::new(None);
 
     std::thread::spawn(move || {
-        let replace = IDS.lock().ok().and_then(|m| m.as_ref().and_then(|m| m.get(&n.key).copied()));
+        // The one it replaces: its id, and its notify-send stopped (it would wait for ever, on a
+        // notification that's this one now).
+        let Some((replace, old, seq)) = SHOWN.lock().ok().map(|mut g| {
+            let (next, m) = g.get_or_insert_with(Default::default);
+            *next += 1;
+            let e = m.entry(n.key).or_insert(Shown { id: None, child: None, seq: 0 });
+            e.seq = *next;
+            (e.id, e.child.take(), *next)
+        }) else {
+            return;
+        };
+        if let Some(c) = old {
+            stop(c);
+        }
         // The activation token arrives on its own pipe (fd 3 in notify-send).
         let Ok((rd, wr)) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC) else { return };
         let wr_raw = wr.as_raw_fd();
-        let mut cmd = Command::new("notify-send");
+        let mut cmd = Command::new(&program);
         cmd.args(["--app-name=Crud-Code", "--print-id", "--action=default=Open", "--activation-token-fd=3", "--hint=string:desktop-entry:crud-code"]);
         cmd.arg(format!("--icon={}", notify_icon()));
         if let Some(id) = replace {
@@ -110,20 +162,38 @@ pub fn notify(n: Note, clicked: impl FnOnce(Option<String>) + Send + 'static) {
         }
         let Ok(mut child) = cmd.spawn() else { return };
         drop(wr);
+        let out = child.stdout.take();
+        // Kept where a newer one, or its tab closing, can stop it; one newer already: stopped now.
+        let mut child = Some(child);
+        if let Ok(mut g) = SHOWN.lock()
+            && let Some(e) = g.as_mut().and_then(|(_, m)| m.get_mut(&n.key)).filter(|e| e.seq == seq)
+        {
+            e.child = child.take();
+        }
+        if let Some(c) = child {
+            stop(c);
+            return;
+        }
         let mut chosen = false;
-        if let Some(out) = child.stdout.take() {
+        if let Some(out) = out {
             for (i, line) in BufReader::new(out).lines().map_while(Result::ok).enumerate() {
                 let line = line.trim().to_string();
                 if i == 0 {
-                    if let (Ok(id), Ok(mut m)) = (line.parse::<u32>(), IDS.lock()) {
-                        m.get_or_insert_with(HashMap::new).insert(n.key, id);
+                    if let (Ok(id), Ok(mut g)) = (line.parse::<u32>(), SHOWN.lock())
+                        && let Some(e) = g.as_mut().and_then(|(_, m)| m.get_mut(&n.key)).filter(|e| e.seq == seq)
+                    {
+                        e.id = Some(id);
                     }
                 } else if line == "default" {
                     chosen = true;
                 }
             }
         }
-        let _ = child.wait();
+        // Closed or clicked: reaped here (stopped, it was reaped by whoever stopped it).
+        let mine = SHOWN.lock().ok().and_then(|mut g| g.as_mut()?.1.get_mut(&n.key).filter(|e| e.seq == seq)?.child.take());
+        if let Some(mut c) = mine {
+            let _ = c.wait();
+        }
         if chosen {
             let mut token = String::new();
             let _ = std::fs::File::from(rd).read_to_string(&mut token);
@@ -579,6 +649,60 @@ fn new_private(path: &Path) -> std::io::Result<std::fs::File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The pid of key `key`'s notify-send, once it's running (not `not`).
+    #[cfg(target_os = "linux")]
+    fn shown_pid(key: u64, not: Option<u32>) -> Option<u32> {
+        let end = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < end {
+            let pid = SHOWN.lock().unwrap().as_ref().and_then(|(_, m)| m.get(&key)?.child.as_ref().map(|c| c.id()));
+            if pid.is_some() && pid != not {
+                return pid;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    fn gone(pid: u32) -> bool {
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end {
+            if !Path::new(&format!("/proc/{pid}")).exists() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_notification_replaced_or_whose_tab_closed_stops_waiting_for_a_click() {
+        // notify-send as a server keeping notifications: says its id, then waits.
+        let dir = std::env::temp_dir().join(format!("crud-code-notify-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("notify-send");
+        std::fs::write(&fake, "#!/bin/sh\necho 42\nexec sleep 60\n").unwrap();
+        std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let key = 9_000_000 + u64::from(std::process::id());
+        let note = |t: &str| Note { key, title: t.into(), body: String::new() };
+        // (A script just written can be busy a moment, held by a test forking alongside: tried again.)
+        let show = |t: &str, not: Option<u32>| {
+            (0..5).find_map(|_| {
+                notify_with(fake.clone().into(), note(t), |_| {});
+                shown_pid(key, not)
+            })
+        };
+        let first = show("first", None).expect("the first one waiting");
+        let second = show("second", Some(first)).expect("the second one waiting");
+        assert!(gone(first), "the one it replaced stopped");
+        assert!(Path::new(&format!("/proc/{second}")).exists());
+        notify_forget(key);
+        assert!(gone(second), "its tab closed: stopped");
+        assert!(SHOWN.lock().unwrap().as_ref().is_some_and(|(_, m)| !m.contains_key(&key)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn the_host_name_is_the_kernels() {
