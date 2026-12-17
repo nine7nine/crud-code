@@ -112,10 +112,11 @@ pub enum DotPart {
     Zig { pts: [[f32; 2]; 6], w: f32, a: f32 },
 }
 
-/// A scratch tab's mark: a scribble, as by hand (uneven, not a letter's shape), `r` from its middle
-/// across; its points at `k` of their height (a wave runs through them while Claude works).
+/// A scratch tab's mark: a scribble, as by hand (uneven, not a letter's shape), small at its ends
+/// and big in the middle, `r` from its middle across; its points at `k` of their height (a wave
+/// runs through them while Claude works).
 fn zig(r: f32, k: [f32; 6], px: f32, a: f32) -> DotPart {
-    const SCRIBBLE: [[f32; 2]; 6] = [[-1.2, 0.15], [-0.78, -0.5], [-0.32, 0.42], [0.1, -0.32], [0.62, 0.55], [1.2, -0.22]];
+    const SCRIBBLE: [[f32; 2]; 6] = [[-1.2, 0.08], [-0.82, -0.3], [-0.32, 0.64], [0.18, -0.68], [0.68, 0.32], [1.15, -0.06]];
     let mut pts = SCRIBBLE;
     for (p, k) in pts.iter_mut().zip(k) {
         *p = [p[0] * r, p[1] * r * k];
