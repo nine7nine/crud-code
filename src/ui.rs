@@ -371,7 +371,7 @@ enum Job {
 }
 
 /// Which way a handoff prompt is asking about.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum AskKind {
     /// A task leaving this (personal) tab for work.
     Out,
@@ -381,8 +381,8 @@ pub enum AskKind {
     Door,
 }
 
-/// A handoff waiting on the user in this tab (set and answered by main.rs).
-#[derive(Clone, Debug)]
+/// A handoff waiting on the user in this tab (set and answered by main.rs, or its host's).
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct HandoffAsk {
     pub id: u64,
     pub kind: AskKind,
@@ -470,6 +470,10 @@ pub struct Pane {
     pub s: Session,
     /// A handoff waiting on the user here.
     pub handoff: Option<HandoffAsk>,
+    /// The one shown is its host's (a host tab's handoff): answered there.
+    pub host_ask: bool,
+    /// Its host's question now (shown once nothing else is asked here).
+    pub host_q: Option<HandoffAsk>,
     /// Claude's questions (a pending AskUserQuestion), answered in the prompt panel.
     ask: Option<ask::Ask>,
     /// /rewind's target: the prompt's message id and its text.
@@ -1099,6 +1103,8 @@ impl Pane {
             keys_elsewhere: false,
             id: NEXT_TAB.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             handoff: None,
+            host_ask: false,
+            host_q: None,
             ask: None,
             rewind_to: None,
             wt_line: None,

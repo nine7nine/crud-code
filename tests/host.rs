@@ -496,3 +496,119 @@ fn an_update_hands_the_tabs_to_the_new_host() {
     // A newer host doesn't need a newer window's help to know it was updated: it said so.
     assert!(rig.said().contains("carrying on with 1 tabs"), "{}", rig.said());
 }
+
+/// The `tell` entries in a log line for tab `tab` (crate::ipc's events, as windows get them).
+fn told(v: &Value, tab: u64) -> Vec<Value> {
+    if v["ev"] != "log" || v["tab"].as_u64() != Some(tab) {
+        return Vec::new();
+    }
+    v["lines"].as_array().into_iter().flatten().filter_map(|e| e.get("tell").cloned()).collect()
+}
+
+/// A tool's result in a log line for tab `tab`: its text.
+fn tool_result(v: &Value, tab: u64) -> Option<String> {
+    if v["ev"] != "log" || v["tab"].as_u64() != Some(tab) {
+        return None;
+    }
+    v["lines"].as_array()?.iter().find_map(|e| {
+        let c = e["o"]["message"]["content"].as_array()?.iter().find(|c| c["type"] == "tool_result")?;
+        Some(c["content"][0]["text"].as_str()?.to_string())
+    })
+}
+
+#[test]
+fn a_host_tabs_handoffs_are_handed_over_there_and_asked_in_its_windows() {
+    let Some(mut rig) = Rig::new("handoff") else { return };
+    // Personal and work (its sandbox off: bubblewrap isn't what's tested), a folder mapped to work.
+    let home = rig.root.join("home");
+    for d in [home.join(".claude-work"), home.join("work"), home.join(".config/crud-code")] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let cfg = json!({"accounts": {"personal": {"config_dir": null}, "work": {"config_dir": "~/.claude-work"}}, "folders": {"~/work": "work"}, "sandbox": {"accounts": {"work": {"mode": "off"}}}});
+    std::fs::write(home.join(".config/crud-code/config.json"), cfg.to_string()).unwrap();
+    rig.start();
+    let (mut w, _) = rig.window();
+    let tab = w.ask(json!({"op": "new", "account": "personal", "cwd": rig.proj}))["tab"].as_u64().unwrap();
+    w.ask(json!({"op": "attach", "tab": tab, "from": 0}));
+
+    // ask_scratch: a scratch tab opened here (the window's told, to open it too), its answer back
+    // under its name.
+    w.send(json!({"op": "send", "tab": tab, "line": message(r#"crud ask_scratch {"task": "count the logs", "topic": "Log count"}"#)}));
+    let line = w.until("the scratch tab opened", |v| told(v, tab).iter().any(|e| e.get("Opened").is_some()));
+    let scratch = told(&line, tab).iter().find_map(|e| e["Opened"].as_u64()).unwrap();
+    let said = w.until("the scratch tab's answer", |v| tool_result(v, tab).is_some());
+    assert_eq!(tool_result(&said, tab).unwrap(), "[Scratch tab “Log count”]\n\nok");
+    let tabs = w.tabs();
+    let s = tabs.iter().find(|t| t["tab"].as_u64() == Some(scratch)).expect("the scratch tab");
+    assert_eq!((s["scratch"].as_bool(), s["account"].as_str(), s["title"].as_str()), (Some(true), Some("personal"), Some("Log count")));
+
+    // ask_work: asked in the window (where to, then whether its answer goes back), answered there.
+    w.send(json!({"op": "send", "tab": tab, "line": message(r#"crud ask_work {"task": "check the build"}"#)}));
+    let line = w.until("the question where to", |v| told(v, tab).iter().any(|e| e["Ask"].is_object()));
+    let ask = told(&line, tab).into_iter().find(|e| e["Ask"].is_object()).unwrap()["Ask"].clone();
+    assert_eq!(ask["kind"], "Out");
+    assert_eq!(ask["options"], json!(["Send to a new work tab in ~/work", "Send to a new work scratch tab", "Don't send it"]));
+    assert!(w.tabs().iter().any(|t| t["tab"].as_u64() == Some(tab) && t["asks"] == true), "the sidebar says it waits");
+    let id = ask["id"].clone();
+    let sent = w.ask(json!({"op": "handoff", "tab": tab, "handoff": id, "choice": 0, "show": true}));
+    let to = sent["show"].as_u64().unwrap_or_else(|| panic!("the work tab, to show: {sent}"));
+    assert_eq!((sent["info"]["account"].as_str(), sent["info"]["cwd"].as_str()), (Some("work"), Some(home.join("work").to_str().unwrap())));
+    let line = w.until("work's answer, to let back", |v| told(v, tab).iter().any(|e| e["Ask"]["kind"] == "Back"));
+    let back = told(&line, tab).into_iter().find(|e| e["Ask"]["kind"] == "Back").unwrap()["Ask"].clone();
+    assert_eq!(back["body"], "ok");
+    w.ask(json!({"op": "handoff", "tab": tab, "handoff": back["id"], "choice": 0, "show": false}));
+    let said = w.until("work's answer", |v| tool_result(v, tab).is_some());
+    assert_eq!(tool_result(&said, tab).unwrap(), "ok");
+    assert!(w.tabs().iter().any(|t| t["tab"].as_u64() == Some(to) && t["account"] == "work"));
+    assert!(w.tabs().iter().any(|t| t["tab"].as_u64() == Some(tab) && t["asks"] == false));
+}
+
+#[test]
+fn a_host_tabs_question_is_in_every_window_showing_it_until_one_answers() {
+    let Some(mut rig) = Rig::new("handoff-windows") else { return };
+    let home = rig.root.join("home");
+    for d in [home.join(".claude-work"), home.join(".config/crud-code")] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let cfg = json!({"accounts": {"personal": {"config_dir": null}, "work": {"config_dir": "~/.claude-work"}}, "sandbox": {"accounts": {"work": {"mode": "off"}}}});
+    std::fs::write(home.join(".config/crud-code/config.json"), cfg.to_string()).unwrap();
+    rig.start();
+    let (mut a, _) = rig.window();
+    let (mut b, _) = rig.window();
+    let tab = a.ask(json!({"op": "new", "account": "personal", "cwd": rig.proj}))["tab"].as_u64().unwrap();
+    a.ask(json!({"op": "attach", "tab": tab, "from": 0}));
+    b.ask(json!({"op": "attach", "tab": tab, "from": 0}));
+    let asked = |v: &Value| told(v, tab).into_iter().find(|e| e["Ask"].is_object()).map(|e| e["Ask"].clone());
+    let gone = |v: &Value| told(v, tab).iter().any(|e| e.get("Ask").is_some_and(Value::is_null));
+    let work_tabs = |w: &mut Conn| w.tabs().iter().filter(|t| t["account"] == "work").count();
+
+    // Asked in both windows.
+    a.send(json!({"op": "send", "tab": tab, "line": message(r#"crud ask_work {"task": "check the build"}"#)}));
+    let q = asked(&a.until("the question, in one", |v| asked(v).is_some())).unwrap();
+    assert_eq!(asked(&b.until("the question, in the other", |v| asked(v).is_some())).unwrap()["id"], q["id"]);
+    // A window opening the tab now: the question's waiting there too.
+    let (mut c, _) = rig.window();
+    let old = c.ask(json!({"op": "attach", "tab": tab, "from": 0}));
+    assert_eq!(old["old"], true);
+    assert_eq!(asked(&old).map(|q| q["id"].clone()), Some(q["id"].clone()));
+    // One says no: gone from every window, and Claude's told.
+    b.ask(json!({"op": "handoff", "tab": tab, "handoff": q["id"], "choice": 2, "show": false}));
+    a.until("the question gone", gone);
+    c.until("the question gone, in the late one", gone);
+    let said = a.until("Claude told", |v| tool_result(v, tab).is_some());
+    assert_eq!(tool_result(&said, tab).unwrap(), "The user declined to send this task to the work session.");
+    // The other window's answer, too late, does nothing.
+    assert!(a.ask(json!({"op": "handoff", "tab": tab, "handoff": q["id"], "choice": 0, "show": true}))["show"].is_null());
+    assert_eq!(work_tabs(&mut a), 0);
+
+    // Its engine started again while it's asked: the question goes with the call.
+    a.send(json!({"op": "send", "tab": tab, "line": message(r#"crud ask_work {"task": "again"}"#)}));
+    let q = asked(&a.until("the second question", |v| asked(v).is_some_and(|q| q["body"] == "again"))).unwrap();
+    a.send(json!({"op": "restart", "tab": tab, "resume": null, "fork": false}));
+    let line = a.until("the question gone with the engine", gone);
+    assert!(told(&line, tab).iter().any(|e| e["Note"][1].as_str().is_some_and(|n| n.starts_with("⇄ handoff cancelled (the engine started again)"))), "{line}");
+    assert!(a.tabs().iter().any(|t| t["tab"].as_u64() == Some(tab) && t["asks"] == false));
+    // Answered from a window that hadn't heard: nothing goes.
+    a.ask(json!({"op": "handoff", "tab": tab, "handoff": q["id"], "choice": 0, "show": true}));
+    assert_eq!(work_tabs(&mut a), 0);
+}

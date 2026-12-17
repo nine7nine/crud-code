@@ -229,6 +229,9 @@ pub struct Shell {
     back: bool,
     /// Its exit status, once it's ended (the screen's last output is read in after).
     code: Option<i32>,
+    /// A root command's line (as `$ …` shows it), and its exit status once, to tell its tab.
+    cmd: String,
+    ran: Option<i32>,
 }
 
 /// How long a new shell gets to come up before a command is put at its prompt, if it doesn't say
@@ -322,6 +325,8 @@ impl Shell {
             born: Instant::now(),
             remote,
             done: None,
+            cmd: String::new(),
+            ran: None,
             held: false,
             back: false,
             code: None,
@@ -387,6 +392,7 @@ impl Shell {
                     if let Some(d) = self.done.take() {
                         let _ = d.send((code, self.output()));
                     }
+                    self.ran = Some(code);
                     self.exited = code == 0;
                     self.title = format!("{} · exit {code}", self.title);
                 }
@@ -536,6 +542,9 @@ pub struct Pumped {
     pub ended: usize,
     /// A root command run from a tab's conversation is done: back to it.
     pub back: bool,
+    /// Root commands asked in a tab's conversation that ended: the tab, the command, its exit
+    /// status.
+    pub roots: Vec<(u64, String, i32)>,
 }
 
 impl Terminals {
@@ -610,7 +619,7 @@ impl Terminals {
         let cell = (self.cell.0.round().max(1.0) as u16, self.cell.1.round().max(1.0) as u16);
         let mut sh = Shell::start(owner, account.clone(), dir, l, self.size, cell, self.wake.clone()).map_err(|e| format!("sudo didn't start: {e}"))?;
         sh.title = format!("sudo {}", argv.iter().find(|a| !a.starts_with('-')).map(|a| a.rsplit('/').next().unwrap_or(a)).unwrap_or(""));
-        (sh.done, sh.held, sh.back) = (Some(done), true, back);
+        (sh.done, sh.held, sh.back, sh.cmd) = (Some(done), true, back, crate::door::What::command(argv));
         self.tabs.push(sh);
         self.group = owner;
         self.focus(self.tabs.len() - 1);
@@ -712,6 +721,11 @@ impl Terminals {
             let (changed, copy) = t.pump(pal);
             out.changed |= changed && i == self.current;
             out.copy = copy.or(out.copy);
+            if let Some(code) = t.ran.take()
+                && let (true, Some(owner)) = (t.back, t.owner)
+            {
+                out.roots.push((owner, t.cmd.clone(), code));
+            }
             match t.deliver() {
                 Some(Err(e)) => warn = Some(e),
                 Some(Ok(())) => out.changed |= i == self.current,
@@ -1389,6 +1403,27 @@ mod tests {
             s.push('\n');
         }
         s
+    }
+
+    #[test]
+    fn a_root_command_asked_in_a_tab_says_how_it_ended_there() {
+        let (personal, _) = accounts();
+        let mut t = Terminals::new(Arc::new(|| {}));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let l = Launch { program: "/bin/sh".into(), args: vec!["-c".into(), "echo nope; exit 3".into()], sandboxed: false, dir: None, remote: false };
+        let mut sh = Shell::start(Some(7), personal, std::env::temp_dir(), l, (60, 10), (10, 20), Arc::new(|| {})).expect("a shell");
+        (sh.done, sh.held, sh.back, sh.cmd) = (Some(tx), true, true, "sudo false".into());
+        t.tabs.push(sh);
+        let mut roots = Vec::new();
+        let end = Instant::now() + Duration::from_secs(10);
+        while roots.is_empty() && Instant::now() < end {
+            roots = t.pump().roots;
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(roots, vec![(7, "sudo false".to_string(), 3)]);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(1)).map(|(c, _)| c), Ok(3), "the sandbox hears it too");
+        // Said once; failed, it stays open with what it said.
+        assert!(t.pump().roots.is_empty() && t.tabs.len() == 1);
     }
 
     #[test]

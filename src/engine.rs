@@ -164,6 +164,9 @@ pub enum Ev {
     Files(String, Option<crate::browse::Browse>, Vec<crate::pics::Pic>),
     /// A host tab's Claude showed the git page (show_git): its folder there, and changes first.
     Git(std::path::PathBuf, bool),
+    /// What Crud-Code told a host tab's user there (crate::ipc), and whether it's from before
+    /// this window opened the tab.
+    Tell(crate::ipc::Event, bool),
     /// A line that wasn't JSON (skipped).
     Junk,
     /// stdout closed: the engine exited (or is about to).

@@ -12,9 +12,10 @@ use serde_json::Value;
 
 use crate::config::Account;
 use crate::engine::{Engine, Ev, SpawnOpts, Waker};
+pub use crate::ipc::Event;
 use crate::protocol::{self, Image, InitReply, Msg, PermissionRequest, Window};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Kind {
     User,
     Assistant,
@@ -196,10 +197,12 @@ pub struct McpCall {
     pub topic: Option<String>,
     /// ask_scratch's tab: an open scratch tab's name, to go on in its conversation.
     pub tab: Option<String>,
+    /// The engine that called it (`Session::engine_gen`): a later one can't take its answer.
+    pub engine: u64,
 }
 
 /// Crud-Code's own tools: what it can do and how it stands (answered by the window, or a host for
-/// its tabs), and a scratch tab's answer (a window's tabs only).
+/// its tabs), and a scratch tab's answer (handed over where the tab runs).
 pub const ABOUT_TOOL: &str = "crud_code";
 pub const SCRATCH_TOOL: &str = "ask_scratch";
 
@@ -630,8 +633,13 @@ pub struct Session {
     sandbox_said: bool,
     /// `ask_work` and `ask_scratch` calls for the window to handle.
     pub mcp_calls: Vec<McpCall>,
-    /// Offer SCRATCH_TOOL, which the window answers: a window's own tabs.
-    pub window_tools: bool,
+    /// Which engine this is (one more each time it starts): its calls die with it.
+    pub engine_gen: u64,
+    /// Offer SCRATCH_TOOL (handed over where the engine runs: by the window, or a host for its
+    /// tabs).
+    pub scratch_tool: bool,
+    /// What `tell` leaves for the tab's holder (a question, a tab opened for it).
+    pub events: Vec<Event>,
     /// Offer ABOUT_TOOL (answered by the window, or a host for its tabs).
     pub about_tool: bool,
     /// `crud_code` calls for the window to answer: the request, the call's id, its view.
@@ -770,7 +778,9 @@ impl Session {
             blocked: None,
             sandbox_said: false,
             mcp_calls: Vec::new(),
-            window_tools: false,
+            engine_gen: 0,
+            scratch_tool: false,
+            events: Vec::new(),
             about_tool: false,
             about_calls: Vec::new(),
             git_wanted: None,
@@ -1325,6 +1335,31 @@ impl Session {
         self.push(Block::new(kind, text));
     }
 
+    /// Tell the tab's user `e`: shown here, and (a host's tab) in each window showing it.
+    pub fn tell(&mut self, e: Event) {
+        if let Some(l) = self.log.as_mut()
+            && let Ok(v) = serde_json::to_value(&e)
+        {
+            l.push(serde_json::json!({"tell": v}));
+        }
+        self.told(e, false);
+    }
+
+    /// `e` shown here (`old`: from before this window opened the tab, so nothing pops up for it
+    /// and no tab is opened for it).
+    pub(crate) fn told(&mut self, e: Event, old: bool) {
+        match e {
+            Event::Note(kind, text) => self.note(kind, text),
+            Event::Notice(..) | Event::Opened(_) | Event::Waiting(_) if old => {}
+            Event::Notice(title, line) => {
+                self.notice = Some((title, line));
+                self.attention = true;
+            }
+            e => self.events.push(e),
+        }
+        self.version += 1;
+    }
+
     /// (Re)start the engine: kills the old one, optionally resuming (or forking) a stored session.
     /// Started (made in `top`) making worktree `name` at `path`: its engine makes it, so Claude
     /// Code's worktree hooks and .worktreeinclude apply, and the tab works there from then on,
@@ -1360,6 +1395,7 @@ impl Session {
             return;
         }
         self.engine = None;
+        self.engine_gen += 1;
         // What the engine this replaces was asked, it can't answer now.
         self.pending.clear();
         self.end_tagged("the work session's engine restarted before it answered");
@@ -1636,6 +1672,9 @@ impl Session {
                     .into();
                 }
                 Ev::Restart => {
+                    // (What its host asked for the engine before is gone with it: a host taking
+                    // over doesn't ask again.)
+                    self.events.push(Event::Ask(None));
                     self.pending.clear();
                     self.reset_turns();
                     self.alive = true;
@@ -1675,6 +1714,7 @@ impl Session {
                         self.version += 1;
                     }
                 }
+                Ev::Tell(e, old) => self.told(e, old),
                 Ev::Junk => {}
                 Ev::Closed => self.engine_closed(),
             }
@@ -2112,7 +2152,7 @@ impl Session {
                     tools.push(about_tool());
                 }
                 // (Not from a scratch tab: one doesn't make more.)
-                if self.window_tools && !self.scratch {
+                if self.scratch_tool && !self.scratch {
                     tools.push(ask_scratch_tool());
                 }
                 tools.retain(|t| !self.tool_off(t["name"].as_str().unwrap_or("")));
@@ -2200,7 +2240,7 @@ impl Session {
                 self.version += 1;
                 return;
             }
-            ("tools/call", Some(rpc_id)) if m["params"]["name"] == SCRATCH_TOOL && self.window_tools && !self.scratch => {
+            ("tools/call", Some(rpc_id)) if m["params"]["name"] == SCRATCH_TOOL && self.scratch_tool && !self.scratch => {
                 let args = &m["params"]["arguments"];
                 let task = args["task"].as_str().unwrap_or("").trim().to_string();
                 let model = args["model"].as_str().map(str::trim).filter(|m| !m.is_empty()).map(String::from);
@@ -2219,7 +2259,7 @@ impl Session {
                     reply(serde_json::json!({"content": [{"type": "text", "text": why}], "isError": true}))
                 } else {
                     let tab = args["tab"].as_str().map(str::trim).filter(|t| !t.is_empty()).map(String::from);
-                    self.mcp_calls.push(McpCall { request_id, rpc_id: rpc_id.clone(), task, folder: None, scratch: true, model, topic, tab });
+                    self.mcp_calls.push(McpCall { request_id, rpc_id: rpc_id.clone(), task, folder: None, scratch: true, model, topic, tab, engine: self.engine_gen });
                     self.status = "handoff".into();
                     self.version += 1;
                     return;
@@ -2259,7 +2299,7 @@ impl Session {
                 } else {
                     let folder = args.get("folder").and_then(Value::as_str).map(str::trim).filter(|f| !f.is_empty()).map(String::from);
                     let topic = args.get("topic").and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()).map(String::from);
-                    self.mcp_calls.push(McpCall { request_id, rpc_id: rpc_id.clone(), task, folder, scratch: false, model: None, topic, tab: None });
+                    self.mcp_calls.push(McpCall { request_id, rpc_id: rpc_id.clone(), task, folder, scratch: false, model: None, topic, tab: None, engine: self.engine_gen });
                     self.status = "handoff".into();
                     self.version += 1;
                     return;
@@ -2590,8 +2630,9 @@ impl Session {
             Msg::Hook { request_id, callback_id, input } => self.hook(&request_id, &callback_id, &input),
             // Crud-Code's own tools are gated by Crud-Code (the handoff prompt), whatever the mode.
             // (show_files, show_git and the like only show the user something: nothing to ask.)
-            // (ask_scratch starts a conversation: asked as Claude Code asks, unless allowed.)
-            Msg::Permission(p) if only_shows(&p.tool) || p.tool == format!("mcp__crud__{ABOUT_TOOL}") || (self.handoff_tool && p.tool == "mcp__crud__ask_work") => {
+            // (ask_scratch starts a conversation: asked as Claude Code asks, unless allowed.) A host's
+            // tab: its host lets ask_work through (it has the handoff prompt).
+            Msg::Permission(p) if only_shows(&p.tool) || p.tool == format!("mcp__crud__{ABOUT_TOOL}") || ((self.handoff_tool || self.hosted.is_some()) && p.tool == "mcp__crud__ask_work") => {
                 self.answer_engine(&protocol::allow(&p.request_id, &p.input, &[]));
             }
             Msg::Permission(p) => {
@@ -3380,7 +3421,7 @@ mod tests {
     #[test]
     fn a_tool_switched_off_is_left_out_refused_and_told_to_the_engine() {
         let mut s = sinking();
-        s.window_tools = true;
+        s.scratch_tool = true;
         s.about_tool = true;
         let call = |s: &mut Session, method: &str, params: Value| -> Value {
             s.mcp("r1".into(), HANDOFF_SERVER.into(), serde_json::json!({"jsonrpc": "2.0", "id": 4, "method": method, "params": params}));
@@ -3434,7 +3475,7 @@ mod tests {
         s.about_tool = true;
         let all = names(&call(&mut s, "tools/list", Value::Null).unwrap());
         assert!(all.iter().any(|n| n == ABOUT_TOOL) && !all.iter().any(|n| n == SCRATCH_TOOL), "{all:?}");
-        s.window_tools = true;
+        s.scratch_tool = true;
         let all = names(&call(&mut s, "tools/list", Value::Null).unwrap());
         assert!(all.iter().any(|n| n == ABOUT_TOOL) && all.iter().any(|n| n == SCRATCH_TOOL), "{all:?}");
         // Answered by the window: nothing said yet.

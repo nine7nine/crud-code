@@ -271,6 +271,32 @@ struct Tab {
     /// A resumed conversation's transcript, and how long it was when the tab started (what came
     /// before is its history; what came after is in the log).
     hist: Option<(PathBuf, u64)>,
+    /// A handoff's question waiting in it (shown in the windows showing it).
+    ask: Option<crate::ui::HandoffAsk>,
+}
+
+impl crate::ipc::Tab for Tab {
+    fn id(&self) -> u64 {
+        self.id
+    }
+    fn s(&self) -> &Session {
+        &self.s
+    }
+    fn s_mut(&mut self) -> &mut Session {
+        &mut self.s
+    }
+    fn ask(&self) -> Option<&crate::ui::HandoffAsk> {
+        self.ask.as_ref()
+    }
+    fn set_ask(&mut self, a: Option<crate::ui::HandoffAsk>) {
+        if a.is_some() || self.ask.is_some() {
+            self.s.tell(crate::ipc::Event::Ask(a.clone()));
+        }
+        self.ask = a;
+    }
+    // (Only a window's user sends with /send.)
+    fn queue_context(&mut self, _: &str) {}
+    const NUMBERED: bool = false;
 }
 
 struct Host {
@@ -299,6 +325,10 @@ struct Host {
     /// The last connection's number (a host taking over numbers on from it: a window knows its
     /// own messages by theirs).
     conn_last: u64,
+    /// The tabs' handoffs (ask_scratch, ask_work), handed over here where they run.
+    handoffs: crate::handoff::Handoffs,
+    /// The tabs by when a window last sent to them, the latest last (where a handoff goes first).
+    mru: Vec<u64>,
 }
 
 /// `crud-code --host`: serve until stopped (`handover`: taking over from the host before it,
@@ -380,6 +410,8 @@ pub fn run(bin: String, handover: Option<String>) -> i32 {
         listener: kept,
         checked: Instant::now(),
         conn_last,
+        handoffs: crate::handoff::Handoffs::new(),
+        mru: Vec::new(),
     };
     if let Some(v) = saved {
         h.carry_on(&v);
@@ -682,8 +714,21 @@ impl Host {
             "send" => {
                 if let Some(t) = t {
                     t.s.forward(v["line"].clone(), c);
+                    self.mru.retain(|&x| x != tab);
+                    self.mru.push(tab);
                 }
                 None
+            }
+            // A window's user answered a handoff's question in tab `tab` (`show`: and wants the tab
+            // it went to in front: said back, with what it is).
+            "handoff" => {
+                let (id, choice, show) = (v["handoff"].as_u64().unwrap_or(0), v["choice"].as_u64().unwrap_or(0) as usize, v["show"] == true);
+                let open = self.handoffs.answer(&self.cfg, &mut self.tabs, id, choice, show);
+                self.open_for_handoffs(open);
+                match self.handoffs.switch_to.take().filter(|&t| t != u64::MAX) {
+                    Some(to) => Some(json!({"ev": "handoff", "show": to, "info": self.list().into_iter().find(|t| t["tab"] == to)})),
+                    None => Some(json!({"ev": "handoff"})),
+                }
             }
             // /check typed in a window: run here, where the tab runs; its panel shared.
             "check" => {
@@ -727,6 +772,7 @@ impl Host {
             "close" => {
                 let Some(i) = self.tabs.iter().position(|t| t.id == tab) else { return Some(json!({"ev": "closed", "tab": tab})) };
                 let t = self.tabs.remove(i);
+                self.mru.retain(|&x| x != tab);
                 for &s in &t.subs {
                     self.say(s, &json!({"ev": "gone", "tab": tab}));
                 }
@@ -857,8 +903,6 @@ impl Host {
             s.remote.keep(t["remote"].as_bool());
             crate::prepare(&mut s, &self.cfg);
             s.opts.autocompact = t["autocompact"].as_str().map(String::from);
-            s.handoff_tool = false;
-            s.window_tools = false;
             s.log = Some(Vec::new());
             let tab = t["id"].as_u64().unwrap_or(0);
             match id {
@@ -878,7 +922,7 @@ impl Host {
             }
             s.name = t["name"].as_str().map(String::from);
             self.next = self.next.max(tab + 1);
-            self.tabs.push(Tab { id: tab, s, log: Vec::new(), seq: t["seq"].as_u64().unwrap_or(0), subs: Vec::new(), hist });
+            self.tabs.push(Tab { id: tab, s, log: Vec::new(), seq: t["seq"].as_u64().unwrap_or(0), subs: Vec::new(), hist, ask: None });
         }
         eprintln!("crud-code: carrying on with {} tabs", self.tabs.len());
     }
@@ -901,8 +945,8 @@ impl Host {
             .iter()
             .map(|t| {
                 json!({"tab": t.id, "account": t.s.account.name, "work": t.s.account.is_work(), "cwd": t.s.cwd, "title": t.s.title(), "busy": t.s.busy,
-                    "status": t.s.status, "asks": t.s.perm.is_some(), "alive": t.s.alive, "resumed": t.hist.is_some(), "session": t.s.session_id, "runs_as": t.s.engine_id, "pid": t.s.engine_pid(), "named": t.s.name, "plain": t.s.plain_title(),
-                    "scratch": t.s.scratch, "kept": t.s.kept, "name": t.s.scratch_name})
+                    "status": t.s.status, "asks": t.s.perm.is_some() || t.ask.is_some(), "alive": t.s.alive, "resumed": t.hist.is_some(), "session": t.s.session_id, "runs_as": t.s.engine_id, "pid": t.s.engine_pid(), "named": t.s.name, "plain": t.s.plain_title(),
+                    "scratch": t.s.scratch, "kept": t.s.kept, "name": t.s.scratch_name, "topic": t.s.topic})
             })
             .collect()
     }
@@ -982,9 +1026,7 @@ impl Host {
             s.permission_mode = m.to_string();
         }
         crate::prepare(&mut s, &self.cfg);
-        // Handoffs are a window's business.
-        s.handoff_tool = false;
-        s.window_tools = false;
+        // (Its handoffs are handed over here, where it runs: `pump`.)
         s.log = Some(Vec::new());
         s.resume_at = resume_at;
         match making {
@@ -993,12 +1035,36 @@ impl Host {
         }
         let id = self.next;
         self.next += 1;
-        self.tabs.push(Tab { id, s, log: Vec::new(), seq: 0, subs: Vec::new(), hist });
+        self.tabs.push(Tab { id, s, log: Vec::new(), seq: 0, subs: Vec::new(), hist, ask: None });
         Ok(id)
     }
 
+    /// The tabs handoffs need, opened here (as a window opens them for its own tabs), each given
+    /// its task.
+    fn open_for_handoffs(&mut self, open: Vec<crate::handoff::Open>) {
+        for o in open {
+            let v = match &o.folder {
+                Some(f) => json!({"account": o.account.name, "cwd": f}),
+                None => json!({"account": o.account.name, "scratch": true, "opts": {"model": o.model}}),
+            };
+            match self.new_tab(&v, None) {
+                Ok(tab) => {
+                    if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab)
+                        && t.s.scratch
+                    {
+                        t.s.topic = o.topic.clone();
+                    }
+                    self.handoffs.started(o.id, &mut self.tabs, tab);
+                    if self.handoffs.switch_to == Some(u64::MAX) {
+                        self.handoffs.switch_to = Some(tab);
+                    }
+                }
+                Err(e) => self.handoffs.failed(&self.cfg, o.id, &mut self.tabs, format!("Crud-Code couldn't open a tab for it: {e}")),
+            }
+        }
+    }
+
     fn pump(&mut self) {
-        let mut out = Vec::new();
         for t in &mut self.tabs {
             t.s.pump();
             // Claude asked what Crud-Code can do, or how it stands here.
@@ -1011,6 +1077,14 @@ impl Host {
                 t.s.scratch_ids.push(t.s.session_id.clone());
                 crate::scratch::add_session(&t.s.cwd, &t.s.session_id);
             }
+        }
+        // Handoffs: new calls, cancelled ones, finished turns (what they tell goes in the logs).
+        let open = self.handoffs.pump(&self.cfg, &mut self.tabs, &self.mru);
+        self.open_for_handoffs(open);
+        let mut out = Vec::new();
+        for t in &mut self.tabs {
+            // (What they told is in the log, for the windows.)
+            t.s.events.clear();
             let Some(l) = t.s.log.as_mut() else { continue };
             if l.is_empty() {
                 continue;
@@ -1636,6 +1710,11 @@ impl Remote {
                     ..Default::default()
                 });
                 Ev::Files(id.to_string(), browse, away.files(&e["files"]))
+            } else if let Some(t) = e.get("tell") {
+                match serde_json::from_value(t.clone()) {
+                    Ok(ev) => Ev::Tell(ev, old),
+                    Err(_) => continue,
+                }
             } else if e.get("restart").is_some() {
                 Ev::Restart
             } else if let Some(c) = e.get("closed") {

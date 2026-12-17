@@ -42,6 +42,7 @@ mod history;
 mod host;
 mod input;
 mod instance;
+mod ipc;
 mod jsonview;
 mod keymap;
 mod keys;
@@ -1348,8 +1349,7 @@ fn prepare(s: &mut Session, cfg: &config::Config) {
         s.worktree = worktree::detect(&s.cwd);
     }
     s.handoff_tool = !s.account.is_work() && handoff::available(cfg);
-    // (A host's tabs have no window to open a scratch tab; the host answers crud_code.)
-    s.window_tools = s.log.is_none();
+    s.scratch_tool = true;
     s.about_tool = true;
     s.suggestions = cfg.prompt_suggestions;
     s.session_names = cfg.session_names;
@@ -1426,6 +1426,14 @@ enum HostDone {
         text: String,
         before: Option<Option<String>>,
         blocks: Vec<session::Block>,
+    },
+    /// A host opened tab `tab` for a tab's handoff (what it is): opened here too (`front`: and
+    /// shown; else behind).
+    Behind {
+        host: Option<String>,
+        tab: u64,
+        info: serde_json::Value,
+        front: bool,
     },
     Failed(String),
 }
@@ -2844,7 +2852,7 @@ impl App {
         let r = s.remote.clone();
         if let Some(tab) = s.tab {
             let info = r.tabs().into_iter().find(|t| t["tab"].as_u64() == Some(tab)).unwrap_or_else(|| serde_json::json!({"tab": tab}));
-            self.open_host_tab(&r, tab, &info);
+            self.open_host_tab(&r, tab, &info, true);
             return;
         }
         let (tx, wake, ssh) = (self.host_tx.clone(), self.waker.clone(), r.ssh.clone());
@@ -3058,10 +3066,15 @@ impl App {
         }
         while let Ok(d) = self.host_rx.try_recv() {
             match d {
+                HostDone::Behind { host, tab, info, front } => {
+                    if let Some(r) = self.remote(&host) {
+                        self.open_host_tab(&r, tab, &info, front);
+                    }
+                }
                 HostDone::Started { host, tab, info, branch } => {
                     if let Some(r) = self.remote(&host) {
                         let info = if info.is_object() { info } else { r.tabs().into_iter().find(|t| t["tab"].as_u64() == Some(tab)).unwrap_or_else(|| serde_json::json!({"tab": tab})) };
-                        self.open_host_tab(&r, tab, &info);
+                        self.open_host_tab(&r, tab, &info, true);
                         // A branch: what came before the prompt, and the prompt in the box.
                         if let Some((blocks, text, title)) = branch
                             && let Some(p) = self.panes.last_mut()
@@ -3103,10 +3116,13 @@ impl App {
     }
 
     /// A host's tab, opened here (or the one already open on it).
-    fn open_host_tab(&mut self, r: &Arc<host::Remote>, tab: u64, info: &serde_json::Value) {
+    /// Open host `r`'s tab `tab` here (`front`: and switch to it; else behind the one in front).
+    fn open_host_tab(&mut self, r: &Arc<host::Remote>, tab: u64, info: &serde_json::Value, front: bool) {
         if let Some(i) = self.panes.iter().position(|p| p.s.link().is_some_and(|l| Arc::ptr_eq(&l.remote, r) && l.tab == tab)) {
-            self.page = None;
-            self.switch(i);
+            if front {
+                self.page = None;
+                self.switch(i);
+            }
             return;
         }
         let name = info["account"].as_str().unwrap_or("");
@@ -3128,22 +3144,45 @@ impl App {
             a.work = info["work"].as_bool().unwrap_or(false);
             Session::new(a, cwd, self.bin.clone(), self.waker.clone())
         };
-        s.handoff_tool = false;
+        // (Its handoffs are its host's: what they ask comes from there.)
+        (s.handoff_tool, s.scratch_tool) = (false, false);
         s.attach(r.link(tab));
         // A scratch chat there: kept or deleted there.
         s.scratch = info["scratch"] == true;
         s.kept = info["kept"] == true;
         s.scratch_name = info["name"].as_str().map(String::from);
+        // (A handoff's scratch tab: named for its task.)
+        s.topic = info["topic"].as_str().map(String::from);
         let mut p = Pane::new(s, self.waker.clone());
         if p.s.scratch && !p.s.kept {
             p.s.note(session::Kind::Sys, SCRATCH_NOTE);
         }
         self.panes.push(p);
-        self.page = None;
-        self.switch(self.panes.len() - 1);
+        self.dirty = true;
+        if front {
+            self.page = None;
+            self.switch(self.panes.len() - 1);
+        }
         if info["resumed"].as_bool() == Some(true) {
             self.ask_history(r, tab);
         }
+    }
+
+    /// Host `r`'s tab `tab`, opened there for a tab's handoff: opened here too, once the host has
+    /// said what it is (`front`: and shown; else behind).
+    fn open_behind(&mut self, r: &Arc<host::Remote>, tab: u64, front: bool) {
+        if let Some(i) = self.panes.iter().position(|p| p.s.link().is_some_and(|l| Arc::ptr_eq(&l.remote, r) && l.tab == tab)) {
+            if front {
+                self.switch(i);
+            }
+            return;
+        }
+        let (tx, wake, host) = (self.host_tx.clone(), self.waker.clone(), r.ssh.clone());
+        r.ask(serde_json::json!({"op": "list"}), move |a| {
+            let Some(info) = a.ok().and_then(|v| v["tabs"].as_array()?.iter().find(|t| t["tab"].as_u64() == Some(tab)).cloned()) else { return };
+            let _ = tx.send(HostDone::Behind { host, tab, info, front });
+            wake();
+        });
     }
 
     /// A host tab's conversation before it was resumed there, to put in front of what it has.
@@ -3235,7 +3274,7 @@ impl App {
             settings::HostAct::Open { host, tab } => {
                 let Some(r) = at(host) else { return };
                 let info = r.tabs().into_iter().find(|t| t["tab"].as_u64() == Some(tab)).unwrap_or_else(|| serde_json::json!({"tab": tab}));
-                self.open_host_tab(&r, tab, &info);
+                self.open_host_tab(&r, tab, &info, true);
             }
             settings::HostAct::Stop { host, tab } => {
                 let Some(r) = at(host) else { return };
@@ -3514,6 +3553,26 @@ impl App {
         if let Some((id, choice, show)) = fx.handoff {
             if self.panes.get(tab).and_then(|p| p.handoff.as_ref()).is_some_and(|h| h.kind == ui::AskKind::Door && h.id == id) {
                 self.door_answer(id, choice);
+            } else if let Some(p) = self.panes.get_mut(tab).filter(|p| p.host_ask)
+                && let Some((r, t)) = p.s.link().map(|l| (l.remote.clone(), l.tab))
+            {
+                // Its host's: answered there (the next question, if any, comes from there).
+                ipc::answered(p);
+                let (tx, wake, host) = (self.host_tx.clone(), self.waker.clone(), r.ssh.clone());
+                r.ask(serde_json::json!({"op": "handoff", "tab": t, "handoff": id, "choice": choice, "show": show}), move |a| {
+                    let v = match a {
+                        Ok(v) => v,
+                        Err(e) => {
+                            let _ = tx.send(HostDone::Failed(e));
+                            wake();
+                            return;
+                        }
+                    };
+                    if let Some(to) = v["show"].as_u64() {
+                        let _ = tx.send(HostDone::Started { host, tab: to, info: v["info"].clone(), branch: None });
+                        wake();
+                    }
+                });
             } else {
                 let open = self.handoffs.answer(&self.cfg, &mut self.panes, id, choice, show);
                 self.open_for_handoffs(open);
@@ -3593,11 +3652,26 @@ impl App {
             self.page = None;
             self.dirty = true;
         }
+        // A root command Claude asked for ended: said in its tab (and if you're elsewhere, a
+        // notification).
+        for (owner, cmd, code) in t.roots {
+            let Some(p) = self.panes.iter_mut().find(|p| p.id == owner) else { continue };
+            let (kind, head, line) = if code == 0 {
+                (session::Kind::Sys, "Done as root", format!("✓ `{cmd}` done"))
+            } else {
+                (session::Kind::Error, "Failed as root", format!("✗ `{cmd}` ended with exit {code} (its terminal is still open)"))
+            };
+            p.s.tell(ipc::Event::Note(kind, line));
+            p.s.tell(ipc::Event::Notice(head.into(), cmd));
+            self.dirty = true;
+        }
         let mut wants = false;
         let mut notes = Vec::new();
         let mut first_msgs = Vec::new();
         let mut git_wanted = None;
         let mut reload = Vec::new();
+        let mut behind = Vec::new();
+        let mut show = None;
         for (i, p) in self.panes.iter_mut().enumerate() {
             p.s.auto_continue = self.cfg.auto_continue;
             p.s.suggestions = self.cfg.prompt_suggestions;
@@ -3615,6 +3689,22 @@ impl App {
             }
             let was = p.s.attention;
             if p.pump() {
+                self.dirty = true;
+            }
+            // What its host told it (crate::ipc): a handoff's question, a tab opened for it. (A tab
+            // here has its own asked and opened already.)
+            if !p.s.events.is_empty() {
+                self.dirty = true;
+                for f in ipc::take(p, i == self.current && self.focused && self.page.is_none()) {
+                    match (f, p.s.link()) {
+                        (ipc::Follow::Open(tab, front), Some(l)) => behind.push((l.remote.clone(), tab, front)),
+                        (ipc::Follow::Show(tab), _) => show = Some(tab),
+                        _ => {}
+                    }
+                }
+            } else if p.handoff.is_none() && p.host_q.is_some() {
+                // (Its host's question, once what was asked here is answered.)
+                ipc::take(p, false);
                 self.dirty = true;
             }
             // A start's first message, once the engine has answered (as if typed and entered).
@@ -3672,6 +3762,13 @@ impl App {
         }
         for (r, tab) in reload {
             self.ask_history(&r, tab);
+        }
+        for (r, tab, front) in behind {
+            self.open_behind(&r, tab, front);
+        }
+        if let Some(i) = show.and_then(|t| self.panes.iter().position(|p| p.id == t)) {
+            self.switch(i);
+            self.dirty = true;
         }
         // Working: busy and not waiting for an answer (a question left overnight shouldn't keep
         // the computer up).
@@ -4207,7 +4304,7 @@ impl App {
                 }
                 let Some(r) = self.hosts.get(hi).cloned() else { return };
                 let info = r.tabs().into_iter().find(|t| t["tab"].as_u64() == Some(tab)).unwrap_or_else(|| serde_json::json!({"tab": tab}));
-                self.open_host_tab(&r, tab, &info);
+                self.open_host_tab(&r, tab, &info, true);
             }
             sidebar::Act::Here(k) => {
                 let live = self.running.borrow().find(k).map(|s| (s.account, s.cwd.clone(), s.session.clone()));
