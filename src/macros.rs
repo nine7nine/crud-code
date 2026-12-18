@@ -2,11 +2,11 @@
 //! describe to Claude each time is one line (Settings › Macros keeps them, in Crud-Code's config
 //! as `macros`). A step is one of:
 //!
-//! - **run**: shell lines in the macro's own terminal (one per macro and tab, kept for its next
+//! - **run** (Shell in Settings): shell lines in the macro's own terminal (one per macro and tab, kept for its next
 //!   run too, so what a step sets — a venv, an unlocked password store's session — the next one
 //!   has). `$1`…`$9` and `$@` are the macro's arguments. The step ends when its last command
 //!   does; one that fails (not exit 0) stops the macro. A password it asks for is typed there.
-//! - **type**: a line as typed in the tab: a message to Claude (the next step waits for its
+//! - **type** (Prompt): a line as typed in the tab: a message to Claude (the next step waits for its
 //!   reply), or a command, Crud-Code's or Claude Code's. `$1`…`$9` and `$@` are put in.
 //! - **tab**: the open tab with that account and folder, else a new one there; the later steps go
 //!   to it. No folder: a new scratch chat; no account: the current tab's.
@@ -36,7 +36,7 @@ pub enum Step {
 
 impl Step {
     /// The kinds, as Settings shows them (in `kind()`'s order).
-    pub const KINDS: [&'static str; 3] = ["Run", "Type", "Tab"];
+    pub const KINDS: [&'static str; 3] = ["Shell", "Prompt", "Tab"];
 
     pub fn kind(&self) -> usize {
         match self {
@@ -58,11 +58,11 @@ impl Step {
         }
     }
 
-    /// How it reads in a list: `run: …`, `type: …`, `tab: work in ~/x`.
+    /// How it reads in a list: `shell: …`, `prompt: …`, `tab: work in ~/x`.
     pub fn summary(&self) -> String {
         match self {
-            Step::Run(t) => format!("run: {t}"),
-            Step::Type(t) => format!("type: {t}"),
+            Step::Run(t) => format!("shell: {t}"),
+            Step::Type(t) => format!("prompt: {t}"),
             Step::Tab { account, folder } => {
                 let who = if account.is_empty() { "this tab's account".to_string() } else { account.clone() };
                 if folder.trim().is_empty() { format!("tab: a scratch chat on {who}") } else { format!("tab: {who} in {folder}") }

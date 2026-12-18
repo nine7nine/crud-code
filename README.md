@@ -53,8 +53,9 @@ desktop app. Written in Rust on SDL3, with OpenGL (or Vulkan), on Wayland.
   `/map` shows it.
 - **Commands that open panels without asking Claude:** `/ps`, `/system`, `/net`, `/pkg`, and
   `/check`, which runs the folder's checks and shows what failed.
-- **Macros:** `/crud <name> [args]` runs saved steps in order (Settings → Macros): shell lines in
-  a terminal of the macro's own, lines typed in the tab (messages and commands), tabs to go to.
+- **Macros:** named sequences in Settings → Macros, each with its own steps; `/crud <name> [args]`
+  runs one. A step is shell lines (in a terminal of the macro's own), a prompt (a message or a
+  /command, as typed in the tab), or a tab to go to.
 - **Nothing of Claude's on your commits:** Co-Authored-By lines and session links stay off unless
   an account turns them on.
 - **The rest of Claude Code:** Remote Control, worktree tabs, `/mcp`, `/memory`, the status line,
