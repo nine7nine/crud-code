@@ -3039,11 +3039,14 @@ impl Pane {
                         g.put_str_yx(y, vx + str_width(val) + 3, reset);
                     }
                 };
+                // On extra usage (past a full window): said where its reset would be.
+                let week_full = s.seven_day.is_some_and(|w| w.used >= 0.995);
+                let reset = |x: crate::protocol::Window, this_full: bool| if s.overage && this_full { "extra".to_string() } else { fmt_reset(x.resets_at) };
                 if let Some(x) = s.five_hour {
-                    row(g, hy, "5h", x.used, x.used * 100.0, &format!("{:.0}%", x.used * 100.0), &fmt_reset(x.resets_at));
+                    row(g, hy, "5h", x.used, x.used * 100.0, &format!("{:.0}%", x.used * 100.0), &reset(x, !week_full));
                 }
                 if let Some(x) = s.seven_day {
-                    row(g, hy + 1, "wk", x.used, x.used * 100.0, &format!("{:.0}%", x.used * 100.0), &fmt_reset(x.resets_at));
+                    row(g, hy + 1, "wk", x.used, x.used * 100.0, &format!("{:.0}%", x.used * 100.0), &reset(x, week_full));
                 }
                 row(g, hy + 2, "ctx", ctx / ctx_max, self.context_pct(), &ctx_s, "");
             }
@@ -3172,8 +3175,12 @@ impl Pane {
         const STATEW: i32 = 14;
         // Idle with tasks still running in the background: say so (/tasks lists them).
         let bg = format!("⧗ {} in background", s.tasks.len());
+        // Held at the plan's limit (no extra usage), until it resets.
+        let held = s.held_until.filter(|_| s.held() && !s.busy).map(|t| format!("held until {}", crate::session::local_clock(t)));
         let status = if !s.alive {
             "no engine"
+        } else if let Some(h) = &held {
+            h.as_str()
         } else if s.status == "idle" && !s.tasks.is_empty() {
             bg.as_str()
         } else {

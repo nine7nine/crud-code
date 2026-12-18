@@ -483,6 +483,13 @@ def main():
                 out({"type": "rate_limit_event", "session_id": SESSION, "rate_limit_info": {"status": "rejected", "resetsAt": int(_t.time()) + 7200, "rateLimitType": "five_hour"}})
                 out({"type": "result", "subtype": "success", "is_error": True, "result": "You've hit your limit · resets 5pm", "session_id": SESSION,
                      "duration_ms": 300, "total_cost_usd": 0, "usage": {}})
+            elif word == "overage":
+                # Past the plan's limit, going on on extra usage (a slow turn, to be stopped).
+                import time as _t
+                r = int(_t.time()) + 7200
+                out({"type": "rate_limit_event", "session_id": SESSION, "rate_limit_info": {"status": "allowed", "resetsAt": r, "rateLimitType": "five_hour", "isUsingOverage": True,
+                     "unifiedWindows": {"five_hour": {"utilization": 1.0, "resetsAt": r, "status": "allowed"}, "seven_day": {"utilization": 0.4, "resetsAt": r + 86400, "status": "allowed"}}}})
+                slow_turn()
             elif word == "slow":
                 slow_turn()
             elif word == "quiet":

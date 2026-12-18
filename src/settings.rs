@@ -532,6 +532,7 @@ enum Act {
     /// Which tab the New tab page opens on.
     PageOpensOn,
     AutoContinue,
+    ExtraUsage(usize),
     PromptSuggestions,
     /// A switch kept in config.json: its key.
     Usage(&'static str),
@@ -734,8 +735,17 @@ enum AuthState {
 }
 
 enum Msg {
-    Auth { account: String, seq: u64, res: Result<Auth, String> },
-    Terminal { account: String, res: Result<(), String> },
+    Auth {
+        account: String,
+        seq: u64,
+        res: Result<Auth, String>,
+    },
+    Terminal {
+        account: String,
+        res: Result<(), String>,
+    },
+    /// Each account's plan usage, as its Claude Code last saw it (by index into the accounts).
+    Usage(Vec<Option<crate::usage::Seen>>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -916,6 +926,8 @@ pub struct Settings {
     auth_gen: HashMap<String, u64>,
     /// Each account's settings.json (by index into `cfg.accounts`).
     user: Vec<UserFile>,
+    /// Each account's plan usage, as its Claude Code last saw it (read on a thread).
+    seen: Vec<Option<crate::usage::Seen>>,
     /// Each account's own output styles (the names in its output-styles folder).
     styles: Vec<Vec<String>>,
     /// Each account's language servers (by index into `cfg.accounts`).
@@ -1053,6 +1065,7 @@ impl Settings {
             auth: HashMap::new(),
             auth_gen: HashMap::new(),
             user: Vec::new(),
+            seen: Vec::new(),
             styles: Vec::new(),
             lsp: Vec::new(),
             raw: None,
@@ -1122,6 +1135,7 @@ impl Settings {
                         self.auth.insert(account, res.map_or_else(AuthState::Failed, AuthState::Known));
                     }
                 }
+                Msg::Usage(seen) => self.seen = seen,
                 Msg::Terminal { account, res } => {
                     if let Err(e) = res {
                         self.say(e, COL_ERR);
@@ -1314,6 +1328,13 @@ impl Settings {
     /// Read everything the page shows from disk again.
     fn reload(&mut self) {
         self.user = self.cfg.accounts.iter().map(|a| read_user(&self.acct_dir(a))).collect();
+        // Each account's usage, from its state file (big: read off the window's thread).
+        let files: Vec<PathBuf> = self.cfg.accounts.iter().map(|a| crate::usage::state_file(a.config_dir.as_ref().map(|_| self.acct_dir(a)).as_deref(), &self.paths.home)).collect();
+        let (tx, wake) = (self.tx.clone(), self.wake.clone());
+        let _ = std::thread::Builder::new().name("plan-usage".into()).spawn(move || {
+            let _ = tx.send(Msg::Usage(files.iter().map(|f| crate::usage::read(f)).collect()));
+            wake();
+        });
         self.styles = self.cfg.accounts.iter().map(|a| own_styles(&self.acct_dir(a).join("output-styles"))).collect();
         let dirs: Vec<PathBuf> = self.cfg.accounts.iter().map(|a| self.acct_dir(a)).collect();
         self.lsp = self.cfg.accounts.iter().zip(&dirs).map(|(a, d)| crate::lsp::standing(&self.cfg, a, d, &dirs)).collect();
@@ -2511,7 +2532,55 @@ impl Settings {
     }
 
     fn rows_usage(&self) -> Vec<Row> {
-        let mut v = vec![Row::heading("Plan limits")];
+        let mut v = Vec::new();
+        // Each account's: as its Claude Code last saw it, and whether its tabs use extra usage.
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+        for (i, a) in self.cfg.accounts.iter().enumerate() {
+            let seen = self.seen.get(i).cloned().flatten();
+            v.push(Row::heading(match &seen {
+                Some(s) if s.at > 0 => format!("{} · as of {}", a.name, crate::session::local_clock(s.at / 1000)),
+                _ => a.name.clone(),
+            }));
+            match &seen {
+                None => v.push(Row::hint("None kept yet: its Claude Code hasn't checked its usage.")),
+                Some(s) => {
+                    for (label, w) in [("5-hour", s.five_hour), ("Week", s.week)] {
+                        let Some(w) = w else { continue };
+                        let pct = w.used * 100.0;
+                        let reset = if w.resets_at > now { format!(" · resets {}", crate::session::local_clock(w.resets_at)) } else { String::new() };
+                        let row = Row::info(label, format!("{pct:.0}%{reset}"));
+                        v.push(match pct {
+                            p if p >= 90.0 => row.value_col(COL_ERR),
+                            p if p >= 75.0 => row.value_col(COL_WARN),
+                            _ => row,
+                        });
+                    }
+                    if let Some(e) = &s.extra {
+                        let text = if e.on {
+                            match (&e.used, &e.cap) {
+                                (Some(u), Some(c)) => format!("on · {u} used of {c} a month"),
+                                (None, Some(c)) => format!("on · up to {c} a month"),
+                                (Some(u), None) => format!("on · {u} used"),
+                                (None, None) => "on".into(),
+                            }
+                        } else if e.why_off.is_empty() {
+                            "off".into()
+                        } else {
+                            format!("off ({})", e.why_off.join("; "))
+                        };
+                        let row = Row::info("Extra usage", text);
+                        v.push(if e.on { row.value_col(COL_WARN) } else { row });
+                    }
+                }
+            }
+            v.push(Row::control(
+                "Go on past the limit on extra usage",
+                "extra_usage: off, a tab stops when Claude Code says it's gone onto extra usage, and what you send waits for the limit's reset. On: it goes on, as claude in a terminal does, wherever the account has extra usage on (that's set on claude.ai).",
+                vec![Widget::Toggle { on: self.cfg.extra_usage_ok(&a.name), act: Act::ExtraUsage(i) }],
+            ));
+            v.push(Row::gap());
+        }
+        v.push(Row::heading("Plan limits"));
         let on = self.raw_get(&["auto_continue"]).and_then(Value::as_bool).unwrap_or(false);
         v.push(Row::control(
             "Carry on by itself when the plan's limit resets",
@@ -3917,6 +3986,18 @@ impl Settings {
                     Ok(())
                 }),
                 None => SetFx::default(),
+            },
+            Act::ExtraUsage(i) => match (toggle(&how), self.cfg.accounts.get(i).map(|a| a.name.clone())) {
+                (Some(on), Some(name)) => self.edit_config(&format!("{name}: extra usage {}", if on { "used past the limit" } else { "not used" }), move |m, _| {
+                    let e = obj(m, "extra_usage")?;
+                    if on {
+                        e.insert(name, json!(true));
+                    } else {
+                        e.shift_remove(&name);
+                    }
+                    Ok(())
+                }),
+                _ => SetFx::default(),
             },
             Act::AutoContinue => match toggle(&how) {
                 Some(on) => self.edit_config(&format!("auto-continue {}", if on { "on" } else { "off" }), |m, _| {
@@ -5631,6 +5712,7 @@ pub(crate) fn check_config(v: &Value) -> Result<(), String> {
     is("text_colours_custom_dark", colours)?;
     is("text_colours_custom_light", colours)?;
     is("folders", |f| f.as_object().is_some_and(|f| f.values().all(Value::is_string)))?;
+    is("extra_usage", |e| e.as_object().is_some_and(|e| e.values().all(Value::is_boolean)))?;
     is("macros", |m| m.as_array().is_some_and(|m| m.iter().all(|x| x.get("name").is_some_and(Value::is_string))))?;
     is("accounts", |a| {
         a.as_object().is_some_and(|a| {
@@ -5921,6 +6003,7 @@ mod tests {
             opens_on_sessions: false,
             remotes: Vec::new(),
             macros: Vec::new(),
+            extra_usage: Vec::new(),
             computer_name: String::new(),
             tools_off: Vec::new(),
             custom_theme: None,
@@ -6295,6 +6378,37 @@ mod tests {
         // Relative paths are refused.
         s.draft.folder = "relative/dir".into();
         assert!(!s.run(Act::AddFolder, How::Press).config_changed);
+    }
+
+    #[test]
+    fn each_accounts_usage_shows_and_its_extra_usage_is_switched() {
+        let (t, mut s) = setup("planuse");
+        fs::write(
+            t.0.join("acct-work/.claude.json"),
+            r#"{"cachedUsageUtilization": {"fetchedAtMs": 1797623552267, "utilization": {"five_hour": {"utilization": 13, "resets_at": "2099-01-01T00:00:00+00:00"}, "seven_day": {"utilization": 91},
+                "extra_usage": {"is_enabled": true, "monthly_limit": 5000, "used_credits": 0, "currency": "USD", "decimal_places": 2}}}}"#,
+        )
+        .unwrap();
+        s.reload();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while s.seen.get(1).is_none_or(Option::is_none) && Instant::now() < deadline {
+            s.pump();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        s.sec = SECS.iter().position(|x| *x == Sec::Usage).unwrap();
+        let rows = s.rows();
+        let value = |label: &str| rows.iter().filter(|r| r.label == label).map(|r| r.value.clone()).collect::<Vec<_>>();
+        assert!(rows.iter().any(|r| r.label.starts_with("work · as of ")));
+        assert!(rows.iter().any(|r| r.label.contains("None kept yet")), "personal has none");
+        assert!(value("5-hour")[0].starts_with("13% · resets "));
+        assert_eq!(value("Week"), ["91%"]);
+        assert_eq!(value("Extra usage"), ["on · $0.00 used of $50.00 a month"]);
+        // Off for every account until switched on.
+        assert!(!s.cfg.extra_usage_ok("work"));
+        assert!(s.run(Act::ExtraUsage(1), How::Toggle(true)).config_changed);
+        assert!(s.cfg.extra_usage_ok("work") && !s.cfg.extra_usage_ok("personal"));
+        s.run(Act::ExtraUsage(1), How::Toggle(false));
+        assert!(!s.cfg.extra_usage_ok("work"));
     }
 
     #[test]
@@ -6719,6 +6833,7 @@ mod tests {
             opens_on_sessions: false,
             remotes: Vec::new(),
             macros: Vec::new(),
+            extra_usage: Vec::new(),
             computer_name: String::new(),
             tools_off: Vec::new(),
             custom_theme: None,

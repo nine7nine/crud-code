@@ -550,6 +550,10 @@ pub struct Session {
     pub cache_from: Option<i64>,
     /// On extra usage, past the plan's limits (the last rate_limit_event said so).
     pub overage: bool,
+    /// This tab's account may go on on extra usage (Config::extra_usage_ok); if not, a turn that
+    /// goes onto it is stopped, and what's sent waits, until `held_until` (the limit's reset).
+    pub extra_ok: bool,
+    pub held_until: Option<i64>,
     /// Where the engine compacts the conversation by itself (None: it doesn't).
     pub compact_at: Option<u64>,
     /// This tab's own limit (/context <size>). From 100k the engine compacts there; below, it
@@ -737,6 +741,8 @@ impl Session {
             context_tokens: 0,
             cache_from: None,
             overage: false,
+            extra_ok: false,
+            held_until: None,
             context_window: None,
             compact_at: None,
             ctx_limit: None,
@@ -2739,19 +2745,17 @@ impl Session {
                 self.turn_started = None;
                 // Stopped by the plan's limit: say when it resets, and carry on then if asked to
                 // (what's queued waits for that too).
-                if is_error && (self.limited.is_some() || at_limit_words(&text)) {
+                if is_error && (self.limited.is_some() || at_limit_words(&text)) && !self.held() {
                     self.limit_reached();
                     if self.continue_at.is_some() {
                         return;
                     }
                 }
-                if let Some((text, images, block, tag)) = self.queue.pop_front() {
-                    if let Some(b) = self.blocks.get_mut(block) {
-                        b.queued = false;
-                    }
-                    self.cur_tag = tag;
-                    let uuid = self.blocks.get(block).and_then(|b| b.uuid.clone()).unwrap_or_default();
-                    self.dispatch(&text, &images, &uuid);
+                // (Held at the plan's limit: what's queued waits for its reset.)
+                if self.held() {
+                    return;
+                }
+                if self.send_queued() {
                 } else if long {
                     self.attention = true;
                     let last = self.blocks.iter().rev().take_while(|b| b.kind != Kind::User).find(|b| b.kind == Kind::Assistant).map(|b| b.text.clone()).unwrap_or_default();
@@ -2772,6 +2776,9 @@ impl Session {
                     "rejected" => self.limited = Some(resets_at),
                     "" => {}
                     _ => self.limited = None,
+                }
+                if self.overage && !self.extra_ok && !self.held() {
+                    self.hold_at_limit(resets_at);
                 }
             }
             Msg::ThinkingTokens(t) => self.think_est = t,
@@ -2931,7 +2938,7 @@ impl Session {
                 return;
             }
         }
-        if self.busy {
+        if self.busy || self.held() {
             b.queued = true;
             let i = self.push(b);
             self.queue.push_back((text.to_string(), images, i, tag));
@@ -3088,13 +3095,67 @@ impl Session {
                     ),
                 );
             }
-            Some(t) => self.note(Kind::Sys, format!("⏸ The plan's limit is reached; it resets at {}. (Settings › Appearance › Plan limits can carry on by itself then.)", local_clock(t))),
+            Some(t) => self.note(Kind::Sys, format!("⏸ The plan's limit is reached; it resets at {}. (Settings › Plan usage can have it carry on by itself then.)", local_clock(t))),
             None => self.note(Kind::Sys, "⏸ The plan's limit is reached. /usage says when it resets."),
         }
     }
 
+    /// The first message waiting in the queue, sent. False: none.
+    fn send_queued(&mut self) -> bool {
+        let Some((text, images, block, tag)) = self.queue.pop_front() else { return false };
+        if let Some(b) = self.blocks.get_mut(block) {
+            b.queued = false;
+        }
+        self.cur_tag = tag;
+        let uuid = self.blocks.get(block).and_then(|b| b.uuid.clone()).unwrap_or_default();
+        self.dispatch(&text, &images, &uuid);
+        true
+    }
+
+    /// Held at the plan's limit: this account doesn't go on on extra usage, and it hasn't reset.
+    pub fn held(&self) -> bool {
+        !self.extra_ok && self.held_until.is_some_and(|t| now_secs() < t)
+    }
+
+    /// Claude Code says this turn went onto extra usage, which this account doesn't use: the
+    /// turn stops, and what's sent waits until the limit resets (`resets_at`, or the full
+    /// window's).
+    fn hold_at_limit(&mut self, resets_at: i64) {
+        let now = now_secs();
+        let full = [self.five_hour, self.seven_day].into_iter().flatten().filter(|w| w.used >= 0.995 && w.resets_at > now).map(|w| w.resets_at).max();
+        let until = Some(resets_at).filter(|&t| t > now).or(full).unwrap_or(now + 3600);
+        if self.busy {
+            self.interrupt();
+        }
+        self.held_until = Some(until);
+        self.note(
+            Kind::Sys,
+            format!(
+                "⏸ Stopped at the plan's limit: going on would use extra usage, which is off for {} in Settings › Plan usage. What you send waits until it resets at {}.",
+                self.account.name,
+                local_clock(until)
+            ),
+        );
+        if self.auto_continue {
+            self.continue_at = Some(until + 60);
+            self.note(Kind::Sys, format!("It carries on at {} (auto-continue is on).", local_clock(until + 60)));
+        }
+        self.status = format!("held until {}", local_clock(until));
+        self.version += 1;
+    }
+
     /// Auto-continue's moment come: send "continue". True if it went.
     pub fn tick(&mut self) -> bool {
+        // Held at the plan's limit, now reset (or extra usage allowed): what waited goes.
+        if self.held_until.is_some() && !self.held() {
+            self.held_until = None;
+            if self.status.starts_with("held") {
+                self.status = "idle".into();
+            }
+            if self.continue_at.is_none() && !self.busy && self.alive && self.send_queued() {
+                return true;
+            }
+        }
         let Some(at) = self.continue_at else { return false };
         if now_secs() < at || self.busy || !self.alive {
             return false;
@@ -3725,9 +3786,45 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_going_onto_extra_usage_stops_and_what_is_sent_waits_for_the_reset_unless_allowed() {
+        let mut s = sinking();
+        let reset = now_secs() + 3600;
+        let user_sent = |s: &Session| s.sink.as_ref().unwrap().iter().filter(|m| m["type"] == "user").count();
+        s.submit("refactor it", Vec::new());
+        assert!(s.busy);
+        feed(&mut s, json!({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "resetsAt": reset, "isUsingOverage": true}}));
+        assert!(!s.busy, "interrupted");
+        assert!(s.sink.as_ref().unwrap().iter().any(|m| m["request"]["subtype"] == "interrupt"));
+        assert_eq!(s.held_until, Some(reset));
+        assert!(s.held() && s.status.starts_with("held until"));
+        assert!(s.blocks.iter().any(|b| b.text.starts_with("⏸ Stopped at the plan's limit: going on would use extra usage")));
+        // The interrupted turn's end sends nothing queued; a message waits.
+        feed(&mut s, json!({"type": "result", "subtype": "error_during_execution", "is_error": true, "result": "", "session_id": "s"}));
+        let before = user_sent(&s);
+        s.submit("and this", Vec::new());
+        assert!(s.blocks.last().unwrap().queued);
+        assert!(!s.tick());
+        assert_eq!(user_sent(&s), before);
+        // The reset comes: it goes.
+        s.held_until = Some(now_secs() - 1);
+        assert!(s.tick());
+        assert_eq!(user_sent(&s), before + 1);
+        assert!(s.held_until.is_none() && !s.blocks.last().unwrap().queued);
+
+        // Allowed for this account: it goes on.
+        let mut s = sinking();
+        s.extra_ok = true;
+        s.submit("refactor it", Vec::new());
+        feed(&mut s, json!({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "resetsAt": reset, "isUsingOverage": true}}));
+        assert!(s.busy && s.overage && s.held_until.is_none());
+    }
+
+    #[test]
     fn at_the_plans_limit_it_carries_on_after_the_reset_if_asked_to() {
         let mut s = sinking();
         s.auto_continue = true;
+        // (Extra usage allowed here: its own test is below.)
+        s.extra_ok = true;
         let reset = now_secs() + 3600;
         let limit = |s: &mut Session, event: bool| {
             s.submit("refactor it", Vec::new());

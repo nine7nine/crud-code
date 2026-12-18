@@ -162,6 +162,9 @@ pub struct Config {
     pub remotes: Vec<String>,
     /// What `/crud <name>` runs (`macros`; see macros.rs).
     pub macros: Vec<crate::macros::Macro>,
+    /// Accounts whose tabs may go on past the plan's limit on extra usage, where the account has
+    /// it on (`"extra_usage": {"work": true}`). Any other stops there (Session::extra_ok).
+    pub extra_usage: Vec<String>,
     /// What other computers call this one (`computer_name`); empty: its hostname.
     pub computer_name: String,
     /// Crud-Code's own tools for Claude that are switched off (`"tools": {"show_github": false}`):
@@ -526,6 +529,7 @@ struct Raw {
     page_opens_on: Option<String>,
     remotes: Option<Vec<String>>,
     macros: Option<Vec<serde_json::Value>>,
+    extra_usage: Option<BTreeMap<String, bool>>,
     computer_name: Option<String>,
     tools: Option<BTreeMap<String, bool>>,
     window_size: Option<Vec<u32>>,
@@ -804,11 +808,17 @@ impl Config {
             opens_on_sessions: raw.sessions_tab != Some(false) && raw.page_opens_on.as_deref() != Some("folders"),
             remotes: raw.remotes.unwrap_or_default(),
             macros: crate::macros::parse(&raw.macros.unwrap_or_default()),
+            extra_usage: raw.extra_usage.unwrap_or_default().into_iter().filter(|(_, on)| *on).map(|(name, _)| name).collect(),
             computer_name: raw.computer_name.map(|n| n.trim().to_string()).unwrap_or_default(),
             tools_off: raw.tools.unwrap_or_default().into_iter().filter(|(name, on)| !on && TOOLS.contains(&name.as_str())).map(|(name, _)| name).collect(),
             window_size: raw.window_size.filter(|v| v.len() == 2 && window_size_ok(v[0], v[1])).map(|v| (v[0], v[1])),
             graphics: raw.graphics.as_deref().and_then(Graphics::parse).unwrap_or_default(),
         }
+    }
+
+    /// Account `name`'s tabs may use extra usage past the plan's limit.
+    pub fn extra_usage_ok(&self, name: &str) -> bool {
+        self.extra_usage.iter().any(|n| n == name)
     }
 
     pub fn account(&self, name: &str) -> Option<&Account> {
@@ -894,6 +904,7 @@ mod tests {
             opens_on_sessions: true,
             remotes: Vec::new(),
             macros: Vec::new(),
+            extra_usage: Vec::new(),
             computer_name: String::new(),
             tools_off: Vec::new(),
             custom_theme: None,

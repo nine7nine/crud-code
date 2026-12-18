@@ -86,6 +86,7 @@ mod theme;
 mod thumbs;
 mod tree;
 mod ui;
+mod usage;
 mod worktree;
 
 use std::path::{Path, PathBuf};
@@ -797,7 +798,7 @@ fn main() {
             };
             if let Some(ev) = pump.wait_event_timeout(Duration::from_millis(wait)) {
                 app.handle(ev, &mut window, keyboard.mod_state(), &pending);
-            } else if busy || shimmer || app.live_shown() || app.panes.iter().any(|p| p.s.continue_at.is_some()) {
+            } else if busy || shimmer || app.live_shown() || app.panes.iter().any(|p| p.s.continue_at.is_some() || p.s.held_until.is_some()) {
                 // Timers (the file editor's check, auto-continue) run on this tick, not on a wake
                 // from a thread (whose sleep would stop while the computer does).
                 app.pump_engines(&mut window);
@@ -1363,6 +1364,7 @@ fn prepare(s: &mut Session, cfg: &config::Config) {
     s.suggestions = cfg.prompt_suggestions;
     s.session_names = cfg.session_names;
     s.usage = cfg.usage_settings();
+    s.extra_ok = cfg.extra_usage_ok(&s.account.name);
     s.set_tools_off(&cfg.tools_off);
     s.sandbox = sandbox::policy(cfg, &s.account, &s.cwd, &s.opts.add_dirs);
     // An allowlist's way out (links, windows), kept for the tab's life.
@@ -3749,6 +3751,7 @@ impl App {
                 self.dirty = true;
             }
             p.s.usage = self.cfg.usage_settings();
+            p.s.extra_ok = self.cfg.extra_usage_ok(&p.s.account.name);
             p.s.set_tools_off(&self.cfg.tools_off);
             if !p.s.suggestions {
                 p.s.suggestion = None;

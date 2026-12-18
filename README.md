@@ -56,6 +56,9 @@ desktop app. Written in Rust on SDL3, with OpenGL (or Vulkan), on Wayland.
 - **Macros:** named sequences in Settings → Macros, each with its own steps; `/crud <name> [args]`
   runs one. A step is shell lines (in a terminal of the macro's own), a prompt (a message or a
   /command, as typed in the tab), or a tab to go to.
+- **Plan usage:** each account's 5-hour and weekly use, and whether its extra usage is on (with
+  its cap), in Settings → Plan usage, read from Claude Code's own cache. A tab stops at the plan's
+  limit rather than going on on extra usage, unless that account is allowed to there.
 - **Nothing of Claude's on your commits:** Co-Authored-By lines and session links stay off unless
   an account turns them on.
 - **The rest of Claude Code:** Remote Control, worktree tabs, `/mcp`, `/memory`, the status line,
