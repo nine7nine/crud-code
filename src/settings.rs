@@ -474,7 +474,6 @@ enum Act {
     MacroName(usize),
     MacroRemove(usize),
     MacroEdit(usize),
-    MacroBack,
     NewMacro,
     AddMacro,
     StepKind(usize, usize),
@@ -807,6 +806,8 @@ enum Target {
         part: Part,
     },
     Close,
+    /// Back from a macro to the list (Settings › Macros).
+    Back,
     /// The open dropdown's items, and the rest of the page (a click there closes it).
     MenuItem(usize),
     MenuOutside,
@@ -1794,13 +1795,9 @@ impl Settings {
     fn rows_macro(&self, i: usize, m: &crate::macros::Macro) -> Vec<Row> {
         use crate::macros::Step;
         let mut v = vec![Row::control(
-            "",
-            "Its name: /crud <name> [args] runs it.",
-            vec![
-                Widget::button("← Macros", Act::MacroBack),
-                Widget::field(&m.name, "name", 0, Act::MacroName(i)),
-                Widget::Button { label: "Remove".into(), act: Act::MacroRemove(i), tone: Tone::Danger },
-            ],
+            "Name",
+            "/crud <name> [args] runs it; Esc goes back to the list.",
+            vec![Widget::field(&m.name, "name", 0, Act::MacroName(i)), Widget::Button { label: "Remove".into(), act: Act::MacroRemove(i), tone: Tone::Danger }],
         )];
         v.push(Row::gap());
         v.push(Row::heading(format!("Steps · {}", m.steps.len())));
@@ -3085,6 +3082,7 @@ impl Settings {
                         self.nav = true;
                     }
                     Some(Target::Close) => fx.close = true,
+                    Some(Target::Back) => self.open_macro(None),
                     Some(Target::W { row, w, part }) => {
                         let rows = self.rows();
                         if let Some(wd) = rows.get(row).and_then(|r| r.widgets.get(w)).cloned() {
@@ -3551,10 +3549,6 @@ impl Settings {
             }
             Act::MacroEdit(i) => {
                 self.open_macro(Some(i));
-                SetFx::default()
-            }
-            Act::MacroBack => {
-                self.open_macro(None);
                 SetFx::default()
             }
             Act::NewMacro => {
@@ -4567,12 +4561,25 @@ impl Settings {
                 None => " · side by side".into(),
             });
         }
+        // (A macro open on its own: its name, and Back to the list.)
+        let open = self.macro_open.and_then(|i| self.cfg.macros.get(i)).filter(|_| sec == Sec::Macros);
+        if let Some(m) = open {
+            title.push_str(&format!(" · {}", m.name));
+        }
         let th = d.line_h(TITLE);
         let bw = d.button_w("Close");
         let close = Rect::new(cx1 - bw, top + th / 2.0 - d.u(17.0), bw, d.u(34.0));
         d.button(close, "Close", Btn::Normal, self.hover == Some(Target::Close));
         self.hits.push((close, Target::Close));
-        let t = d.fit(&title, TITLE, true, close.x - cx0 - d.u(16.0));
+        let mut title_end = close.x;
+        if open.is_some() {
+            let bb = d.button_w("Back");
+            let back = Rect::new(close.x - d.u(8.0) - bb, close.y, bb, close.h);
+            d.button(back, "Back", Btn::Normal, self.hover == Some(Target::Back));
+            self.hits.push((back, Target::Back));
+            title_end = back.x;
+        }
+        let t = d.fit(&title, TITLE, true, title_end - cx0 - d.u(16.0));
         d.text(cx0, top + th / 2.0, &t, TITLE, true, l.fg);
         top += th + d.u(4.0);
         let blurb = d.fit(sec.blurb(), BODY, false, cx1 - cx0);
@@ -4736,7 +4743,7 @@ impl Settings {
             _ => vec![("Enter", "press")],
         };
         v.push(("Tab", "next"));
-        v.push(("Esc", "close"));
+        v.push(("Esc", if SECS[self.sec] == Sec::Macros && self.macro_open.is_some() { "back" } else { "close" }));
         v.push(("F1", "all keys"));
         v
     }
@@ -6301,7 +6308,7 @@ mod tests {
         assert!(s.draft.macro_name.is_empty());
         // Added: open on its own, its steps to fill in.
         assert_eq!(s.macro_open, Some(0));
-        s.run(Act::MacroBack, How::Press);
+        s.open_macro(None);
         assert_eq!(s.macro_open, None);
         s.run(Act::MacroEdit(0), How::Press);
         assert_eq!(s.macro_open, Some(0));
