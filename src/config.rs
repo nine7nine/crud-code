@@ -160,6 +160,8 @@ pub struct Config {
     /// Other computers whose hosts Settings › Hosts lists: addresses as ssh takes them
     /// (`remotes`).
     pub remotes: Vec<String>,
+    /// What `/crud <name>` runs (`macros`; see macros.rs).
+    pub macros: Vec<crate::macros::Macro>,
     /// What other computers call this one (`computer_name`); empty: its hostname.
     pub computer_name: String,
     /// Crud-Code's own tools for Claude that are switched off (`"tools": {"show_github": false}`):
@@ -523,6 +525,7 @@ struct Raw {
     sessions_tab: Option<bool>,
     page_opens_on: Option<String>,
     remotes: Option<Vec<String>>,
+    macros: Option<Vec<serde_json::Value>>,
     computer_name: Option<String>,
     tools: Option<BTreeMap<String, bool>>,
     window_size: Option<Vec<u32>>,
@@ -800,6 +803,7 @@ impl Config {
             sessions_tab: raw.sessions_tab.unwrap_or(true),
             opens_on_sessions: raw.sessions_tab != Some(false) && raw.page_opens_on.as_deref() != Some("folders"),
             remotes: raw.remotes.unwrap_or_default(),
+            macros: crate::macros::parse(&raw.macros.unwrap_or_default()),
             computer_name: raw.computer_name.map(|n| n.trim().to_string()).unwrap_or_default(),
             tools_off: raw.tools.unwrap_or_default().into_iter().filter(|(name, on)| !on && TOOLS.contains(&name.as_str())).map(|(name, _)| name).collect(),
             window_size: raw.window_size.filter(|v| v.len() == 2 && window_size_ok(v[0], v[1])).map(|v| (v[0], v[1])),
@@ -889,6 +893,7 @@ mod tests {
             sessions_tab: true,
             opens_on_sessions: true,
             remotes: Vec::new(),
+            macros: Vec::new(),
             computer_name: String::new(),
             tools_off: Vec::new(),
             custom_theme: None,

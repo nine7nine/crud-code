@@ -49,6 +49,7 @@ mod keys;
 mod launcher;
 mod links;
 mod lsp;
+mod macros;
 mod manpage;
 mod markup;
 mod network;
@@ -593,6 +594,9 @@ fn main() {
         closing: None,
         close_ask: None,
         handoffs: handoff::Handoffs::new(),
+        macro_run: None,
+        macro_seq: 0,
+        macro_shells: std::collections::HashMap::new(),
         wheel_acc: 0.0,
         theme: a.theme.clone(),
         theme_fixed: std::env::args().any(|x| x == "--theme"),
@@ -1449,6 +1453,30 @@ enum HostDone {
     Failed(String),
 }
 
+/// A macro `/crud` is running (one at a time).
+struct MacroRun {
+    name: String,
+    steps: Vec<macros::Step>,
+    /// The next step.
+    at: usize,
+    args: Vec<String>,
+    /// The tab its steps go to (a pane id).
+    tab: u64,
+    wait: MacroWait,
+    /// This run's number (its run steps' tokens start with it).
+    seq: u64,
+}
+
+/// What a macro waits for before its next step.
+#[derive(PartialEq)]
+enum MacroWait {
+    No,
+    /// A run step's end: its shell, its token.
+    Run(u64, String),
+    /// Claude's reply in the tab.
+    Reply,
+}
+
 struct App {
     quit: bool,
     /// The hosts this window knows (crate::host): this computer's first, then the config's
@@ -1523,6 +1551,10 @@ struct App {
     /// What later starts of Crud-Code handed over (see instance.rs).
     instance_rx: Option<std::sync::mpsc::Receiver<instance::Request>>,
     handoffs: handoff::Handoffs,
+    macro_run: Option<MacroRun>,
+    macro_seq: u64,
+    /// Each macro's terminal in a tab ((name, tab) → shell), kept for its next run.
+    macro_shells: std::collections::HashMap<(String, u64), u64>,
     /// The wheel's leftover fraction of a step.
     wheel_acc: f32,
     /// The theme, whether the command line fixed it, and that it changed (the loop re-dresses).
@@ -1978,6 +2010,8 @@ impl App {
         // What `/send @…` can name (the accounts, the other tabs), for its menu.
         let peers = handoff::peers(&self.cfg, &self.panes, self.panes[cur].id);
         self.panes[cur].peers = peers;
+        // … and what `/crud` runs.
+        self.panes[cur].macros = self.cfg.macros.iter().map(|m| (m.name.clone(), m.steps.iter().map(macros::Step::summary).collect::<Vec<_>>().join(" · "))).collect();
         let fx = match inp {
             // Ctrl+T: the launcher (Enter reopens this tab's folder and account); Ctrl+Shift+T:
             // the same folder on the other account, right away.
@@ -3609,6 +3643,9 @@ impl App {
                 }
             }
         }
+        if let Some(t) = fx.crud {
+            self.macro_start(&t, tab);
+        }
         if let Some((only, task)) = fx.send
             && let Some(from) = self.panes.get(tab).map(|p| p.id)
         {
@@ -3696,6 +3733,7 @@ impl App {
             p.s.tell(ipc::Event::Notice(head.into(), cmd));
             self.dirty = true;
         }
+        self.macro_tick(&t.marks);
         let mut wants = false;
         let mut notes = Vec::new();
         let mut first_msgs = Vec::new();
@@ -4110,6 +4148,165 @@ impl App {
         let id = self.panes[self.current].id;
         self.mru.retain(|t| *t != id);
         self.mru.push(id);
+    }
+
+    /// `/crud <name> [args]` typed in tab `tab` (`/crud stop`: the one running stops).
+    fn macro_start(&mut self, typed: &str, tab: usize) {
+        let words = macros::words(typed);
+        let Some(name) = words.first().cloned() else { return };
+        if name == "stop" && self.macro_run.is_some() {
+            return self.macro_end(Err("stopped".into()));
+        }
+        self.dirty = true;
+        let Some(p) = self.panes.get_mut(tab) else { return };
+        if let Some(r) = &self.macro_run {
+            p.s.note(session::Kind::Error, format!("/crud {} is still running (/crud stop stops it)", r.name));
+            return;
+        }
+        let Some(m) = self.cfg.macros.iter().find(|m| m.name == name) else {
+            p.s.note(session::Kind::Error, format!("No macro “{name}”: /crud lists them; Settings › Macros makes them."));
+            return;
+        };
+        self.macro_seq += 1;
+        self.macro_run = Some(MacroRun { name, steps: m.steps.clone(), at: 0, args: words[1..].to_vec(), tab: p.id, wait: MacroWait::No, seq: self.macro_seq });
+        self.macro_step();
+    }
+
+    /// The macro's steps, in order, until one has to be waited for or the last is done.
+    fn macro_step(&mut self) {
+        loop {
+            let Some(r) = self.macro_run.as_mut() else { return };
+            if r.wait != MacroWait::No {
+                return;
+            }
+            let Some(step) = r.steps.get(r.at).cloned() else { return self.macro_end(Ok(())) };
+            r.at += 1;
+            let (n, tab, seq, args, name) = (r.at, r.tab, r.seq, r.args.clone(), r.name.clone());
+            let Some(i) = self.panes.iter().position(|p| p.id == tab) else { return self.macro_end(Err("its tab closed".into())) };
+            self.dirty = true;
+            let wait = match step {
+                macros::Step::Tab { account, folder } => {
+                    let a = if account.trim().is_empty() { Some(self.panes[i].s.account.clone()) } else { self.cfg.account(account.trim()).cloned() };
+                    let Some(a) = a else { return self.macro_end(Err(format!("step {n}: there's no account “{account}”"))) };
+                    let to = if folder.trim().is_empty() {
+                        match self.spawn_scratch(a, None, None) {
+                            Ok(id) => id,
+                            Err(e) => return self.macro_end(Err(format!("step {n}: no scratch folder ({e})"))),
+                        }
+                    } else {
+                        let dir = config::expand(folder.trim());
+                        if !dir.is_dir() {
+                            return self.macro_end(Err(format!("step {n}: there's no folder {}", folder.trim())));
+                        }
+                        let real = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+                        // (One on this computer, already open there.)
+                        let open = self.panes.iter().find(|p| p.s.account.name == a.name && p.s.link().is_none_or(|l| l.local()) && (p.s.cwd == dir || p.s.cwd == real));
+                        match open {
+                            Some(p) => p.id,
+                            None => {
+                                self.new_tab(a, dir);
+                                self.panes[self.current].id
+                            }
+                        }
+                    };
+                    if let Some(j) = self.panes.iter().position(|p| p.id == to) {
+                        self.switch(j);
+                    }
+                    self.page = None;
+                    if let Some(r) = self.macro_run.as_mut() {
+                        r.tab = to;
+                    }
+                    MacroWait::No
+                }
+                macros::Step::Type(text) => {
+                    let line = macros::fill(&text, &args);
+                    if line.trim_start().starts_with("/crud") {
+                        return self.macro_end(Err(format!("step {n}: a macro doesn't run macros")));
+                    }
+                    if i != self.current {
+                        self.switch(i);
+                    }
+                    self.page = None;
+                    let fx = self.panes[i].run_line(&line);
+                    self.effects(fx, i);
+                    // A message: Claude's reply comes before the next step.
+                    if self.panes.iter().any(|p| p.id == tab && p.s.busy) { MacroWait::Reply } else { MacroWait::No }
+                }
+                macros::Step::Run(lines) => {
+                    let (a, cwd) = (self.panes[i].s.account.clone(), self.panes[i].s.cwd.clone());
+                    let key = (name, tab);
+                    let token = format!("{seq}.{n}");
+                    let script = |terms: &terminal::Terminals, id: u64| macros::script(&lines, &args, &token, !terms.remote(id) && terminal::user_shell().ends_with("fish"));
+                    // Its terminal from before, unless that's gone or busy with a program; else
+                    // a new one.
+                    let kept = self.macro_shells.get(&key).copied().filter(|&id| {
+                        let s = script(&self.terms, id);
+                        self.terms.run_in(id, &s)
+                    });
+                    let shell = match kept {
+                        Some(id) => id,
+                        None => {
+                            let opened = self.open_tab_terminal(i, &a, &cwd, Some(tab)).then(|| self.terms.newest()).flatten();
+                            let Some(id) = opened else { return self.macro_end(Err(format!("step {n}: no terminal"))) };
+                            let s = script(&self.terms, id);
+                            if !self.terms.run_in(id, &s) {
+                                return self.macro_end(Err(format!("step {n}: its terminal didn't take it")));
+                            }
+                            self.macro_shells.insert(key, id);
+                            id
+                        }
+                    };
+                    if i != self.current {
+                        self.switch(i);
+                    }
+                    self.show_terminals();
+                    MacroWait::Run(shell, token)
+                }
+            };
+            if let Some(r) = self.macro_run.as_mut() {
+                r.wait = wait;
+            }
+        }
+    }
+
+    /// What the running macro waits for, come (or gone): its next step.
+    fn macro_tick(&mut self, marks: &[(u64, String, i32)]) {
+        let Some(r) = self.macro_run.as_ref() else { return };
+        let done = match &r.wait {
+            MacroWait::No => return,
+            MacroWait::Run(shell, token) => match marks.iter().find(|(s, t, _)| s == shell && t == token) {
+                Some((_, _, 0)) => Ok(()),
+                Some((_, _, rc)) => Err(format!("step {} ended with exit {rc}", r.at)),
+                None if self.terms.alive(*shell) => return,
+                None => Err("its terminal closed".into()),
+            },
+            MacroWait::Reply => match self.panes.iter().find(|p| p.id == r.tab) {
+                Some(p) if p.s.busy => return,
+                Some(_) => Ok(()),
+                None => Err("its tab closed".into()),
+            },
+        };
+        match done {
+            Ok(()) => {
+                if let Some(r) = self.macro_run.as_mut() {
+                    r.wait = MacroWait::No;
+                }
+                self.macro_step();
+            }
+            Err(e) => self.macro_end(Err(e)),
+        }
+    }
+
+    /// The running macro is done (Err: stopped, and why): said in the tab it ended in.
+    fn macro_end(&mut self, how: Result<(), String>) {
+        let Some(r) = self.macro_run.take() else { return };
+        self.dirty = true;
+        let i = self.panes.iter().position(|p| p.id == r.tab).unwrap_or(self.current);
+        let Some(p) = self.panes.get_mut(i) else { return };
+        match how {
+            Ok(()) => p.s.note(session::Kind::Sys, format!("✓ /crud {} done", r.name)),
+            Err(e) => p.s.note(session::Kind::Error, format!("✗ /crud {} stopped: {e}", r.name)),
+        }
     }
 
     /// Open the tabs handoffs need (in the background unless the user asked to see them) and give

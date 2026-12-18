@@ -216,8 +216,12 @@ pub struct Shell {
     master: Option<File>,
     /// What's in front while the shell waits at its prompt: the shell, and what started it.
     idle: Vec<String>,
-    /// A command to put at its prompt once it's ready (Terminals::put).
+    /// A command to put at its prompt once it's ready (Terminals::put), and whether it's run
+    /// then (a macro's step: Terminals::run_in) or left for Enter.
     queued: Option<String>,
+    run: bool,
+    /// Macro steps that ended here (their token and exit status, from the title they set).
+    marks: Vec<(String, i32)>,
     born: Instant,
     /// On another computer (ssh): see Launch::remote.
     remote: bool,
@@ -322,6 +326,8 @@ impl Shell {
             master,
             idle,
             queued: None,
+            run: false,
+            marks: Vec::new(),
             born: Instant::now(),
             remote,
             done: None,
@@ -376,7 +382,10 @@ impl Shell {
         while let Ok(e) = self.rx.try_recv() {
             changed = true;
             match e {
-                Event::Title(t) => self.title = t,
+                Event::Title(t) => match crate::macros::mark(&t) {
+                    Some(m) => self.marks.push(m),
+                    None => self.title = t,
+                },
                 Event::ResetTitle => self.title.clear(),
                 Event::PtyWrite(s) => self.send(s.into_bytes()),
                 Event::ClipboardStore(_, s) => copy = Some(s),
@@ -447,6 +456,13 @@ impl Shell {
             return None;
         }
         let t = self.queued.take()?;
+        if self.run {
+            // (Each line run as it comes is what's asked here.)
+            self.run = false;
+            self.paste(&t);
+            self.send(b"\r".to_vec());
+            return Some(Ok(()));
+        }
         if !whole && t.contains('\n') {
             return Some(Err("This shell would run each line as it's pasted, so the command wasn't put in: copy it instead.".into()));
         }
@@ -545,6 +561,8 @@ pub struct Pumped {
     /// Root commands asked in a tab's conversation that ended: the tab, the command, its exit
     /// status.
     pub roots: Vec<(u64, String, i32)>,
+    /// Macro steps that ended: the shell, the step's token, its exit status.
+    pub marks: Vec<(u64, String, i32)>,
 }
 
 impl Terminals {
@@ -726,6 +744,7 @@ impl Terminals {
             {
                 out.roots.push((owner, t.cmd.clone(), code));
             }
+            out.marks.extend(t.marks.drain(..).map(|(token, rc)| (t.id, token, rc)));
             match t.deliver() {
                 Some(Err(e)) => warn = Some(e),
                 Some(Ok(())) => out.changed |= i == self.current,
@@ -973,6 +992,33 @@ impl Terminals {
             self.warn(e);
         }
         true
+    }
+
+    /// Run `text` in shell `id` (a macro's step), once it's ready, and bring it to the front.
+    /// False: it's gone, or busy with a program.
+    pub fn run_in(&mut self, id: u64, text: &str) -> bool {
+        let Some(i) = self.tabs.iter().position(|t| t.id == id && !t.exited && t.running().is_none() && t.queued.is_none()) else { return false };
+        self.group = self.tabs[i].owner;
+        self.focus(i);
+        let t = &mut self.tabs[i];
+        (t.queued, t.run) = (Some(text.to_string()), true);
+        t.deliver();
+        true
+    }
+
+    /// Shell `id` is still open.
+    pub fn alive(&self, id: u64) -> bool {
+        self.tabs.iter().any(|t| t.id == id && !t.exited)
+    }
+
+    /// The shell opened last (its id).
+    pub fn newest(&self) -> Option<u64> {
+        self.tabs.iter().map(|t| t.id).max()
+    }
+
+    /// Shell `id` runs on another computer.
+    pub fn remote(&self, id: u64) -> bool {
+        self.tabs.iter().any(|t| t.id == id && t.remote)
     }
 
     /// A command waits for its shell to be ready.

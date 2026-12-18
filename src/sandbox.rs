@@ -496,6 +496,7 @@ mod tests {
             sessions_tab: false,
             opens_on_sessions: false,
             remotes: Vec::new(),
+            macros: Vec::new(),
             computer_name: String::new(),
             tools_off: Vec::new(),
             custom_theme: None,

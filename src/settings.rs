@@ -169,13 +169,14 @@ enum Sec {
     Claude,
     Work,
     Tools,
+    Macros,
     Usage,
     Behaviour,
     Appearance,
     Files,
 }
 
-const SECS: [Sec; 10] = [Sec::Accounts, Sec::Folders, Sec::Hosts, Sec::Claude, Sec::Usage, Sec::Work, Sec::Tools, Sec::Behaviour, Sec::Appearance, Sec::Files];
+const SECS: [Sec; 11] = [Sec::Accounts, Sec::Folders, Sec::Hosts, Sec::Claude, Sec::Usage, Sec::Work, Sec::Tools, Sec::Macros, Sec::Behaviour, Sec::Appearance, Sec::Files];
 
 /// The pages' names, in order (for Claude: what's where).
 pub(crate) fn page_names() -> Vec<&'static str> {
@@ -191,6 +192,7 @@ impl Sec {
             Sec::Claude => "Claude Code",
             Sec::Work => "Sandbox & handoffs",
             Sec::Tools => "Built-in tools",
+            Sec::Macros => "Macros",
             Sec::Usage => "Plan usage",
             Sec::Behaviour => "Behaviour",
             Sec::Appearance => "Appearance",
@@ -216,6 +218,7 @@ impl Sec {
             Sec::Claude => "Each account's own settings.json, and what actually applies in its tabs.",
             Sec::Work => "What each account's Claude can see on this computer, and how a personal tab hands work a task.",
             Sec::Tools => "Crud-Code's own tools for Claude: each shows you something the terminal can't, or does here what would take Claude several steps.",
+            Sec::Macros => "Saved steps that /crud <name> runs in order: shell lines in a terminal of its own, lines typed in the tab, tabs to go to.",
             Sec::Usage => "What Claude Code spends of the plan, in every account's tabs.",
             Sec::Behaviour => "Closing the window, the tabs' names, the New tab page, the mouse, notifications and sleep.",
             Sec::Appearance => "The window's look.",
@@ -468,6 +471,16 @@ enum Act {
     FolderRemove(usize),
     NewFolder,
     NewFolderAccount,
+    MacroName(usize),
+    MacroRemove(usize),
+    NewMacro,
+    AddMacro,
+    StepKind(usize, usize),
+    StepText(usize, usize),
+    StepAccount(usize, usize),
+    StepUp(usize, usize),
+    StepRemove(usize, usize),
+    StepAdd(usize),
     AddFolder,
     TryFolder,
     CcAccount,
@@ -763,6 +776,7 @@ struct Draft {
     folder: String,
     folder_account: usize,
     probe: String,
+    macro_name: String,
     /// A folder being typed for an account's sandbox list: (account, list).
     sb: BTreeMap<(usize, &'static str), String>,
 }
@@ -1485,6 +1499,7 @@ impl Settings {
             Sec::Claude => self.rows_claude(),
             Sec::Work => self.rows_work(),
             Sec::Tools => self.rows_tools(),
+            Sec::Macros => self.rows_macros(),
             Sec::Usage => self.rows_usage(),
             Sec::Behaviour => self.rows_behaviour(),
             Sec::Appearance => self.rows_appearance(),
@@ -1509,6 +1524,7 @@ impl Settings {
         match a {
             Act::Remove(i) => (format!("Remove {} from Crud-Code? Its folder and login stay.", name(i)), "Yes, remove".into()),
             Act::Logout(i) => (format!("Log {} out of Claude Code?", name(i)), "Yes, log out".into()),
+            Act::MacroRemove(i) => (format!("Remove /crud {}?", self.cfg.macros.get(*i).map(|m| m.name.as_str()).unwrap_or_default()), "Yes, remove".into()),
             Act::RestoreBak(i) => {
                 let f = self.files.get(*i).map(|f| self.tilde(&f.path)).unwrap_or_default();
                 (format!("Swap {f} with its .bak?"), "Yes, restore".into())
@@ -1732,6 +1748,75 @@ impl Settings {
             }
         };
         v.push(Row::control("", "Type any folder to see which account a tab there would open on.", vec![Widget::field(&self.draft.probe, "any folder", 0, Act::TryFolder)]).note(res, col).after());
+        v
+    }
+
+    fn rows_macros(&self) -> Vec<Row> {
+        use crate::macros::Step;
+        let mut v = vec![Row::heading(format!("Macros · {}", self.cfg.macros.len()))];
+        if self.cfg.macros.is_empty() {
+            v.push(Row::hint("None yet."));
+        }
+        let names = self.names();
+        for (i, m) in self.cfg.macros.iter().enumerate() {
+            if i > 0 {
+                v.push(Row::gap());
+            }
+            v.push(Row::control(
+                "",
+                "Its name: /crud <name> [args] runs it.",
+                vec![
+                    Widget::field(&m.name, "name", 0, Act::MacroName(i)),
+                    Widget::button("Add step", Act::StepAdd(i)),
+                    Widget::Button { label: "Remove".into(), act: Act::MacroRemove(i), tone: Tone::Danger },
+                ],
+            ));
+            for (j, step) in m.steps.iter().enumerate() {
+                let mut w = vec![Widget::Pills { opts: Step::KINDS.iter().map(|k| k.to_string()).collect(), sel: Some(step.kind()), act: Act::StepKind(i, j) }];
+                let (help, note) = match step {
+                    Step::Run(t) => {
+                        w.push(Widget::field(t, "shell lines ($1 $@: its arguments)", 0, Act::StepText(i, j)));
+                        ("Shell lines, in the macro's own terminal; $1…$9 and $@ are its arguments.", None)
+                    }
+                    Step::Type(t) => {
+                        w.push(Widget::field(t, "a message or a /command", 0, Act::StepText(i, j)));
+                        ("A message to Claude (its reply comes before the next step) or a command.", None)
+                    }
+                    Step::Tab { account, folder } => {
+                        let mut opts = vec!["this tab's".to_string()];
+                        opts.extend(names.iter().cloned());
+                        let sel = if account.is_empty() {
+                            0
+                        } else {
+                            names.iter().position(|n| n == account).map(|k| k + 1).unwrap_or_else(|| {
+                                opts.push(format!("{account}?"));
+                                opts.len() - 1
+                            })
+                        };
+                        w.push(Widget::Pills { opts, sel: Some(sel), act: Act::StepAccount(i, j) });
+                        w.push(Widget::field(folder, "folder (empty: a scratch chat)", 0, Act::StepText(i, j)));
+                        let note = (!folder.trim().is_empty() && !self.expand(folder.trim()).is_dir()).then_some("folder missing");
+                        ("The open tab with this account and folder, else a new one.", note)
+                    }
+                };
+                if j > 0 {
+                    w.push(Widget::button("↑", Act::StepUp(i, j)));
+                }
+                w.push(Widget::Button { label: "Remove".into(), act: Act::StepRemove(i, j), tone: Tone::Danger });
+                let row = Row::control("", help, w).indent(2);
+                v.push(match note {
+                    Some(n) => row.note(n, COL_WARN).after(),
+                    None => row,
+                });
+            }
+        }
+        v.push(Row::gap());
+        v.push(Row::heading("Add a macro"));
+        v.push(Row::control(
+            "",
+            "One word: /crud <name> runs it.",
+            vec![Widget::field(&self.draft.macro_name, "name", 0, Act::NewMacro), Widget::Button { label: "Add".into(), act: Act::AddMacro, tone: Tone::Primary }],
+        ));
         v
     }
 
@@ -2753,7 +2838,8 @@ impl Settings {
             match a {
                 Act::Cc(_) | Act::Opacity | Act::Zoom | Act::WindowSize => return self.run(a, How::Reset),
                 Act::FontSize => return self.run(a, How::Text(String::new())),
-                Act::FolderRemove(_) => return self.run(a, How::Press),
+                Act::FolderRemove(_) | Act::StepRemove(..) => return self.run(a, How::Press),
+                Act::MacroRemove(_) => return self.press(a),
                 Act::SbPath { .. } => return self.run(a, How::Press),
                 _ => {}
             }
@@ -3275,7 +3361,7 @@ impl Settings {
 
     /// A button: the ones that can't be undone ask first.
     fn press(&mut self, act: Act) -> SetFx {
-        let risky = matches!(act, Act::Remove(_) | Act::Logout(_) | Act::RestoreBak(_));
+        let risky = matches!(act, Act::Remove(_) | Act::Logout(_) | Act::RestoreBak(_) | Act::MacroRemove(_));
         if risky && self.confirm.as_ref() != Some(&act) {
             self.confirm = Some(act);
             let (r, _) = self.focus[self.sec];
@@ -3420,6 +3506,67 @@ impl Settings {
                 SetFx::default()
             }
             Act::AddFolder => self.add_folder(),
+            Act::MacroName(i) => text(&how).map(|t| self.rename_macro(i, &t)).unwrap_or_default(),
+            Act::MacroRemove(i) => self.edit_macros("macro removed", |list| (i < list.len()).then(|| list.remove(i)).map(|_| ()).ok_or_else(String::new)),
+            Act::NewMacro => {
+                if let Some(t) = text(&how) {
+                    self.draft.macro_name = t;
+                }
+                SetFx::default()
+            }
+            Act::AddMacro => {
+                let name = self.draft.macro_name.trim().to_string();
+                if let Err(e) = self.macro_name_ok(&name, None) {
+                    return self.fail(e);
+                }
+                let fx = self.edit_macros(&format!("macro {name}"), |list| {
+                    list.push(crate::macros::Macro { name: name.clone(), steps: vec![crate::macros::Step::Run(String::new())] });
+                    Ok(())
+                });
+                if fx.config_changed {
+                    self.draft.macro_name.clear();
+                }
+                fx
+            }
+            Act::StepKind(i, j) => pick(&how).map(|k| self.edit_step(i, j, |s| *s = s.as_kind(k))).unwrap_or_default(),
+            Act::StepText(i, j) => text(&how)
+                .map(|t| {
+                    self.edit_step(i, j, |s| match s {
+                        crate::macros::Step::Run(x) | crate::macros::Step::Type(x) => *x = t,
+                        crate::macros::Step::Tab { folder, .. } => *folder = t.trim().to_string(),
+                    })
+                })
+                .unwrap_or_default(),
+            Act::StepAccount(i, j) => {
+                let names = self.names();
+                pick(&how)
+                    .map(|k| {
+                        self.edit_step(i, j, |s| {
+                            if let crate::macros::Step::Tab { account, .. } = s {
+                                *account = k.checked_sub(1).and_then(|k| names.get(k)).cloned().unwrap_or_default();
+                            }
+                        })
+                    })
+                    .unwrap_or_default()
+            }
+            Act::StepUp(i, j) => self.edit_macros("the steps' order", |list| {
+                let steps = &mut list.get_mut(i).ok_or_else(String::new)?.steps;
+                if j > 0 && j < steps.len() {
+                    steps.swap(j - 1, j);
+                }
+                Ok(())
+            }),
+            Act::StepRemove(i, j) => self.edit_macros("step removed", |list| {
+                let steps = &mut list.get_mut(i).ok_or_else(String::new)?.steps;
+                if j < steps.len() {
+                    steps.remove(j);
+                }
+                Ok(())
+            }),
+            Act::StepAdd(i) => self.edit_macros("step added", |list| {
+                list.get_mut(i).ok_or_else(String::new)?.steps.push(crate::macros::Step::Run(String::new()));
+                Ok(())
+            }),
             Act::TryFolder => {
                 if let Some(t) = text(&how) {
                     self.draft.probe = t;
@@ -3923,6 +4070,59 @@ impl Settings {
             return Err("a folder needs a full path (or ~/…)".into());
         }
         Ok(self.tilde(&p))
+    }
+
+    /// Change the macros with `f` and save them (any in the file that don't read stay, after
+    /// them).
+    fn edit_macros(&mut self, what: &str, f: impl FnOnce(&mut Vec<crate::macros::Macro>) -> Result<(), String>) -> SetFx {
+        let mut list = self.cfg.macros.clone();
+        if f(&mut list).is_err() {
+            return SetFx::default();
+        }
+        self.edit_config(what, move |m, _| {
+            let bad: Vec<Value> =
+                m.get("macros").and_then(Value::as_array).map(|a| a.iter().filter(|v| crate::macros::parse(std::slice::from_ref(v)).is_empty()).cloned().collect()).unwrap_or_default();
+            let mut out: Vec<Value> = list.iter().filter_map(|m| serde_json::to_value(m).ok()).collect();
+            out.extend(bad);
+            m.insert("macros".into(), Value::Array(out));
+            Ok(())
+        })
+    }
+
+    fn edit_step(&mut self, i: usize, j: usize, f: impl FnOnce(&mut crate::macros::Step)) -> SetFx {
+        let what = format!("{}'s steps", self.cfg.macros.get(i).map(|m| m.name.as_str()).unwrap_or_default());
+        self.edit_macros(&what, |list| {
+            f(list.get_mut(i).and_then(|m| m.steps.get_mut(j)).ok_or_else(String::new)?);
+            Ok(())
+        })
+    }
+
+    /// A macro's name: one word, its own (`except`: the macro being renamed).
+    fn macro_name_ok(&self, name: &str, except: Option<usize>) -> Result<(), String> {
+        if !crate::macros::name_ok(name) {
+            return Err("A macro's name is one word.".into());
+        }
+        if name == "stop" {
+            return Err("“stop” is /crud stop's (it stops a macro running).".into());
+        }
+        if self.cfg.macros.iter().enumerate().any(|(k, m)| m.name == name && Some(k) != except) {
+            return Err(format!("There's already a macro {name}."));
+        }
+        Ok(())
+    }
+
+    fn rename_macro(&mut self, i: usize, typed: &str) -> SetFx {
+        let name = typed.trim().to_string();
+        if self.cfg.macros.get(i).is_none_or(|m| m.name == name) {
+            return SetFx::default();
+        }
+        if let Err(e) = self.macro_name_ok(&name, Some(i)) {
+            return self.fail(e);
+        }
+        self.edit_macros(&format!("macro {name}"), |list| {
+            list[i].name = name.clone();
+            Ok(())
+        })
     }
 
     fn rename_folder(&mut self, i: usize, typed: &str) -> SetFx {
@@ -5004,9 +5204,11 @@ fn blocks(rows: &[Row]) -> Vec<Block> {
     {
         b.wide = true;
     }
-    // A side-by-side table spans them, and so do rows with an example between label and switch.
+    // A side-by-side table spans them, and so do rows with an example between label and switch,
+    // and macros (a step's line on one line).
+    let macro_row = |r: &Row| r.widgets.iter().any(|w| matches!(w.act(), Act::MacroName(_) | Act::StepKind(..) | Act::NewMacro));
     for b in &mut v {
-        if b.rows.iter().any(|&i| !rows[i].cols.is_empty() || !rows[i].example.is_empty()) {
+        if b.rows.iter().any(|&i| !rows[i].cols.is_empty() || !rows[i].example.is_empty() || macro_row(&rows[i])) {
             b.wide = true;
         }
     }
@@ -5365,6 +5567,7 @@ pub(crate) fn check_config(v: &Value) -> Result<(), String> {
     is("text_colours_custom_dark", colours)?;
     is("text_colours_custom_light", colours)?;
     is("folders", |f| f.as_object().is_some_and(|f| f.values().all(Value::is_string)))?;
+    is("macros", |m| m.as_array().is_some_and(|m| m.iter().all(|x| x.get("name").is_some_and(Value::is_string))))?;
     is("accounts", |a| {
         a.as_object().is_some_and(|a| {
             !a.is_empty()
@@ -5653,6 +5856,7 @@ mod tests {
             sessions_tab: false,
             opens_on_sessions: false,
             remotes: Vec::new(),
+            macros: Vec::new(),
             computer_name: String::new(),
             tools_off: Vec::new(),
             custom_theme: None,
@@ -6027,6 +6231,42 @@ mod tests {
         // Relative paths are refused.
         s.draft.folder = "relative/dir".into();
         assert!(!s.run(Act::AddFolder, How::Press).config_changed);
+    }
+
+    #[test]
+    fn macros_are_added_their_steps_edited_moved_and_removed() {
+        use crate::macros::Step;
+        let (_t, mut s) = setup("macros");
+        s.draft.macro_name = "two words".into();
+        assert!(!s.run(Act::AddMacro, How::Press).config_changed);
+        s.draft.macro_name = "cw".into();
+        assert!(s.run(Act::AddMacro, How::Press).config_changed);
+        assert!(s.draft.macro_name.is_empty());
+        s.draft.macro_name = "cw".into();
+        assert!(!s.run(Act::AddMacro, How::Press).config_changed, "a name taken");
+        s.run(Act::StepText(0, 0), How::Text("bw unlock".into()));
+        s.run(Act::StepAdd(0), How::Press);
+        s.run(Act::StepKind(0, 1), How::Pick(2));
+        s.run(Act::StepAccount(0, 1), How::Pick(2));
+        s.run(Act::StepText(0, 1), How::Text(" /srv/x ".into()));
+        s.run(Act::StepAdd(0), How::Press);
+        s.run(Act::StepKind(0, 2), How::Pick(1));
+        s.run(Act::StepText(0, 2), How::Text("/check".into()));
+        s.run(Act::StepUp(0, 1), How::Press);
+        let work = s.cfg.accounts[1].name.clone();
+        assert_eq!(s.cfg.macros[0].steps, vec![Step::Tab { account: work.clone(), folder: "/srv/x".into() }, Step::Run("bw unlock".into()), Step::Type("/check".into())]);
+        let v: Value = serde_json::from_str(&fs::read_to_string(&s.paths.config).unwrap()).unwrap();
+        assert_eq!(v["macros"][0]["steps"][0], json!({"tab": {"account": work, "folder": "/srv/x"}}));
+        s.run(Act::StepAccount(0, 0), How::Pick(0));
+        assert_eq!(s.cfg.macros[0].steps[0], Step::Tab { account: String::new(), folder: "/srv/x".into() });
+        s.run(Act::MacroName(0), How::Text("vicinity".into()));
+        s.run(Act::StepRemove(0, 1), How::Press);
+        assert_eq!(s.cfg.macros[0].name, "vicinity");
+        assert_eq!(s.cfg.macros[0].steps.len(), 2);
+        // Removing one is asked first.
+        assert!(!s.press(Act::MacroRemove(0)).config_changed);
+        assert!(s.run(Act::Confirm, How::Press).config_changed);
+        assert!(s.cfg.macros.is_empty());
     }
 
     #[test]
@@ -6407,6 +6647,7 @@ mod tests {
             sessions_tab: false,
             opens_on_sessions: false,
             remotes: Vec::new(),
+            macros: Vec::new(),
             computer_name: String::new(),
             tools_off: Vec::new(),
             custom_theme: None,

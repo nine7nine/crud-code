@@ -96,6 +96,7 @@ pub(crate) const CLIENT_COMMANDS: &[(&str, &str)] = &[
     ("diff", "See the changes not committed yet, file by file; or a folder's: /diff <folder> (no Claude)"),
     ("git", "Look through this repository's history, or a folder's: /git <folder> (no Claude)"),
     ("send", "Send a message to another tab, any account; its reply comes back here (@work, @personal, @2…)"),
+    ("crud", "Run a saved macro: /crud <name> [args] (Settings › Macros); /crud alone lists them"),
     ("config", "Open settings (accounts, models, permissions, handoffs…)"),
     ("help", "Show keys and commands"),
     ("quit", "End this session"),
@@ -301,6 +302,8 @@ pub struct Fx {
     pub handoff: Option<(u64, usize, bool)>,
     /// Ctrl+B while Claude waits on a handoff: it stops waiting (the answer comes as a message).
     pub handoff_bg: bool,
+    /// `/crud …`: a macro to run (its name and arguments, as typed), or `stop`.
+    pub crud: Option<String>,
     /// `/send [@only] <message>`: hand it to another tab (an empty message: just say where).
     pub send: Option<(Option<String>, String)>,
     /// A link clicked in the conversation: open it with the desktop's handler.
@@ -492,6 +495,9 @@ pub struct Pane {
     pub sending: Option<SendMode>,
     /// What `/send @…` can name, for its menu: (`@name`, what it is). Main keeps it current.
     pub peers: Vec<(String, String)>,
+    /// The macros `/crud` runs, for its menu and list: (name, its steps in short). Main keeps it
+    /// current.
+    pub macros: Vec<(String, String)>,
     pub ed: Editor,
     scroll: usize,
     expand: bool,
@@ -1118,6 +1124,7 @@ impl Pane {
             branch_req: None,
             sending: None,
             peers: Vec::new(),
+            macros: Vec::new(),
             s,
             ed: Editor::new(),
             scroll: 0,
@@ -3304,6 +3311,7 @@ impl Pane {
             match m.kind {
                 '@' => "files",
                 '>' => "send to",
+                'm' => "macros",
                 _ => "commands",
             },
             m.items.len()
@@ -3488,12 +3496,18 @@ impl Pane {
         let cur = self.ed.cursor();
         let ts = text[..cur].rfind([' ', '\n']).map_or(0, |i| i + 1);
         let tok = &text[ts..cur];
-        if tok.is_empty() || tok.len() > 1023 {
+        // (`/crud `: its macros, before a letter's typed.)
+        let crud = ts > 0 && text[..ts].trim_end() == "/crud" && !tok.starts_with(['@', '/']);
+        if (tok.is_empty() && !crud) || tok.len() > 1023 {
             return;
         }
         let items: Vec<(String, String)>;
         let kind;
-        if tok.starts_with('/') && ts == 0 {
+        if crud {
+            kind = 'm';
+            let pre = tok.to_lowercase();
+            items = self.macros.iter().filter(|(n, _)| n.to_lowercase().starts_with(&pre)).cloned().collect();
+        } else if tok.starts_with('/') && ts == 0 {
             kind = '/';
             let pre = tok[1..].to_lowercase();
             let all = self.commands();
@@ -4609,6 +4623,19 @@ impl Pane {
         }
     }
 
+    /// A line as if typed here and Enter pressed (a macro's step), what you'd typed kept.
+    pub fn run_line(&mut self, line: &str) -> Fx {
+        let mut fx = Fx::default();
+        let (kept, at) = (self.ed.text().to_string(), self.ed.cursor());
+        let images = std::mem::take(&mut self.images);
+        self.ed.set(line);
+        self.submit(&mut fx);
+        self.ed.set(&kept);
+        self.ed.set_cursor(at.min(kept.len()));
+        self.images = images;
+        fx
+    }
+
     /// `/files [what]`: files to look through, as show_files shows them. A folder or file found
     /// here (this tab's folder with nothing named) is shown at once, without asking Claude;
     /// anything else ("the invoices from March") is Claude's to find and show.
@@ -5012,6 +5039,16 @@ impl Pane {
             }
             "/files" => self.show_files(arg),
             "/open" => self.open_file(arg, fx),
+            "/crud" => {
+                if !arg.is_empty() {
+                    fx.crud = Some(arg.to_string());
+                } else if self.macros.is_empty() {
+                    self.note(Kind::Sys, "No macros yet: Settings › Macros makes them.");
+                } else {
+                    let list: Vec<String> = self.macros.iter().map(|(n, d)| format!("  {n}: {d}")).collect();
+                    self.note(Kind::Sys, format!("/crud <name> [args] runs one:\n{}", list.join("\n")));
+                }
+            }
             "/check" => {
                 // Kept for the folder, on the computer the tab runs on.
                 let computer = self.s.remote_name.clone().filter(|_| self.s.elsewhere()).unwrap_or_default();
@@ -7210,5 +7247,36 @@ mod handoff_key_tests {
         p.s.blocks.push(t);
         p.s.blocks.push(Block::new(Kind::Sys, "⇄ sent"));
         assert!(p.key(Key::Char('b'), ctrl).handoff_bg);
+    }
+}
+
+#[cfg(test)]
+mod crud_command_tests {
+    use super::*;
+    use crate::config::Account;
+
+    #[test]
+    fn crud_lists_completes_and_runs_a_macro_keeping_what_was_typed() {
+        let a = Account { name: "personal".into(), config_dir: None, work: false };
+        let mut p = Pane::bare(Session::new(a, "/tmp".into(), "true".into(), std::sync::Arc::new(|| {})), std::sync::Arc::new(|| {}));
+        p.macros = vec![("cw".into(), "run: bw unlock".into()), ("deploy".into(), "run: make".into())];
+        p.text("/crud ");
+        let m = p.menu.as_ref().expect("its macros");
+        assert_eq!((m.kind, m.items.len()), ('m', 2));
+        p.text("d");
+        assert_eq!(p.menu.as_ref().map(|m| m.items[0].0.as_str()), Some("deploy"));
+        p.text("eploy now 'two words'");
+        let fx = p.key(Key::Enter, Mods::default());
+        assert_eq!(fx.crud.as_deref(), Some("deploy now 'two words'"));
+        // Alone: the list.
+        p.text("/crud");
+        p.menu = None;
+        p.key(Key::Enter, Mods::default());
+        assert!(p.s.blocks.last().is_some_and(|b| b.text.contains("cw: run: bw unlock")));
+        // A macro's line typed in: what you were typing stays.
+        p.text("half a thought");
+        let fx = p.run_line("/crud again");
+        assert_eq!(fx.crud.as_deref(), Some("again"));
+        assert_eq!(p.ed.text(), "half a thought");
     }
 }
