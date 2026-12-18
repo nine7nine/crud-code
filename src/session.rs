@@ -199,6 +199,8 @@ pub struct McpCall {
     pub tab: Option<String>,
     /// The engine that called it (`Session::engine_gen`): a later one can't take its answer.
     pub engine: u64,
+    /// Answered at once (the task handed over); its answer comes later as a message.
+    pub background: bool,
 }
 
 /// Crud-Code's own tools: what it can do and how it stands (answered by the window, or a host for
@@ -230,7 +232,8 @@ fn ask_scratch_tool() -> Value {
                 "task": {"type": "string", "description": "The complete, self-contained request (with tab: what to do next)."},
                 "topic": {"type": "string", "description": "The task's topic in two to four words: a new tab's name."},
                 "tab": {"type": "string", "description": "An open scratch tab's name, to go on in its conversation; left out: a new scratch tab."},
-                "model": {"type": "string", "description": "Its model (sonnet, haiku, opus or a full id); left out: the account's."}
+                "model": {"type": "string", "description": "Its model (sonnet, haiku, opus or a full id); left out: the account's."},
+                "background": {"type": "boolean", "description": "true: don't wait. The call returns once the task is handed over, and the answer comes to this conversation later as a message, so you and the user can go on meanwhile. For a task whose answer you don't need to go on (a side task the user asked for). Left out: wait for the answer."}
             },
             "required": ["task", "topic"]
         }
@@ -328,7 +331,8 @@ fn ask_work_tool() -> Value {
             "properties": {
                 "task": {"type": "string", "description": "The complete, self-contained request for the work session."},
                 "folder": {"type": "string", "description": "The folder to run it in (default: the open work tab, else a new work scratch tab)."},
-                "topic": {"type": "string", "description": "The task's topic in two to four words: a new work scratch tab's name."}
+                "topic": {"type": "string", "description": "The task's topic in two to four words: a new work scratch tab's name."},
+                "background": {"type": "boolean", "description": "true: don't wait. The call returns once the task is handed over, and the answer comes to this conversation later as a message (after the user approves it), so you and the user can go on meanwhile. For a task whose answer you don't need to go on. Left out: wait for the answer."}
             },
             "required": ["task"]
         }
@@ -1026,6 +1030,26 @@ impl Session {
     /// The handshake and our own queries have all been answered.
     pub fn settled(&self) -> bool {
         self.init.is_some() && self.pending.is_empty()
+    }
+
+    /// Claude waits on a handoff (ask_scratch, ask_work): one of this turn's calls of them has no
+    /// result yet.
+    pub fn handing_off(&self) -> bool {
+        let mut answered: Vec<&str> = Vec::new();
+        for b in self.blocks.iter().rev() {
+            match b.kind {
+                Kind::User if !b.queued => return false,
+                Kind::Result => answered.extend(b.tool_use_id.as_deref()),
+                Kind::Tool
+                    if b.tool.as_deref().is_some_and(|t| [SCRATCH_TOOL, "ask_work"].iter().any(|n| t == format!("mcp__{HANDOFF_SERVER}__{n}")))
+                        && b.tool_use_id.as_deref().is_some_and(|id| !answered.contains(&id)) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        false
     }
 
     /// A tool is running: one of this turn's calls has no result yet (Claude isn't quiet, it's
@@ -2261,7 +2285,8 @@ impl Session {
                     reply(serde_json::json!({"content": [{"type": "text", "text": why}], "isError": true}))
                 } else {
                     let tab = args["tab"].as_str().map(str::trim).filter(|t| !t.is_empty()).map(String::from);
-                    self.mcp_calls.push(McpCall { request_id, rpc_id: rpc_id.clone(), task, folder: None, scratch: true, model, topic, tab, engine: self.engine_gen });
+                    let background = args["background"].as_bool().unwrap_or(false);
+                    self.mcp_calls.push(McpCall { request_id, rpc_id: rpc_id.clone(), task, folder: None, scratch: true, model, topic, tab, engine: self.engine_gen, background });
                     self.status = "handoff".into();
                     self.version += 1;
                     return;
@@ -2302,7 +2327,8 @@ impl Session {
                 } else {
                     let folder = args.get("folder").and_then(Value::as_str).map(str::trim).filter(|f| !f.is_empty()).map(String::from);
                     let topic = args.get("topic").and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()).map(String::from);
-                    self.mcp_calls.push(McpCall { request_id, rpc_id: rpc_id.clone(), task, folder, scratch: false, model: None, topic, tab: None, engine: self.engine_gen });
+                    let background = args.get("background").and_then(Value::as_bool).unwrap_or(false);
+                    self.mcp_calls.push(McpCall { request_id, rpc_id: rpc_id.clone(), task, folder, scratch: false, model: None, topic, tab: None, engine: self.engine_gen, background });
                     self.status = "handoff".into();
                     self.version += 1;
                     return;
@@ -3419,6 +3445,34 @@ mod tests {
         s.alive = true;
         s.caps = vec!["interrupt_cancel_queued_v1".into()];
         s
+    }
+
+    #[test]
+    fn a_handoff_waited_on_is_known_and_one_in_the_background_is_asked_for() {
+        let mut s = sinking();
+        (s.scratch_tool, s.handoff_tool) = (true, true);
+        s.mcp(
+            "r1".into(),
+            HANDOFF_SERVER.into(),
+            serde_json::json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": SCRATCH_TOOL, "arguments": {"task": "count", "topic": "Count", "background": true}}}),
+        );
+        s.mcp("r2".into(), HANDOFF_SERVER.into(), serde_json::json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "ask_work", "arguments": {"task": "check"}}}));
+        assert!(matches!(s.mcp_calls.as_slice(), [a, b] if a.background && !b.background));
+        // Waited on while its call has no result (a Bash command running isn't one).
+        let tool = |name: &str, id: &str| {
+            let mut b = Block::new(Kind::Tool, name);
+            (b.tool, b.tool_use_id) = (Some(name.into()), Some(id.into()));
+            b
+        };
+        s.blocks.push(Block::new(Kind::User, "go"));
+        s.blocks.push(tool("Bash", "t1"));
+        assert!(!s.handing_off());
+        s.blocks.push(tool("mcp__crud__ask_work", "t2"));
+        assert!(s.handing_off());
+        let mut r = Block::new(Kind::Result, "Handed over");
+        r.tool_use_id = Some("t2".into());
+        s.blocks.push(r);
+        assert!(!s.handing_off() && s.tool_running());
     }
 
     #[test]

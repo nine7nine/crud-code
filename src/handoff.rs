@@ -84,6 +84,9 @@ struct Handoff {
     state: State,
     /// The tab it went to was waiting for the user when last looked at.
     waiting: bool,
+    /// Claude's call was answered once it was handed over (in the background): the answer goes
+    /// to the tab that asked as a message.
+    bg: bool,
 }
 
 pub struct Handoffs {
@@ -304,7 +307,22 @@ impl Handoffs {
             Some(Target::Scratch(a)) => (a.clone(), PathBuf::new()),
             None => (Account { name: String::new(), config_dir: None, work: true }, PathBuf::new()),
         };
-        self.list.push(Handoff { id: self.next, from: from.0, from_account: from.1, task, call, targets, pick, account, folder, to: None, answer: None, state: State::AskOut, waiting: false });
+        self.list.push(Handoff {
+            id: self.next,
+            from: from.0,
+            from_account: from.1,
+            task,
+            call,
+            targets,
+            pick,
+            account,
+            folder,
+            to: None,
+            answer: None,
+            state: State::AskOut,
+            waiting: false,
+            bg: false,
+        });
         self.next
     }
 
@@ -431,7 +449,8 @@ impl Handoffs {
             let dead: Vec<(u64, &str)> = self
                 .list
                 .iter()
-                .filter(|h| h.from == pid && h.state != State::Done)
+                // (One in the background isn't waited on: it goes on.)
+                .filter(|h| h.from == pid && h.state != State::Done && !h.bg)
                 .filter_map(|h| {
                     let c = h.call.as_ref()?;
                     if gone.contains(&c.rpc_id) {
@@ -699,11 +718,50 @@ impl Handoffs {
             h.folder = w.s().cwd.clone();
         }
         let h = self.get(id).unwrap();
+        let background = h.call.as_ref().map(|c| c.background);
         if let Some(p) = tab_by_id(panes, from) {
-            p.s_mut().tell(Event::Note(Kind::Sys, format!("⇄ sent to {to_where}; waiting for its answer")));
+            let waits = match background {
+                Some(false) => "; waiting for its answer (ctrl+b: don't wait)",
+                Some(true) => "",
+                None => "; waiting for its answer",
+            };
+            p.s_mut().tell(Event::Note(Kind::Sys, format!("⇄ sent to {to_where}{waits}")));
             p.s_mut().tell(Event::Opened(to));
             audit("sent", h, Some(p.s()), json!({}));
         }
+        if background == Some(true) {
+            self.go_background(id, panes);
+        }
+    }
+
+    /// Claude in tab `from` stops waiting on its handoffs running (the user's Ctrl+B): each call
+    /// is answered now, and its answer comes later as a message. False if none was waited on.
+    pub fn background<T: Tab>(&mut self, panes: &mut [T], from: u64) -> bool {
+        let ids: Vec<u64> = self.list.iter().filter(|h| h.from == from && h.state == State::Running && h.call.is_some() && !h.bg).map(|h| h.id).collect();
+        let mut any = false;
+        for id in ids {
+            any |= self.go_background(id, panes);
+        }
+        any
+    }
+
+    /// Handoff `id`'s call answered now: the task's on its way, its answer comes as a message.
+    fn go_background<T: Tab>(&mut self, id: u64, panes: &mut [T]) -> bool {
+        let Some(h) = self.list.iter_mut().find(|h| h.id == id && h.state == State::Running && !h.bg) else { return false };
+        let Some(call) = h.call.clone() else { return false };
+        h.bg = true;
+        let (from, to) = (h.from, h.to);
+        let name = to.and_then(|t| panes.iter().find(|p| p.id() == t)).map(|p| p.s().own_title());
+        let text = match (call.scratch, &name) {
+            (true, Some(n)) => format!("Handed over to scratch tab “{n}”: it works on it in the background, and its answer comes to this conversation as a message when it's done."),
+            (true, None) => "Handed over to a new scratch tab: it works on it in the background, and its answer comes to this conversation as a message when it's done.".to_string(),
+            (false, _) => "Handed over to the work session: it works on it in the background, and its answer comes to this conversation as a message when it's done.".to_string(),
+        };
+        let Some(p) = tab_by_id(panes, from) else { return true };
+        p.s_mut().mcp_result(&call, &text, false);
+        p.s_mut().tell(Event::Note(Kind::Sys, "⇄ in the background: its answer comes here as a message".into()));
+        audit("background", self.get(id).unwrap(), Some(p.s()), json!({}));
+        true
     }
 
     /// The tab for handoff `id` couldn't be opened (`why`): said back as its answer.
@@ -732,6 +790,27 @@ impl Handoffs {
             return;
         }
         match &h.call {
+            // Claude went on meanwhile: the answer comes as a message (or, not shared, a word of
+            // that with the user's next one).
+            Some(call) if h.bg => {
+                let name = h.to.and_then(|t| panes.iter().find(|q| q.id() == t)).map(|t| t.s().own_title());
+                let whence = match (call.scratch, name) {
+                    (true, Some(n)) => format!("scratch tab “{n}”"),
+                    (true, None) => "the scratch tab".to_string(),
+                    (false, _) => "the work session".to_string(),
+                };
+                let task: String = h.task.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect();
+                let more = if h.task.chars().count() > 80 { "…" } else { "" };
+                let Some(p) = tab_by_id(panes, h.from) else { return };
+                if choice >= 2 {
+                    p.queue_context(&format!("[The answer from {whence} to the task handed over in the background (“{task}{more}”) wasn't shared with you.]\n\n"));
+                    p.s_mut().tell(Event::Note(Kind::Sys, "⇄ not returned; Claude hears so with your next message".into()));
+                } else {
+                    let how = if err { ", which didn't finish cleanly" } else { "" };
+                    p.s_mut().submit(&format!("[The answer from {whence}{how}, to the task handed over in the background (“{task}{more}”)]\n\n{out}"), Vec::new());
+                    p.s_mut().tell(Event::Note(Kind::Sys, format!("⇄ {what} from {whence} came back ({} chars)", out.chars().count())));
+                }
+            }
             Some(call) => {
                 let (mut body, is_err) = if choice >= 2 { ("The user chose not to share the work session's answer.".to_string(), true) } else { (out.clone(), err) };
                 // A scratch tab's, under its name: what `tab` takes to go on there.
@@ -862,6 +941,7 @@ mod tests {
             topic: Some("finding out".into()),
             tab: None,
             engine: 0,
+            background: false,
         };
         panes[0].s.mcp_calls.push(call);
         let mut h = Handoffs::new();
@@ -907,7 +987,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let mut panes = vec![tab("personal", false, "/tmp"), tab("work", true, "/tmp")];
         panes[0].s.sink = Some(Vec::new());
-        let call = McpCall { request_id: "r1".into(), rpc_id: json!(1), task: "look".into(), folder: None, scratch: false, model: None, topic: None, tab: None, engine: 0 };
+        let call = McpCall { request_id: "r1".into(), rpc_id: json!(1), task: "look".into(), folder: None, scratch: false, model: None, topic: None, tab: None, engine: 0, background: false };
         panes[0].s.mcp_calls.push(call);
         let mut h = Handoffs::new();
         h.pump(&cfg, &mut panes, &[]);
@@ -920,11 +1000,131 @@ mod tests {
         assert!(panes[0].handoff.is_none() && h.list.is_empty() && !h.asking(id, AskKind::Out));
         assert!(panes[0].s.blocks.iter().any(|b| b.text.starts_with("⇄ handoff cancelled (the engine started again)")));
         // One called by the engine running now goes on.
-        let call = McpCall { request_id: "r2".into(), rpc_id: json!(2), task: "look".into(), folder: None, scratch: false, model: None, topic: None, tab: None, engine: 1 };
+        let call = McpCall { request_id: "r2".into(), rpc_id: json!(2), task: "look".into(), folder: None, scratch: false, model: None, topic: None, tab: None, engine: 1, background: false };
         panes[0].s.mcp_calls.push(call);
         h.pump(&cfg, &mut panes, &[]);
         h.pump(&cfg, &mut panes, &[]);
         assert!(panes[0].handoff.is_some() && h.list.len() == 1);
+    }
+
+    /// What tab `p`'s engine was last sent, and every user message it was sent.
+    fn sent(p: &Pane) -> (Value, Vec<String>) {
+        let sink = p.s.sink.as_ref().unwrap();
+        let users = sink.iter().filter(|v| v["type"] == "user").map(|v| v["message"]["content"].to_string()).collect();
+        (sink.last().cloned().unwrap_or_default(), users)
+    }
+
+    fn result(v: &Value) -> (String, bool) {
+        let r = &v["response"]["response"]["mcp_response"]["result"];
+        (r["content"][0]["text"].as_str().unwrap_or("").to_string(), r["isError"] == true)
+    }
+
+    #[test]
+    fn a_handoff_in_the_background_answers_at_once_and_its_answer_comes_as_a_message() {
+        let cfg = Config::load_from(Path::new("/nonexistent/config.json"));
+        let mut panes = vec![tab("personal", false, "/tmp")];
+        (panes[0].s.sink, panes[0].s.alive) = (Some(Vec::new()), true);
+        let call = McpCall {
+            request_id: "r1".into(),
+            rpc_id: json!(5),
+            task: "survey the disks".into(),
+            folder: None,
+            scratch: true,
+            model: None,
+            topic: Some("Survey".into()),
+            tab: None,
+            engine: 0,
+            background: true,
+        };
+        panes[0].s.mcp_calls.push(call);
+        let mut h = Handoffs::new();
+        let id = h.pump(&cfg, &mut panes, &[])[0].id;
+        // Not answered before it's handed over.
+        assert!(panes[0].s.sink.as_ref().unwrap().is_empty());
+        panes.push(tab("personal", false, "/tmp/scratch"));
+        (panes[1].s.scratch, panes[1].s.topic) = (true, Some("Survey".into()));
+        let to = panes[1].id;
+        h.started(id, &mut panes, to);
+        let (last, _) = sent(&panes[0]);
+        assert_eq!(result(&last), ("Handed over to scratch tab “Survey”: it works on it in the background, and its answer comes to this conversation as a message when it's done.".into(), false));
+        assert!(panes[0].s.blocks.iter().any(|b| b.text == "⇄ sent to personal · Survey, tab 2"), "no wait said");
+        // Claude's turn ends (or is interrupted) meanwhile: the task goes on.
+        panes[0].s.mcp_cancelled.push(json!(5));
+        h.pump(&cfg, &mut panes, &[]);
+        assert_eq!(h.list.len(), 1);
+        // Done: its answer comes as a message (a turn of its own).
+        panes[1].s.tagged_done.push((id, "two disks, both fine".into(), false));
+        h.pump(&cfg, &mut panes, &[]);
+        assert!(h.list.is_empty());
+        let (_, users) = sent(&panes[0]);
+        assert_eq!(users.len(), 1);
+        assert!(users[0].contains("[The answer from scratch tab “Survey”, to the task handed over in the background (“survey the disks”)]") && users[0].contains("two disks, both fine"), "{users:?}");
+        assert!(panes[0].s.busy && panes[0].s.blocks.iter().any(|b| b.text == "⇄ the full answer from scratch tab “Survey” came back (20 chars)"));
+        assert!(!panes[0].s.blocks.iter().any(|b| b.text.starts_with("⇄ handoff cancelled")));
+    }
+
+    #[test]
+    fn a_handoff_waited_on_goes_to_the_background_when_the_user_says() {
+        let dir = std::env::temp_dir().join(format!("crud-handoff-bg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        std::fs::write(&path, json!({"accounts": {"personal": {}, "work": {}}}).to_string()).unwrap();
+        let cfg = Config::load_from(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut panes = vec![tab("personal", false, "/tmp"), tab("work", true, "/tmp")];
+        (panes[0].s.sink, panes[0].s.alive) = (Some(Vec::new()), true);
+        let (from, to) = (panes[0].id, panes[1].id);
+        let mut h = Handoffs::new();
+        let call = |rpc: u64| McpCall {
+            request_id: format!("r{rpc}"),
+            rpc_id: json!(rpc),
+            task: "check the build\n\nand the tests".into(),
+            folder: None,
+            scratch: false,
+            model: None,
+            topic: None,
+            tab: None,
+            engine: 0,
+            background: false,
+        };
+        // Asked, sent (the user approves), and waited on.
+        panes[0].s.mcp_calls.push(call(1));
+        h.pump(&cfg, &mut panes, &[]);
+        let id = panes[0].handoff.as_ref().unwrap().id;
+        h.answer(&cfg, &mut panes, id, 0, false);
+        assert!(panes[0].s.blocks.iter().any(|b| b.text.ends_with("waiting for its answer (ctrl+b: don't wait)")));
+        assert!(panes[0].s.sink.as_ref().unwrap().is_empty());
+        // Ctrl+B: answered now; a second does nothing.
+        assert!(h.background(&mut panes, from));
+        assert_eq!(result(&sent(&panes[0]).0).0, "Handed over to the work session: it works on it in the background, and its answer comes to this conversation as a message when it's done.");
+        assert!(!h.background(&mut panes, from));
+        // Work's answer is approved first, then comes as a message: its first paragraph, as picked.
+        panes[1].s.tagged_done.push((id, "it builds\n\nall 12 tests pass".into(), false));
+        h.pump(&cfg, &mut panes, &[]);
+        assert!(panes[0].handoff.as_ref().is_some_and(|a| a.kind == AskKind::Back));
+        h.answer(&cfg, &mut panes, id, 1, false);
+        let (_, users) = sent(&panes[0]);
+        assert!(
+            users.len() == 1
+                && users[0].contains("[The answer from the work session, to the task handed over in the background (“check the build and the tests”)]")
+                && users[0].contains("it builds")
+                && !users[0].contains("12 tests"),
+            "{users:?}"
+        );
+        // Another, not shared: nothing starts; Claude hears so with the user's next message.
+        panes[0].s.busy = false;
+        panes[0].s.mcp_calls.push(call(2));
+        h.pump(&cfg, &mut panes, &[]);
+        let id = panes[0].handoff.as_ref().unwrap().id;
+        h.answer(&cfg, &mut panes, id, 0, false);
+        h.background(&mut panes, from);
+        panes[1].s.tagged_done.push((id, "secret".into(), false));
+        h.pump(&cfg, &mut panes, &[]);
+        h.answer(&cfg, &mut panes, id, 2, false);
+        assert_eq!(sent(&panes[0]).1.len(), 1);
+        assert!(panes[0].bash_ctx.contains("wasn't shared with you") && !panes[0].bash_ctx.contains("secret"));
+        assert!(h.list.is_empty() && panes[1].id == to);
     }
 
     #[test]
@@ -944,6 +1144,7 @@ mod tests {
             topic: Some("logs".into()),
             tab: Some(tab.into()),
             engine: 0,
+            background: false,
         };
         let mut h = Handoffs::new();
         // Named (in any case): the task goes on there, no new tab.

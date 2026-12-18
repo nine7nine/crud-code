@@ -1226,8 +1226,13 @@ fn main() {
         // drawn again. <x,y>x2,y2>: pressed there and dragged to x2,y2, still held. Steps
         // separated by ; are taken a frame apart; wait:<ms> lets that long go by;
         // wheel:<x,y,lines> turns the wheel there (up, or down if less than none); type:<text>
-        // types it, enter presses Enter, and paste Ctrl+V.
+        // types it, enter presses Enter, paste Ctrl+V, and ctrl:<key> Ctrl and that key.
         if let Some(v) = clicks.pop() {
+            if let Some(c) = v.trim().strip_prefix("ctrl:").and_then(|k| k.chars().next()) {
+                app.input(Input::Key(Key::Char(c), keys::Mods { ctrl: true, ..keys::Mods::default() }), &mut window);
+                app.dirty = true;
+                continue;
+            }
             if let Some(t) = v.strip_prefix("type:") {
                 app.input(Input::Text(t.to_string()), &mut window);
                 app.dirty = true;
@@ -3590,6 +3595,18 @@ impl App {
             } else {
                 let open = self.handoffs.answer(&self.cfg, &mut self.panes, id, choice, show);
                 self.open_for_handoffs(open);
+            }
+        }
+        if fx.handoff_bg
+            && let Some(p) = self.panes.get_mut(tab)
+        {
+            // Its host's tab: the handoff runs there.
+            match p.s.link().map(|l| (l.remote.clone(), l.tab)) {
+                Some((r, t)) => r.ask(serde_json::json!({"op": "background", "tab": t}), |_| {}),
+                None => {
+                    let id = p.id;
+                    self.handoffs.background(&mut self.panes, id);
+                }
             }
         }
         if let Some((only, task)) = fx.send

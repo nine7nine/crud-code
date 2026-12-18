@@ -469,7 +469,9 @@ def main():
             text = c if isinstance(c, str) else " ".join(p.get("text", "") for p in c if isinstance(p, dict))
             if m.get("uuid"):
                 prompts[m["uuid"]] = text
-            word = (text.split() or [""])[0].lower()
+            # (A task handed over by Crud-Code, or an answer it brings: the word is the task's own.)
+            body = text.split("\n\n", 1)[1] if text.startswith("[") and "\n\n" in text else text
+            word = (body.split() or [""])[0].lower()
             if word == "ask":
                 ask(QUESTIONS, pending)
             elif word == "ask1":

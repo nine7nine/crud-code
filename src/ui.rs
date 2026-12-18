@@ -299,6 +299,8 @@ pub struct Fx {
     pub settings: bool,
     /// A handoff prompt was answered: (handoff id, option, and switch to the work tab).
     pub handoff: Option<(u64, usize, bool)>,
+    /// Ctrl+B while Claude waits on a handoff: it stops waiting (the answer comes as a message).
+    pub handoff_bg: bool,
     /// `/send [@only] <message>`: hand it to another tab (an empty message: just say where).
     pub send: Option<(Option<String>, String)>,
     /// A link clicked in the conversation: open it with the desktop's handler.
@@ -513,7 +515,7 @@ pub struct Pane {
     overlay: Option<Overlay>,
     sel: Selection,
     images: Vec<Image>,
-    bash_ctx: String,
+    pub(crate) bash_ctx: String,
     bash_jobs: Vec<Receiver<BashDone>>,
     jobs: Vec<Receiver<Job>>,
     toast: Option<(String, Instant)>,
@@ -3890,9 +3892,16 @@ impl Pane {
             }
             return fx;
         }
-        // Ctrl+B while a command runs: into the background (else the editor's cursor-left).
-        if m.ctrl && !m.shift && k == Key::Char('b') && self.s.background() {
-            return fx;
+        // Ctrl+B while a command runs, or Claude waits on a handoff: into the background (else
+        // the editor's cursor-left).
+        if m.ctrl && !m.shift && k == Key::Char('b') {
+            if self.s.background() {
+                return fx;
+            }
+            if self.s.busy && self.s.handing_off() {
+                fx.handoff_bg = true;
+                return fx;
+            }
         }
         // Ctrl+R search owns the keys it knows.
         if self.ed.rsearch().is_some() {
@@ -5597,7 +5606,8 @@ pub(crate) const HELP: &str = "Crud-Code — keys & modes   (f1 or ctrl+/ shows 
   ctrl+tab     next tab   ·   alt+1…9   tab n   ·   ctrl+shift+w   close tab   ·   ctrl+q   quit
   ctrl+shift+pgup/pgdn  move this tab left/right (or drag tabs along the bar)
   ctrl+shift+r restart this tab's engine
-  ctrl+b       while a command runs: move it to the background (/tasks lists them)
+  ctrl+b       while a command runs: move it to the background (/tasks lists them);
+               while Claude waits on a handoff: go on, its answer comes as a message
   /            commands   ·   @   files   ·   !cmd   run a shell command   ·   #note   add to ./CLAUDE.md
   /resume [name]  reopen a session   ·   /rename name   ·   /branch   ·   /clear
   /retry          Claude's last reply again   ·   /rewind (esc esc)   back to an earlier prompt, or a new tab from there
@@ -7180,5 +7190,25 @@ mod bench {
         }
         times.sort();
         eprintln!("a frame while resizing: median {:?}, slowest {:?}", times[times.len() / 2], times[times.len() - 1]);
+    }
+}
+
+#[cfg(test)]
+mod handoff_key_tests {
+    use super::*;
+    use crate::config::Account;
+
+    #[test]
+    fn ctrl_b_while_claude_waits_on_a_handoff_stops_the_wait() {
+        let a = Account { name: "personal".into(), config_dir: None, work: false };
+        let mut p = Pane::bare(Session::new(a, "/tmp".into(), "true".into(), std::sync::Arc::new(|| {})), std::sync::Arc::new(|| {}));
+        let ctrl = Mods { ctrl: true, ..Mods::default() };
+        p.s.busy = true;
+        p.s.blocks.push(Block::new(Kind::User, "go"));
+        let mut t = Block::new(Kind::Tool, "mcp__crud__ask_scratch");
+        (t.tool, t.tool_use_id) = (Some("mcp__crud__ask_scratch".into()), Some("t1".into()));
+        p.s.blocks.push(t);
+        p.s.blocks.push(Block::new(Kind::Sys, "⇄ sent"));
+        assert!(p.key(Key::Char('b'), ctrl).handoff_bg);
     }
 }

@@ -178,6 +178,15 @@ impl Conn {
         }
     }
 
+    /// Lines until both `f` and `g` have taken one (in either order, or the same line).
+    fn both(&mut self, what: &str, f: impl Fn(&Value) -> bool, g: impl Fn(&Value) -> bool) {
+        let (mut a, mut b) = (false, false);
+        while !(a && b) {
+            let v = self.next().unwrap_or_else(|| panic!("the host went before {what}"));
+            (a, b) = (a || f(&v), b || g(&v));
+        }
+    }
+
     fn ask(&mut self, mut v: Value) -> Value {
         self.n += 1;
         let id = 1000 + self.n;
@@ -514,6 +523,15 @@ fn told(v: &Value, tab: u64) -> Vec<Value> {
     v["lines"].as_array().into_iter().flatten().filter_map(|e| e.get("tell").cloned()).collect()
 }
 
+/// What a log line for tab `tab` says was sent to its engine: each user message's text.
+fn sent(v: &Value, tab: u64) -> Vec<String> {
+    if v["ev"] != "log" || v["tab"].as_u64() != Some(tab) {
+        return Vec::new();
+    }
+    let text = |c: &Value| c.as_str().map(String::from).or_else(|| Some(c.as_array()?.iter().filter_map(|p| p["text"].as_str()).collect()));
+    v["lines"].as_array().into_iter().flatten().filter(|e| e["i"]["type"] == "user").filter_map(|e| text(&e["i"]["message"]["content"])).collect()
+}
+
 /// A tool's result in a log line for tab `tab`: its text.
 fn tool_result(v: &Value, tab: u64) -> Option<String> {
     if v["ev"] != "log" || v["tab"].as_u64() != Some(tab) {
@@ -550,6 +568,22 @@ fn a_host_tabs_handoffs_are_handed_over_there_and_asked_in_its_windows() {
     let tabs = w.tabs();
     let s = tabs.iter().find(|t| t["tab"].as_u64() == Some(scratch)).expect("the scratch tab");
     assert_eq!((s["scratch"].as_bool(), s["account"].as_str(), s["title"].as_str()), (Some(true), Some("personal"), Some("Log count")));
+
+    // In the background: answered once handed over; its answer comes later as a message.
+    let (handed, answer) =
+        (|t: &str| t.starts_with("Handed over to scratch tab “Log count”"), "[The answer from scratch tab “Log count”, to the task handed over in the background (“count them again”)]\n\nok");
+    w.send(json!({"op": "send", "tab": tab, "line": message(r#"crud ask_scratch {"task": "count them again", "tab": "Log count", "background": true}"#)}));
+    w.both("handed over, then its answer", |v| tool_result(v, tab).is_some_and(|t| handed(&t)), |v| sent(v, tab).iter().any(|t| t == answer));
+    // Waited on, until the user says not to (Ctrl+B in the window).
+    w.send(json!({"op": "send", "tab": tab, "line": message(r#"crud ask_scratch {"task": "slow", "tab": "Log count"}"#)}));
+    w.until("waited on", |v| told(v, tab).iter().any(|e| e["Note"][1].as_str().is_some_and(|n| n.ends_with("(ctrl+b: don't wait)"))));
+    assert_eq!(w.ask(json!({"op": "background", "tab": tab}))["moved"], true);
+    w.both(
+        "handed over, then its slow answer",
+        |v| tool_result(v, tab).is_some_and(|t| handed(&t)),
+        |v| sent(v, tab).iter().any(|t| t.starts_with("[The answer from scratch tab “Log count”, to the task handed over in the background (“slow”)]")),
+    );
+    assert_eq!(w.ask(json!({"op": "background", "tab": tab}))["moved"], false);
 
     // ask_work: asked in the window (where to, then whether its answer goes back), answered there.
     w.send(json!({"op": "send", "tab": tab, "line": message(r#"crud ask_work {"task": "check the build"}"#)}));

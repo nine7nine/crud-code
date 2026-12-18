@@ -751,6 +751,12 @@ impl Host {
                     None => Some(json!({"ev": "handoff"})),
                 }
             }
+            // Ctrl+B in a window while Claude in tab `tab` waits on a handoff: it stops waiting.
+            "background" => {
+                t?;
+                let moved = self.handoffs.background(&mut self.tabs, tab);
+                Some(json!({"ev": "background", "moved": moved}))
+            }
             // /check typed in a window: run here, where the tab runs; its panel shared.
             "check" => {
                 let t = t?;

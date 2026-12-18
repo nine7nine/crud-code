@@ -74,7 +74,7 @@ static WORKING: Section = Section {
         (&["Ctrl+X Ctrl+K"], "stop the background agents (press it twice)"),
         (&["↑"], "on an empty prompt: take back what you sent, before Claude reads it"),
         (&["Esc", "Ctrl+C"], "stop the turn"),
-        (&["Ctrl+B"], "move a running command to the background (/tasks lists them)"),
+        (&["Ctrl+B"], "move a running command to the background (/tasks lists them), or stop waiting on a handoff (its answer comes as a message)"),
         (&["Esc"], "waiting for the plan's limit to reset: don't carry on by itself"),
     ],
 };
