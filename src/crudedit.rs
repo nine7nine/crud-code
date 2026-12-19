@@ -290,20 +290,11 @@ fn relay(asker: &Asker, tool: &str, mut args: Value) -> Result<Value, String> {
     if tool == WINDOW_TOOL {
         return Err("view_window isn't offered to a sandboxed tab: the window shows documents from outside its sandbox.".into());
     }
-    // Its paths checked before the app is started for them (when its tools are known).
-    let mut conn = None;
-    let schema = match schema(tool) {
-        Some(s) => s,
-        None => {
-            conn = Some(Conn::open(&asker.name, true)?);
-            schema(tool).ok_or_else(|| format!("Crud-Edit has no tool {tool}"))?
-        }
-    };
+    // Its paths checked by the schema of the app it goes to (learnt on connecting to an app
+    // not met yet), never one kept from before: a path a newer app marks is checked too.
+    let mut c = Conn::open(&asker.name, true)?;
+    let schema = schema(tool).ok_or_else(|| format!("Crud-Edit has no tool {tool}"))?;
     paths(p, &asker.home, asker.uid, &schema, &mut args)?;
-    let mut c = match conn {
-        Some(c) => c,
-        None => Conn::open(&asker.name, true)?,
-    };
     // The documents it may work on: those in its sandbox, and those it made.
     let listed = c.tool(LIST_TOOL, json!({}))?;
     let mut docs: Value = listed["content"][0]["text"].as_str().and_then(|t| serde_json::from_str(t).ok()).unwrap_or_else(|| json!({"documents": []}));
@@ -672,6 +663,15 @@ pub(super) mod tests {
         assert!(err(&call(&asker, "get_text", json!({"doc_id": 10}))).is_some());
         let before = calls.lock().unwrap().len();
         assert!(err(&call(&asker, "open_document", json!({"path": at("home/me/private/b.pdf")}))).unwrap().contains("can read"));
+        assert_eq!(calls.lock().unwrap().len(), before, "nothing reached the app");
+        // A list kept from an older app (its path unmarked) isn't what's checked by.
+        let marked = with_known(|k| k.tools.clone());
+        if let Ok(mut k) = KNOWN.lock() {
+            k.tools.iter_mut().for_each(|t| t["inputSchema"]["properties"]["path"] = json!({"type": "string"}));
+        }
+        *ASKED.lock().unwrap() = None;
+        assert!(err(&call(&asker, "open_document", json!({"path": at("home/me/private/b.pdf")}))).unwrap().contains("can read"));
+        assert_eq!(with_known(|k| k.tools.clone()), marked, "learnt again");
         assert_eq!(calls.lock().unwrap().len(), before, "nothing reached the app");
 
         // Its own: relayed with real paths; one it makes is its own after.
