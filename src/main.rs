@@ -600,6 +600,7 @@ fn main() {
         macro_seq: 0,
         macro_shells: std::collections::HashMap::new(),
         usage_asked: std::collections::HashMap::new(),
+        held_asks: Vec::new(),
         wheel_acc: 0.0,
         theme: a.theme.clone(),
         theme_fixed: std::env::args().any(|x| x == "--theme"),
@@ -1562,6 +1563,9 @@ struct App {
     macro_seq: u64,
     /// Each macro's terminal in a tab ((name, tab) → shell), kept for its next run.
     macro_shells: std::collections::HashMap<(String, u64), u64>,
+    /// ask_tab calls waiting for the host's tab they name, opened here for them, to catch up:
+    /// (the tab that asked, the call, the tab opened, when).
+    held_asks: Vec<(u64, session::McpCall, u64, Instant)>,
     /// When each account's plan usage (on each computer) was last asked for while idle.
     usage_asked: std::collections::HashMap<(Option<String>, String), Instant>,
     /// The wheel's leftover fraction of a step.
@@ -3890,6 +3894,7 @@ impl App {
             self.dirty = true;
         }
         self.relayed_asks();
+        self.open_asked();
         // Handoffs: new asks, cancellations, finished work turns.
         let open = self.handoffs.pump(&self.cfg, &mut self.panes, &self.mru);
         self.open_for_handoffs(open);
@@ -4363,6 +4368,77 @@ impl App {
             }
         }
         changed
+    }
+
+    /// ask_tab calls naming a host's tab that isn't open here (only listed): it's opened, behind,
+    /// and the call waits until the tab has caught up with its host (whether it's in a turn is
+    /// known then), then goes on as any.
+    fn open_asked(&mut self) {
+        let now = Instant::now();
+        // Caught up (its conversation's start heard), or new there (nothing to hear).
+        let ready = |p: &Pane, at: Instant| !p.s.session_id.is_empty() || now.duration_since(at) > Duration::from_secs(2);
+        let mut i = 0;
+        while i < self.held_asks.len() {
+            let (from, _, to, at) = &self.held_asks[i];
+            match (self.panes.iter().position(|p| p.id == *from), self.panes.iter().find(|p| p.id == *to)) {
+                (Some(f), Some(t)) if ready(t, *at) => {
+                    let (_, c, ..) = self.held_asks.remove(i);
+                    self.panes[f].s.mcp_calls.push(c);
+                }
+                // (The tab that asked is gone; or the one opened closed again: said as for any.)
+                (None, _) => drop(self.held_asks.remove(i)),
+                (Some(f), None) => {
+                    let (_, c, ..) = self.held_asks.remove(i);
+                    self.panes[f].s.mcp_calls.push(c);
+                }
+                _ => i += 1,
+            }
+        }
+        let mut open: Vec<(usize, session::McpCall, Arc<host::Remote>, u64, serde_json::Value)> = Vec::new();
+        for f in 0..self.panes.len() {
+            if !self.panes[f].s.mcp_calls.iter().any(|c| c.peer) {
+                continue;
+            }
+            let (from, account) = (self.panes[f].id, self.panes[f].s.account.name.clone());
+            for c in std::mem::take(&mut self.panes[f].s.mcp_calls) {
+                let name = c.tab.clone().unwrap_or_default();
+                let missing = c.peer && matches!(handoff::tab_named(&self.panes, from, &self.panes[f].s.account, &name), handoff::Found::None(_));
+                match self.host_tab_named(&account, &name).filter(|_| missing) {
+                    Some((r, tab, info)) => open.push((f, c, r, tab, info)),
+                    None => self.panes[f].s.mcp_calls.push(c),
+                }
+            }
+        }
+        for (f, c, r, tab, info) in open {
+            let from = self.panes[f].id;
+            self.open_host_tab(&r, tab, &info, false);
+            match self.panes.iter().find(|p| p.s.link().is_some_and(|l| Arc::ptr_eq(&l.remote, &r) && l.tab == tab)) {
+                Some(t) => self.held_asks.push((from, c, t.id, now)),
+                None => self.panes[f].s.mcp_calls.push(c),
+            }
+        }
+    }
+
+    /// A connected host's tab on `account`, not open here, that ask_tab's `name` names: its title,
+    /// or its title and the computer (`name@computer`).
+    fn host_tab_named(&self, account: &str, name: &str) -> Option<(Arc<host::Remote>, u64, serde_json::Value)> {
+        let is = |a: &str, b: &str| a.trim().eq_ignore_ascii_case(b.trim());
+        let mut hits = Vec::new();
+        for r in &self.hosts {
+            for t in r.tabs() {
+                let Some(tab) = t["tab"].as_u64() else { continue };
+                if t["account"] != account || self.panes.iter().any(|p| p.s.link().is_some_and(|l| Arc::ptr_eq(&l.remote, r) && l.tab == tab)) {
+                    continue;
+                }
+                let titled = |n: &str| ["title", "plain", "named"].iter().any(|k| t[*k].as_str().is_some_and(|x| is(x, n)));
+                let on = |c: &str| if r.local() { is(c, "here") || is(c, &host::own_name()) } else { is(c, &r.name()) };
+                if titled(name) || name.rsplit_once('@').is_some_and(|(n, c)| titled(n) && on(c)) {
+                    hits.push((r.clone(), tab, t.clone()));
+                }
+            }
+        }
+        // (Two of that name: the call says which, from the open ones.)
+        if hits.len() == 1 { hits.pop() } else { None }
     }
 
     /// ask_tab calls hosts handed over (naming tabs they don't have): each the call of the tab
