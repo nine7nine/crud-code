@@ -75,6 +75,7 @@ mod session;
 mod sessions;
 mod settings;
 mod shadow;
+mod share;
 mod sidebar;
 mod sprites;
 mod statusline;
@@ -1360,6 +1361,7 @@ fn prepare(s: &mut Session, cfg: &config::Config) {
     }
     s.handoff_tool = !s.account.is_work() && handoff::available(cfg);
     s.scratch_tool = true;
+    s.tab_tool = true;
     s.about_tool = true;
     s.suggestions = cfg.prompt_suggestions;
     s.session_names = cfg.session_names;
@@ -3198,7 +3200,7 @@ impl App {
             Session::new(a, cwd, self.bin.clone(), self.waker.clone())
         };
         // (Its handoffs are its host's: what they ask comes from there.)
-        (s.handoff_tool, s.scratch_tool) = (false, false);
+        (s.handoff_tool, s.scratch_tool, s.tab_tool) = (false, false, false);
         s.attach(r.link(tab));
         // A scratch chat there: kept or deleted there.
         s.scratch = info["scratch"] == true;
@@ -3878,6 +3880,7 @@ impl App {
         }
         // Sandboxes asking for links and windows.
         self.pump_doors();
+        self.relayed_asks();
         // Handoffs: new asks, cancellations, finished work turns.
         let open = self.handoffs.pump(&self.cfg, &mut self.panes, &self.mru);
         self.open_for_handoffs(open);
@@ -4309,6 +4312,47 @@ impl App {
         match how {
             Ok(()) => p.s.note(session::Kind::Sys, format!("✓ /crud {} done", r.name)),
             Err(e) => p.s.note(session::Kind::Error, format!("✗ /crud {} stopped: {e}", r.name)),
+        }
+    }
+
+    /// ask_tab calls hosts handed over (naming tabs they don't have): each the call of the tab
+    /// here showing the one that asked, for the handoffs (answered through its host); or, no tab
+    /// here showing it, refused back there.
+    fn relayed_asks(&mut self) {
+        for r in &self.hosts {
+            for (tab, c) in r.take_asks() {
+                let at = self.panes.iter().position(|p| p.s.link().is_some_and(|l| l.tab == tab && Arc::ptr_eq(&l.remote, r)));
+                let (request_id, rpc_id) = (c["request_id"].as_str().unwrap_or("").to_string(), c["rpc_id"].clone());
+                let call = |p: &ui::Pane| -> Result<session::McpCall, String> {
+                    let (tab, task, files, background) = session::tab_call(&c)?;
+                    Ok(session::McpCall {
+                        request_id: request_id.clone(),
+                        rpc_id: rpc_id.clone(),
+                        task,
+                        tab: Some(tab),
+                        engine: p.s.engine_gen,
+                        background,
+                        peer: true,
+                        files,
+                        relayed: true,
+                        ..Default::default()
+                    })
+                };
+                match at {
+                    Some(i) => match call(&self.panes[i]) {
+                        Ok(c) => self.panes[i].s.mcp_calls.push(c),
+                        Err(why) => {
+                            let c = session::McpCall { request_id, rpc_id, relayed: true, ..Default::default() };
+                            self.panes[i].s.mcp_result(&c, &why, true);
+                        }
+                    },
+                    // (Closed here meanwhile.)
+                    None => {
+                        let rpc = serde_json::json!({"jsonrpc": "2.0", "id": rpc_id, "result": {"content": [{"type": "text", "text": "The Crud-Code window it was handed to doesn't show this tab any more: ask again."}], "isError": true}});
+                        r.send_line(tab, &protocol::mcp_reply(&request_id, rpc));
+                    }
+                }
+            }
         }
     }
 

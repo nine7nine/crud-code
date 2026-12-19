@@ -240,6 +240,7 @@ pub const TOOLS: &[&str] = &[
     "lookup",
     "crud_code",
     "ask_scratch",
+    "ask_tab",
 ];
 
 /// One's own theme's colours (`custom_theme`).

@@ -9,6 +9,10 @@
 //! - **The `ask_scratch` tool**: the task goes to a new scratch tab on the asking tab's own
 //!   account (Claude Code asks for the call as for any tool), or one open that it names, and its
 //!   answer comes straight back.
+//! - **The `ask_tab` tool**: the task goes to an open tab of the same account that it names, on
+//!   this computer or another's host, with files if it has any (crate::share copies them there
+//!   first), and its answer comes straight back. A host's tab naming one it doesn't have is
+//!   handed to the window showing it, which has the others.
 //!
 //! Only the user sends between accounts: Claude's only tool for it goes personal → work, so a
 //! work engine has no way to reach personal on its own. An answer coming into a work tab from
@@ -17,6 +21,7 @@
 //! approves: an open tab, a folder, or a new scratch tab; never in another account's folder.
 
 use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::SystemTime;
 
 use serde_json::{Value, json};
@@ -30,6 +35,8 @@ use crate::ui::{AskKind, HandoffAsk, Pane};
 enum State {
     /// Waiting for the user to let the task go (and pick where).
     AskOut,
+    /// Its files on their way to the tab it goes to.
+    Copying,
     /// Running in the work tab.
     Running,
     /// Work answered; waiting for the user to let the answer back.
@@ -63,7 +70,20 @@ impl Handoff {
     fn scratch(&self) -> bool {
         self.call.as_ref().is_some_and(|c| c.scratch)
     }
+
+    /// ask_tab's: to a tab it named.
+    fn peer(&self) -> bool {
+        self.call.as_ref().is_some_and(|c| c.peer)
+    }
+
+    /// On the asking tab's own account, which Claude Code let go: its answer comes straight back.
+    fn own(&self) -> bool {
+        self.scratch() || self.peer()
+    }
 }
+
+/// Files copied (or not), for handoff `id`: what's said of them, or why they didn't go.
+type Carried = (u64, Result<String, String>);
 
 struct Handoff {
     id: u64,
@@ -94,6 +114,7 @@ pub struct Handoffs {
     next: u64,
     /// A tab to switch to (the user chose "send and show it"; u64::MAX: the tab being opened).
     pub switch_to: Option<u64>,
+    carried: (Sender<Carried>, Receiver<Carried>),
 }
 
 fn state_dir() -> PathBuf {
@@ -196,6 +217,69 @@ fn scratch_named<'a, T: Tab>(panes: &'a [T], mru: &[u64], from: u64, account: &A
     })
 }
 
+/// What ask_tab's name finds among the open tabs.
+pub enum Found<'a, T> {
+    One(&'a T),
+    /// More than one: which (said back).
+    Many(String),
+    /// None (said back, with the ones open).
+    None(String),
+}
+
+/// The open tab on `account` (not tab `from`) that `name` names: its title, or its title and the
+/// computer it's on (`name@computer`; `here` is the computer this runs on).
+pub fn tab_named<'a, T: Tab>(panes: &'a [T], from: u64, account: &Account, name: &str) -> Found<'a, T> {
+    let open: Vec<&T> = panes.iter().filter(|p| p.id() != from && p.s().account.name == account.name).collect();
+    let name = name.trim();
+    let here = crate::host::own_name();
+    let is = |a: &str, b: &str| a.trim().eq_ignore_ascii_case(b.trim());
+    let titled = |p: &T, n: &str| [p.s().own_title(), p.s().plain_title()].iter().any(|t| is(t, n));
+    let on = |p: &T, c: &str| match &p.s().remote_name {
+        Some(r) => is(r, c),
+        None => is(c, "here") || is(c, &here),
+    };
+    let mut hits: Vec<&T> = open.iter().copied().filter(|p| titled(p, name)).collect();
+    if hits.is_empty()
+        && let Some((n, c)) = name.rsplit_once('@')
+    {
+        hits = open.iter().copied().filter(|p| titled(p, n) && on(p, c)).collect();
+    }
+    let shown = |p: &T| format!("“{}”", p.s().title());
+    match hits.as_slice() {
+        [one] => Found::One(one),
+        [] if open.is_empty() => Found::None(format!("No tab named “{name}” is open on this account (no other tab is).")),
+        [] => Found::None(format!("No tab named “{name}” is open on this account. Open ones: {}.", open.iter().map(|p| shown(p)).collect::<Vec<_>>().join(", "))),
+        many => Found::Many(format!("{} open tabs are named “{name}”: {}. Name one as name@computer.", many.len(), many.iter().map(|p| shown(p)).collect::<Vec<_>>().join(", "))),
+    }
+}
+
+/// The tab ask_tab named, if a task can go there now; else why not.
+fn peer_target<'a, T: Tab>(panes: &'a [T], from: u64, account: &Account, name: &str) -> Result<&'a T, String> {
+    match tab_named(panes, from, account, name) {
+        Found::One(p) if !p.s().alive => Err(format!("“{}” has no engine running.", p.s().title())),
+        // (Each waiting on the other would wait for ever.)
+        Found::One(p) if p.s().handing_off() => Err(format!("“{}” is waiting on a handoff of its own: ask again when it's done.", p.s().title())),
+        Found::One(p) => Ok(p),
+        Found::Many(why) | Found::None(why) => Err(why),
+    }
+}
+
+/// Where a tab's files are read or written: a host's tab over its link (its sandbox there), or
+/// here.
+fn source<T: Tab>(p: &T) -> crate::share::Source {
+    match p.s().link() {
+        Some(l) => crate::share::Source::Away(l.remote.clone(), l.tab),
+        None => crate::share::Source::Here(p.s().sandbox.clone().map(Box::new)),
+    }
+}
+
+fn dest<T: Tab>(p: &T) -> crate::share::Dest {
+    match p.s().link() {
+        Some(l) => crate::share::Dest::Away(l.remote.clone(), l.tab),
+        None => crate::share::Dest::Here(p.s().cwd.clone(), p.s().sandbox.clone().map(Box::new)),
+    }
+}
+
 /// How a target reads in the picker: which account, folder and tab, and what that tab is about.
 fn label<T: Tab>(t: &Target, panes: &[T]) -> String {
     match t {
@@ -222,7 +306,7 @@ impl Handoffs {
     pub fn new() -> Handoffs {
         // Ids are unique across runs too (the audit log outlives the window): start at the clock.
         let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(1);
-        Handoffs { list: Vec::new(), next: now, switch_to: None }
+        Handoffs { list: Vec::new(), next: now, switch_to: None, carried: channel() }
     }
 
     /// Where a task can go, and which one is the default. Claude's (`Who::Tool`): the open work
@@ -330,7 +414,7 @@ impl Handoffs {
     /// the user's own `/send`; for Claude's `ask_work`, as the settings say; never for a scratch
     /// tab's (the same account's).
     fn must_ask(cfg: &Config, h: &Handoff) -> bool {
-        !h.scratch() && (h.call.is_none() || cfg.handoff.approve_back)
+        !h.own() && (h.call.is_none() || cfg.handoff.approve_back)
     }
 
     fn get(&self, id: u64) -> Option<&Handoff> {
@@ -405,6 +489,22 @@ impl Handoffs {
             let calls = std::mem::take(&mut panes[i].s_mut().mcp_calls);
             for call in calls {
                 let from = (panes[i].id(), panes[i].s().account.clone());
+                // Another open tab, named: sent now (Claude Code asked for the call).
+                if call.peer {
+                    let name = call.tab.clone().unwrap_or_default();
+                    let to = match peer_target(panes, from.0, &from.1, &name) {
+                        Ok(p) => vec![Target::Tab(p.id(), p.s().account.clone(), p.s().cwd.clone())],
+                        Err(why) => {
+                            panes[i].s_mut().mcp_result(&call, &why, true);
+                            continue;
+                        }
+                    };
+                    let id = self.add(from, call.task.clone(), Some(call), to, 0);
+                    let h = self.get(id).unwrap();
+                    audit("requested", h, Some(panes[i].s()), json!({"task": h.task, "tab": name, "files": h.call.as_ref().map(|c| c.files.clone())}));
+                    open.extend(self.send(id, 0, panes, false));
+                    continue;
+                }
                 // A scratch tab: on this tab's account, sent now (Claude Code asked for the call); a
                 // new one, or one open that it names.
                 if call.scratch {
@@ -473,6 +573,22 @@ impl Handoffs {
                 audit("cancelled", self.get(hid).unwrap(), Some(p.s()), json!({"why": why}));
             }
         }
+        // Files that went (or didn't): the task follows them.
+        while let Ok((id, r)) = self.carried.1.try_recv() {
+            let Some(h) = self.list.iter_mut().find(|h| h.id == id && h.state == State::Copying) else { continue };
+            match (r, h.to) {
+                (Ok(said), Some(to)) if panes.iter().any(|p| p.id() == to) => {
+                    h.task = format!("{}\n\n{said}", h.task);
+                    self.started(id, panes, to);
+                }
+                (r, _) => {
+                    let why = r.err().unwrap_or_else(|| "The tab it went to was closed before its files got there.".into());
+                    h.answer = Some((format!("The files didn't go, so neither did the task: {why}"), true));
+                    h.state = State::AskBack;
+                    self.arrived(cfg, id, panes);
+                }
+            }
+        }
         // Work turns that finished.
         for i in 0..panes.len() {
             let done = std::mem::take(&mut panes[i].s_mut().tagged_done);
@@ -510,7 +626,7 @@ impl Handoffs {
             if !live.contains(&h.from) {
                 h.state = State::Done;
                 audit("abandoned", h, None, json!({"why": "the tab that sent it was closed"}));
-            } else if h.state == State::Running && h.to.is_some_and(|t| !live.contains(&t)) {
+            } else if matches!(h.state, State::Running | State::Copying) && h.to.is_some_and(|t| !live.contains(&t)) {
                 h.answer = Some(("The tab it went to was closed before it finished.".into(), true));
                 h.state = State::AskBack;
                 lost.push(h.id);
@@ -537,10 +653,11 @@ impl Handoffs {
             p.s_mut().tell(Event::Note(if err { Kind::Error } else { Kind::Assistant }, format!("**From {who}** ({whence}):\n\n{text}")));
             p.s_mut().tell(Event::Notice(format!("{who} answered"), text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").chars().take(140).collect()));
         }
-        // (A scratch tab's goes back whole, as it is, even when it didn't finish cleanly.)
-        let scratch = h.scratch();
-        if scratch || (!ask && !err) {
-            let choice = if scratch || cfg.handoff.return_full { 0 } else { 1 };
+        // (A scratch tab's, or another tab's it named, goes back whole, as it is, even when it
+        // didn't finish cleanly.)
+        let own = h.own();
+        if own || (!ask && !err) {
+            let choice = if own || cfg.handoff.return_full { 0 } else { 1 };
             self.give_back(id, choice, panes);
         }
     }
@@ -676,10 +793,21 @@ impl Handoffs {
         }
         match t {
             Target::Tab(tab, ..) if panes.iter().any(|p| p.id() == tab) => {
-                self.started(id, panes, tab);
+                let files = h.call.as_ref().map(|c| c.files.clone()).unwrap_or_default();
+                if files.is_empty() {
+                    self.started(id, panes, tab);
+                } else {
+                    self.carry(id, panes, from, tab, files);
+                }
                 if show {
                     self.switch_to = Some(tab);
                 }
+                None
+            }
+            // (ask_tab's tab, closed meanwhile: not opened again, maybe on another computer.)
+            // (Found closed by the next pump, and said back.)
+            Target::Tab(tab, ..) if h.peer() => {
+                h.to = Some(tab);
                 None
             }
             Target::Tab(_, a, f) | Target::Folder(a, f) => {
@@ -692,17 +820,42 @@ impl Handoffs {
         }
     }
 
+    /// Handoff `id`'s files, from tab `from` to tab `to`, on a thread; the task follows them (see
+    /// `pump`).
+    fn carry<T: Tab>(&mut self, id: u64, panes: &mut [T], from: u64, to: u64, files: Vec<String>) {
+        let (Some(f), Some(t)) = (panes.iter().find(|p| p.id() == from), panes.iter().find(|p| p.id() == to)) else { return };
+        let (src, dst, wake) = (source(f), dest(t), f.s().waker());
+        let away = !matches!((&src, &dst), (crate::share::Source::Here(_), crate::share::Dest::Here(..)));
+        let to_where = t.s().title();
+        let Some(h) = self.list.iter_mut().find(|h| h.id == id) else { return };
+        (h.state, h.to) = (State::Copying, Some(to));
+        let tx = self.carried.0.clone();
+        let n = files.len();
+        std::thread::spawn(move || {
+            let r = crate::share::carry(&src, &dst, &files).map(|put| crate::share::said(&put, away));
+            let _ = tx.send((id, r));
+            wake();
+        });
+        if let Some(p) = tab_by_id(panes, from) {
+            let what = if n == 1 { "its file".to_string() } else { format!("its {n} files") };
+            p.s_mut().tell(Event::Note(Kind::Sys, format!("⇄ {} {what} to “{to_where}”…", if away { "copying" } else { "handing over" })));
+        }
+    }
+
     /// The work tab for handoff `id` exists (tab `to`): give it the task.
     pub fn started<T: Tab>(&mut self, id: u64, panes: &mut [T], to: u64) {
         let Some(h) = self.list.iter_mut().find(|h| h.id == id) else { return };
         h.to = Some(to);
         h.state = State::Running;
-        let (from, task, tool, from_name, scratch) = (h.from, h.task.clone(), h.call.is_some(), h.from_account.name.clone(), h.scratch());
+        let (from, task, tool, from_name, scratch, peer) = (h.from, h.task.clone(), h.call.is_some(), h.from_account.name.clone(), h.scratch(), h.peer());
         let from_where = panes.iter().position(|p| p.id() == from).map(|i| named(panes, i)).unwrap_or_default();
         let to_where = panes.iter().position(|p| p.id() == to).map(|i| named(panes, i)).unwrap_or_default();
+        let asker = panes.iter().find(|p| p.id() == from).map(|p| p.s().title()).unwrap_or_default();
         if let Some(w) = tab_by_id(panes, to) {
             w.s_mut().tell(Event::Note(Kind::Sys, format!("⇄ {} from your {from_where}; its answer goes back there", if tool { "task" } else { "message" })));
-            let head = if scratch {
+            let head = if peer {
+                format!("[A task from my “{asker}” Claude Code tab, handed over via Crud-Code. Reply with the complete answer; it is returned to that tab.]")
+            } else if scratch {
                 "[A task handed over from another of my Claude Code conversations via Crud-Code. Reply with the complete answer; it is returned to that conversation.]".to_string()
             } else if tool {
                 "[Handed over from my personal Claude Code session via Crud-Code. Reply with the complete answer; it is returned to that session.]".to_string()
@@ -737,7 +890,7 @@ impl Handoffs {
     /// Claude in tab `from` stops waiting on its handoffs running (the user's Ctrl+B): each call
     /// is answered now, and its answer comes later as a message. False if none was waited on.
     pub fn background<T: Tab>(&mut self, panes: &mut [T], from: u64) -> bool {
-        let ids: Vec<u64> = self.list.iter().filter(|h| h.from == from && h.state == State::Running && h.call.is_some() && !h.bg).map(|h| h.id).collect();
+        let ids: Vec<u64> = self.list.iter().filter(|h| h.from == from && matches!(h.state, State::Running | State::Copying) && h.call.is_some() && !h.bg).map(|h| h.id).collect();
         let mut any = false;
         for id in ids {
             any |= self.go_background(id, panes);
@@ -747,12 +900,15 @@ impl Handoffs {
 
     /// Handoff `id`'s call answered now: the task's on its way, its answer comes as a message.
     fn go_background<T: Tab>(&mut self, id: u64, panes: &mut [T]) -> bool {
-        let Some(h) = self.list.iter_mut().find(|h| h.id == id && h.state == State::Running && !h.bg) else { return false };
+        let Some(h) = self.list.iter_mut().find(|h| h.id == id && matches!(h.state, State::Running | State::Copying) && !h.bg) else { return false };
         let Some(call) = h.call.clone() else { return false };
         h.bg = true;
         let (from, to) = (h.from, h.to);
         let name = to.and_then(|t| panes.iter().find(|p| p.id() == t)).map(|p| p.s().own_title());
         let text = match (call.scratch, &name) {
+            _ if call.peer => {
+                format!("Handed over to “{}”: it works on it in the background, and its answer comes to this conversation as a message when it's done.", name.clone().unwrap_or_default())
+            }
             (true, Some(n)) => format!("Handed over to scratch tab “{n}”: it works on it in the background, and its answer comes to this conversation as a message when it's done."),
             (true, None) => "Handed over to a new scratch tab: it works on it in the background, and its answer comes to this conversation as a message when it's done.".to_string(),
             (false, _) => "Handed over to the work session: it works on it in the background, and its answer comes to this conversation as a message when it's done.".to_string(),
@@ -795,6 +951,7 @@ impl Handoffs {
             Some(call) if h.bg => {
                 let name = h.to.and_then(|t| panes.iter().find(|q| q.id() == t)).map(|t| t.s().own_title());
                 let whence = match (call.scratch, name) {
+                    (_, Some(n)) if call.peer => format!("tab “{n}”"),
                     (true, Some(n)) => format!("scratch tab “{n}”"),
                     (true, None) => "the scratch tab".to_string(),
                     (false, _) => "the work session".to_string(),
@@ -819,9 +976,14 @@ impl Handoffs {
                 {
                     body = format!("[Scratch tab “{}”]\n\n{body}", t.s().own_title());
                 }
+                let peer = h.to.and_then(|t| panes.iter().find(|q| q.id() == t)).map(|t| t.s().title()).filter(|_| call.peer);
                 let Some(p) = tab_by_id(panes, h.from) else { return };
                 p.s_mut().mcp_result(call, &body, is_err);
-                let whence = if call.scratch { "the scratch tab" } else { "work" };
+                let whence = match &peer {
+                    Some(n) => format!("“{n}”"),
+                    None if call.scratch => "the scratch tab".into(),
+                    None => "work".into(),
+                };
                 p.s_mut().tell(Event::Note(Kind::Sys, format!("⇄ returned {what} from {whence} ({} chars)", if choice >= 2 { 0 } else { out.chars().count() })));
             }
             None if choice < 2 => {
@@ -942,6 +1104,7 @@ mod tests {
             tab: None,
             engine: 0,
             background: false,
+            ..Default::default()
         };
         panes[0].s.mcp_calls.push(call);
         let mut h = Handoffs::new();
@@ -987,7 +1150,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let mut panes = vec![tab("personal", false, "/tmp"), tab("work", true, "/tmp")];
         panes[0].s.sink = Some(Vec::new());
-        let call = McpCall { request_id: "r1".into(), rpc_id: json!(1), task: "look".into(), folder: None, scratch: false, model: None, topic: None, tab: None, engine: 0, background: false };
+        let call = McpCall {
+            request_id: "r1".into(),
+            rpc_id: json!(1),
+            task: "look".into(),
+            folder: None,
+            scratch: false,
+            model: None,
+            topic: None,
+            tab: None,
+            engine: 0,
+            background: false,
+            ..Default::default()
+        };
         panes[0].s.mcp_calls.push(call);
         let mut h = Handoffs::new();
         h.pump(&cfg, &mut panes, &[]);
@@ -1000,7 +1175,19 @@ mod tests {
         assert!(panes[0].handoff.is_none() && h.list.is_empty() && !h.asking(id, AskKind::Out));
         assert!(panes[0].s.blocks.iter().any(|b| b.text.starts_with("⇄ handoff cancelled (the engine started again)")));
         // One called by the engine running now goes on.
-        let call = McpCall { request_id: "r2".into(), rpc_id: json!(2), task: "look".into(), folder: None, scratch: false, model: None, topic: None, tab: None, engine: 1, background: false };
+        let call = McpCall {
+            request_id: "r2".into(),
+            rpc_id: json!(2),
+            task: "look".into(),
+            folder: None,
+            scratch: false,
+            model: None,
+            topic: None,
+            tab: None,
+            engine: 1,
+            background: false,
+            ..Default::default()
+        };
         panes[0].s.mcp_calls.push(call);
         h.pump(&cfg, &mut panes, &[]);
         h.pump(&cfg, &mut panes, &[]);
@@ -1035,6 +1222,7 @@ mod tests {
             tab: None,
             engine: 0,
             background: true,
+            ..Default::default()
         };
         panes[0].s.mcp_calls.push(call);
         let mut h = Handoffs::new();
@@ -1087,6 +1275,7 @@ mod tests {
             tab: None,
             engine: 0,
             background: false,
+            ..Default::default()
         };
         // Asked, sent (the user approves), and waited on.
         panes[0].s.mcp_calls.push(call(1));
@@ -1145,6 +1334,7 @@ mod tests {
             tab: Some(tab.into()),
             engine: 0,
             background: false,
+            ..Default::default()
         };
         let mut h = Handoffs::new();
         // Named (in any case): the task goes on there, no new tab.
@@ -1169,5 +1359,97 @@ mod tests {
         assert_eq!(summary("one\ntwo\n\nthree"), "one\ntwo");
         let long = "x".repeat(500);
         assert_eq!(summary(&long).chars().count(), 398);
+    }
+
+    #[test]
+    fn ask_tab_goes_to_the_tab_named_and_its_answer_comes_straight_back() {
+        let cfg = Config::load_from(Path::new("/nonexistent/config.json"));
+        let mut panes = vec![tab("personal", false, "/tmp/crud-edit"), tab("personal", false, "/tmp/teams-sdl-cef"), tab("work", true, "/tmp/acme")];
+        for p in &mut panes {
+            (p.s.sink, p.s.alive) = (Some(Vec::new()), true);
+        }
+        panes[1].s.remote_name = Some("Arch-AMD".into());
+        let call = |tab: &str, files: Vec<String>| McpCall { request_id: "r1".into(), rpc_id: json!(4), task: "read the log".into(), tab: Some(tab.into()), peer: true, files, ..Default::default() };
+        let mut h = Handoffs::new();
+        // Not another account's, nor a name that's not open: said back, naming the open ones.
+        panes[0].s.mcp_calls.push(call("acme", Vec::new()));
+        h.pump(&cfg, &mut panes, &[]);
+        assert_eq!(result(&sent(&panes[0]).0), ("No tab named “acme” is open on this account. Open ones: “teams-sdl-cef@Arch-AMD”.".into(), true));
+        // By its name, as the sidebar shows it, or with its computer.
+        for name in ["TEAMS-sdl-cef", "teams-sdl-cef@arch-amd"] {
+            panes[0].s.mcp_calls.push(call(name, Vec::new()));
+            assert!(h.pump(&cfg, &mut panes, &[]).is_empty(), "no tab opened");
+            let id = h.list[0].id;
+            let (_, users) = sent(&panes[1]);
+            assert!(users.last().unwrap().contains("[A task from my “crud-edit” Claude Code tab, handed over via Crud-Code."), "{users:?}");
+            assert!(panes[0].s.blocks.iter().any(|b| b.text.starts_with("⇄ sent to personal · teams-sdl-cef@Arch-AMD, tab 2; waiting")));
+            // Its answer, whole, as the result (no question in between).
+            panes[1].s.tagged_done.push((id, "it's a TLS error\n\nat 13:29".into(), false));
+            h.pump(&cfg, &mut panes, &[]);
+            assert!(panes[0].handoff.is_none() && h.list.is_empty());
+            assert_eq!(result(&sent(&panes[0]).0), ("it's a TLS error\n\nat 13:29".into(), false));
+        }
+        // Two of that name: said which.
+        panes[2].s.account = panes[0].s.account.clone();
+        panes[2].s.cwd = "/srv/teams-sdl-cef".into();
+        panes[0].s.mcp_calls.push(call("teams-sdl-cef", Vec::new()));
+        h.pump(&cfg, &mut panes, &[]);
+        assert_eq!(result(&sent(&panes[0]).0), ("2 open tabs are named “teams-sdl-cef”: “teams-sdl-cef@Arch-AMD”, “teams-sdl-cef”. Name one as name@computer.".into(), true));
+        // One waiting on a handoff of its own (maybe this one's) would wait for ever.
+        let mut asking = crate::session::Block::new(Kind::Tool, "mcp__crud__ask_tab");
+        (asking.tool, asking.tool_use_id) = (Some("mcp__crud__ask_tab".into()), Some("t1".into()));
+        panes[1].s.blocks.push(asking);
+        panes[0].s.mcp_calls.push(call("teams-sdl-cef@Arch-AMD", Vec::new()));
+        h.pump(&cfg, &mut panes, &[]);
+        assert_eq!(result(&sent(&panes[0]).0), ("“teams-sdl-cef@Arch-AMD” is waiting on a handoff of its own: ask again when it's done.".into(), true));
+    }
+
+    #[test]
+    fn ask_tabs_files_go_first_and_the_task_says_where_they_are() {
+        let cfg = Config::load_from(Path::new("/nonexistent/config.json"));
+        let dir = std::env::temp_dir().join(format!("crud-ask-tab-files-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (here, there) = (dir.join("crud-edit"), dir.join("teams"));
+        std::fs::create_dir_all(&here).unwrap();
+        std::fs::create_dir_all(&there).unwrap();
+        std::fs::write(here.join("net.log"), "x".repeat(3000)).unwrap();
+        let mut panes = vec![tab("personal", false, &here.to_string_lossy()), tab("personal", false, &there.to_string_lossy())];
+        for p in &mut panes {
+            (p.s.sink, p.s.alive) = (Some(Vec::new()), true);
+        }
+        // The tab it goes to doesn't see the file (its sandbox): it's put in its inbox.
+        panes[1].s.sandbox =
+            Some(crate::sandbox::Policy { kind: crate::sandbox::Kind::Hide, rw: Vec::new(), ro: Vec::new(), hide: vec![here.clone()], gpg: None, home: None, shared: Default::default() });
+        let file = here.join("net.log").to_string_lossy().into_owned();
+        let call = |files: Vec<String>| McpCall { request_id: "r1".into(), rpc_id: json!(4), task: "read it".into(), tab: Some("teams".into()), peer: true, files, ..Default::default() };
+        panes[0].s.mcp_calls.push(call(vec![file.clone()]));
+        let mut h = Handoffs::new();
+        h.pump(&cfg, &mut panes, &[]);
+        assert!(panes[0].s.blocks.iter().any(|b| b.text == "⇄ handing over its file to “teams”…"));
+        assert!(sent(&panes[1]).1.is_empty(), "the task waits for its file");
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while sent(&panes[1]).1.is_empty() {
+            assert!(std::time::Instant::now() < until, "the file never went");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            h.pump(&cfg, &mut panes, &[]);
+        }
+        let inbox = there.join(crate::share::INBOX).join("net.log");
+        assert_eq!(std::fs::read_to_string(&inbox).unwrap().len(), 3000);
+        let task = sent(&panes[1]).1.pop().unwrap();
+        assert!(task.contains(&format!("read it\\n\\nFiles sent with it:\\n- {} (3 KB)", inbox.display())), "{task}");
+        // One that isn't there: nothing goes, and Claude's told why.
+        let id = h.list[0].id;
+        panes[1].s.tagged_done.push((id, "ok".into(), false));
+        h.pump(&cfg, &mut panes, &[]);
+        panes[0].s.mcp_calls.push(call(vec![format!("{file}-gone")]));
+        h.pump(&cfg, &mut panes, &[]);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !h.list.is_empty() {
+            assert!(std::time::Instant::now() < until, "never said back");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            h.pump(&cfg, &mut panes, &[]);
+        }
+        assert_eq!(result(&sent(&panes[0]).0), (format!("The files didn't go, so neither did the task: {file}-gone: not found"), true));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

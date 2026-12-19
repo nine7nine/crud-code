@@ -612,6 +612,21 @@ impl Host {
                 self.later(c, v, move || crate::pics::serve(&q).unwrap_or_default());
                 None
             }
+            // A file a tab here hands to a tab elsewhere (ask_tab's files): a piece of it, as the
+            // tab's sandbox sees it.
+            "get" => {
+                let Some(t) = t else { return Some(json!({"ev": "error", "error": "that tab is gone"})) };
+                let (q, sandbox) = (v.clone(), t.s.sandbox.clone());
+                self.later(c, v, move || crate::share::serve_get(&q, sandbox.as_ref()));
+                None
+            }
+            // One handed to a tab here: a piece of it, into its folder's inbox.
+            "put" => {
+                let Some(t) = t else { return Some(json!({"ev": "error", "error": "that tab is gone"})) };
+                let (q, dir) = (v.clone(), t.s.cwd.clone());
+                self.later(c, v, move || crate::share::serve_put(&q, &dir));
+                None
+            }
             // A folder's subfolders (a path typed on the New tab page), or its entries (@ there).
             "ls" => Some(crate::place::ls_answer(v)),
             // The Claude sessions running here, on each account (this host's tabs said so).
@@ -1093,6 +1108,39 @@ impl Host {
         }
     }
 
+    /// ask_tab calls naming a tab this host doesn't have: handed to the window showing the tab
+    /// that asked (the newest), which has the others; or why not.
+    fn relay_asks(&mut self) {
+        let mut out = Vec::new();
+        for i in 0..self.tabs.len() {
+            if !self.tabs[i].s.mcp_calls.iter().any(|c| c.peer) {
+                continue;
+            }
+            let (id, account) = (self.tabs[i].id, self.tabs[i].s.account.clone());
+            let calls = std::mem::take(&mut self.tabs[i].s.mcp_calls);
+            for c in calls {
+                let name = c.tab.clone().unwrap_or_default();
+                let why = match crate::handoff::tab_named(&self.tabs, id, &account, &name) {
+                    crate::handoff::Found::None(why) if c.peer => why,
+                    _ => {
+                        self.tabs[i].s.mcp_calls.push(c);
+                        continue;
+                    }
+                };
+                match self.tabs[i].subs.iter().rev().find(|s| self.tells.contains(s)) {
+                    Some(&conn) => out.push((
+                        conn,
+                        json!({"ev": "ask_tab", "tab": id, "call": {"request_id": c.request_id, "rpc_id": c.rpc_id, "task": c.task, "tab": name, "files": c.files, "background": c.background}}),
+                    )),
+                    None => self.tabs[i].s.mcp_result(&c, &format!("{why} (Tabs on other computers are reached through a Crud-Code window showing this tab, and none is.)"), true),
+                }
+            }
+        }
+        for (conn, v) in out {
+            self.say(conn, &v);
+        }
+    }
+
     fn pump(&mut self) {
         for t in &mut self.tabs {
             t.s.pump();
@@ -1108,18 +1156,19 @@ impl Host {
             }
         }
         // A tab shown only in windows from before Crud-Code was updated here: they can't show
-        // ask_work's questions, so Claude's told why rather than left waiting. (ask_scratch asks
-        // nothing.)
+        // ask_work's questions, so Claude's told why rather than left waiting. (ask_scratch and
+        // ask_tab ask nothing.)
         for t in &mut self.tabs {
-            if t.s.mcp_calls.iter().all(|c| c.scratch) || t.subs.is_empty() || t.subs.iter().any(|c| self.tells.contains(c)) {
+            if t.s.mcp_calls.iter().all(|c| c.scratch || c.peer) || t.subs.is_empty() || t.subs.iter().any(|c| self.tells.contains(c)) {
                 continue;
             }
-            let (keep, refused): (Vec<_>, Vec<_>) = std::mem::take(&mut t.s.mcp_calls).into_iter().partition(|c| c.scratch);
+            let (keep, refused): (Vec<_>, Vec<_>) = std::mem::take(&mut t.s.mcp_calls).into_iter().partition(|c| c.scratch || c.peer);
             t.s.mcp_calls = keep;
             for c in refused {
                 t.s.mcp_result(&c, OLD_WINDOW, true);
             }
         }
+        self.relay_asks();
         // Handoffs: new calls, cancelled ones, finished turns (what they tell goes in the logs).
         let open = self.handoffs.pump(&self.cfg, &mut self.tabs, &self.mru);
         self.open_for_handoffs(open);
@@ -1247,6 +1296,8 @@ struct St {
     wanted: bool,
     /// Its tabs ended there (End, here or anywhere): the window closes them.
     gone: Vec<u64>,
+    /// ask_tab calls its tabs made naming tabs it doesn't have: (its tab, the call).
+    asks: Vec<(u64, Value)>,
     /// Where it's connected: the address it was added with, or one it was found at (with its id,
     /// whose kept key that address is checked by).
     via: Option<Via>,
@@ -1579,6 +1630,16 @@ impl Remote {
         Err(first)
     }
 
+    /// ask_tab calls its tabs handed this window: (its tab, the call).
+    pub fn take_asks(&self) -> Vec<(u64, Value)> {
+        std::mem::take(&mut lock(&self.st).asks)
+    }
+
+    /// A line for tab `tab`'s engine there, as it is.
+    pub fn send_line(&self, tab: u64, line: &Value) {
+        self.send(json!({"op": "send", "tab": tab, "line": line}), true);
+    }
+
     /// Where it was found, when that isn't the address it was added with.
     pub fn found_at(&self) -> Option<String> {
         lock(&self.st).via.clone().and_then(|(to, id)| id.map(|_| to))
@@ -1686,6 +1747,11 @@ impl Remote {
                     if let Some(r) = lock(&self.routes).get(&v["tab"].as_u64().unwrap_or(0)) {
                         let _ = r.tx.send(Ev::Switched);
                     }
+                    (self.wake)();
+                }
+                // A tab there asks one it doesn't have (ask_tab): this window may.
+                Some("ask_tab") => {
+                    lock(&self.st).asks.push((v["tab"].as_u64().unwrap_or(0), v["call"].clone()));
                     (self.wake)();
                 }
                 Some("tabs") => {

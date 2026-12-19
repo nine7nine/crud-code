@@ -19,7 +19,10 @@ desktop app. Written in Rust on SDL3, with OpenGL (or Vulkan), on Wayland.
   kernel keyring, `/tmp` and `/run/user` (a vault unlocked in its terminal is unlocked for its
   Claude), and `sudo` in them asks, then runs outside in a terminal of its own.
 - **Handoffs:** `/send` passes a message to another tab, across accounts, and you see it before
-  it goes.
+  it goes. Claude can ask any other open tab of its account by name (`ask_tab`), on this computer
+  or another one's host, with files: on another computer they're copied into the tab's folder
+  (`.crud-inbox/`, ignored by git) over Crud-Code's own link. A file dropped on another
+  computer's tab is copied there the same way.
 - **Launcher and sessions:**
   - recent folders from both accounts, and a folder browser;
   - every past session by name, last used first (where it opens; Settings → Behaviour can turn

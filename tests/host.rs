@@ -684,3 +684,66 @@ fn a_host_tabs_question_is_in_every_window_showing_it_until_one_answers() {
     a.ask(json!({"op": "handoff", "tab": tab, "handoff": q["id"], "choice": 0, "show": true}));
     assert_eq!(work_tabs(&mut a), 0);
 }
+
+#[test]
+fn ask_tab_reaches_a_tab_here_with_its_files_and_hands_one_it_hasnt_to_the_window() {
+    let Some(mut rig) = Rig::new("ask-tab") else { return };
+    let home = rig.root.join("home");
+    let other = home.join("teams");
+    std::fs::create_dir_all(&other).unwrap();
+    let log = rig.proj.join("net.log");
+    std::fs::write(&log, "GET / 200\n".repeat(1000)).unwrap();
+    rig.start();
+    let (mut w, _) = rig.window();
+    let a = w.ask(json!({"op": "new", "account": "personal", "cwd": rig.proj}))["tab"].as_u64().unwrap();
+    let b = w.ask(json!({"op": "new", "account": "personal", "cwd": other}))["tab"].as_u64().unwrap();
+    w.ask(json!({"op": "attach", "tab": a, "from": 0}));
+    w.ask(json!({"op": "attach", "tab": b, "from": 0}));
+
+    // A tab here, by its name: the task goes there with its file (the same computer: as it is),
+    // and its answer comes straight back.
+    let call = json!({"tab": "Teams", "task": "what does the log say?", "files": [log]});
+    w.send(json!({"op": "send", "tab": a, "line": message(&format!("crud ask_tab {call}"))}));
+    let task = w.until("the task in the other tab", |v| sent(v, b).iter().any(|t| t.contains("what does the log say?")));
+    let task = sent(&task, b).into_iter().find(|t| t.contains("what does the log say?")).unwrap();
+    assert!(task.starts_with("[A task from my “proj” Claude Code tab"), "{task}");
+    assert!(task.ends_with(&format!("Files sent with it:\n- {} (10 KB)", log.display())), "{task}");
+    let said = w.until("its answer", |v| tool_result(v, a).is_some());
+    assert_eq!(tool_result(&said, a).unwrap(), "ok");
+
+    // One it doesn't have: handed to the window showing the tab that asked, which may.
+    let call = json!({"tab": "teams-sdl-cef@Arch", "task": "and this one?", "files": [log]});
+    w.send(json!({"op": "send", "tab": a, "line": message(&format!("crud ask_tab {call}"))}));
+    let ask = w.until("the call handed to the window", |v| v["ev"] == "ask_tab");
+    assert_eq!(ask["tab"].as_u64(), Some(a));
+    let c = &ask["call"];
+    assert_eq!((c["tab"].as_str(), c["task"].as_str(), c["files"].clone()), (Some("teams-sdl-cef@Arch"), Some("and this one?"), json!([log])));
+    // The window has its files read there (a piece; past the end: its size alone)...
+    let got = w.ask(json!({"op": "get", "tab": a, "path": log, "at": 0}));
+    assert_eq!((got["ev"].as_str(), got["size"].as_u64(), got["data"].as_str().map(str::len)), (Some("got"), Some(10_000), Some(13_336)));
+    let size = w.ask(json!({"op": "get", "tab": a, "path": log, "at": u64::MAX}));
+    assert_eq!((size["size"].as_u64(), size["data"].as_str()), (Some(10_000), Some("")));
+    assert!(w.ask(json!({"op": "get", "tab": a, "path": home.join("nothing"), "at": 0}))["error"].as_str().unwrap().ends_with("not found"));
+    // ... and put into another tab's folder (into its inbox, which git leaves alone).
+    let put = w.ask(json!({"op": "put", "tab": b, "name": "net.log", "at": 0, "data": got["data"]}));
+    let inbox = other.join(".crud-inbox");
+    assert_eq!(put["path"].as_str(), inbox.join("net.log").to_str());
+    assert_eq!(std::fs::read(inbox.join("net.log")).unwrap(), std::fs::read(&log).unwrap());
+    assert_eq!(std::fs::read_to_string(inbox.join(".gitignore")).unwrap(), "*\n");
+    assert_eq!(w.ask(json!({"op": "put", "tab": b, "name": "../out", "at": 0, "data": "eA=="}))["ev"], "error");
+    // Its answer goes back through the host, as the call's result.
+    let rpc = json!({"jsonrpc": "2.0", "id": c["rpc_id"], "result": {"content": [{"type": "text", "text": "it's fine"}], "isError": false}});
+    let reply = json!({"type": "control_response", "response": {"subtype": "success", "request_id": c["request_id"], "response": {"mcp_response": rpc}}});
+    w.send(json!({"op": "send", "tab": a, "line": reply}));
+    let said = w.until("the window's answer", |v| tool_result(v, a).is_some());
+    assert_eq!(tool_result(&said, a).unwrap(), "it's fine");
+
+    // Shown only in a window from before: no window to hand it to, so Claude's told why.
+    drop(w);
+    let (mut old, _) = rig.window_from_before();
+    old.ask(json!({"op": "attach", "tab": a, "from": 0}));
+    old.send(json!({"op": "send", "tab": a, "line": message(r#"crud ask_tab {"tab": "elsewhere", "task": "x"}"#)}));
+    let said = old.until("why not", |v| tool_result(v, a).is_some_and(|t| t.starts_with("No tab named “elsewhere”")));
+    let why = tool_result(&said, a).unwrap();
+    assert!(why.contains("Open ones: “teams”") && why.ends_with("and none is.)"), "{why}");
+}

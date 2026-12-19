@@ -5684,6 +5684,11 @@ pub(crate) fn tool_about(name: &str) -> (&'static str, &'static str, &'static st
         ),
         "crud_code" => ("Crud-Code itself", "what Crud-Code can do, and how it stands: accounts, this tab, the other computers and why one won't connect.", "why won't my other computer connect?"),
         "ask_scratch" => ("Scratch tabs", "a task handed to a new scratch tab you can watch and steer, its answer back here, instead of a sub-agent.", "research this in a scratch tab"),
+        "ask_tab" => (
+            "Other tabs",
+            "a task or a question handed to another open tab of the account, here or on another computer, with files copied over; its answer back here.",
+            "give this log to my teams tab",
+        ),
         _ => ("", "", ""),
     }
 }

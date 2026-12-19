@@ -493,6 +493,8 @@ pub struct Pane {
     branch_req: Option<(String, String)>,
     /// "Send" mode (`/send` alone): the next message goes to another tab.
     pub sending: Option<SendMode>,
+    /// Files dropped on another computer's tab, on their way there: where each went (or why not).
+    sharing: Option<std::sync::mpsc::Receiver<Result<Vec<crate::share::Put>, String>>>,
     /// What `/send @…` can name, for its menu: (`@name`, what it is). Main keeps it current.
     pub peers: Vec<(String, String)>,
     /// The macros `/crud` runs, for its menu and list: (name, its steps in short). Main keeps it
@@ -1123,6 +1125,7 @@ impl Pane {
             wt_was_busy: false,
             branch_req: None,
             sending: None,
+            sharing: None,
             peers: Vec::new(),
             macros: Vec::new(),
             s,
@@ -1224,6 +1227,23 @@ impl Pane {
             self.refresh_worktree();
         }
         self.wt_was_busy = self.s.busy;
+        // A file dropped here from this computer, now on the tab's: its path there in the box.
+        if let Some(r) = self.sharing.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.sharing = None;
+            match r {
+                Ok(put) => {
+                    let space = self.ed.text()[..self.ed.cursor()].chars().next_back().is_some_and(|c| !c.is_whitespace());
+                    if space {
+                        self.ed.paste(" ");
+                    }
+                    for p in put {
+                        self.ed.paste(&format!("{} ", p.path));
+                    }
+                }
+                Err(e) => self.note(Kind::Error, format!("Not copied to {}: {e}", self.s.remote_name.clone().unwrap_or_default())),
+            }
+            changed = true;
+        }
         // Withdrawn messages (Esc, ↑, a restart) come back to the input box.
         let back = std::mem::take(&mut self.s.put_back);
         if !back.is_empty() {
@@ -3729,10 +3749,21 @@ impl Pane {
             }
             return;
         }
-        // Another computer's tab: Claude there can't read this computer's files (a picture goes
-        // with the message).
+        // Another computer's tab (a picture goes with the message): copied there, into its
+        // folder's inbox, and its path there goes in.
         if self.s.elsewhere() {
-            self.note(Kind::Sys, format!("{} is on this computer; this tab runs on {}.", tilde(&path), self.s.remote_name.clone().unwrap_or_default()));
+            let (Some(l), false) = (self.s.link(), path.is_dir()) else {
+                self.note(Kind::Sys, format!("{} is a folder on this computer; this tab runs on {}: send it as an archive.", tilde(&path), self.s.remote_name.clone().unwrap_or_default()));
+                return;
+            };
+            let (to, wake, file) = (crate::share::Dest::Away(l.remote.clone(), l.tab), self.s.waker(), path.to_string_lossy().into_owned());
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(crate::share::carry(&crate::share::Source::Here(None), &to, &[file]));
+                wake();
+            });
+            self.sharing = Some(rx);
+            self.toast(format!("Copying {} to {}…", path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), self.s.remote_name.clone().unwrap_or_default()));
             return;
         }
         if let Some(p) = &self.s.sandbox

@@ -184,7 +184,7 @@ fn asked(a: crate::host::Asker, q: Value) -> Work {
 
 /// A call to the `ask_work` tool, waiting on the window: approval, then a work tab's answer; or
 /// to `ask_scratch` (`scratch`), a new scratch tab's answer.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct McpCall {
     pub request_id: String,
     pub rpc_id: Value,
@@ -201,12 +201,37 @@ pub struct McpCall {
     pub engine: u64,
     /// Answered at once (the task handed over); its answer comes later as a message.
     pub background: bool,
+    /// ask_tab's: to the open tab `tab` names, here or on another computer.
+    pub peer: bool,
+    /// ask_tab's files, as paths where the asking tab runs.
+    pub files: Vec<String>,
+    /// A host's tab's call that the host handed to this window (a tab it doesn't have): answered
+    /// through the host.
+    pub relayed: bool,
 }
 
 /// Crud-Code's own tools: what it can do and how it stands (answered by the window, or a host for
 /// its tabs), and a scratch tab's answer (handed over where the tab runs).
 pub const ABOUT_TOOL: &str = "crud_code";
 pub const SCRATCH_TOOL: &str = "ask_scratch";
+pub const TAB_TOOL: &str = "ask_tab";
+
+fn ask_tab_tool() -> Value {
+    serde_json::json!({
+        "name": TAB_TOOL,
+        "description": "Hand a task or a question to another open tab of this account, on this computer or on another computer's host, by its name as the sidebar shows it: its Claude works on it there, with what it has and knows, and its answer comes back as the result. Use it when the user asks you to give something to, or ask something of, another of their tabs. It can't see this conversation: put everything it needs in task. Files (logs, captures, builds) go with it in files: on another computer they're copied into its folder's .crud-inbox, and it's told where.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tab": {"type": "string", "description": "The tab's name, as the sidebar shows it (name@computer for one on another computer, when two have the same name)."},
+                "task": {"type": "string", "description": "The complete, self-contained request."},
+                "files": {"type": "array", "items": {"type": "string"}, "description": "Absolute paths of files here to send with it."},
+                "background": {"type": "boolean", "description": "true: don't wait. The call returns once the task is handed over, and the answer comes to this conversation later as a message. Left out: wait for the answer."}
+            },
+            "required": ["tab", "task"]
+        }
+    })
+}
 
 fn about_tool() -> Value {
     serde_json::json!({
@@ -238,6 +263,29 @@ fn ask_scratch_tool() -> Value {
             "required": ["task", "topic"]
         }
     })
+}
+
+/// ask_tab's arguments: the tab, the task, the files and whether it's in the background; or what's
+/// wrong with them.
+pub fn tab_call(args: &Value) -> Result<(String, String, Vec<String>, bool), String> {
+    let tab = args["tab"].as_str().map(|t| t.split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or_default();
+    let task = args["task"].as_str().unwrap_or("").trim().to_string();
+    if tab.is_empty() {
+        return Err("`tab` is empty: name the tab, as the sidebar shows it".into());
+    }
+    if task.is_empty() {
+        return Err("`task` is empty".into());
+    }
+    let files = match &args["files"] {
+        Value::Null => Vec::new(),
+        Value::Array(v) => v.iter().map(|f| f.as_str().map(str::trim).filter(|f| !f.is_empty()).map(String::from).ok_or("`files` must be paths")).collect::<Result<_, _>>()?,
+        Value::String(f) if !f.trim().is_empty() => vec![f.trim().to_string()],
+        _ => return Err("`files` must be a list of paths".into()),
+    };
+    if files.len() > crate::share::MOST_FILES {
+        return Err(format!("{} files is too many at once (at most {}): send an archive", files.len(), crate::share::MOST_FILES));
+    }
+    Ok((tab, task, files, args["background"].as_bool().unwrap_or(false)))
 }
 
 /// A tool's result that keeps its call's input: a Read's or Bash's path or command picks the
@@ -646,6 +694,8 @@ pub struct Session {
     /// Offer SCRATCH_TOOL (handed over where the engine runs: by the window, or a host for its
     /// tabs).
     pub scratch_tool: bool,
+    /// Offer `ask_tab`.
+    pub tab_tool: bool,
     /// What `tell` leaves for the tab's holder (a question, a tab opened for it), and whether its
     /// host told it (its tab ids are the host's) or this window did.
     pub events: Vec<(Event, bool)>,
@@ -791,6 +841,7 @@ impl Session {
             mcp_calls: Vec::new(),
             engine_gen: 0,
             scratch_tool: false,
+            tab_tool: false,
             events: Vec::new(),
             about_tool: false,
             about_calls: Vec::new(),
@@ -1047,7 +1098,7 @@ impl Session {
                 Kind::User if !b.queued => return false,
                 Kind::Result => answered.extend(b.tool_use_id.as_deref()),
                 Kind::Tool
-                    if b.tool.as_deref().is_some_and(|t| [SCRATCH_TOOL, "ask_work"].iter().any(|n| t == format!("mcp__{HANDOFF_SERVER}__{n}")))
+                    if b.tool.as_deref().is_some_and(|t| [SCRATCH_TOOL, TAB_TOOL, "ask_work"].iter().any(|n| t == format!("mcp__{HANDOFF_SERVER}__{n}")))
                         && b.tool_use_id.as_deref().is_some_and(|id| !answered.contains(&id)) =>
                 {
                     return true;
@@ -2119,9 +2170,19 @@ impl Session {
         }
     }
 
-    /// Answer an `ask_work` call.
+    /// Answer a handoff's call (one its host handed this window: through the host).
     pub fn mcp_result(&mut self, call: &McpCall, text: &str, is_error: bool) {
+        if call.relayed {
+            let rpc = serde_json::json!({"jsonrpc": "2.0", "id": call.rpc_id, "result": {"content": [{"type": "text", "text": text}], "isError": is_error}});
+            self.send(&protocol::mcp_reply(&call.request_id, rpc));
+            return;
+        }
         self.mcp_answer(&call.request_id, &call.rpc_id, text, is_error);
+    }
+
+    /// What wakes the window (or host) this tab is in.
+    pub fn waker(&self) -> Waker {
+        self.wake.clone()
     }
 
     pub fn mcp_answer(&mut self, request_id: &str, rpc_id: &Value, text: &str, is_error: bool) {
@@ -2185,6 +2246,9 @@ impl Session {
                 // (Not from a scratch tab: one doesn't make more.)
                 if self.scratch_tool && !self.scratch {
                     tools.push(ask_scratch_tool());
+                }
+                if self.tab_tool {
+                    tools.push(ask_tab_tool());
                 }
                 tools.retain(|t| !self.tool_off(t["name"].as_str().unwrap_or("")));
                 if self.handoff_tool {
@@ -2292,12 +2356,34 @@ impl Session {
                 } else {
                     let tab = args["tab"].as_str().map(str::trim).filter(|t| !t.is_empty()).map(String::from);
                     let background = args["background"].as_bool().unwrap_or(false);
-                    self.mcp_calls.push(McpCall { request_id, rpc_id: rpc_id.clone(), task, folder: None, scratch: true, model, topic, tab, engine: self.engine_gen, background });
+                    self.mcp_calls.push(McpCall {
+                        request_id,
+                        rpc_id: rpc_id.clone(),
+                        task,
+                        folder: None,
+                        scratch: true,
+                        model,
+                        topic,
+                        tab,
+                        engine: self.engine_gen,
+                        background,
+                        ..Default::default()
+                    });
                     self.status = "handoff".into();
                     self.version += 1;
                     return;
                 }
             }
+            // (A host's tab: handed over there, or by the host to a window that has the tab named.)
+            ("tools/call", Some(rpc_id)) if m["params"]["name"] == TAB_TOOL && self.tab_tool && self.hosted.is_none() => match tab_call(&m["params"]["arguments"]) {
+                Err(why) => reply(serde_json::json!({"content": [{"type": "text", "text": why}], "isError": true})),
+                Ok((tab, task, files, background)) => {
+                    self.mcp_calls.push(McpCall { request_id, rpc_id: rpc_id.clone(), task, tab: Some(tab), engine: self.engine_gen, background, peer: true, files, ..Default::default() });
+                    self.status = "handoff".into();
+                    self.version += 1;
+                    return;
+                }
+            },
             // The window opens it (only for the user to see).
             ("tools/call", Some(_)) if m["params"]["name"] == "show_git" => {
                 let args = &m["params"]["arguments"];
@@ -2334,7 +2420,19 @@ impl Session {
                     let folder = args.get("folder").and_then(Value::as_str).map(str::trim).filter(|f| !f.is_empty()).map(String::from);
                     let topic = args.get("topic").and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()).map(String::from);
                     let background = args.get("background").and_then(Value::as_bool).unwrap_or(false);
-                    self.mcp_calls.push(McpCall { request_id, rpc_id: rpc_id.clone(), task, folder, scratch: false, model: None, topic, tab: None, engine: self.engine_gen, background });
+                    self.mcp_calls.push(McpCall {
+                        request_id,
+                        rpc_id: rpc_id.clone(),
+                        task,
+                        folder,
+                        scratch: false,
+                        model: None,
+                        topic,
+                        tab: None,
+                        engine: self.engine_gen,
+                        background,
+                        ..Default::default()
+                    });
                     self.status = "handoff".into();
                     self.version += 1;
                     return;
@@ -3555,8 +3653,7 @@ mod tests {
     #[test]
     fn a_tool_switched_off_is_left_out_refused_and_told_to_the_engine() {
         let mut s = sinking();
-        s.scratch_tool = true;
-        s.about_tool = true;
+        (s.scratch_tool, s.tab_tool, s.about_tool) = (true, true, true);
         let call = |s: &mut Session, method: &str, params: Value| -> Value {
             s.mcp("r1".into(), HANDOFF_SERVER.into(), serde_json::json!({"jsonrpc": "2.0", "id": 4, "method": method, "params": params}));
             s.sink.as_mut().unwrap().pop().unwrap()
