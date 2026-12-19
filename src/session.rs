@@ -717,6 +717,14 @@ pub struct Session {
     pub engine_id: String,
     /// Display tools' calls being worked on, and what they'll show, waiting for their results.
     jobs: Vec<ToolJob>,
+    /// Crud-Edit's tools offered (its server declared when the engine started).
+    edit_on: bool,
+    /// The count of Crud-Edit's tool changes when the engine last listed them.
+    edit_listed: Option<u64>,
+    /// Calls relayed to Crud-Edit: each one's request and its answer when it comes.
+    edit_jobs: Vec<(String, std::sync::mpsc::Receiver<Value>)>,
+    /// The documents it made in Crud-Edit (not in a file yet): its own.
+    edit_made: std::sync::Arc<std::sync::Mutex<Vec<(u32, u64)>>>,
     panels: HashMap<String, std::sync::Arc<crate::panel::Panel>>,
     /// A host tab's live panels, by key: windows on other computers ask for their figures.
     pub shared: HashMap<String, std::sync::Arc<crate::panel::Panel>>,
@@ -853,6 +861,10 @@ impl Session {
             reload_history: false,
             engine_id: String::new(),
             jobs: Vec::new(),
+            edit_on: false,
+            edit_listed: None,
+            edit_jobs: Vec::new(),
+            edit_made: Default::default(),
             panels: HashMap::new(),
             shared: HashMap::new(),
             mcp_cancelled: Vec::new(),
@@ -1031,10 +1043,18 @@ impl Session {
         }
         self.tools_off = off.to_vec();
         if self.tools_listed {
-            let id = self.id("tools");
-            let note = serde_json::json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"});
-            self.answer_engine(&protocol::control(&id, serde_json::json!({"subtype": "mcp_message", "server_name": HANDOFF_SERVER, "message": note})));
+            self.tools_changed(HANDOFF_SERVER);
         }
+        if self.edit_on && self.edit_listed.take().is_some() {
+            self.tools_changed(crate::crudedit::SERVER);
+        }
+    }
+
+    /// The engine told that `server`'s tools changed (it asks for them again).
+    fn tools_changed(&mut self, server: &str) {
+        let id = self.id("tools");
+        let note = serde_json::json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"});
+        self.answer_engine(&protocol::control(&id, serde_json::json!({"subtype": "mcp_message", "server_name": server, "message": note})));
     }
 
     /// The plan's usage asked for again (shown in the header, not said), unless it's being asked.
@@ -1500,7 +1520,16 @@ impl Session {
         // Crud-Code's own tools: show_files in every tab; ask_work in personal ones, with handoffs on.
         // Its tools always in Claude's list, not behind tool search: asked to show files in any
         // words, Claude knows it can.
-        self.opts.mcp_config = Some(serde_json::json!({"mcpServers": {HANDOFF_SERVER: {"type": "sdk", "name": HANDOFF_SERVER, "alwaysLoad": true}}}).to_string());
+        let mut servers = serde_json::json!({HANDOFF_SERVER: {"type": "sdk", "name": HANDOFF_SERVER, "alwaysLoad": true}});
+        // Crud-Edit's, where it's installed: behind tool search (its tools are many, and wanted
+        // only for documents).
+        self.edit_on = !self.tool_off(crate::crudedit::SWITCH) && self.link().is_none() && crate::crudedit::available();
+        self.edit_listed = None;
+        if self.edit_on {
+            servers[crate::crudedit::SERVER] = serde_json::json!({"type": "sdk", "name": crate::crudedit::SERVER});
+            crate::crudedit::look();
+        }
+        self.opts.mcp_config = Some(serde_json::json!({ "mcpServers": servers }).to_string());
         // A handoff waits on a whole work turn: don't let the tool call time out under it.
         if self.handoff_tool && !self.opts.env.iter().any(|(k, _)| k == "MCP_TOOL_TIMEOUT") {
             self.opts.env.push(("MCP_TOOL_TIMEOUT".into(), "21600000".into()));
@@ -1556,7 +1585,8 @@ impl Session {
                 } else {
                     serde_json::json!({"UserPromptSubmit": [{"hookCallbackIds": [MAP_HOOK]}], "SessionStart": [{"hookCallbackIds": [MAP_HOOK]}]})
                 };
-                self.send(&protocol::initialize_with(&id, &[HANDOFF_SERVER], hooks));
+                let servers: &[&str] = if self.edit_on { &[HANDOFF_SERVER, crate::crudedit::SERVER] } else { &[HANDOFF_SERVER] };
+                self.send(&protocol::initialize_with(&id, servers, hooks));
                 // Usage and context before the first message, not after it.
                 self.request(Req::Usage { show: false });
                 self.request(Req::Context { show: false, memory: false });
@@ -1915,6 +1945,24 @@ impl Session {
             self.map_due |= card.is_err();
             self.send(&protocol::hook_reply(&rid, &event, card.ok().flatten().as_deref()));
         }
+        // Crud-Edit's answers; its tools changed since the engine listed them: it's told.
+        let mut relayed = Vec::new();
+        self.edit_jobs.retain(|(rid, rx)| match rx.try_recv() {
+            Ok(rpc) => {
+                relayed.push((rid.clone(), rpc));
+                false
+            }
+            Err(TryRecvError::Empty) => true,
+            Err(TryRecvError::Disconnected) => false,
+        });
+        let edits = !relayed.is_empty();
+        for (rid, rpc) in relayed {
+            self.answer_engine(&protocol::mcp_reply(&rid, rpc));
+        }
+        if self.edit_listed.is_some_and(|n| n != crate::crudedit::changed()) {
+            self.edit_listed = None;
+            self.tools_changed(crate::crudedit::SERVER);
+        }
         let mut done = Vec::new();
         self.jobs.retain(|j| match j.rx.try_recv() {
             Ok(d) => {
@@ -1928,7 +1976,7 @@ impl Session {
                 false
             }
         });
-        let any = !done.is_empty();
+        let any = edits || !done.is_empty();
         for (request_id, rpc_id, key, here, d) in done {
             let p = d.panel.map(std::sync::Arc::new);
             if let Some(p) = &p {
@@ -2206,6 +2254,10 @@ impl Session {
         let id = m.get("id").cloned();
         let reply = |result: Value| serde_json::json!({"jsonrpc": "2.0", "id": id.clone().unwrap_or(Value::Null), "result": result});
         let rpc = match (method.as_str(), &id) {
+            _ if server == crate::crudedit::SERVER && self.edit_on => match self.edit_mcp(&request_id, &m) {
+                Some(rpc) => rpc,
+                None => return,
+            },
             _ if server != HANDOFF_SERVER => {
                 serde_json::json!({"jsonrpc": "2.0", "id": id.clone().unwrap_or(Value::Null), "error": {"code": -32601, "message": "unknown server"}})
             }
@@ -2459,6 +2511,52 @@ impl Session {
             (_, Some(_)) => serde_json::json!({"jsonrpc": "2.0", "id": id.clone().unwrap_or(Value::Null), "error": {"code": -32601, "message": format!("no method {method}")}}),
         };
         self.answer_engine(&protocol::mcp_reply(&request_id, rpc));
+    }
+
+    /// Crud-Edit's server: its tools as last seen, each call relayed to the app off the window's
+    /// thread (None: answered when it's done, or nothing to answer).
+    fn edit_mcp(&mut self, request_id: &str, m: &Value) -> Option<Value> {
+        let id = m.get("id").cloned()?;
+        let reply = |result: Value| serde_json::json!({"jsonrpc": "2.0", "id": id.clone(), "result": result});
+        let sandboxed = self.sandbox.is_some();
+        let off = self.tool_off(crate::crudedit::SWITCH);
+        match m["method"].as_str().unwrap_or("") {
+            "initialize" => Some(reply(serde_json::json!({
+                "protocolVersion": m["params"].get("protocolVersion").cloned().unwrap_or_else(|| "2025-06-18".into()),
+                "capabilities": {"tools": {"listChanged": true}},
+                "serverInfo": {"name": crate::crudedit::SERVER, "version": env!("CARGO_PKG_VERSION")},
+                "instructions": crate::crudedit::instructions(sandboxed)
+            }))),
+            "tools/list" => {
+                self.edit_listed = Some(crate::crudedit::changed());
+                let tools = if off { Vec::new() } else { crate::crudedit::tools(sandboxed) };
+                Some(reply(serde_json::json!({ "tools": tools })))
+            }
+            "tools/call" if off => {
+                Some(reply(serde_json::json!({"content": [{"type": "text", "text": "Crud-Edit's tools are switched off in Crud-Code's settings (Built-in tools)."}], "isError": true})))
+            }
+            "tools/call" => {
+                let tool = m["params"]["name"].as_str().unwrap_or("").to_string();
+                let args = m["params"]["arguments"].clone();
+                let asker = crate::crudedit::Asker {
+                    name: format!("Claude ({}, {})", self.account.name, self.plain_title()),
+                    sandbox: self.sandbox.clone(),
+                    home: crate::config::home(),
+                    uid: crate::sandbox::uid(),
+                    made: self.edit_made.clone(),
+                };
+                let (tx, rx) = std::sync::mpsc::channel();
+                let wake = self.wake.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(serde_json::json!({"jsonrpc": "2.0", "id": id, "result": crate::crudedit::call(&asker, &tool, args)}));
+                    wake();
+                });
+                self.edit_jobs.push((request_id.to_string(), rx));
+                None
+            }
+            "ping" => Some(reply(serde_json::json!({}))),
+            method => Some(serde_json::json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": format!("no method {method}")}})),
+        }
     }
 
     fn engine_closed(&mut self) {
@@ -3682,7 +3780,8 @@ mod tests {
         assert!(!all.contains(&"show_github".to_string()) && all.contains(&"show_table".to_string()), "{all:?}");
         // (show_map is under project memory's switch.)
         let switches: std::collections::BTreeSet<&str> = all.iter().map(|n| if n == crate::codemap::MAP_COMMAND { crate::codemap::NAME } else { n.as_str() }).collect();
-        assert_eq!(switches.len(), crate::config::TOOLS.len() - 1, "every built-in is in config::TOOLS: {all:?}");
+        // (Crud-Edit's switch is its own server's.)
+        assert_eq!(switches.len(), crate::config::TOOLS.len() - 2, "every built-in is in config::TOOLS: {all:?}");
         assert!(switches.iter().all(|n| crate::config::TOOLS.contains(n)), "{all:?}");
         // Called anyway (an engine that listed it before): refused, and said why.
         let r = call(&mut s, "tools/call", serde_json::json!({"name": "show_github", "arguments": {}}));
@@ -3705,7 +3804,43 @@ mod tests {
         assert!(!all.contains(&"show_problems".to_string()) && !all.contains(&"show_github".to_string()), "{all:?}");
         // Back on.
         s.set_tools_off(&[]);
-        assert_eq!(names(&call(&mut s, "tools/list", Value::Null)).len(), crate::config::TOOLS.len() + 1, "each, and show_map");
+        assert_eq!(names(&call(&mut s, "tools/list", Value::Null)).len(), crate::config::TOOLS.len(), "each, and show_map (Crud-Edit's are its own server's)");
+    }
+
+    #[test]
+    fn crud_edits_tools_are_a_server_of_their_own_relayed_off_the_windows_thread() {
+        let mut s = sinking();
+        let call = |s: &mut Session, server: &str, method: &str, params: Value| -> Option<Value> {
+            s.mcp("r1".into(), server.into(), serde_json::json!({"jsonrpc": "2.0", "id": 4, "method": method, "params": params}));
+            s.sink.as_mut().unwrap().pop().map(|v| v["response"]["response"]["mcp_response"].clone())
+        };
+        // Not offered (not installed, or off when the engine started): no such server.
+        let r = call(&mut s, crate::crudedit::SERVER, "tools/list", Value::Null).unwrap();
+        assert_eq!(r["error"]["message"], "unknown server");
+        s.edit_on = true;
+        s.sandbox = Some(crate::sandbox::Policy { kind: crate::sandbox::Kind::Hide, rw: vec![], ro: vec![], hide: vec![], gpg: None, home: None, shared: Default::default() });
+        let init = call(&mut s, crate::crudedit::SERVER, "initialize", serde_json::json!({"protocolVersion": "2025-11-25"})).unwrap();
+        assert_eq!(init["result"]["serverInfo"]["name"], crate::crudedit::SERVER);
+        assert!(init["result"]["instructions"].as_str().unwrap().contains("sandboxed"));
+        assert!(call(&mut s, crate::crudedit::SERVER, "tools/list", Value::Null).unwrap()["result"]["tools"].is_array());
+        assert!(s.edit_listed.is_some());
+        // A call goes to a thread: answered when it's done, not now.
+        assert!(call(&mut s, crate::crudedit::SERVER, "tools/call", serde_json::json!({"name": "view_window", "arguments": {}})).is_none());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while s.sink.as_ref().unwrap().is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            s.finish_jobs();
+        }
+        let r = s.sink.as_mut().unwrap().pop().unwrap();
+        assert_eq!(r["response"]["request_id"], "r1");
+        assert_eq!(r["response"]["response"]["mcp_response"]["result"]["isError"], true, "{r}");
+        // Switched off: none listed, a call refused; the engine told.
+        s.set_tools_off(&[crate::crudedit::SWITCH.into()]);
+        let told = s.sink.as_mut().unwrap().pop().unwrap();
+        assert_eq!(told["request"]["server_name"], crate::crudedit::SERVER);
+        assert_eq!(call(&mut s, crate::crudedit::SERVER, "tools/list", Value::Null).unwrap()["result"]["tools"], serde_json::json!([]));
+        let r = call(&mut s, crate::crudedit::SERVER, "tools/call", serde_json::json!({"name": "list_documents", "arguments": {}})).unwrap();
+        assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("switched off"));
     }
 
     #[test]

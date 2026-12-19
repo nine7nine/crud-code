@@ -5689,6 +5689,11 @@ pub(crate) fn tool_about(name: &str) -> (&'static str, &'static str, &'static st
             "a task or a question handed to another open tab of the account, here or on another computer, with files copied over; its answer back here.",
             "give this log to my teams tab",
         ),
+        "crud_edit" => (
+            "Crud-Edit",
+            "Crud-Edit's tools, where it's installed: Claude opens, reads, marks up, fills and saves PDFs in its window; a sandboxed tab only those in its sandbox.",
+            "fill in this form in Crud-Edit",
+        ),
         _ => ("", "", ""),
     }
 }

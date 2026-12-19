@@ -241,6 +241,7 @@ pub const TOOLS: &[&str] = &[
     "crud_code",
     "ask_scratch",
     "ask_tab",
+    "crud_edit",
 ];
 
 /// One's own theme's colours (`custom_theme`).

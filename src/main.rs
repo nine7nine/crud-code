@@ -24,6 +24,7 @@ mod closing;
 mod codemap;
 mod config;
 mod copy;
+mod crudedit;
 mod desk;
 mod diagram;
 mod docs;
@@ -2286,6 +2287,18 @@ impl App {
         if let Some(w) = crate::thumbs::whole(&crate::thumbs::pic(path)) {
             self.viewer = Some(pics::Viewer::new(vec![(w, config::tilde(path))], 0));
             self.set_pointer(ui::Pointer::Arrow);
+            return;
+        }
+        // A PDF in Crud-Edit, where it's installed.
+        if crate::crudedit::opens(path) {
+            let (tx, wake, path) = (self.host_tx.clone(), self.waker.clone(), path.to_path_buf());
+            let pane = self.panes.get(tab).map_or(0, |p| p.id);
+            std::thread::spawn(move || {
+                if let Err(e) = crate::crudedit::open(&path) {
+                    let _ = tx.send(HostDone::Said { pane, error: true, note: format!("Crud-Edit: {e}"), dirs: None });
+                    wake();
+                }
+            });
             return;
         }
         let web = browsing && path.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "html" | "htm" | "xhtml" | "svg"));

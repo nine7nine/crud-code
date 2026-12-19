@@ -422,6 +422,13 @@ pub fn bwrap_args(p: &Policy, home: &Path, uid: u32) -> Vec<String> {
         Kind::Hide => {
             a.extend(["--dev-bind", "/", "/", "--proc", "/proc"].map(String::from));
             hide_all(&mut a, &p.hide);
+            // Crud-Edit's socket: its engine reaches the app through Crud-Code, its paths checked.
+            #[cfg(not(test))]
+            if crate::crudedit::available()
+                && let Some(d) = crate::crudedit::socket_dir()
+            {
+                a.extend(["--tmpfs".into(), d.to_string_lossy().into_owned()]);
+            }
         }
     }
     a

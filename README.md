@@ -40,7 +40,9 @@ desktop app. Written in Rust on SDL3, with OpenGL (or Vulkan), on Wayland.
 - **Files:**
   - text files open to read, and to quote into a message;
   - a small editor with find and replace;
-  - config files checked as you type, with Claude Code's own check of settings.json.
+  - config files checked as you type, with Claude Code's own check of settings.json;
+  - PDFs open in Crud-Edit where it's installed, and Claude gets its tools: a sandboxed tab's
+    paths are checked against its sandbox, and it works only on the documents inside it.
 - **Panels:** Claude can show these in the conversation. Tables and reports copy cleanly into
   email and Teams. Each can be switched off in Settings → Built-in tools.
   - reports, tables and trees
