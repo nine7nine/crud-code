@@ -1762,6 +1762,8 @@ impl Remote {
                 _ => answer(v),
             }
         }
+        // (What was asked over it won't be answered now: not waited for to the end.)
+        lock(&waiting).clear();
         if let Some(c) = client.upgrade() {
             c.alive.store(false, Ordering::Release);
             let mut st = lock(&self.st);
@@ -1868,6 +1870,32 @@ impl Remote {
             Some(r) if r["ev"] == "error" => Err(r["error"].as_str().unwrap_or("it failed").to_string()),
             Some(r) => Ok(r),
             None => Err(format!("{} didn't answer", self.name())),
+        }
+    }
+
+    /// Ask and wait, asked again while the link is away (it drops, or the host there is starting
+    /// again for an update) until it's back, for a minute or so: for what can be asked twice.
+    pub fn ask_steady(&self, v: Value) -> Result<Value, String> {
+        let mut pause = Duration::from_secs(1);
+        let mut tries = 0;
+        loop {
+            // (Not connected: it's tried again by itself; this waits for it.)
+            if let Some(c) = self.client() {
+                let mut q = v.clone();
+                let secs = q.as_object_mut().and_then(|o| o.remove("wait")).and_then(|w| w.as_u64()).unwrap_or(20);
+                match c.ask(q, secs) {
+                    Some(r) if r["unknown"].is_string() => return Err(format!("{} has an older Crud-Code: update it there", self.name())),
+                    Some(r) if r["ev"] == "error" => return Err(r["error"].as_str().unwrap_or("it failed").to_string()),
+                    Some(r) => return Ok(r),
+                    None => {}
+                }
+            }
+            tries += 1;
+            if tries > 7 {
+                return Err(format!("{} didn't answer", self.name()));
+            }
+            std::thread::sleep(pause);
+            pause = (pause * 2).min(Duration::from_secs(15));
         }
     }
 

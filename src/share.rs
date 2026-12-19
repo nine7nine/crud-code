@@ -95,15 +95,16 @@ fn inbox(dir: &Path, name: &str) -> Result<PathBuf, String> {
     Ok(at.join(name))
 }
 
-/// A piece of file `name` for `dir`'s inbox, at `at` (0 starts it anew): the file's path.
+/// A piece of file `name` for `dir`'s inbox, at `at` (0 starts it anew): the file's path. The
+/// same piece twice (its answer was lost on the way) is written once.
 pub fn write(dir: &Path, name: &str, at: u64, data: &[u8]) -> Result<PathBuf, String> {
     let path = inbox(dir, name)?;
-    let mut f = if at == 0 { std::fs::File::create(&path) } else { std::fs::OpenOptions::new().append(true).open(&path) }.map_err(|e| format!("can't write {}: {e}", path.display()))?;
+    let mut f = if at == 0 { std::fs::File::create(&path) } else { std::fs::OpenOptions::new().write(true).open(&path) }.map_err(|e| format!("can't write {}: {e}", path.display()))?;
     let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-    if len != at {
+    if len < at {
         return Err(format!("{} is {len} bytes, not {at}: it changed meanwhile", path.display()));
     }
-    f.write_all(data).map_err(|e| format!("can't write {}: {e}", path.display()))?;
+    f.set_len(at).and_then(|_| f.seek(SeekFrom::Start(at))).and_then(|_| f.write_all(data)).map_err(|e| format!("can't write {}: {e}", path.display()))?;
     Ok(path)
 }
 
@@ -174,7 +175,7 @@ pub fn carry(from: &Source, to: &Dest, paths: &[String]) -> Result<Vec<Put>, Str
             }
             Source::Away(r, tab) => {
                 // (Asked for nothing: its size, and whether it may go.)
-                let v = r.ask_now(json!({"op": "get", "tab": tab, "path": p, "at": u64::MAX}))?;
+                let v = r.ask_steady(json!({"op": "get", "tab": tab, "path": p, "at": u64::MAX}))?;
                 (p.trim().to_string(), v["size"].as_u64().unwrap_or(0))
             }
         };
@@ -208,7 +209,7 @@ pub fn carry(from: &Source, to: &Dest, paths: &[String]) -> Result<Vec<Put>, Str
             let piece = match from {
                 Source::Here(sb) => read(path, sb.as_deref(), at)?.0,
                 Source::Away(r, tab) => {
-                    let v = r.ask_now(json!({"op": "get", "tab": tab, "path": path, "at": at, "wait": 60}))?;
+                    let v = r.ask_steady(json!({"op": "get", "tab": tab, "path": path, "at": at, "wait": 60}))?;
                     v["data"].as_str().and_then(|d| crate::pics::from_base64(d.as_bytes())).ok_or_else(|| format!("{path}: a piece came damaged"))?
                 }
             };
@@ -221,7 +222,7 @@ pub fn carry(from: &Source, to: &Dest, paths: &[String]) -> Result<Vec<Put>, Str
             there = match to {
                 Dest::Here(dir, _) => write(dir, name, at, piece)?.to_string_lossy().into_owned(),
                 Dest::Away(r, tab) => {
-                    let v = r.ask_now(json!({"op": "put", "tab": tab, "name": name, "at": at, "data": crate::ui::base64_of(piece), "wait": 60}))?;
+                    let v = r.ask_steady(json!({"op": "put", "tab": tab, "name": name, "at": at, "data": crate::ui::base64_of(piece), "wait": 60}))?;
                     v["path"].as_str().unwrap_or("").to_string()
                 }
             };
@@ -290,8 +291,12 @@ mod tests {
             at += piece.len() as u64;
         }
         assert_eq!(std::fs::read(dst.join(INBOX).join(name)).unwrap(), data);
-        // Out of order: refused.
-        assert!(write(&dst, name, 5, b"x").is_err());
+        // The last piece again (its answer lost on the way): written once.
+        let last = data.len() as u64 - 123;
+        write(&dst, name, last, &data[last as usize..]).unwrap();
+        assert_eq!(std::fs::read(dst.join(INBOX).join(name)).unwrap(), data);
+        // One missing before it: refused.
+        assert!(write(&dst, name, data.len() as u64 + 5, b"x").is_err());
         let _ = std::fs::remove_dir_all(&src);
         let _ = std::fs::remove_dir_all(&dst);
     }

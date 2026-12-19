@@ -107,6 +107,8 @@ struct Handoff {
     /// Claude's call was answered once it was handed over (in the background): the answer goes
     /// to the tab that asked as a message.
     bg: bool,
+    /// Where its files are, for the tab it goes to (said after the task).
+    files_said: String,
 }
 
 pub struct Handoffs {
@@ -115,10 +117,6 @@ pub struct Handoffs {
     /// A tab to switch to (the user chose "send and show it"; u64::MAX: the tab being opened).
     pub switch_to: Option<u64>,
     carried: (Sender<Carried>, Receiver<Carried>),
-}
-
-fn state_dir() -> PathBuf {
-    config::state_dir()
 }
 
 /// Who a task's targets are for: Claude's `ask_work` (work only, maybe a folder it named), or the
@@ -148,7 +146,11 @@ fn picks(cfg: &Config, only: &str, a: &Account, n: Option<usize>) -> bool {
 pub static ON_HOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn audit_path() -> PathBuf {
-    state_dir().join("handoffs.jsonl")
+    // (Tests' handoffs aren't the user's.)
+    #[cfg(test)]
+    return std::env::temp_dir().join(format!("crud-handoffs-test-{}.jsonl", std::process::id()));
+    #[cfg(not(test))]
+    config::state_dir().join("handoffs.jsonl")
 }
 
 fn audit(event: &str, h: &Handoff, from: Option<&Session>, extra: Value) {
@@ -406,6 +408,7 @@ impl Handoffs {
             state: State::AskOut,
             waiting: false,
             bg: false,
+            files_said: String::new(),
         });
         self.next
     }
@@ -578,7 +581,7 @@ impl Handoffs {
             let Some(h) = self.list.iter_mut().find(|h| h.id == id && h.state == State::Copying) else { continue };
             match (r, h.to) {
                 (Ok(said), Some(to)) if panes.iter().any(|p| p.id() == to) => {
-                    h.task = format!("{}\n\n{said}", h.task);
+                    h.files_said = said;
                     self.started(id, panes, to);
                 }
                 (r, _) => {
@@ -840,6 +843,10 @@ impl Handoffs {
             let what = if n == 1 { "its file".to_string() } else { format!("its {n} files") };
             p.s_mut().tell(Event::Note(Kind::Sys, format!("⇄ {} {what} to “{to_where}”…", if away { "copying" } else { "handing over" })));
         }
+        // Not waited on: the tab that asked goes on, and hears how it went as a message.
+        if away {
+            self.go_background(id, panes);
+        }
     }
 
     /// The work tab for handoff `id` exists (tab `to`): give it the task.
@@ -862,7 +869,8 @@ impl Handoffs {
             } else {
                 format!("[Sent from my {from_name} Claude Code session via Crud-Code. Reply with the complete answer; it is returned to that session.]")
             };
-            w.s_mut().submit_tagged(&format!("{head}\n\n{task}"), Vec::new(), id);
+            let files = self.get(id).map(|h| h.files_said.clone()).filter(|f| !f.is_empty()).map(|f| format!("\n\n{f}")).unwrap_or_default();
+            w.s_mut().submit_tagged(&format!("{head}\n\n{task}{files}"), Vec::new(), id);
         }
         if let Some(h) = self.list.iter_mut().find(|h| h.id == id)
             && let Some(w) = panes.iter().find(|p| p.id() == to)
@@ -871,7 +879,7 @@ impl Handoffs {
             h.folder = w.s().cwd.clone();
         }
         let h = self.get(id).unwrap();
-        let background = h.call.as_ref().map(|c| c.background);
+        let background = h.call.as_ref().map(|c| c.background || h.bg);
         if let Some(p) = tab_by_id(panes, from) {
             let waits = match background {
                 Some(false) => "; waiting for its answer (ctrl+b: don't wait)",
@@ -905,7 +913,12 @@ impl Handoffs {
         h.bg = true;
         let (from, to) = (h.from, h.to);
         let name = to.and_then(|t| panes.iter().find(|p| p.id() == t)).map(|p| p.s().own_title());
+        let copying = h.state == State::Copying;
         let text = match (call.scratch, &name) {
+            _ if call.peer && copying => format!(
+                "Handed over to “{}”: its files are being copied there first, then it works on it in the background. Its answer (or why the files didn't go) comes to this conversation as a message.",
+                name.clone().unwrap_or_default()
+            ),
             _ if call.peer => {
                 format!("Handed over to “{}”: it works on it in the background, and its answer comes to this conversation as a message when it's done.", name.clone().unwrap_or_default())
             }
