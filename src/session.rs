@@ -634,6 +634,8 @@ pub struct Session {
     pub duration_ms: f64,
     pub five_hour: Option<Window>,
     pub seven_day: Option<Window>,
+    /// When the plan's windows were last heard of (here, or from another tab of the account).
+    pub usage_at: Option<Instant>,
 
     /// Something happened that the user should look at (a question, a finished turn).
     pub attention: bool,
@@ -810,6 +812,7 @@ impl Session {
             cost: 0.0,
             duration_ms: 0.0,
             five_hour: None,
+            usage_at: None,
             seven_day: None,
             attention: false,
             notice: None,
@@ -1031,6 +1034,13 @@ impl Session {
             let id = self.id("tools");
             let note = serde_json::json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"});
             self.answer_engine(&protocol::control(&id, serde_json::json!({"subtype": "mcp_message", "server_name": HANDOFF_SERVER, "message": note})));
+        }
+    }
+
+    /// The plan's usage asked for again (shown in the header, not said), unless it's being asked.
+    pub fn ask_usage(&mut self) {
+        if self.alive && self.init.is_some() && !self.pending.values().any(|r| matches!(r, Req::Usage { .. })) {
+            self.request(Req::Usage { show: false });
         }
     }
 
@@ -1338,6 +1348,7 @@ impl Session {
                 if let Some(w) = win("seven_day") {
                     self.seven_day = Some(w);
                 }
+                self.usage_at = Some(Instant::now());
                 if show {
                     self.note(Kind::Sys, usage_text(&body, self.five_hour, self.seven_day));
                 }
@@ -2870,6 +2881,9 @@ impl Session {
                 if seven_day.is_some() {
                     self.seven_day = seven_day;
                 }
+                if five_hour.is_some() || seven_day.is_some() {
+                    self.usage_at = Some(Instant::now());
+                }
                 match status.as_str() {
                     "rejected" => self.limited = Some(resets_at),
                     "" => {}
@@ -3974,6 +3988,31 @@ mod tests {
         s.submit("again", Vec::new());
         feed(&mut s, json!({"type": "result", "subtype": "error_during_execution", "is_error": true, "result": "API Error: 500", "session_id": "s"}));
         assert!(!s.blocks.last().unwrap().text.starts_with("⏸"));
+    }
+
+    #[test]
+    fn the_plans_usage_is_asked_again_once_at_a_time_and_says_when_it_was_heard() {
+        let mut s = sinking();
+        let asked = |s: &Session| s.sink.as_ref().unwrap().iter().filter(|v| v["request"]["subtype"] == "get_usage").count();
+        // Not before the engine has answered its start.
+        s.ask_usage();
+        assert_eq!(asked(&s), 0);
+        s.init = Some(Default::default());
+        s.ask_usage();
+        s.ask_usage();
+        assert_eq!(asked(&s), 1, "once while it's being asked");
+        assert!(s.usage_at.is_none());
+        let rid = s.sink.as_ref().unwrap().last().unwrap()["request_id"].as_str().unwrap().to_string();
+        let body = json!({"rate_limits": {"five_hour": {"utilization": 12.0}, "seven_day": {"utilization": 7.0}}});
+        feed(&mut s, json!({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": body}}));
+        assert_eq!((s.five_hour.map(|w| w.used), s.seven_day.map(|w| w.used)), (Some(0.12), Some(0.07)));
+        let heard = s.usage_at.expect("heard");
+        s.ask_usage();
+        assert_eq!(asked(&s), 2, "and again once answered");
+        // A turn's rate-limit event says it too.
+        feed(&mut s, json!({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "unifiedWindows": {"five_hour": {"utilization": 0.2, "resetsAt": 1}}}}));
+        assert!(s.usage_at.unwrap() > heard);
+        assert_eq!(s.five_hour.map(|w| w.used), Some(0.2));
     }
 
     #[test]

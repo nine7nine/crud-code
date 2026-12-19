@@ -599,6 +599,7 @@ fn main() {
         macro_run: None,
         macro_seq: 0,
         macro_shells: std::collections::HashMap::new(),
+        usage_asked: std::collections::HashMap::new(),
         wheel_acc: 0.0,
         theme: a.theme.clone(),
         theme_fixed: std::env::args().any(|x| x == "--theme"),
@@ -799,6 +800,8 @@ fn main() {
             };
             if let Some(ev) = pump.wait_event_timeout(Duration::from_millis(wait)) {
                 app.handle(ev, &mut window, keyboard.mod_state(), &pending);
+            } else if app.share_usage() {
+                app.dirty = true;
             } else if busy || shimmer || app.live_shown() || app.panes.iter().any(|p| p.s.continue_at.is_some() || p.s.held_until.is_some()) {
                 // Timers (the file editor's check, auto-continue) run on this tick, not on a wake
                 // from a thread (whose sleep would stop while the computer does).
@@ -1559,6 +1562,8 @@ struct App {
     macro_seq: u64,
     /// Each macro's terminal in a tab ((name, tab) → shell), kept for its next run.
     macro_shells: std::collections::HashMap<(String, u64), u64>,
+    /// When each account's plan usage (on each computer) was last asked for while idle.
+    usage_asked: std::collections::HashMap<(Option<String>, String), Instant>,
     /// The wheel's leftover fraction of a step.
     wheel_acc: f32,
     /// The theme, whether the command line fixed it, and that it changed (the loop re-dresses).
@@ -3880,6 +3885,10 @@ impl App {
         }
         // Sandboxes asking for links and windows.
         self.pump_doors();
+        // The plan's usage, as the newest tab of each account heard it.
+        if self.share_usage() {
+            self.dirty = true;
+        }
         self.relayed_asks();
         // Handoffs: new asks, cancellations, finished work turns.
         let open = self.handoffs.pump(&self.cfg, &mut self.panes, &self.mru);
@@ -4313,6 +4322,47 @@ impl App {
             Ok(()) => p.s.note(session::Kind::Sys, format!("✓ /crud {} done", r.name)),
             Err(e) => p.s.note(session::Kind::Error, format!("✗ /crud {} stopped: {e}", r.name)),
         }
+    }
+
+    /// The plan's usage, the same in every tab of an account (on a computer): the newest any of
+    /// them heard; asked for again every few minutes while they're idle (a turn's own rate-limit
+    /// events keep a busy one current). True if a tab's meters changed.
+    fn share_usage(&mut self) -> bool {
+        const EVERY: Duration = Duration::from_secs(300);
+        type Key = (Option<String>, String);
+        let key = |p: &Pane| -> Key { (p.s.remote_name.clone(), p.s.account.name.clone()) };
+        let mut newest: std::collections::HashMap<Key, (Instant, Option<protocol::Window>, Option<protocol::Window>)> = std::collections::HashMap::new();
+        for p in &self.panes {
+            if let Some(at) = p.s.usage_at
+                && newest.get(&key(p)).is_none_or(|n| n.0 < at)
+            {
+                newest.insert(key(p), (at, p.s.five_hour, p.s.seven_day));
+            }
+        }
+        let mut changed = false;
+        for p in &mut self.panes {
+            if let Some(&(at, five, seven)) = newest.get(&key(p))
+                && p.s.usage_at.is_none_or(|a| a < at)
+            {
+                (p.s.five_hour, p.s.seven_day, p.s.usage_at) = (five.or(p.s.five_hour), seven.or(p.s.seven_day), Some(at));
+                p.s.version += 1;
+                changed = true;
+            }
+        }
+        // Due again: asked in one idle tab of the account (the one in front if it's one).
+        let now = Instant::now();
+        let order: Vec<usize> = std::iter::once(self.current).chain(0..self.panes.len()).filter(|&i| i < self.panes.len()).collect();
+        for (k, (at, ..)) in newest {
+            let last = self.usage_asked.get(&k).map_or(at, |&a| a.max(at));
+            if now.duration_since(last) < EVERY {
+                continue;
+            }
+            if let Some(&i) = order.iter().find(|&&i| key(&self.panes[i]) == k && self.panes[i].s.alive && !self.panes[i].s.busy && self.panes[i].s.init.is_some()) {
+                self.panes[i].s.ask_usage();
+                self.usage_asked.insert(k, now);
+            }
+        }
+        changed
     }
 
     /// ask_tab calls hosts handed over (naming tabs they don't have): each the call of the tab

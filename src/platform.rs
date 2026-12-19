@@ -705,6 +705,12 @@ mod tests {
             })
         };
         let first = show("first", None).expect("the first one waiting");
+        // (Its id said, as a server says it at once: the next one replaces it, not one beside it.)
+        let end = Instant::now() + Duration::from_secs(5);
+        while SHOWN.lock().unwrap().as_ref().and_then(|(_, m)| m.get(&key)?.id).is_none() {
+            assert!(Instant::now() < end, "the first one's id never came");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let second = show("second", Some(first)).expect("the second one waiting");
         assert!(gone(first), "the one it replaced stopped");
         assert!(Path::new(&format!("/proc/{second}")).exists());
