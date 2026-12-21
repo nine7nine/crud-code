@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
-use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::grid::{Dimensions, Indexed, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::sync::FairMutex;
@@ -40,6 +40,7 @@ use crate::engine::{SCRUBBED_ENV, Waker};
 use crate::grid::{BOLD, Grid, ITALIC, Panel, UNDERLINE};
 use crate::keys::{Key, Mods};
 use crate::sandbox::{self, Policy};
+use crate::scroll::{Bar, BarId, Lit};
 
 /// Grid rows above the shell's screen, for the terminals' tabs.
 pub const STRIP: i32 = 2;
@@ -233,6 +234,9 @@ pub struct Shell {
     back: bool,
     /// Its exit status, once it's ended (the screen's last output is read in after).
     code: Option<i32>,
+    /// Between two rows of its scrollback, how far past the lower one (0 to 1): only while it's
+    /// moving.
+    frac: f32,
     /// A root command's line (as `$ …` shows it), and its exit status once, to tell its tab.
     cmd: String,
     ran: Option<i32>,
@@ -336,6 +340,7 @@ impl Shell {
             held: false,
             back: false,
             code: None,
+            frac: 0.0,
         })
     }
 
@@ -423,9 +428,23 @@ impl Shell {
 
     /// Back to the bottom of the screen, nothing selected (typing does this).
     fn back_down(&mut self) {
+        self.frac = 0.0;
         let mut t = self.term.lock();
         t.selection = None;
         t.scroll_display(Scroll::Bottom);
+    }
+
+    /// Moved by `rows` of its scrollback (up positive; parts of a row too): false once it's at its
+    /// end that way.
+    fn scroll_by(&mut self, rows: f32) -> bool {
+        let mut t = self.term.lock();
+        let (off, most) = (t.grid().display_offset(), t.grid().history_size());
+        let (to, frac, went) = crate::scroll::along(off, self.frac, rows, most);
+        self.frac = frac;
+        if to != off {
+            t.scroll_display(Scroll::Delta(to as i32 - off as i32));
+        }
+        went
     }
 
     fn mode(&self) -> TermMode {
@@ -517,10 +536,16 @@ pub struct Terminals {
     selecting: bool,
     /// The last cell a held or moving pointer was reported at.
     last_cell: Option<(usize, usize)>,
-    /// The scrollback's length when there is one (its scrollbar shown), and whether that's
-    /// being dragged.
-    history: usize,
-    sb_drag: bool,
+    /// The scrollbar as last drawn, in cells (none: no scrollback), and how it's drawn (the
+    /// window says: under the pointer, held).
+    pub bar: Option<Bar>,
+    pub bar_lit: Lit,
+    /// The screen while it's between two rows of the scrollback, and how much higher than its
+    /// rows it's drawn then (0 to 1 of a row; see `draw`).
+    sheet: Option<Grid>,
+    shift: f32,
+    /// Wheel movement a program is owed: less than a whole step of what it takes.
+    owed: f32,
     /// Where the pointer last was (window pixels): what the strip lights under it.
     pub pointer: (f32, f32),
     /// The usual sixteen colours rather than Crud-Code's (config: terminal_colours).
@@ -578,8 +603,11 @@ impl Terminals {
             held: None,
             selecting: false,
             last_cell: None,
-            history: 0,
-            sb_drag: false,
+            bar: None,
+            bar_lit: Lit::Rest,
+            sheet: None,
+            shift: 0.0,
+            owed: 0.0,
             pointer: (-1.0, -1.0),
             standard: false,
             group: None,
@@ -788,12 +816,30 @@ impl Terminals {
         let pal = palette(self.standard);
         let off = c.display_offset as i32;
         let sel = c.selection;
-        for cell in c.display_iter {
+        // Between two rows (a touchpad's scrolling): the screen goes on a sheet of its own, from the
+        // row above it, drawn `shift` of a row higher and cut off at its edges.
+        if off as usize >= history {
+            sh.frac = 0.0;
+        }
+        let shift = if sh.frac > 0.0 { 1.0 - sh.frac } else { 0.0 };
+        let mut sheet = self.sheet.take().filter(|_| shift > 0.0);
+        let mut top = STRIP;
+        if shift > 0.0 {
+            let sheet = sheet.get_or_insert_with(|| Grid::new(1, 1));
+            sheet.resize(rows + 1, cols);
+            sheet.erase();
+            top += 1;
+        }
+        self.shift = shift;
+        let on = sheet.as_mut().unwrap_or(&mut *g);
+        let above = (shift > 0.0).then(|| Line(-(off + 1)));
+        let extra = above.into_iter().flat_map(|l| (0..term.columns()).map(move |x| Point::new(l, Column(x)))).map(|point| Indexed { point, cell: &term.grid()[point] });
+        for cell in extra.chain(c.display_iter) {
             let f = cell.flags;
             if f.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
                 continue;
             }
-            let y = cell.point.line.0 + off + STRIP;
+            let y = cell.point.line.0 + off + top;
             let x = cell.point.column.0 as i32;
             let mut fg = resolve(cell.fg, colors, pal);
             let mut bg = resolve(cell.bg, colors, pal);
@@ -810,12 +856,12 @@ impl Terminals {
                 bg = Some(SELECTED);
             }
             match fg {
-                Some(v) => g.set_fg(v),
-                None => g.set_fg_default(),
+                Some(v) => on.set_fg(v),
+                None => on.set_fg_default(),
             }
             match bg {
-                Some(v) => g.set_bg(v),
-                None => g.set_bg_default(),
+                Some(v) => on.set_bg(v),
+                None => on.set_bg_default(),
             }
             let mut st = 0;
             if f.contains(Flags::BOLD) {
@@ -827,39 +873,38 @@ impl Terminals {
             if f.intersects(Flags::ALL_UNDERLINES) {
                 st |= UNDERLINE;
             }
-            g.set_styles(st);
+            on.set_styles(st);
             let ch = if cell.c == '\0' || cell.c == '\t' { ' ' } else { cell.c };
-            g.put_char_yx(y, x, ch);
-        }
-        // A slim scrollbar when there's scrollback, as the chat's; wider while it's dragged.
-        self.history = history;
-        if history > 0 {
-            let n = size.1 as f32;
-            let thumb = (n * n / (history as f32 + n)).max(1.5);
-            let top = STRIP as f32 + (n - thumb) * (1.0 - off as f32 / history as f32);
-            let w = cols as f32;
-            let (x0, x1) = if self.sb_drag { (w - 0.75, w - 0.1) } else { (w - 0.55, w - 0.25) };
-            g.panel(Panel { y0: top + 0.1, x0, y1: top + thumb - 0.1, x1, fill: if self.sb_drag { 0x7d8aa6 } else { 0x4a5570 }, border: None, shadow: false, radius: 0.2 });
+            on.put_char_yx(y, x, ch);
         }
         // The cursor, where the screen is at its bottom.
         let cur = c.cursor;
         if off == 0 && cur.shape != CursorShape::Hidden {
-            let (y, x) = (cur.point.line.0 + STRIP, cur.point.column.0 as i32);
+            let (y, x) = (cur.point.line.0 + top, cur.point.column.0 as i32);
             let colour = colors[NamedColor::Cursor].map(rgb).unwrap_or(CURSOR);
             let (y0, x0) = (y as f32, x as f32);
             match cur.shape {
                 CursorShape::Block if focused => {
                     let at = term.grid()[cur.point].c;
-                    g.set_fg(UNDER_CURSOR);
-                    g.set_bg(colour);
-                    g.set_styles(0);
-                    g.put_char_yx(y, x, if at == '\0' { ' ' } else { at });
+                    on.set_fg(UNDER_CURSOR);
+                    on.set_bg(colour);
+                    on.set_styles(0);
+                    on.put_char_yx(y, x, if at == '\0' { ' ' } else { at });
                 }
-                CursorShape::Beam if focused => g.panel(Panel { y0, x0, y1: y0 + 1.0, x1: x0 + 0.12, fill: colour, border: None, shadow: false, radius: 0.0 }),
-                CursorShape::Underline if focused => g.panel(Panel { y0: y0 + 0.88, x0, y1: y0 + 1.0, x1: x0 + 1.0, fill: colour, border: None, shadow: false, radius: 0.0 }),
-                _ => g.panel(Panel { y0, x0, y1: y0 + 1.0, x1: x0 + 1.0, fill: ink.1, border: Some(colour), shadow: false, radius: 0.1 }),
+                CursorShape::Beam if focused => on.panel(Panel { y0, x0, y1: y0 + 1.0, x1: x0 + 0.12, fill: colour, border: None, shadow: false, radius: 0.0 }),
+                CursorShape::Underline if focused => on.panel(Panel { y0: y0 + 0.88, x0, y1: y0 + 1.0, x1: x0 + 1.0, fill: colour, border: None, shadow: false, radius: 0.0 }),
+                _ => on.panel(Panel { y0, x0, y1: y0 + 1.0, x1: x0 + 1.0, fill: ink.1, border: Some(colour), shadow: false, radius: 0.1 }),
             }
         }
+        // A slim scrollbar when there's scrollback, as the chat's: wider under the pointer and held.
+        self.bar = (history > 0).then(|| {
+            let from = (history as i32 - off) as f32 - sh.frac;
+            Bar::column(BarId::Shell, cols - 1, (STRIP, rows), history as f32 + size.1 as f32, size.1 as f32, from)
+        });
+        if let Some(b) = &self.bar {
+            g.panel(b.panel(self.bar_lit));
+        }
+        self.sheet = sheet;
         g.set_bg_default();
         g.set_fg_default();
         g.set_styles(0);
@@ -872,29 +917,47 @@ impl Terminals {
         let cy = r.cy();
         let mut x = r.x;
         let gap = d.u(6.0);
-        let (l, size) = (d.look, d.u(20.0));
+        let l = d.look;
+        // The same pills as the title bar's tabs: a dot, which is the tab's × under the pointer,
+        // and its name (chrome.rs draws those).
+        let (h, pad, dot) = (d.u(28.0), d.u(crate::chrome::TAB_PAD), d.u(10.0));
+        let over = |r: &Rect| r.contains(self.pointer.0, self.pointer.1);
         let mine: Vec<usize> = self.mine().collect();
-        let each = ((r.w - d.u(60.0)) / mine.len().max(1) as f32 - d.u(66.0)).clamp(d.u(40.0), d.u(220.0));
+        let each = ((r.w - d.u(60.0)) / mine.len().max(1) as f32 - gap - 2.0 * pad - d.u(18.0)).clamp(d.u(40.0), d.u(220.0));
         for i in mine {
             let t = &self.tabs[i];
             let tint = if t.account.is_work() { l.work } else { l.accent };
             let lit = i == self.current;
             let label = d.fit(&t.label(), desk::BODY, lit, each);
-            let c = d.chip_rect(x, cy, true, &label, lit, d.u(18.0));
-            d.chip_in(c, Some(tint), &label, lit, tint);
-            // Its ×, in the round end: always there, red under the pointer.
-            let close = Rect::new(c.r() - c.h / 2.0 - size / 2.0, c.cy() - size / 2.0, size, size);
-            let hot = close.contains(self.pointer.0, self.pointer.1);
-            if hot {
-                d.fill_a(close, size / 2.0, l.err, 0.18);
+            // (As wide as its bold name, so nothing moves as another comes to the front.)
+            let w = d.width(&label, desk::BODY, true) + 2.0 * pad + dot + d.u(8.0);
+            let c = Rect::new(x, (cy - h / 2.0).round(), w.ceil(), h);
+            let (cx, near) = (c.x + pad + dot / 2.0, d.u(9.0));
+            let close = Rect::new(cx - near, c.cy() - near, 2.0 * near, 2.0 * near);
+            if lit || over(&c) {
+                d.fill_a(c, h / 2.0, l.fg, if lit { 0.10 } else { 0.05 });
             }
-            d.cross(close.x + size / 2.0, close.cy(), if hot { l.err } else { l.dim });
+            if over(&close) {
+                d.fill_a(close, near, l.err, 0.18);
+                d.cross(cx, c.cy(), l.err);
+            } else {
+                d.fill(Rect::new(cx - dot / 2.0, c.cy() - dot / 2.0, dot, dot), dot / 2.0, tint);
+            }
+            d.text_a(cx + dot / 2.0 + d.u(8.0), c.cy(), &label, desk::BODY, lit, l.fg, if lit { 1.0 } else { 0.62 });
             // (Ahead of the tab, so the × wins.)
             self.strip.push((close, StripHit::Close(i)));
             self.strip.push((c, StripHit::Tab(i)));
             x = c.r() + gap;
         }
-        let plus = d.chip(x, cy, None, "+", false, d.look.accent);
+        // The + as the title bar's: plain, with a wash under the pointer.
+        let plus = Rect::new(x, (cy - h / 2.0).round(), h, h);
+        if over(&plus) {
+            d.fill_a(plus, h / 2.0, l.fg, 0.08);
+        }
+        let (arm, th) = (d.u(10.0), d.u(1.5).max(1.0));
+        let (px, py) = (plus.x + h / 2.0, plus.cy());
+        d.fill_a(Rect::new(px - arm / 2.0, py - th / 2.0, arm, th), 0.0, l.fg, 0.8);
+        d.fill_a(Rect::new(px - th / 2.0, py - arm / 2.0, th, arm), 0.0, l.fg, 0.8);
         self.strip.push((plus, StripHit::New));
         // An ask from one of these terminals' sandboxes: its question, then its options.
         if let Some(ask) = self.ask.clone().filter(|a| self.tabs.iter().any(|t| t.id == a.shell && t.owner == self.group)) {
@@ -924,28 +987,26 @@ impl Terminals {
         self.warn.as_ref().is_some_and(|w| w.1.elapsed() < WARN_FOR)
     }
 
-    /// What's in the strip at (x, y).
     /// Terminal `i`'s pill in the strip, as last drawn.
     pub fn strip_tab(&self, i: usize) -> Option<Rect> {
         self.strip.iter().find(|h| h.1 == StripHit::Tab(i)).map(|h| h.0)
     }
 
+    /// What's in the strip at (x, y).
     pub fn strip_at(&self, x: f32, y: f32) -> Option<StripHit> {
         self.strip.iter().find(|(r, _)| r.contains(x, y)).map(|h| h.1)
     }
 
     /// The screen's cell at window pixels (x, y), if it's on it: (row, column, which half).
-    fn cell_at(&self, x: f32, y: f32) -> Option<(usize, usize, Side)> {
+    /// Between two rows of the scrollback, the row above the screen shows too: -1.
+    fn cell_at(&self, x: f32, y: f32) -> Option<(i32, usize, Side)> {
         let (cx, cy) = ((x - self.at.0) / self.cell.0, (y - self.at.1) / self.cell.1);
-        if cx < 0.0 || cy < 0.0 {
-            return None;
-        }
-        let (col, row) = (cx.floor() as usize, cy.floor() as usize);
         let (cols, rows) = self.size;
-        if row >= rows {
+        if cx < 0.0 || cy < 0.0 || cy >= rows as f32 {
             return None;
         }
-        Some((row, col.min(cols - 1), if cx.fract() < 0.5 { Side::Left } else { Side::Right }))
+        let row = if self.shift > 0.0 { (cy + self.shift).floor() as i32 - 1 } else { cy.floor() as i32 };
+        Some((row, (cx.floor() as usize).min(cols - 1), if cx.fract() < 0.5 { Side::Left } else { Side::Right }))
     }
 
     /// A key: to the shell (back at the bottom of its screen).
@@ -1026,51 +1087,86 @@ impl Terminals {
         self.tabs.iter().any(|t| t.queued.is_some())
     }
 
-    /// The wheel, `n` lines (up positive): to a program that asked for the mouse, as arrow keys
-    /// on a full-screen one that scrolls itself, else through the scrollback.
-    pub fn wheel(&mut self, n: i32, x: f32, y: f32) {
+    /// The wheel or a touchpad over the screen, `rows` of it (up positive; parts of a row too),
+    /// which is `steps` of a wheel: to a program that asked for the mouse, as arrow keys on a
+    /// full-screen one that scrolls itself, else through the scrollback. False once that's at its
+    /// end that way.
+    pub fn scroll_by(&mut self, rows: f32, steps: f32, x: f32, y: f32) -> bool {
         let cell = self.cell_at(x, y);
-        let Some(sh) = self.cur() else { return };
+        let owed = self.owed;
+        // Whole ones of what it takes; the rest is owed (turned round, it isn't).
+        let whole = |more: f32| {
+            let all = if owed * more < 0.0 { more } else { owed + more };
+            let n = (all + 1e-3_f32.copysign(all)).trunc();
+            (n as i32, all - n)
+        };
+        let Some(sh) = self.cur() else { return false };
         let mode = sh.mode();
-        if n == 0 {
-            return;
-        }
         if mode.intersects(TermMode::MOUSE_MODE) {
+            let (n, rest) = whole(steps);
             if let Some((row, col, _)) = cell {
                 let b = if n > 0 { 64 } else { 65 };
                 for _ in 0..n.unsigned_abs() {
-                    sh.send(mouse_report(b, col, row, true, mode.contains(TermMode::SGR_MOUSE)));
+                    sh.send(mouse_report(b, col, row.max(0) as usize, true, mode.contains(TermMode::SGR_MOUSE)));
                 }
             }
+            self.owed = rest;
+            cell.is_some()
         } else if mode.contains(TermMode::ALT_SCREEN) && mode.contains(TermMode::ALTERNATE_SCROLL) {
+            let (n, rest) = whole(rows);
             let k = if n > 0 { Key::Up } else { Key::Down };
             let app = mode.contains(TermMode::APP_CURSOR);
             for _ in 0..n.unsigned_abs() {
                 sh.send(key_bytes(k, Mods::default(), app).unwrap_or_default());
             }
+            self.owed = rest;
+            true
         } else {
-            sh.term.lock().scroll_display(Scroll::Delta(n));
+            sh.scroll_by(rows)
         }
     }
 
-    /// Scroll so the scrollbar's thumb is centred at window pixel `y`.
-    fn scroll_to(&mut self, y: f32) {
-        let rows = self.size.1 as f32;
-        let frac = ((y - self.at.1) / self.cell.1 / rows).clamp(0.0, 1.0);
+    /// The terminal in front, and how far past a whole row of its scrollback it is (none: its
+    /// program does the scrolling, in steps of its own).
+    pub fn between(&mut self) -> Option<(u64, Option<f32>)> {
+        let sh = self.cur()?;
+        let mode = sh.mode();
+        let own = mode.intersects(TermMode::MOUSE_MODE) || mode.contains(TermMode::ALT_SCREEN);
+        Some((sh.id, (!own).then_some(sh.frac)))
+    }
+
+    /// Terminal `id` onto the nearest whole row.
+    pub fn settle_on(&mut self, id: u64) {
+        self.owed = 0.0;
+        if let Some(sh) = self.tabs.iter_mut().find(|t| t.id == id) {
+            let to = if sh.frac >= 0.5 { 1.0 - sh.frac } else { -sh.frac };
+            sh.scroll_by(to);
+            sh.frac = 0.0;
+        }
+    }
+
+    /// The scrollbar dragged: `first` rows of the scrollback above what's shown.
+    pub fn scroll_to(&mut self, first: f32) {
         let Some(sh) = self.cur() else { return };
+        sh.frac = 0.0;
         let mut t = sh.term.lock();
-        let history = t.grid().history_size() as f32;
-        let first = (frac * (history + rows) - rows / 2.0).clamp(0.0, history);
-        let want = (history - first).round() as i32;
+        let want = t.grid().history_size() as i32 - first.round().max(0.0) as i32;
         let now = t.grid().display_offset() as i32;
         if want != now {
             t.scroll_display(Scroll::Delta(want - now));
         }
     }
 
+    /// Between two rows: the screen's own grid, how much higher it's drawn (in rows), and the
+    /// window rows it's cut off at.
+    pub fn sheet(&self) -> Option<(&Grid, f32, (i32, i32))> {
+        self.sheet.as_ref().map(|s| (s, self.shift, (STRIP, s.dim().0 - 1)))
+    }
+
     /// Shift+PageUp/PageDown: a screen of scrollback.
     pub fn page(&mut self, up: bool) {
         if let Some(sh) = self.cur() {
+            sh.frac = 0.0;
             sh.term.lock().scroll_display(if up { Scroll::PageUp } else { Scroll::PageDown });
         }
     }
@@ -1079,18 +1175,13 @@ impl Terminals {
     /// held), else selecting (a word on a double click, a line on a triple). True if it was on
     /// the screen.
     pub fn press(&mut self, x: f32, y: f32, button: u8, clicks: u8, mods: Mods) -> bool {
-        // The scrollbar: dragged through the scrollback.
-        if button == 1 && self.history > 0 && x >= self.at.0 + self.size.0 as f32 * self.cell.0 && self.cell_at(self.at.0, y).is_some() {
-            self.sb_drag = true;
-            self.scroll_to(y);
-            return true;
-        }
         let Some((row, col, side)) = self.cell_at(x, y) else { return false };
         let g = self.group;
         let Some(sh) = self.tabs.get_mut(self.current).filter(|t| t.owner == g) else { return false };
         let mode = sh.mode();
         if mode.intersects(TermMode::MOUSE_MODE) && !mods.shift {
             if let Some(b) = button_code(button) {
+                let row = row.max(0) as usize;
                 sh.send(mouse_report(b, col, row, true, mode.contains(TermMode::SGR_MOUSE)));
                 self.held = Some(b);
                 self.last_cell = Some((row, col));
@@ -1102,7 +1193,7 @@ impl Terminals {
         }
         let mut t = sh.term.lock();
         let off = t.grid().display_offset() as i32;
-        let p = Point::new(Line(row as i32 - off), Column(col));
+        let p = Point::new(Line(row - off), Column(col));
         let ty = match clicks {
             2 => SelectionType::Semantic,
             n if n >= 3 => SelectionType::Lines,
@@ -1116,10 +1207,6 @@ impl Terminals {
     /// The pointer moved (`held`: with the left button down).
     pub fn motion(&mut self, x: f32, y: f32, held: bool) {
         self.pointer = (x, y);
-        if self.sb_drag && held {
-            self.scroll_to(y);
-            return;
-        }
         let cell = self.cell_at(x, y);
         let (selecting, last, button) = (self.selecting, self.last_cell, self.held);
         let g = self.group;
@@ -1128,17 +1215,17 @@ impl Terminals {
             // Past the screen's edges: its first or last row.
             let (row, col, side) = cell.unwrap_or_else(|| {
                 let below = y >= self.at.1;
-                (if below { self.size.1 - 1 } else { 0 }, if below { self.size.0 - 1 } else { 0 }, if below { Side::Right } else { Side::Left })
+                (if below { self.size.1 as i32 - 1 } else { 0 }, if below { self.size.0 - 1 } else { 0 }, if below { Side::Right } else { Side::Left })
             });
             let mut t = sh.term.lock();
             let off = t.grid().display_offset() as i32;
             if let Some(s) = t.selection.as_mut() {
-                s.update(Point::new(Line(row as i32 - off), Column(col)), side);
+                s.update(Point::new(Line(row - off), Column(col)), side);
             }
             return;
         }
         let mode = sh.mode();
-        let Some((row, col, _)) = cell else { return };
+        let Some((row, col)) = cell.map(|(row, col, _)| (row.max(0) as usize, col)) else { return };
         if last == Some((row, col)) {
             return;
         }
@@ -1156,9 +1243,6 @@ impl Terminals {
     /// A mouse button up: a report's release, or the end of a selection (its text, for the
     /// primary selection).
     pub fn release(&mut self, x: f32, y: f32) -> Option<String> {
-        if std::mem::take(&mut self.sb_drag) {
-            return None;
-        }
         let cell = self.cell_at(x, y);
         let held = self.held.take();
         self.last_cell = None;
@@ -1168,7 +1252,7 @@ impl Terminals {
             let mode = sh.mode();
             if let Some((row, col, _)) = cell {
                 let sgr = mode.contains(TermMode::SGR_MOUSE);
-                sh.send(mouse_report(if sgr { b } else { 3 }, col, row, false, sgr));
+                sh.send(mouse_report(if sgr { b } else { 3 }, col, row.max(0) as usize, false, sgr));
             }
             return None;
         }
@@ -1499,10 +1583,41 @@ mod tests {
         let mut d = Desk::new(&mut f, look, 1.0);
         t.draw_strip(&mut d, Rect::new(0.0, 0.0, 600.0, 40.0));
         let (tab, close) = (t.strip.iter().find(|h| h.1 == StripHit::Tab(0)).unwrap().0, t.strip.iter().find(|h| h.1 == StripHit::Close(0)).unwrap().0);
-        assert!(close.x > tab.x + tab.w / 2.0 && close.r() <= tab.r() && close.y >= tab.y && close.b() <= tab.b(), "{close:?} in {tab:?}");
+        // (Its dot, at the left, as the title bar's tabs have it.)
+        assert!(close.x >= tab.x && close.r() < tab.x + tab.w / 2.0 && close.y >= tab.y && close.b() <= tab.b(), "{close:?} in {tab:?}");
         assert_eq!(t.strip_at(close.x + close.w / 2.0, close.cy()), Some(StripHit::Close(0)));
         assert_eq!(t.strip_at(tab.x + 4.0, tab.cy()), Some(StripHit::Tab(0)));
         assert!(t.strip.iter().any(|h| h.1 == StripHit::New));
+        // Between two rows of its scrollback: on a sheet of its own, from the row above.
+        t.text("i=0; while [ $i -lt 90 ]; do echo \"row $i\"; i=$((i+1)); done\r");
+        let row = |g: &Grid, y: i32| (0..59).map(|x| g.cell(y, x).ch).collect::<String>().trim_end().to_string();
+        assert!(until(&mut t, |t| screen(t).contains("row 89 ")), "{}", screen(&t));
+        t.draw(&mut g, (0.0, 0.0), (10.0, 20.0), (0xd0d0d0, 0x101218), true);
+        assert!(t.scroll_by(20.25, 0.0, 5.0, 60.0));
+        g.erase();
+        t.draw(&mut g, (0.0, 0.0), (10.0, 20.0), (0xd0d0d0, 0x101218), true);
+        let (under, shift, rows) = t.sheet().expect("between two rows");
+        assert_eq!((shift, rows), (0.75, (STRIP, 12)));
+        let seen: Vec<String> = (STRIP..=12).map(|y| row(under, y)).collect();
+        assert!((STRIP..12).all(|y| row(&g, y).is_empty()), "nothing of it on the window's own rows");
+        assert!(seen.windows(2).all(|w| w[0].starts_with("row ") && w[0] != w[1]), "{seen:?}");
+        let bar = t.bar.expect("its scrollbar");
+        assert_eq!(bar.total - bar.view - bar.offset, 20.25);
+        // What's pressed is what's seen there: the row above the screen, at its very top.
+        assert_eq!(t.cell_at(5.0, 40.0 + 2.0).map(|c| c.0), Some(-1));
+        assert_eq!(t.cell_at(5.0, 40.0 + 6.0).map(|c| c.0), Some(0));
+        t.press(0.5, 42.0, 1, 1, Mods::default());
+        t.motion(590.0, 42.0, true);
+        assert_eq!(t.release(590.0, 42.0).as_deref().map(str::trim_end), Some(seen[0].as_str()));
+        // Back on a whole row: the window's own, one on.
+        let id = t.shown().unwrap().id;
+        t.settle_on(id);
+        g.erase();
+        t.draw(&mut g, (0.0, 0.0), (10.0, 20.0), (0xd0d0d0, 0x101218), true);
+        assert!(t.sheet().is_none() && (STRIP..12).all(|y| row(&g, y) == seen[(y - STRIP) as usize + 1]));
+        // Its scrollbar dragged to the top, and it's no further up.
+        t.scroll_to(0.0);
+        assert!(!t.scroll_by(0.5, 0.0, 5.0, 60.0) && t.scroll_by(-0.5, 0.0, 5.0, 60.0));
         // Ctrl+D ends it: its tab closes.
         t.key(Key::Char('d'), ctrl());
         assert!(until(&mut t, |t| t.tabs.is_empty()), "the tab closes when its shell ends");

@@ -5,6 +5,7 @@
 //! it's closed and a glimpse of what it holds; a click opens it under its bar, or closes it.
 
 use crate::desk::{self, Desk, Rect};
+use crate::scroll::{self, BarId, Lit};
 
 /// A card's padding at the sides.
 pub const PAD: f32 = 14.0;
@@ -298,10 +299,17 @@ pub fn window(d: &mut Desk, mark: usize, win: Rect, full: f32, off: f32, inner: 
     d.ops.insert(mark, desk::Op::Clip(Some(c)));
     d.ops.push(desk::Op::Clip(now));
     if full > win.h + 0.5 {
-        let tw = d.u(4.0);
-        let th = (win.h * win.h / full).max(d.u(24.0)).min(win.h);
-        let ty = win.y + (win.h - th) * (off / (full - win.h)).clamp(0.0, 1.0);
-        d.fill(Rect::new(win.r() - tw - d.u(3.0), ty.round(), tw, th.round()), tw / 2.0, desk::mix(l.card, l.fg, if l.light { 0.22 } else { 0.28 }));
+        let mut bar = scroll::Bar { id: BarId::List(d.block, k), track: win, total: full, view: win.h, offset: off, least: d.u(24.0), grip: Rect::default() };
+        let (ty, th) = bar.thumb();
+        let (ty, th) = (ty.round(), th.round());
+        bar.grip = Rect::new(win.r() - d.u(14.0), ty - d.u(3.0), d.u(14.0), th + d.u(6.0)).and(&c);
+        let (tw, a) = match d.hand.lit(&bar) {
+            Lit::Rest => (d.u(4.0), 0.0),
+            Lit::Over => (d.u(9.0), 0.14),
+            Lit::Held => (d.u(9.0), 0.28),
+        };
+        d.fill(Rect::new(win.r() - tw - d.u(3.0), ty, tw, th), tw / 2.0, desk::mix(l.card, l.fg, if l.light { 0.22 } else { 0.28 } + a));
+        d.bars.push(bar);
     }
     for (r, a) in inner {
         let r = r.and(&win);

@@ -32,6 +32,7 @@ use crate::engine::{SCRUBBED_ENV, Waker};
 use crate::fileedit::{self, FileEditor};
 use crate::keys::{Key, Mods};
 use crate::protocol::InitReply;
+use crate::scroll::BarId;
 use crate::theme::PRESETS;
 use crate::ui::{COL_BRAND, COL_DIM, COL_ERR, COL_HINT, COL_OK, COL_OV_ITEM, COL_WARN, COL_WORK, Mouse, Pointer};
 
@@ -1151,6 +1152,14 @@ impl Settings {
             }
         }
         changed
+    }
+
+    /// The scrollbar dragged: this far down (the file editor's, while one's open).
+    pub fn scroll_to(&mut self, px: f32) {
+        match &mut self.fe {
+            Some(f) => f.scroll_to(px),
+            None => (self.scroll[self.sec], self.follow) = (px, false),
+        }
     }
 
     /// A file is open in the editor.
@@ -4735,7 +4744,7 @@ impl Settings {
             self.draw_block(d, &rows, b, bl, *bx, y, *bw, focus, &view);
         }
         d.clip(None);
-        d.scrollbar(Rect::new(view.x, view.y + d.u(4.0), view.w - d.u(2.0), view.h - d.u(8.0)), total + d.u(24.0), view.h, scroll);
+        d.scrollbar(BarId::Page, Rect::new(view.x, view.y + d.u(4.0), view.w - d.u(2.0), view.h - d.u(8.0)), total + d.u(24.0), view.h, scroll);
 
         // ---- the dropdown's list, over everything ----
         if let (Some(m), Some(anchor)) = (self.menu.as_ref(), self.menu_anchor)

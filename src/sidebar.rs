@@ -19,6 +19,7 @@ use crate::config::{Config, tilde};
 use crate::desk::{BODY, Desk, Rect, SMALL, mix};
 use crate::keys::{Key, Mods};
 use crate::running::Running;
+use crate::scroll::BarId;
 
 /// Its width's limits and default, in points.
 pub const MIN: f32 = 200.0;
@@ -283,6 +284,11 @@ impl Sidebar {
         self.hits.iter().find(|(r, _)| r.contains(x, y)).map(|h| h.1)
     }
 
+    /// The scrollbar dragged: this far down.
+    pub fn scroll_to(&mut self, px: f32) {
+        self.scroll = px;
+    }
+
     /// The wheel turned `lines` (positive: up).
     pub fn wheel(&mut self, lines: i32) {
         self.scroll = (self.scroll - lines as f32 * self.step.max(1.0)).max(0.0);
@@ -372,7 +378,7 @@ impl Sidebar {
             self.draw_row(d, e, Rect::new(rr.x, top, rr.w, rr.h), view, true);
         }
         d.clip(None);
-        d.scrollbar(view, total, view.h, self.scroll);
+        d.scrollbar(BarId::Sidebar, view, total, view.h, self.scroll);
     }
 
     /// A row: a tab, the new-tab row, a session running here. `lifted`: a tab being dragged,

@@ -202,6 +202,7 @@ pub fn draw(
         let panel = blocks.get(band.block).and_then(|b| b.panel.as_deref());
         // Processes and profiles keep their own sizes.
         d.z = if matches!(panel, Some(Panel::Processes(_) | Panel::Profile(_))) { 1.0 } else { zoom };
+        d.block = band.block;
         match panel {
             Some(Panel::Processes(live)) => crate::procs::draw(r, d, band, live, at, cell, mouse, &mut hits),
             Some(Panel::Profile(p)) => crate::profile::draw(r, d, band, p, at, cell, mouse, &mut hits),
@@ -277,6 +278,12 @@ pub fn scroll(blocks: &[crate::session::Block], h: &Hit, lines: f32) -> bool {
         Some(Panel::Tree(t)) => crate::tree::scroll(t, lines),
         _ => false,
     }
+}
+
+/// A long list's scrollbar dragged: list `k` of the panel in `block`, moved down by `px` (logical
+/// pixels; up, if less than none).
+pub fn drag(blocks: &[crate::session::Block], block: usize, k: u16, px: f32) {
+    scroll(blocks, &Hit { r: Default::default(), block, act: Act::Scroll(k) }, -px / crate::bars::WHEEL);
 }
 
 /// What a copy button on a panel puts on the clipboard.

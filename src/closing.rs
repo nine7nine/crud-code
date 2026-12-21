@@ -179,8 +179,7 @@ impl Ask {
         let row = self.from == From::Sidebar && anchor.is_some();
         // Where its mark and its name are in each kind of pill (chrome.rs, terminal.rs, sidebar.rs).
         let (mark_x, name_x) = match self.from {
-            From::Bar => (19.0, 32.0),
-            From::Strip => (18.0, 30.0),
+            From::Bar | From::Strip => (19.0, 32.0),
             From::Sidebar => (15.0, 30.0),
             From::Keys => (18.0, 31.0),
         };

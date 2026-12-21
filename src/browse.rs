@@ -390,7 +390,7 @@ pub fn draw(r: &mut Renderer, d: &mut Desk, pics: &mut Pics, bands: &[Band], blo
         let pad = (ch * 0.2).round();
         let bar = Rect::new(x, top + pad, w, BAR_ROWS as f32 * ch - 2.0 * pad);
         for &(y0, y1) in &band.open {
-            let clip = Rect::new(x - 1.0, at.1 + y0 as f32 * ch, w + 2.0, (y1 - y0) as f32 * ch);
+            let clip = Rect::new(x - 1.0, at.1 + y0 * ch, w + 2.0, (y1 - y0) * ch);
             r.clip(Some([clip.x, clip.y, clip.r(), clip.b()]));
             d.clip(Some(clip));
             let under = |q: &Rect| q.contains(mouse.0, mouse.1) && clip.contains(mouse.0, mouse.1);

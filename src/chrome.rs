@@ -29,7 +29,7 @@ const DOT_R: f32 = 7.0;
 const DOT_SPACING: f32 = 22.0;
 const EDGE_MARGIN: f32 = 18.0;
 const TAB_GAP: f32 = 6.0;
-const TAB_PAD: f32 = 14.0;
+pub const TAB_PAD: f32 = 14.0;
 /// The terminals' mark (the title bar's button, a tab's terminal button).
 pub const TERM_GLYPH: &str = ">_";
 const TAB_MAX_W: f32 = 260.0;

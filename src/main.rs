@@ -71,6 +71,7 @@ mod running;
 mod sandbox;
 mod sanitizer;
 mod scratch;
+mod scroll;
 mod search;
 mod session;
 mod sessions;
@@ -626,6 +627,11 @@ fn main() {
         refit: false,
         strips: Vec::new(),
         mouse: (-1.0, -1.0),
+        bars: Vec::new(),
+        hand: scroll::Hand::default(),
+        grab: 0.0,
+        glide: scroll::Glide::default(),
+        gliding: None,
         clicked: Arc::new(Mutex::new(Vec::new())),
         awake: platform::Awake::default(),
         instance_rx,
@@ -778,6 +784,8 @@ fn main() {
         if app.chrome.animating() || app.close_ask.as_ref().is_some_and(closing::Ask::animating) || matches!(app.side, Side::Opening | Side::Growing { .. } | Side::Shrinking { .. }) {
             app.dirty = true;
         }
+        // (And a touchpad's scrolling, until it's still.)
+        app.dirty |= app.glide.active();
         let busy = app.panes.iter().any(|p| p.animating())
             || match &app.page {
                 Some(Page::Settings(st)) => st.animating(),
@@ -823,6 +831,7 @@ fn main() {
         if app.pics.pump() {
             app.dirty = true;
         }
+        app.glide_on(Instant::now());
         if a.snapshot.is_some() {
             // Snapshots wait for the engine's handshake, so the header shows real data, and with
             // --send for the turn to end or stop on a question.
@@ -1086,6 +1095,9 @@ fn main() {
         app.fonts.catch_up();
         loop {
             r.begin(pw, ph);
+            // The scrollbars this frame, to take hold of (and the grid's, lit from the last).
+            let (chat, shell) = (app.lit(scroll::BarId::Chat), app.lit(scroll::BarId::Shell));
+            app.bars.clear();
             app.chrome.draw(&mut r, &mut app.fonts, &palette, pw as f32, ph as f32, app.scale, UI_PT / app.zoom, app.maximized, &tabs, app.current, side_w);
             let cs = app.cs();
             let (gx, gy, rows, cols) = layout(cx, cw, ph as f32, app.bar_h(), cs, &app.fonts.m);
@@ -1100,73 +1112,90 @@ fn main() {
             match app.page.as_mut() {
                 _ if app.keys.is_some() => {
                     grid.erase();
-                    let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), cs);
+                    let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), cs).with(app.hand);
                     if let Some(k) = app.keys.as_mut() {
                         k.draw(&mut d, area, keys_bar);
                     }
-                    ops = d.ops;
+                    (ops, app.bars) = (d.ops, d.bars);
                 }
                 _ if app.viewer.is_some() => {
                     grid.erase();
-                    let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), cs);
+                    let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), cs).with(app.hand);
                     if let Some(v) = app.viewer.as_mut() {
                         let size = v.current().and_then(|p| app.pics.size(p.key));
                         v.draw(&mut d, area, size);
                     }
-                    ops = d.ops;
+                    (ops, app.bars) = (d.ops, d.bars);
                 }
                 Some(Page::Settings(st)) => {
                     grid.erase();
-                    let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), cs);
+                    let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), cs).with(app.hand);
                     st.draw(&mut d, area, now, &grid_theme.map);
-                    ops = d.ops;
+                    (ops, app.bars) = (d.ops, d.bars);
                 }
                 Some(Page::Launcher(l)) => {
                     grid.erase();
-                    let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), cs);
+                    let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), cs).with(app.hand);
                     l.draw(&mut d, area, now);
-                    ops = d.ops;
+                    (ops, app.bars) = (d.ops, d.bars);
                 }
                 Some(Page::Git(g)) => {
                     grid.erase();
-                    let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), cs);
+                    let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), cs).with(app.hand);
                     g.draw(&mut d, area, &grid_theme.map);
-                    ops = d.ops;
+                    (ops, app.bars) = (d.ops, d.bars);
                 }
                 Some(Page::Terminal) => {
                     grid.erase();
                     let cell = (app.fonts.m.cw as f32, app.fonts.m.ch as f32);
                     let t = if app.terms.standard { &raw_theme } else { &grid_theme };
+                    app.terms.bar_lit = shell;
                     app.terms.draw(&mut grid, (gx, gy), cell, (t.fg, palette.background), app.focused);
-                    let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), cs);
+                    let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), cs).with(app.hand);
                     app.terms.draw_strip(&mut d, desk::Rect::new(gx, gy, cols as f32 * cell.0, terminal::STRIP as f32 * cell.1));
-                    ops = d.ops;
+                    (ops, app.bars) = (d.ops, d.bars);
                 }
                 Some(Page::File(f, _)) => {
                     grid.erase();
-                    let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), cs);
+                    let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), cs).with(app.hand);
                     let (mx, my, foot_h) = (d.u(28.0), d.u(18.0), d.u(46.0));
                     d.fill(desk::Rect::new(area.x, area.b() - foot_h, area.w, d.u(1.0).max(1.0)), 0.0, d.look.sep);
                     f.draw(&mut d, desk::Rect::new(area.x + mx, area.y + my, area.w - 2.0 * mx, area.h - my), now, &grid_theme.map);
-                    ops = d.ops;
+                    (ops, app.bars) = (d.ops, d.bars);
                 }
                 None => match app.panes.get_mut(app.current) {
                     Some(p) => {
                         p.keys_elsewhere = app.sidebar.focused && side_w > 0.0;
-                        p.draw(&mut grid, now)
+                        p.bar_lit = chat;
+                        p.draw(&mut grid, now);
                     }
                     None => grid.erase(),
                 },
             }
             // The sidebar, in its strip of tinted glass.
             if side_w > 0.0 {
-                let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), cs);
+                let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), cs).with(app.hand);
                 let current = if app.page.is_none() && app.keys.is_none() && app.viewer.is_none() { app.current } else { usize::MAX };
                 app.sidebar.draw(&mut d, desk::Rect::new(0.0, bar_h, side_w, ph as f32 - bar_h), &app.cfg, &app.running.borrow(), &side_tabs, &side_hosts, current);
                 ops.extend(d.ops);
+                app.bars.extend(d.bars);
             }
             // The terminals' standard colours are drawn as they are.
             let shown = if matches!(app.page, Some(Page::Terminal)) && app.terms.standard { &raw_theme } else { &grid_theme };
+            // What's between two rows of its scrolling goes under the grid, cut off at its edges.
+            let cell = (app.fonts.m.cw as f32, app.fonts.m.ch as f32);
+            let front = app.front();
+            let (sheet, bar) = match front {
+                Front::Chat => app.panes.get(app.current).map_or((None, None), |p| (p.sheet(), p.bar())),
+                Front::Shell => (app.terms.sheet(), app.terms.bar),
+                Front::Other => (None, None),
+            };
+            if let Some((under, shift, (y0, y1))) = sheet {
+                r.clip(Some([cx, gy + y0 as f32 * cell.1, cx + cw, gy + y1 as f32 * cell.1]));
+                r.grid(under, &mut app.fonts, gx, gy - (shift * cell.1).round(), shown);
+                r.clip(None);
+            }
+            app.bars.extend(bar.map(|b| b.scaled((gx, gy), cell)));
             r.grid(&grid, &mut app.fonts, gx, gy, shown);
             desk::play(&ops, &mut r, &mut app.fonts);
             // Pictures: the one shown whole, or the tab's over the rows kept for them.
@@ -1176,14 +1205,15 @@ fn main() {
             app.strips.clear();
             app.refit = false;
             if app.keys.is_none() {
-                let cell = (app.fonts.m.cw as f32, app.fonts.m.ch as f32);
-                let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), cs);
+                let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), cs).with(app.hand);
                 if let Some(v) = &app.viewer {
                     v.draw_pic(&mut r, &mut d, &mut app.pics);
                 } else if app.page.is_none()
                     && let Some(p) = app.panes.get_mut(app.current)
                 {
                     let bands = p.bands().to_vec();
+                    // (Drawn with their rows.)
+                    let gy = gy - p.sheet().map_or(0.0, |s| (s.1 * cell.1).round());
                     app.pic_hits = pics::draw_bands(&mut r, &mut d, &mut app.pics, &bands, &p.s.blocks, (gx, gy), cell);
                     (app.browse_hits, app.strips) = browse::draw(&mut r, &mut d, &mut app.pics, &bands, &mut p.s.blocks, (gx, gy), cell, app.mouse);
                     (app.panel_hits, app.refit) = panel::draw(&mut r, &mut d, &bands, &p.s.blocks, (gx, gy), cell, app.mouse, panel::zoom(app.font_pt));
@@ -1191,6 +1221,7 @@ fn main() {
                     app.dirty |= app.refit;
                 }
                 let ops = d.ops;
+                app.bars.extend(d.bars);
                 desk::play(&ops, &mut r, &mut app.fonts);
             }
             // Closing something, asked: the tab slid out, over everything (back in: gone).
@@ -1199,7 +1230,7 @@ fn main() {
             }
             if app.close_ask.is_some() {
                 let anchor = app.close_anchor();
-                let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), cs);
+                let mut d = desk::Desk::new(&mut app.fonts, desk::Look::new(&palette), cs).with(app.hand);
                 if let Some(a) = app.close_ask.as_mut() {
                     a.draw(&mut d, anchor, desk::Rect::new(0.0, bar_h, pw as f32, ph as f32 - bar_h));
                 }
@@ -1236,8 +1267,10 @@ fn main() {
         // CRUD_CLICK=<x,y>: a click there once it's drawn (what's to click is known then), then
         // drawn again. <x,y>x2,y2>: pressed there and dragged to x2,y2, still held. Steps
         // separated by ; are taken a frame apart; wait:<ms> lets that long go by;
-        // wheel:<x,y,lines> turns the wheel there (up, or down if less than none); type:<text>
-        // types it, enter presses Enter, paste Ctrl+V, and ctrl:<key> Ctrl and that key.
+        // wheel:<x,y,lines> turns the wheel there (up, or down if less than none);
+        // swipe:<x,y,lines,n> is a touchpad's flick there, n movements of that much, 8 ms apart;
+        // hover:<x,y> the pointer there; type:<text> types it, enter presses Enter, paste Ctrl+V,
+        // and ctrl:<key> Ctrl and that key.
         if let Some(v) = clicks.pop() {
             if let Some(c) = v.trim().strip_prefix("ctrl:").and_then(|k| k.chars().next()) {
                 app.input(Input::Key(Key::Char(c), keys::Mods { ctrl: true, ..keys::Mods::default() }), &mut window);
@@ -1265,12 +1298,22 @@ fn main() {
                 app.dirty = true;
                 continue;
             }
-            if let Some([x, y, lines]) =
-                v.trim().strip_prefix("wheel:").and_then(|w| w.split(',').map(|n| n.trim().parse::<f32>().ok()).collect::<Option<Vec<f32>>>()).and_then(|n| <[f32; 3]>::try_from(n).ok())
-            {
+            let after = |what: &str| v.trim().strip_prefix(what).and_then(|w| w.split(',').map(|n| n.trim().parse::<f32>().ok()).collect::<Option<Vec<f32>>>());
+            if let Some(&[x, y]) = after("hover:").as_deref() {
                 app.input(Input::Motion { x, y, held: false }, &mut window);
-                app.input(Input::Wheel { lines, across: 0.0, x, y }, &mut window);
+                continue;
+            }
+            if let Some(&[x, y, lines]) = after("wheel:").as_deref() {
+                app.input(Input::Motion { x, y, held: false }, &mut window);
+                app.input(Input::Wheel { lines, across: 0.0, x, y, at: 0, touchpad: false }, &mut window);
                 app.dirty = true;
+                continue;
+            }
+            if let Some(&[x, y, lines, n]) = after("swipe:").as_deref() {
+                app.input(Input::Motion { x, y, held: false }, &mut window);
+                for k in 0..n as u64 {
+                    app.input(Input::Wheel { lines, across: 0.0, x, y, at: k * 8_000_000, touchpad: true }, &mut window);
+                }
                 continue;
             }
             let point = |p: &str| p.split_once(',').and_then(|(x, y)| Some((x.trim().parse::<f32>().ok()?, y.trim().parse::<f32>().ok()?)));
@@ -1612,6 +1655,40 @@ struct App {
     refit: bool,
     strips: Vec<browse::Strip>,
     mouse: (f32, f32),
+    /// The scrollbars as last drawn (the last one there is on top), the pointer as they see it,
+    /// and how far down the thumb the one held is held.
+    bars: Vec<scroll::Bar>,
+    hand: scroll::Hand,
+    grab: f32,
+    /// A touchpad's scrolling, and what it's scrolling.
+    glide: scroll::Glide,
+    gliding: Option<Under>,
+}
+
+/// What a touchpad scrolls smoothly: a tab's conversation, or a terminal (their ids), from where
+/// the pointer is.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Under {
+    Chat(u64),
+    Shell(u64, (f32, f32)),
+}
+
+impl Under {
+    fn same(&self, o: &Under) -> bool {
+        match (self, o) {
+            (Under::Chat(a), Under::Chat(b)) => a == b,
+            (Under::Shell(a, _), Under::Shell(b, _)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+/// What fills the window: the tab's conversation, the terminals, or something else.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Front {
+    Chat,
+    Shell,
+    Other,
 }
 
 /// The sidebar: ☰ puts the tabs away, then it shows, the window grown by its width so the
@@ -1759,6 +1836,7 @@ impl App {
                         }
                     }
                     WindowEvent::FocusLost => self.focused = false,
+                    WindowEvent::MouseLeave => self.hand.at = (-1.0, -1.0),
                     WindowEvent::DisplayChanged(..) | WindowEvent::PixelSizeChanged(..) | WindowEvent::Resized(..) => {
                         let s = window.display_scale().max(0.5);
                         self.density = window.pixel_density().max(0.5);
@@ -1787,6 +1865,24 @@ impl App {
             Input::Press { .. } | Input::Release { .. } if self.pointer_unsure => return,
             _ => {}
         }
+        if self.bar_input(&inp) {
+            return;
+        }
+        // A key or a click stops what a touchpad left gliding (the click where it's seen to be).
+        match inp {
+            Input::Key(..) | Input::Text(_) => self.stop_glide(),
+            Input::Press { .. } if self.glide.active() => {
+                self.route(inp, window);
+                self.stop_glide();
+                return;
+            }
+            _ => {}
+        }
+        self.route(inp, window);
+    }
+
+    /// Input that isn't a scrollbar's, to what has it.
+    fn route(&mut self, inp: Input, window: &mut sdl3::video::Window) {
         // Closing something, asked: it has the keyboard and the pointer until it's answered (put
         // away, it slides back in, and they go where they would).
         if let Some(ask) = self.close_ask.as_mut().filter(|a| !a.leaving()) {
@@ -1796,7 +1892,7 @@ impl App {
                 Input::Press { x, y, .. } => ask.press(*x, *y),
                 Input::Motion { x, y, .. } => {
                     // Nothing under it is under the pointer (no tab's × left lit once it's put away).
-                    (self.chrome.hover, self.sidebar.hover, self.terms.pointer) = (None, None, (*x, *y));
+                    (self.chrome.hover, self.sidebar.hover, self.terms.pointer) = (None, None, (-1.0, -1.0));
                     let over = ask.motion(*x, *y);
                     self.set_pointer(if over { ui::Pointer::Hand } else { ui::Pointer::Arrow });
                     closing::Out::Stay
@@ -1866,7 +1962,7 @@ impl App {
                 self.sidebar_key(window);
                 return;
             }
-            Input::Wheel { lines, across, x, y } if self.chrome.wheel(*x, *y, *lines, *across, self.scale) => return,
+            Input::Wheel { lines, across, x, y, .. } if self.chrome.wheel(*x, *y, *lines, *across, self.scale) => return,
             // A held tab follows the pointer and changes places with the tabs it passes.
             Input::Motion { x, held, .. } if self.tab_drag.is_some() => {
                 if !*held {
@@ -2170,15 +2266,22 @@ impl App {
                 let (row, col) = self.cell_at(x, y);
                 self.panes[cur].mouse(Mouse::Release, row, col)
             }
-            Input::Wheel { lines, x, y, .. } => {
+            Input::Wheel { lines, x, y, at, touchpad, .. } => {
+                // The conversation, while a touchpad's at it, whatever comes under the pointer.
+                let chat = Under::Chat(self.panes[cur].id);
+                let on = self.panes[cur].scrolls() && self.gliding.is_some_and(|g| g.same(&chat)) && self.glide.at_it(Instant::now());
                 // A long list in a panel under the pointer scrolls, until its end.
                 let list = self.panel_hits.iter().find(|h| matches!(h.act, panel::Act::Scroll(_)) && h.r.contains(x, y)).copied();
                 let up = if self.cfg.reverse_scroll { -lines } else { lines };
-                if let Some(h) = list
+                if let Some(h) = list.filter(|_| !on)
                     && panel::scroll(&self.panes[cur].s.blocks, &h, up)
                 {
                     self.wheel_acc = 0.0;
                     self.dirty = true;
+                    return;
+                }
+                if self.panes[cur].scrolls() {
+                    self.glide_wheel(chat, lines, touchpad, at);
                     return;
                 }
                 let n = self.wheel_lines(lines);
@@ -2721,9 +2824,10 @@ impl App {
                     let _ = self.clipboard.set_primary_selection_text(&t);
                 }
             }
-            Input::Wheel { lines, x, y, .. } => {
-                let n = self.wheel_lines(lines);
-                self.terms.wheel(n, x, y);
+            Input::Wheel { lines, x, y, at, touchpad, .. } => {
+                if let Some((id, _)) = self.terms.between() {
+                    self.glide_wheel(Under::Shell(id, (x, y)), lines, touchpad, at);
+                }
             }
         }
         self.dirty = true;
@@ -3518,6 +3622,8 @@ impl App {
     }
 
     fn set_pointer(&mut self, p: ui::Pointer) {
+        // (Over a scrollbar it's plain, whatever's under that.)
+        let p = if self.bar_at(self.hand.at).is_some() { ui::Pointer::Arrow } else { p };
         if self.pointer == Some(p) {
             return;
         }
@@ -3534,10 +3640,178 @@ impl App {
         }
     }
 
-    /// Window pixel → grid cell.
+    /// Window pixel → grid cell (of the conversation's own grid, where that's drawn higher).
     fn cell_at(&self, x: f32, y: f32) -> (i32, i32) {
         let (cw, ch) = (self.fonts.m.cw.max(1) as f32, self.fonts.m.ch.max(1) as f32);
-        (((y - self.grid_at.1) / ch).floor() as i32, ((x - self.grid_at.0) / cw).floor() as i32)
+        let y = (y - self.grid_at.1) / ch;
+        let up = match self.panes.get(self.current).and_then(|p| p.sheet()) {
+            Some((_, shift, (y0, y1))) if self.front() == Front::Chat && y >= y0 as f32 && y < y1 as f32 => shift,
+            _ => 0.0,
+        };
+        ((y + up).floor() as i32, ((x - self.grid_at.0) / cw).floor() as i32)
+    }
+
+    fn front(&self) -> Front {
+        match self.page {
+            _ if self.keys.is_some() || self.viewer.is_some() => Front::Other,
+            None => Front::Chat,
+            Some(Page::Terminal) => Front::Shell,
+            _ => Front::Other,
+        }
+    }
+
+    /// The scrollbar to take hold of at a place in the window.
+    fn bar_at(&self, (x, y): (f32, f32)) -> Option<scroll::Bar> {
+        self.bars.iter().rev().find(|b| b.grip.contains(x, y)).copied()
+    }
+
+    /// How a scrollbar is to be drawn, from where it last was.
+    fn lit(&self, id: scroll::BarId) -> scroll::Lit {
+        self.bars.iter().find(|b| b.id == id).map_or(scroll::Lit::Rest, |b| self.hand.lit(b))
+    }
+
+    /// The pointer on a scrollbar: taking hold of its thumb, and dragging it. True if it was the
+    /// scrollbar's.
+    fn bar_input(&mut self, inp: &Input) -> bool {
+        // (The sidebar's edge, to resize it, is ahead of its scrollbar.)
+        let edge = |x: f32| self.side_w > 0.0 && (x - self.side_w).abs() <= 4.0 * self.cs();
+        match *inp {
+            Input::Motion { x, y, held } => {
+                let free = self.close_ask.is_none() && !self.side_drag && self.tab_drag.is_none() && self.side_tab_drag.is_none();
+                let elsewhere = !free || (edge(x) && self.hand.held.is_none());
+                self.hand.at = if elsewhere { (-1.0, -1.0) } else { (x, y) };
+                let Some(id) = self.hand.held else { return false };
+                if !held {
+                    self.hand.held = None;
+                    return false;
+                }
+                if let Some(b) = self.bars.iter().rev().find(|b| b.id == id).copied() {
+                    self.scroll_bar(&b, b.offset_at(y - self.grab));
+                }
+                true
+            }
+            Input::Press { x, y, button: 1, .. } if self.close_ask.is_none() && !edge(x) => {
+                let Some(b) = self.bar_at((x, y)) else { return false };
+                self.stop_glide();
+                (self.hand.held, self.grab) = (Some(b.id), b.grab(y));
+                let (top, h) = b.thumb();
+                if y < top || y >= top + h {
+                    self.scroll_bar(&b, b.offset_at(y - self.grab));
+                }
+                true
+            }
+            Input::Release { button: 1, .. } => self.hand.held.take().is_some(),
+            _ => false,
+        }
+    }
+
+    /// Scroll what `b` is the scrollbar of to `offset`.
+    fn scroll_bar(&mut self, b: &scroll::Bar, offset: f32) {
+        use scroll::BarId;
+        // (Moved again before it's next drawn: from here.)
+        if let Some(b) = self.bars.iter_mut().rev().find(|x| x.id == b.id) {
+            b.offset = offset;
+        }
+        match (b.id, &mut self.page) {
+            (BarId::Chat, _) => {
+                if let Some(p) = self.panes.get_mut(self.current) {
+                    p.scroll_to(offset);
+                }
+            }
+            (BarId::List(block, k), _) => {
+                let by = (offset - b.offset) / self.cs();
+                if let Some(p) = self.panes.get(self.current) {
+                    panel::drag(&p.s.blocks, block, k, by);
+                }
+            }
+            (BarId::Shell, _) => self.terms.scroll_to(offset),
+            (BarId::Sidebar, _) => self.sidebar.scroll_to(offset),
+            (BarId::Keys, _) => {
+                if let Some(k) = &mut self.keys {
+                    k.scroll_to(offset);
+                }
+            }
+            (BarId::Page, Some(Page::Settings(st))) => st.scroll_to(offset),
+            (BarId::Page, Some(Page::Launcher(l))) => l.scroll_to(offset),
+            (BarId::Page, Some(Page::File(f, _))) => f.scroll_to(offset),
+            (BarId::Commits, Some(Page::Git(g))) => g.scroll_list_to(offset),
+            (BarId::Changes, Some(Page::Git(g))) => g.scroll_to(offset),
+            _ => {}
+        }
+    }
+
+    /// The wheel (or a touchpad) over what can scroll by parts of a row: a touchpad moves it as
+    /// the fingers go, and lets it glide on after; a wheel's step moves it whole rows at once.
+    fn glide_wheel(&mut self, under: Under, lines: f32, touchpad: bool, at: u64) {
+        let now = Instant::now();
+        let up = if self.cfg.reverse_scroll { -lines } else { lines };
+        if up == 0.0 {
+            return;
+        }
+        // (Its movements can be whole steps too, among the others.)
+        let touchpad = touchpad || self.glide.at_it(now);
+        if !touchpad || !self.gliding.is_some_and(|g| g.same(&under)) {
+            self.stop_glide();
+        }
+        let px = up * scroll::STEP * self.density;
+        if touchpad {
+            self.gliding = Some(under);
+            self.glide.moved(px, at, now);
+            self.scroll_under(under, px);
+        } else {
+            let ch = self.fonts.m.ch.max(1) as f32;
+            self.scroll_under(under, (px / ch).round().abs().max(1.0).copysign(px) * ch);
+        }
+    }
+
+    /// Move what's `under` by `px` (up positive): false once it's at its end that way.
+    fn scroll_under(&mut self, under: Under, px: f32) -> bool {
+        self.dirty = true;
+        let rows = px / self.fonts.m.ch.max(1) as f32;
+        match under {
+            Under::Chat(id) => self.panes.iter_mut().find(|p| p.id == id).is_some_and(|p| p.scroll_by(rows)),
+            Under::Shell(_, (x, y)) => self.terms.scroll_by(rows, px / (scroll::STEP * self.density), x, y),
+        }
+    }
+
+    /// A frame of what a touchpad left gliding, if it's still what's shown.
+    fn glide_on(&mut self, now: Instant) {
+        if !self.glide.active() {
+            return;
+        }
+        let ch = self.fonts.m.ch.max(1) as f32;
+        let place = match self.gliding {
+            _ if self.hidden || self.close_ask.is_some() => None,
+            Some(u @ Under::Chat(id)) if self.front() == Front::Chat => self.panes.get(self.current).filter(|p| p.id == id && p.scrolls()).map(|p| (u, Some(p.between()))),
+            Some(u @ Under::Shell(id, _)) if self.front() == Front::Shell => self.terms.between().filter(|t| t.0 == id).map(|t| (u, t.1)),
+            _ => None,
+        };
+        let Some((under, between)) = place else {
+            self.stop_glide();
+            return;
+        };
+        // (A program doing its own scrolling: rows of ours don't matter.)
+        let by = match between {
+            Some(part) => self.glide.tick(now, part * ch, ch),
+            None => self.glide.tick(now, 0.0, 0.0),
+        };
+        if by != 0.0 && !self.scroll_under(under, by) {
+            self.stop_glide();
+        }
+    }
+
+    /// Stop it where it is, on a whole row.
+    fn stop_glide(&mut self) {
+        self.glide.stop();
+        match self.gliding.take() {
+            Some(Under::Chat(id)) => {
+                if let Some(p) = self.panes.iter_mut().find(|p| p.id == id) {
+                    p.settle();
+                }
+            }
+            Some(Under::Shell(id, _)) => self.terms.settle_on(id),
+            None => {}
+        }
     }
 
     /// Do what a tab asked of the window.

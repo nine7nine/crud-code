@@ -29,6 +29,7 @@ use crate::desk::{BODY, Btn, Desk, Rect, SMALL, TITLE, mix};
 use crate::engine::Waker;
 use crate::filecheck::{self, Diag, Sev, Tok, Verdict};
 use crate::keys::{Key, Mods};
+use crate::scroll::BarId;
 use crate::textarea::{self, Did, TextArea};
 use crate::ui::{Mouse, Pointer};
 
@@ -1102,6 +1103,12 @@ impl FileEditor {
         }
     }
 
+    /// The scrollbar dragged: this far down (whole rows; the next draw keeps it in the text).
+    pub fn scroll_to(&mut self, px: f32) {
+        self.scroll = (px / self.tb.ch.max(1.0)).round().max(0.0) as usize;
+        self.follow = false;
+    }
+
     fn hit(&self, x: f32, y: f32) -> Option<Hit> {
         self.hits.iter().rev().find(|(r, _)| r.contains(x, y)).map(|h| h.1)
     }
@@ -1739,7 +1746,7 @@ impl FileEditor {
             d.fill(Rect::new(x - d.u(1.0), top + d.u(1.0), d.u(2.0), ch - d.u(2.0)), 0.0, if lit { l.accent } else { l.dim });
         }
         d.clip(None);
-        d.scrollbar(Rect::new(r.x, r.y + d.u(4.0), r.w - d.u(3.0), r.h - d.u(8.0)), rows.len() as f32 * ch, nrows as f32 * ch, self.scroll as f32 * ch);
+        d.scrollbar(BarId::Page, Rect::new(r.x, r.y + d.u(4.0), r.w - d.u(3.0), r.h - d.u(8.0)), rows.len() as f32 * ch, nrows as f32 * ch, self.scroll as f32 * ch);
     }
 }
 

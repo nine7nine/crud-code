@@ -1360,7 +1360,7 @@ pub fn draw(d: &mut Desk, band: &Band, g: &Diagram, at: (f32, f32), cell: (f32, 
     let w = (full - d.u(10.0)).max(d.u(200.0));
     let mut h = None;
     for &(y0, y1) in &band.open {
-        let clip = Rect::new(x - 2.0, at.1 + y0 as f32 * ch, full + 4.0, (y1 - y0) as f32 * ch);
+        let clip = Rect::new(x - 2.0, at.1 + y0 * ch, full + 4.0, (y1 - y0) * ch);
         d.clip(Some(clip));
         let m = clip.contains(mouse.0, mouse.1).then_some(mouse);
         let mut hit = |r: Rect, act: Act| {

@@ -18,6 +18,7 @@ use crate::config::{expand, home, tilde};
 use crate::desk::{BODY, Btn, Desk, Rect, SMALL, TITLE, mix};
 use crate::engine::Waker;
 use crate::keys::{Key, Mods};
+use crate::scroll::BarId;
 use crate::ui::{Mouse, Pointer};
 
 /// A place in the left column: its label, where it goes, and a dot if it's an account's folder
@@ -327,6 +328,11 @@ impl Browser {
         self.hits.iter().rev().find(|(r, _)| r.contains(x, y)).map(|h| h.1.clone())
     }
 
+    /// The scrollbar dragged: this far down.
+    pub fn scroll_to(&mut self, px: f32) {
+        (self.scroll, self.follow) = (px, false);
+    }
+
     /// The mouse at (x, y), window pixels.
     pub fn mouse(&mut self, ev: Mouse, x: f32, y: f32) -> BrowseFx {
         match ev {
@@ -574,7 +580,7 @@ impl Browser {
                 self.hits.push((rr.and(&view), Hit::Row(row)));
             }
             d.clip(None);
-            d.scrollbar(view, total, view.h, self.scroll);
+            d.scrollbar(BarId::Page, view, total, view.h, self.scroll);
         }
 
         // Opens on …, Cancel, Open.

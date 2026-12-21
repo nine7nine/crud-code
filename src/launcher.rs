@@ -30,6 +30,7 @@ use crate::config::{self, Account, Config, tilde};
 use crate::desk::{BODY, Btn, Desk, Rect, SMALL, TITLE};
 use crate::engine::Waker;
 use crate::keys::{Key, Mods};
+use crate::scroll::BarId;
 use crate::ui::{Mouse, Pointer};
 
 const RECENT_MAX: usize = 100;
@@ -668,6 +669,14 @@ impl Launcher {
             changed |= b.pump();
         }
         changed
+    }
+
+    /// The scrollbar dragged: this far down (the folder browser's, while it's open).
+    pub fn scroll_to(&mut self, px: f32) {
+        match &mut self.browser {
+            Some(b) => b.scroll_to(px),
+            None => (self.scroll, self.follow) = (px, false),
+        }
     }
 
     /// Ask each account which sessions are running (again).
@@ -1339,7 +1348,7 @@ impl Launcher {
             self.hits.push((rr.and(&view), Hit::Row(k)));
         }
         d.clip(None);
-        d.scrollbar(view, total, view.h, self.scroll);
+        d.scrollbar(BarId::Page, view, total, view.h, self.scroll);
 
         // Keys, and where in the list.
         let hy = area.b() - hint_h / 2.0 - d.u(4.0);
@@ -1451,7 +1460,7 @@ impl Launcher {
             ey += d.u(20.0);
         }
         d.clip(None);
-        d.scrollbar(view, total, view.h, self.scroll);
+        d.scrollbar(BarId::Page, view, total, view.h, self.scroll);
 
         let hy = area.b() - hint_h / 2.0 - d.u(4.0);
         let enter = match self.live_rows.get(self.live_sel).and_then(|&i| self.live(i)) {
@@ -1521,7 +1530,7 @@ impl Launcher {
             self.hits.push((rr.and(&view), Hit::Found(k)));
         }
         d.clip(None);
-        d.scrollbar(view, total, view.h, self.scroll);
+        d.scrollbar(BarId::Page, view, total, view.h, self.scroll);
         let hy = area.b() - hint_h / 2.0 - d.u(4.0);
         let enter = match found.get(self.found_sel) {
             Some(f) if self.tabs.iter().any(|(s, _)| *s == f.id) => "go to its tab",
@@ -1682,7 +1691,7 @@ impl Launcher {
             self.hits.push((rr.and(&view), Hit::Past(k)));
         }
         d.clip(None);
-        d.scrollbar(view, total, view.h, self.scroll);
+        d.scrollbar(BarId::Page, view, total, view.h, self.scroll);
 
         let hy = area.b() - hint_h / 2.0 - d.u(4.0);
         let mut hints = Vec::new();

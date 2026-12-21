@@ -4,6 +4,7 @@
 
 use crate::desk::{BIG, BODY, Desk, Rect, SMALL, TITLE, hue};
 use crate::keys::{Key, Mods};
+use crate::scroll::BarId;
 use crate::ui::Mouse;
 
 /// Where the window is: its part of the sheet comes first.
@@ -397,6 +398,11 @@ impl Keys {
         }
     }
 
+    /// The scrollbar dragged: this far down.
+    pub fn scroll_to(&mut self, px: f32) {
+        self.scroll = px.clamp(0.0, self.max_scroll);
+    }
+
     pub fn mouse(&mut self, ev: Mouse, x: f32, y: f32) -> Out {
         match ev {
             Mouse::Wheel(n) => {
@@ -591,7 +597,7 @@ impl Keys {
             }
         }
         d.clip(None);
-        d.scrollbar(Rect::new(area.x, view.y + d.u(4.0), area.w - d.u(4.0), view.h - d.u(8.0)), total, view.h, self.scroll);
+        d.scrollbar(BarId::Keys, Rect::new(area.x, view.y + d.u(4.0), area.w - d.u(4.0), view.h - d.u(8.0)), total, view.h, self.scroll);
 
         d.key_hints(x0, hy, &[("Type", "to find a key"), ("↑ ↓", "scroll"), ("PgUp PgDn", "a page"), ("Esc", "close")], x1 - d.u(120.0));
         let count = if shown == all { format!("{all} in all") } else { format!("{shown} of {all}") };

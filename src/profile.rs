@@ -488,7 +488,7 @@ pub fn draw(r: &mut Renderer, d: &mut Desk, band: &Band, p: &Profile, at: (f32, 
     let (x, top, w) = (at.0 + band.col as f32 * cw, at.1 + band.row as f32 * ch, band.cols as f32 * cw);
     let h = band.rows as f32 * ch;
     for &(y0, y1) in &band.open {
-        let clip = Rect::new(x - 1.0, at.1 + y0 as f32 * ch, w + 2.0, (y1 - y0) as f32 * ch);
+        let clip = Rect::new(x - 1.0, at.1 + y0 * ch, w + 2.0, (y1 - y0) * ch);
         r.clip(Some([clip.x, clip.y, clip.r(), clip.b()]));
         d.clip(Some(clip));
         let under = |q: &Rect| q.contains(mouse.0, mouse.1) && clip.contains(mouse.0, mouse.1);

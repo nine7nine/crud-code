@@ -18,6 +18,7 @@ use crate::history::{self, StoredSession};
 use crate::keys::{Key, Mods};
 use crate::markup::{self, Line};
 use crate::protocol::Image;
+use crate::scroll::{Bar, BarId};
 use crate::session::{Block, Kind, Session, mode_label};
 
 // The C palette (crud-cli.c "semantic UI palette").
@@ -267,9 +268,13 @@ struct Geo {
     cw: i32,
     /// Screen row → overlay item.
     click: Vec<Option<usize>>,
-    /// The scrollbar: column, and the rows of its track.
-    sb_col: i32,
-    sb: Option<(i32, i32)>,
+    /// How much higher than its rows the conversation is drawn (0 to 1 of a row, while it's
+    /// between two): `body` and `first` count its sheet's rows then, one more than are shown.
+    shift: f32,
+    /// How far up it can go, in rows.
+    most: usize,
+    /// The scrollbar, in cells.
+    bar: Option<Bar>,
     /// Code blocks' copy buttons: (row, first column, end column, the code).
     copy_btns: Vec<(i32, i32, i32, std::sync::Arc<str>)>,
     /// Shell blocks' terminal buttons, the same way.
@@ -587,7 +592,12 @@ pub struct Pane {
     /// and width.
     perm_preview: Option<(String, i32, Vec<Line>)>,
     geo: Geo,
-    sb_drag: bool,
+    /// Between two rows, how far past the lower one (0 to 1): only while it's moving.
+    frac: f32,
+    /// The conversation while it's between two rows (see `draw`).
+    sheet: Option<Grid>,
+    /// How its scrollbar is drawn (the window says: under the pointer, held).
+    pub bar_lit: crate::scroll::Lit,
     wake: Waker,
 }
 
@@ -1178,7 +1188,9 @@ impl Pane {
             kill_at: None,
             perm_preview: None,
             geo: Geo::default(),
-            sb_drag: false,
+            frac: 0.0,
+            sheet: None,
+            bar_lit: Default::default(),
             wake,
         }
     }
@@ -2118,9 +2130,18 @@ impl Pane {
             let li = if edge < 0 { first } else { (first + body.max(1) as usize - 1).min(total - 1) };
             self.sel.c = (li, if edge < 0 { 0 } else { i32::MAX / 2 });
         }
+        // Between two rows (a touchpad's scrolling): the conversation goes on a sheet of its own,
+        // with the row above it too, drawn `shift` of a row higher and cut off at its edges.
+        if self.scroll >= max_scroll || self.overlay.is_some() || self.menu.is_some() {
+            self.frac = 0.0;
+        }
+        let shift = if self.frac > 0.0 { 1.0 - self.frac } else { 0.0 };
+        let (first, rows) = if shift > 0.0 { (first - 1, body + 1) } else { (first, body) };
         self.geo.hdr = hdr;
-        self.geo.body = body;
+        self.geo.body = rows;
         self.geo.first = first;
+        self.geo.most = max_scroll;
+        self.geo.shift = shift;
         if let Some(n) = self.select_tail.take()
             && total > 0
         {
@@ -2134,10 +2155,17 @@ impl Pane {
         let mut btns: Vec<(i32, i32, i32, std::sync::Arc<str>)> = Vec::new();
         let mut runs: Vec<(i32, i32, i32, std::sync::Arc<str>)> = Vec::new();
         let mut bands: Vec<crate::pics::Band> = Vec::new();
+        let mut sheet = self.sheet.take().filter(|_| shift > 0.0);
+        if shift > 0.0 {
+            let sheet = sheet.get_or_insert_with(|| Grid::new(1, 1));
+            sheet.resize(h + 1, w);
+            sheet.erase();
+        }
+        let tg = sheet.as_mut().unwrap_or(&mut *g);
         // Each code block in view as one box, edged faintly in the accent, so what a copy takes
         // is plain: under everything else (its rows' cells are left clear of its colour).
         let mut boxes: Vec<(std::sync::Arc<str>, i32, i32, i32)> = Vec::new();
-        for r in 0..body {
+        for r in 0..rows {
             let li = first + r as usize;
             if li >= total {
                 break;
@@ -2163,9 +2191,9 @@ impl Pane {
         }
         for (_, y0, y1, x0) in &boxes {
             let edge = crate::desk::mix(markup::COL_CODEBG, COL_BRAND, 0.35);
-            g.panel(Panel { y0: *y0 as f32, x0: *x0 as f32, y1: *y1 as f32, x1: w as f32, fill: markup::COL_CODEBG, border: Some(edge), shadow: false, radius: 0.12 });
+            tg.panel(Panel { y0: *y0 as f32, x0: *x0 as f32, y1: *y1 as f32, x1: w as f32, fill: markup::COL_CODEBG, border: Some(edge), shadow: false, radius: 0.12 });
         }
-        for r in 0..body {
+        for r in 0..rows {
             let li = first + r as usize;
             if li >= total {
                 break;
@@ -2191,19 +2219,19 @@ impl Pane {
                 });
             }
             if let Some(bg) = line.row_bg {
-                fill(g, y, 0, w, bg);
+                fill(tg, y, 0, w, bg);
             }
             let mut x = 0;
             for sp in &line.spans {
-                g.set_fg(sp.fg);
-                g.set_styles(sp.styles);
+                tg.set_fg(sp.fg);
+                tg.set_styles(sp.styles);
                 match sp.bg.or(line.row_bg) {
                     // (A code block's colour is its box's, drawn under it.)
-                    Some(b) if b == markup::COL_CODEBG && line.code.is_some() => g.set_bg_default(),
-                    Some(b) => g.set_bg(b),
-                    None => g.set_bg_default(),
+                    Some(b) if b == markup::COL_CODEBG && line.code.is_some() => tg.set_bg_default(),
+                    Some(b) => tg.set_bg(b),
+                    None => tg.set_bg_default(),
                 }
-                x += g.put_cols_yx(y, x, w - x, &sp.text);
+                x += tg.put_cols_yx(y, x, w - x, &sp.text);
             }
             if let (Some((f, tz)), ViewRef::Line(bi, 0)) = (&stamps, self.view[li])
                 && line.code.is_none()
@@ -2212,14 +2240,14 @@ impl Pane {
                 && let Some(at) = b.at
             {
                 let t = stamp(at, f, tz);
-                g.set_fg(COL_HINT);
-                g.set_styles(0);
+                tg.set_fg(COL_HINT);
+                tg.set_styles(0);
                 match line.row_bg {
-                    Some(bg) => g.set_bg(bg),
-                    None => g.set_bg_default(),
+                    Some(bg) => tg.set_bg(bg),
+                    None => tg.set_bg_default(),
                 }
                 let tw = str_width(&t).min(stamp_w - 1);
-                g.put_cols_yx(y, w - 1 - tw, tw, &t);
+                tg.put_cols_yx(y, w - 1 - tw, tw, &t);
             }
             if let ViewRef::Line(bi, ln) = self.view[li]
                 && Some(bi) == streaming
@@ -2227,8 +2255,8 @@ impl Pane {
                 stream_rows.push((y, x));
                 stream_end |= ln + 1 == self.cache[bi].as_ref().map_or(0, |c| c.lines.len());
             }
-            g.set_styles(0);
-            g.set_bg_default();
+            tg.set_styles(0);
+            tg.set_bg_default();
             // A code block's copy button (and a shell block's terminal button, left of it): at the
             // right of its first row in view with room for them.
             if let Some(code) = &line.code
@@ -2244,25 +2272,25 @@ impl Pane {
                 // first.)
                 let under = line.spans.last().and_then(|s| s.bg);
                 let ground = under.unwrap_or(COL_OV_BG);
-                let pill = |g: &mut Grid, x: i32, label: &str| {
+                let pill = |tg: &mut Grid, x: i32, label: &str| {
                     let hot = self.hover_copy == Some((y, x));
                     let (x0f, x1f, yf) = (x as f32, (x + label.len() as i32) as f32, y as f32);
                     // (A code block's box is under it already.)
                     if let Some(b) = under.filter(|b| *b != markup::COL_CODEBG) {
-                        g.panel(Panel { y0: yf, x0: x0f, y1: yf + 1.0, x1: x1f, fill: b, border: None, shadow: false, radius: 0.0 });
+                        tg.panel(Panel { y0: yf, x0: x0f, y1: yf + 1.0, x1: x1f, fill: b, border: None, shadow: false, radius: 0.0 });
                     }
                     let (fill, ink) = if hot { (crate::desk::mix(ground, COL_BRAND, 0.75), 0xffffff) } else { (crate::desk::mix(ground, COL_BRAND, 0.48), 0xeef2ff) };
                     // Clear of the box's edge above it.
-                    g.panel(Panel { y0: yf + 0.1, x0: x0f, y1: yf + 0.92, x1: x1f, fill, border: None, shadow: false, radius: 0.5 });
-                    g.set_bg_default();
-                    g.set_fg(ink);
-                    g.put_cols_yx(y, x, label.len() as i32, label);
+                    tg.panel(Panel { y0: yf + 0.1, x0: x0f, y1: yf + 0.92, x1: x1f, fill, border: None, shadow: false, radius: 0.5 });
+                    tg.set_bg_default();
+                    tg.set_fg(ink);
+                    tg.put_cols_yx(y, x, label.len() as i32, label);
                 };
                 if text_w + markup::COPY_BUTTON_W - LABEL.len() as i32 - 2 <= x0 {
-                    pill(g, x0, LABEL);
+                    pill(tg, x0, LABEL);
                     btns.push((y, x0, x0 + LABEL.len() as i32, code.clone()));
                     if line.run && text_w + markup::COPY_BUTTON_W - LABEL.len() as i32 - 2 <= xr {
-                        pill(g, xr, RUN);
+                        pill(tg, xr, RUN);
                         runs.push((y, xr, xr + RUN.len() as i32, code.clone()));
                     }
                 }
@@ -2276,23 +2304,23 @@ impl Pane {
                 let s0 = (if li == sl { sc } else { 0 }).max(c0);
                 let s1 = (if li == el { ec } else { c1 }).min(c1);
                 if s1 > s0 {
-                    g.paint_bg(y, s0, s1, SEL_BG);
+                    tg.paint_bg(y, s0, s1, SEL_BG);
                 }
             }
             if let Some((hl, a, b)) = self.hover_link
                 && hl == li
             {
-                g.paint_styles(y, a, b.min(line.width()), crate::grid::UNDERLINE);
-                g.paint_fg(y, a, b.min(line.width()), COL_LINK);
+                tg.paint_styles(y, a, b.min(line.width()), crate::grid::UNDERLINE);
+                tg.paint_fg(y, a, b.min(line.width()), COL_LINK);
             }
             if let Some(f) = &self.find {
                 let from = f.hits.partition_point(|h| h.0 < li);
                 for (j, &(_, c0, c1)) in f.hits.iter().enumerate().skip(from).take_while(|(_, h)| h.0 == li) {
                     if f.cur == Some(j) {
-                        g.paint_bg(y, c0, c1, FIND_CUR_BG);
-                        g.paint_fg(y, c0, c1, FIND_CUR_FG);
+                        tg.paint_bg(y, c0, c1, FIND_CUR_BG);
+                        tg.paint_fg(y, c0, c1, FIND_CUR_FG);
                     } else {
-                        g.paint_bg(y, c0, c1, FIND_BG);
+                        tg.paint_bg(y, c0, c1, FIND_BG);
                     }
                 }
             }
@@ -2306,7 +2334,7 @@ impl Pane {
             let mut k = 0;
             'rows: for &(y, end) in stream_rows.iter().rev() {
                 for x in (0..end.min(w)).rev() {
-                    let c = g.cell(y, x);
+                    let c = tg.cell(y, x);
                     if c.wide == 1 || c.ch.is_whitespace() {
                         continue;
                     }
@@ -2314,22 +2342,19 @@ impl Pane {
                     if f <= 0.0 {
                         break 'rows;
                     }
-                    g.fade(y, x, (f * 255.0).round() as u8);
+                    tg.fade(y, x, (f * 255.0).round() as u8);
                     k += 1;
                 }
             }
         }
-        // A slim scrollbar when there's more than fits; wider while it's being dragged.
-        self.geo.sb = None;
+        self.sheet = sheet;
+        // A slim scrollbar when there's more than fits; wider under the pointer and while it's held.
+        self.geo.bar = None;
         if total > body as usize && body >= 3 {
-            let (a, b) = (hdr, hdr + body);
-            self.geo.sb = Some((a, b));
-            self.geo.sb_col = w - 1;
-            let n = body as f32;
-            let thumb = (n * body as f32 / total as f32).max(1.5);
-            let top = a as f32 + (n - thumb) * (first as f32 / (total - body as usize) as f32);
-            let (x0, x1) = if self.sb_drag { (w as f32 - 0.75, w as f32 - 0.1) } else { (w as f32 - 0.55, w as f32 - 0.25) };
-            g.panel(Panel { y0: top + 0.1, x0, y1: top + thumb - 0.1, x1, fill: if self.sb_drag { 0x7d8aa6 } else { 0x4a5570 }, border: None, shadow: false, radius: 0.2 });
+            let from = (total - body as usize - self.scroll) as f32 - self.frac;
+            let bar = Bar::column(BarId::Chat, w - 1, (hdr, hdr + body), total as f32, body as f32, from);
+            g.panel(bar.panel(self.bar_lit));
+            self.geo.bar = Some(bar);
         }
         if self.scroll > 0 && body > 0 {
             let note = format!("↓ {} more", self.scroll);
@@ -2756,11 +2781,14 @@ impl Pane {
         for b in &mut bands {
             let (x0, x1) = (b.col, b.col + b.cols);
             let bare = |y: i32| (x0..x1).all(|x| g.cell(y, x).ch == ' ') && !g.panels().iter().any(|p| p.y0 < (y + 1) as f32 && p.y1 > y as f32 && p.x0 < x1 as f32 && p.x1 > x0 as f32);
-            let mut run: Option<(i32, i32)> = None;
-            for y in b.row.max(hdr)..(b.row + b.rows).min(hdr + body) {
+            // Between two rows it's drawn `shift` higher: the rows it's on there, then back.
+            let (top, end) = ((b.row as f32 - shift).floor() as i32, (b.row + b.rows).min(hdr + rows));
+            let mut run: Option<(f32, f32)> = None;
+            for y in top.max(hdr)..end.min(hdr + body) {
+                let (y0, y1) = (y as f32 + shift, (y + 1) as f32 + shift);
                 match (bare(y), &mut run) {
-                    (true, Some(r)) => r.1 = y + 1,
-                    (true, None) => run = Some((y, y + 1)),
+                    (true, Some(r)) => r.1 = y1,
+                    (true, None) => run = Some((y0, y1)),
                     (false, r) => b.open.extend(r.take()),
                 }
             }
@@ -4220,15 +4248,6 @@ impl Pane {
                     self.sel.on = false;
                     return fx;
                 }
-                if let Some((a, b)) = self.geo.sb
-                    && col >= self.geo.sb_col
-                    && row >= a
-                    && row < b
-                {
-                    self.sb_drag = true;
-                    self.scrollbar_to(row);
-                    return fx;
-                }
                 if self.ed.rsearch().is_none() && row >= self.geo.in_top && row <= self.geo.in_bot {
                     self.input_click(row, col);
                     self.sel.on = false;
@@ -4278,10 +4297,6 @@ impl Pane {
             }
             Mouse::Drag => {
                 self.hover_link = None;
-                if self.sb_drag {
-                    self.scrollbar_to(row);
-                    return fx;
-                }
                 if self.sel.drag {
                     // Past the transcript's edges, it scrolls (and keeps scrolling while held).
                     let edge = if row < self.geo.hdr {
@@ -4300,7 +4315,6 @@ impl Pane {
                 }
             }
             Mouse::Release => {
-                self.sb_drag = false;
                 self.drag_edge.0 = 0;
                 if self.sel.drag {
                     self.sel.drag = false;
@@ -4445,9 +4459,6 @@ impl Pane {
         if self.overlay.is_some() || self.menu.is_some() {
             return Pointer::Arrow;
         }
-        if self.geo.sb.is_some_and(|(a, b)| col >= self.geo.sb_col && row >= a && row < b) {
-            return Pointer::Arrow;
-        }
         let in_body = row >= self.geo.hdr && row < self.geo.hdr + self.geo.body;
         let in_input = row >= self.geo.in_top && row <= self.geo.in_bot;
         if in_body || in_input { Pointer::Text } else { Pointer::Arrow }
@@ -4462,18 +4473,48 @@ impl Pane {
         (idx, col.max(0), inbody)
     }
 
-    /// Scroll so the scrollbar's thumb is centred on `row`.
-    fn scrollbar_to(&mut self, row: i32) {
-        let Some((a, b)) = self.geo.sb else { return };
-        let total = self.view.len();
-        let body = self.geo.body.max(1) as usize;
-        if total <= body {
-            return;
-        }
-        let frac = ((row - a) as f64 + 0.5) / (b - a).max(1) as f64;
-        let first = (frac.clamp(0.0, 1.0) * total as f64 - body as f64 / 2.0).max(0.0) as usize;
-        let first = first.min(total - body);
-        self.scroll = total - body - first;
+    /// Its scrollbar as last drawn, in cells.
+    pub fn bar(&self) -> Option<Bar> {
+        self.geo.bar
+    }
+
+    /// The scrollbar dragged: `first` rows of the conversation above what's shown.
+    pub fn scroll_to(&mut self, first: f32) {
+        self.scroll = self.geo.most.saturating_sub(first.round().max(0.0) as usize);
+        (self.frac, self.anchor, self.hold) = (0.0, None, 0);
+    }
+
+    /// The wheel scrolls the conversation (not a list over it).
+    pub fn scrolls(&self) -> bool {
+        self.overlay.is_none() && self.menu.is_none()
+    }
+
+    /// The conversation moved by `rows` (up positive; parts of a row too): false once it's at its
+    /// end that way.
+    pub fn scroll_by(&mut self, rows: f32) -> bool {
+        let went;
+        (self.scroll, self.frac, went) = crate::scroll::along(self.scroll, self.frac, rows, self.geo.most);
+        (self.anchor, self.hold, self.hover_copy) = (None, 0, None);
+        // (Its beginning may still be being laid out: more of it to come.)
+        went || (self.stale && rows > 0.0)
+    }
+
+    /// How far past a whole row it is (0 to 1).
+    pub fn between(&self) -> f32 {
+        self.frac
+    }
+
+    /// Onto the nearest whole row.
+    pub fn settle(&mut self) {
+        self.scroll += usize::from(self.frac >= 0.5);
+        self.frac = 0.0;
+    }
+
+    /// Between two rows: the conversation's own grid, how much higher it's drawn (in rows), and
+    /// the window rows it's cut off at.
+    pub fn sheet(&self) -> Option<(&Grid, f32, (i32, i32))> {
+        let g = &self.geo;
+        self.sheet.as_ref().map(|s| (s, g.shift, (g.hdr, g.hdr + g.body - 1)))
     }
 
     fn sel_word(&mut self, li: usize, col: i32, inbody: bool) {
@@ -6261,7 +6302,7 @@ mod tests {
         assert_eq!(bands.len(), 1);
         let b = &bands[0];
         assert_eq!((b.block, b.col, b.open.len()), (60, 5, 1));
-        assert_eq!(b.open[0].1 - b.open[0].0, crate::pics::ROWS as i32, "all its rows are bare");
+        assert_eq!(b.open[0].1 - b.open[0].0, crate::pics::ROWS as f32, "all its rows are bare");
         assert!((b.row..b.row + crate::pics::ROWS as i32).all(|y| (b.col..b.col + b.cols).all(|x| g.cell(y, x).ch == ' ')));
         assert_eq!(p.pictures().iter().map(|q| q.1.as_str()).collect::<Vec<_>>(), ["Read shot.png"], "in the tab's folder: from there");
         // The / menu opens over the conversation's bottom rows: none of the picture goes on them.
@@ -6269,9 +6310,67 @@ mod tests {
         p.draw(&mut g, Instant::now());
         let menu_top = (0..40).find(|&y| g.panels().iter().any(|q| q.y0 <= y as f32 && q.y1 > y as f32 && q.x0 < 50.0)).unwrap_or(40);
         assert!(menu_top < b.row + crate::pics::ROWS as i32, "the menu is over where the picture was");
-        let open: i32 = p.bands().iter().flat_map(|b| &b.open).map(|&(y0, y1)| y1 - y0).sum();
-        assert!(open < crate::pics::ROWS as i32, "fewer of its rows show");
-        assert!(p.bands().iter().flat_map(|b| &b.open).all(|&(_, y1)| y1 <= menu_top), "{:?} under a menu from {menu_top}", p.bands());
+        let open: f32 = p.bands().iter().flat_map(|b| &b.open).map(|&(y0, y1)| y1 - y0).sum();
+        assert!(open < crate::pics::ROWS as f32, "fewer of its rows show");
+        assert!(p.bands().iter().flat_map(|b| &b.open).all(|&(_, y1)| y1 <= menu_top as f32), "{:?} under a menu from {menu_top}", p.bands());
+    }
+
+    #[test]
+    fn between_two_rows_the_conversation_is_on_a_sheet_and_a_whole_row_is_as_ever() {
+        let account = crate::config::Account { name: "personal".into(), config_dir: Some("/nonexistent".into()), work: false };
+        let mut s = Session::new(account, "/tmp".into(), "true".into(), std::sync::Arc::new(|| {}));
+        for i in 0..200 {
+            s.blocks.push(Block::new(Kind::Assistant, format!("line {i}")));
+            if i == 180 {
+                let mut b = Block::new(Kind::Result, "[image]");
+                b.pics = vec![crate::pics::Pic::bytes(vec![1, 2, 3])];
+                s.blocks.push(b);
+            }
+        }
+        let mut p = Pane::bare(s, std::sync::Arc::new(|| {}));
+        let (mut g, now) = (Grid::new(40, 100), Instant::now());
+        let row = |g: &Grid, y: i32| (0..99).map(|x| g.cell(y, x).ch).collect::<String>().trim_end().to_string();
+        p.draw(&mut g, now);
+        while p.stale {
+            p.draw(&mut g, now);
+        }
+        assert!(p.sheet().is_none() && !p.scroll_by(-1.0), "at its end");
+        assert!(p.scroll_by(10.4));
+        p.draw(&mut g, now);
+        let (hdr, body) = (p.geo.hdr, p.geo.body - 1);
+        let (under, shift, rows) = p.sheet().expect("between two rows");
+        assert!((shift - 0.6).abs() < 1e-3 && rows == (hdr, hdr + body), "{shift} {rows:?}");
+        let seen: Vec<String> = (hdr..=hdr + body).map(|y| row(under, y)).collect();
+        assert!((hdr..hdr + body - 1).all(|y| row(&g, y).is_empty()), "nothing of it on the window's own rows");
+        assert!(row(&g, hdr + body - 1).contains("↓ 10 more"));
+        // What's under the pointer is what's seen there: the sheet's row.
+        let k = seen.iter().position(|l| l.contains("line 19")).expect("a line") as i32;
+        assert_eq!(p.view_line(p.view[p.sel_hit(hdr + k, 0).0]).map(|l| l.text().trim_end().to_string()).as_deref(), Some(seen[k as usize].as_str()));
+        // Its picture's window is the rows shown, where they're drawn.
+        let open = p.bands()[0].open.clone();
+        assert!(open.iter().all(|&(a, b)| a >= hdr as f32 + shift - 1e-3 && b <= (hdr + body) as f32 + shift + 1e-3 && a < b), "{open:?}");
+        let bar = p.bar().expect("its scrollbar");
+        assert!((bar.offset - (bar.total - bar.view - 10.4)).abs() < 1e-2, "{bar:?}");
+        // On the row it was nearest: the window's own rows again, a row further on.
+        p.settle();
+        p.draw(&mut g, now);
+        assert!(p.sheet().is_none() && p.scroll == 10);
+        for r in 0..body - 1 {
+            assert_eq!(row(&g, hdr + r), seen[r as usize + 1], "row {r}");
+        }
+        // To its beginning, and no further: a whole row.
+        assert!(p.scroll_by(3.7) && !p.scroll_by(1e5));
+        p.draw(&mut g, now);
+        assert!(p.sheet().is_none() && row(&g, hdr).contains("line 0"), "{}", row(&g, hdr));
+        // Its scrollbar dragged there and back.
+        p.scroll_to(25.0);
+        p.draw(&mut g, now);
+        assert_eq!(p.bar().unwrap().offset, 25.0);
+        // A menu over it: on whole rows.
+        p.scroll_by(0.5);
+        p.text("/");
+        p.draw(&mut g, now);
+        assert!(p.sheet().is_none() && !p.scrolls());
     }
 
     #[test]

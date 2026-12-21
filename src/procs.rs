@@ -1130,7 +1130,7 @@ pub fn draw(r: &mut Renderer, d: &mut Desk, band: &Band, live: &Arc<Live>, at: (
     let h = band.rows as f32 * ch;
     let row_h = ch * 1.5;
     for &(y0, y1) in &band.open {
-        let clip = Rect::new(x - 1.0, at.1 + y0 as f32 * ch, w + 2.0, (y1 - y0) as f32 * ch);
+        let clip = Rect::new(x - 1.0, at.1 + y0 * ch, w + 2.0, (y1 - y0) * ch);
         r.clip(Some([clip.x, clip.y, clip.r(), clip.b()]));
         d.clip(Some(clip));
         let pad = (ch * 0.2).round();

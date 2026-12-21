@@ -9,6 +9,7 @@
 
 use crate::fonts::Fonts;
 use crate::render::{Renderer, rgba};
+use crate::scroll::{Bar, BarId, Hand, Lit};
 use crate::theme::Palette;
 
 /// Text sizes, in points.
@@ -209,11 +210,20 @@ pub struct Desk<'a> {
     /// Text sizes × this (Crud-Code's own tools in the conversation: their text near the
     /// conversation's, their bars and paddings as they were).
     pub z: f32,
+    /// The pointer, as the scrollbars see it; and those drawn, for taking hold of.
+    pub hand: Hand,
+    pub bars: Vec<Bar>,
+    /// The conversation's block a panel is drawn for (whose list a scrollbar in it is).
+    pub block: usize,
 }
 
 impl<'a> Desk<'a> {
     pub fn new(fonts: &'a mut Fonts, look: Look, scale: f32) -> Desk<'a> {
-        Desk { ops: Vec::new(), fonts, look, s: scale, z: 1.0 }
+        Desk { ops: Vec::new(), fonts, look, s: scale, z: 1.0, hand: Hand::default(), bars: Vec::new(), block: 0 }
+    }
+
+    pub fn with(self, hand: Hand) -> Desk<'a> {
+        Desk { hand, ..self }
     }
 
     /// Logical pixels to physical.
@@ -554,16 +564,25 @@ impl<'a> Desk<'a> {
         self.fill(gap, rad + g, under);
     }
 
-    /// A thin overlay scrollbar in `track` for content `total` high, `view` shown from `offset`.
-    pub fn scrollbar(&mut self, track: Rect, total: f32, view: f32, offset: f32) {
+    /// A thin overlay scrollbar in `track` for content `total` high, `view` shown from `offset`:
+    /// wider under the pointer, where it can be taken hold of (App does the dragging).
+    pub fn scrollbar(&mut self, id: BarId, track: Rect, total: f32, view: f32, offset: f32) {
         if total <= view + 0.5 {
             return;
         }
-        let w = self.u(5.0);
-        let h = (track.h * view / total).max(self.u(30.0));
-        let y = track.y + (track.h - h) * (offset / (total - view)).clamp(0.0, 1.0);
+        let mut bar = Bar { id, track, total, view, offset, least: self.u(30.0), grip: Rect::default() };
+        let (y, h) = bar.thumb();
+        let (y, h) = (y.round(), h.round());
+        let around = self.u(4.0);
+        bar.grip = Rect::new(track.r() - self.u(16.0), y - around, self.u(16.0), h + 2.0 * around);
+        let (w, a) = match self.hand.lit(&bar) {
+            Lit::Rest => (self.u(5.0), 0.32),
+            Lit::Over => (self.u(10.0), 0.45),
+            Lit::Held => (self.u(10.0), 0.6),
+        };
         let c = self.look.fg;
-        self.fill_a(Rect::new(track.r() - w - self.u(3.0), y, w, h), w / 2.0, c, 0.32);
+        self.fill_a(Rect::new(track.r() - w - self.u(3.0), y, w, h), w / 2.0, c, a);
+        self.bars.push(bar);
     }
 
     /// A key name drawn as a keycap ("Enter", "Tab", "Ctrl+O").

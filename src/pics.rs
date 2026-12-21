@@ -608,7 +608,8 @@ pub fn tex_key(key: u64, max: (u32, u32)) -> u64 {
 // ------------------------------------------------------------------- in the conversation ---
 
 /// A block's pictures on screen: the band's top row (it may start above what's shown), its first
-/// column and width in cells, and the runs of its rows nothing is drawn over (top, bottom).
+/// column and width in cells, and the runs of its rows nothing is drawn over (top, bottom: parts
+/// of a row, while the conversation is between two).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Band {
     pub block: usize,
@@ -623,7 +624,7 @@ pub struct Band {
     pub panel: bool,
     pub col: i32,
     pub cols: i32,
-    pub open: Vec<(i32, i32)>,
+    pub open: Vec<(f32, f32)>,
 }
 
 /// A picture drawn in the conversation, to click.
@@ -775,7 +776,7 @@ pub fn draw_bands(r: &mut Renderer, d: &mut Desk, pics: &mut Pics, bands: &[Band
         let got: Vec<_> = list[..rects.len()].iter().map(|p| ready(r, pics, p, max)).collect();
         let rad = (ch * 0.3).round();
         for &(y0, y1) in &b.open {
-            let clip = Rect::new(x - 1.0, at.1 + y0 as f32 * ch, w + 2.0, (y1 - y0) as f32 * ch);
+            let clip = Rect::new(x - 1.0, at.1 + y0 * ch, w + 2.0, (y1 - y0) * ch);
             r.clip(Some([clip.x, clip.y, clip.r(), clip.b()]));
             d.clip(Some(clip));
             for (n, (q, (g, p))) in rects.iter().zip(got.iter().zip(list)).enumerate() {

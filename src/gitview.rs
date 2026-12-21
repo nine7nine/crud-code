@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 use crate::desk::{BIG, BODY, Btn, Desk, Look, Rect, SMALL, TITLE, mix};
 use crate::engine::Waker;
 use crate::keys::{Key, Mods};
+use crate::scroll::BarId;
 use crate::theme::ColourMap;
 use crate::ui::{Mouse, Pointer};
 
@@ -741,9 +742,14 @@ impl GitPage {
         self.full_message = true;
     }
 
-    /// The changes this far along (snapshots).
+    /// The changes this far along (their scrollbar dragged).
     pub fn scroll_to(&mut self, px: f32) {
         self.view_scroll = px;
+    }
+
+    /// The commits this far along.
+    pub fn scroll_list_to(&mut self, px: f32) {
+        self.list_scroll = px;
     }
 
     pub fn pump(&mut self) -> bool {
@@ -1062,7 +1068,7 @@ impl GitPage {
             d.text(r.x + d.u(4.0), r.y + d.u(20.0), "Reading the history…", BODY, false, l.dim);
         }
         d.clip(None);
-        d.scrollbar(r, total, r.h, self.list_scroll);
+        d.scrollbar(BarId::Commits, r, total, r.h, self.list_scroll);
     }
 
     fn draw_view(&mut self, d: &mut Desk, map: &ColourMap) {
@@ -1236,7 +1242,7 @@ impl GitPage {
         }
         self.laid.rows = rows;
         d.clip(None);
-        d.scrollbar(r, total, r.h, self.view_scroll);
+        d.scrollbar(BarId::Changes, r, total, r.h, self.view_scroll);
     }
 
     /// "+12 −3" and five blocks, ending at `right`: its width.

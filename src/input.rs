@@ -45,12 +45,15 @@ pub enum Input {
         held: bool,
     },
     /// Wheel lines (positive: away from the user, i.e. scroll up) at window pixel (x, y);
-    /// `across`, sideways (positive: to the right).
+    /// `across`, sideways (positive: to the right). `at`: when, by the events' clock
+    /// (nanoseconds); `touchpad`: parts of a step, as a touchpad sends (or a smooth wheel).
     Wheel {
         lines: f32,
         across: f32,
         x: f32,
         y: f32,
+        at: u64,
+        touchpad: bool,
     },
 }
 
@@ -124,13 +127,14 @@ pub fn translate(ev: &Event, density: f32, held_mods: Mod) -> Option<Input> {
         }
         Event::MouseButtonUp { mouse_btn, x, y, .. } => Some(Input::Release { x: x * density, y: y * density, button: button_no(*mouse_btn) }),
         Event::MouseMotion { mousestate, x, y, .. } => Some(Input::Motion { x: x * density, y: y * density, held: mousestate.left() }),
-        Event::MouseWheel { x: across, y, mouse_x, mouse_y, direction, .. } => {
+        Event::MouseWheel { timestamp, x: across, y, mouse_x, mouse_y, direction, .. } => {
             // As the system delivers it: with natural scrolling on, SDL says "flipped" and the values
             // are already inverted, which is what the user chose. (config.json reverse_scroll flips it.)
             let _ = direction;
             // With Shift held, a wheel goes sideways (down: to the right), as elsewhere.
             let (lines, across) = if mods_of(held_mods).shift && *across == 0.0 { (0.0, -*y) } else { (*y, *across) };
-            Some(Input::Wheel { lines, across, x: mouse_x * density, y: mouse_y * density })
+            let touchpad = lines.fract() != 0.0 || across.fract() != 0.0;
+            Some(Input::Wheel { lines, across, x: mouse_x * density, y: mouse_y * density, at: *timestamp, touchpad })
         }
         _ => None,
     }
