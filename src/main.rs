@@ -1378,7 +1378,7 @@ fn add_dir_to(cfg: &config::Config, s: &mut Session, arg: &str) -> (bool, String
     s.opts.add_dirs.push(path.to_string_lossy().into_owned());
     prepare(s, cfg);
     s.restart();
-    (false, format!("✦ Claude can now read and edit {shown} too, in this tab (it's forgotten when the tab closes)."))
+    (false, format!("✦ Claude can now read and edit {shown} too, in this tab and terminals opened from it (it's forgotten when the tab closes)."))
 }
 
 /// A sandbox's ask let through: its link opened in your browser.
@@ -2851,9 +2851,9 @@ impl App {
         if self.page_kept() {
             return;
         }
-        if !self.terms.show(None) {
+        if !self.terms.show(None, &[]) {
             let Some(a) = self.personal_account() else { return };
-            if !self.open_terminal(&a, &config::home(), None) {
+            if !self.open_terminal(&a, &config::home(), &[], None) {
                 return;
             }
         }
@@ -2876,7 +2876,7 @@ impl App {
         if i != self.current {
             self.switch(i);
         }
-        if self.terms.show(Some(id)) || self.open_tab_terminal(i, &a, &cwd, Some(id)) {
+        if self.terms.show(Some(id), &self.added_dirs(i)) || self.open_tab_terminal(i, &a, &cwd, Some(id)) {
             self.show_terminals();
         }
     }
@@ -2884,7 +2884,7 @@ impl App {
     /// A new terminal for tab `i`: in its folder here, or (a tab on another computer) there.
     fn open_tab_terminal(&mut self, i: usize, a: &config::Account, cwd: &Path, owner: Option<u64>) -> bool {
         let away = self.panes.get(i).and_then(|p| p.s.link()).filter(|l| !l.local()).map(|l| l.remote.clone());
-        let Some(r) = away else { return self.open_terminal(a, cwd, owner) };
+        let Some(r) = away else { return self.open_terminal(a, cwd, &self.added_dirs(i), owner) };
         match self.terms.open_ssh(a, &r, cwd, owner) {
             Ok(()) => true,
             Err(e) => {
@@ -2909,7 +2909,8 @@ impl App {
         if i != self.current {
             self.switch(i);
         }
-        if self.terms.put(Some(id), &cmd) || (self.open_tab_terminal(i, &a, &cwd, Some(id)) && self.terms.put(Some(id), &cmd)) {
+        let dirs = self.added_dirs(i);
+        if self.terms.put(Some(id), &dirs, &cmd) || (self.open_tab_terminal(i, &a, &cwd, Some(id)) && self.terms.put(Some(id), &dirs, &cmd)) {
             self.show_terminals();
         }
     }
@@ -2938,14 +2939,19 @@ impl App {
             return;
         }
         if let Some(a) = self.personal_account() {
-            self.open_terminal(&a, &config::home(), owner);
+            self.open_terminal(&a, &config::home(), &[], owner);
         }
+    }
+
+    /// Tab `i`'s folders besides its own (/add-dir): its terminals' too.
+    fn added_dirs(&self, i: usize) -> Vec<String> {
+        self.panes.get(i).map(|p| p.s.opts.add_dirs.clone()).unwrap_or_default()
     }
 
     /// Start a terminal for tab `owner`; if it can't, say why (in the tab, back from the
     /// terminals).
-    fn open_terminal(&mut self, account: &config::Account, cwd: &Path, owner: Option<u64>) -> bool {
-        match self.terms.open(&self.cfg, account, cwd, owner) {
+    fn open_terminal(&mut self, account: &config::Account, cwd: &Path, dirs: &[String], owner: Option<u64>) -> bool {
+        match self.terms.open(&self.cfg, account, cwd, dirs, owner) {
             Ok(()) => true,
             Err(e) => {
                 if matches!(self.page, Some(Page::Terminal)) {
@@ -3222,6 +3228,10 @@ impl App {
             {
                 p.s.name = n.as_str().map(String::from);
             }
+            // Its added folders (the terminals opened from it here have them too).
+            if let Some(d) = t["dirs"].as_array() {
+                p.s.opts.add_dirs = d.iter().filter_map(|x| x.as_str()).map(String::from).collect();
+            }
         }
         // A host's tabs ended (End, in this window or any other): gone from here too, as a tab
         // closed here is.
@@ -3468,7 +3478,7 @@ impl App {
     /// A command in your own terminal (at its prompt, for you to run).
     fn run_in_terminal(&mut self, cmd: &str) {
         let Some(a) = self.personal_account() else { return };
-        if self.terms.put(None, cmd) || (self.open_terminal(&a, &config::home(), None) && self.terms.put(None, cmd)) {
+        if self.terms.put(None, &[], cmd) || (self.open_terminal(&a, &config::home(), &[], None) && self.terms.put(None, &[], cmd)) {
             self.show_terminals();
         }
     }
@@ -4541,6 +4551,7 @@ impl App {
                 }
                 macros::Step::Run(lines) => {
                     let (a, cwd) = (self.panes[i].s.account.clone(), self.panes[i].s.cwd.clone());
+                    let dirs = self.added_dirs(i);
                     let key = (name, tab);
                     let token = format!("{seq}.{n}");
                     let script = |terms: &terminal::Terminals, id: u64| macros::script(&lines, &args, &token, !terms.remote(id) && terminal::user_shell().ends_with("fish"));
@@ -4548,7 +4559,7 @@ impl App {
                     // a new one.
                     let kept = self.macro_shells.get(&key).copied().filter(|&id| {
                         let s = script(&self.terms, id);
-                        self.terms.run_in(id, &s)
+                        self.terms.run_in(id, &dirs, &s)
                     });
                     let shell = match kept {
                         Some(id) => id,
@@ -4556,7 +4567,7 @@ impl App {
                             let opened = self.open_tab_terminal(i, &a, &cwd, Some(tab)).then(|| self.terms.newest()).flatten();
                             let Some(id) = opened else { return self.macro_end(Err(format!("step {n}: no terminal"))) };
                             let s = script(&self.terms, id);
-                            if !self.terms.run_in(id, &s) {
+                            if !self.terms.run_in(id, &dirs, &s) {
                                 return self.macro_end(Err(format!("step {n}: its terminal didn't take it")));
                             }
                             self.macro_shells.insert(key, id);

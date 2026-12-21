@@ -202,6 +202,8 @@ pub struct Shell {
     /// What the shell calls itself (its title), if it says.
     pub title: String,
     pub sandboxed: bool,
+    /// The folders its sandbox was given besides its own (its tab's /add-dir ones, when it started).
+    dirs: Vec<String>,
     /// Its sandbox's way out (links, windows), while it runs.
     pub door: Option<crate::door::Door>,
     term: Arc<FairMutex<Term<Listener>>>,
@@ -291,6 +293,12 @@ pub fn command_text(code: &str) -> String {
 static SHELL_IDS: AtomicU64 = AtomicU64::new(1);
 
 impl Shell {
+    /// Whether it has all of `dirs` (its tab's /add-dir folders): one started in its sandbox
+    /// before a folder was added never gets it.
+    fn reaches(&self, dirs: &[String]) -> bool {
+        !self.sandboxed || dirs.iter().all(|d| self.dirs.contains(d))
+    }
+
     /// Start `launch` in `cwd` on a `size` screen (columns, rows) of `cell`-pixel cells, for tab
     /// `owner`.
     #[allow(clippy::too_many_arguments)]
@@ -319,6 +327,7 @@ impl Shell {
             cwd,
             title: String::new(),
             sandboxed: launch.sandboxed,
+            dirs: Vec::new(),
             door: None,
             term,
             tx,
@@ -637,8 +646,9 @@ impl Terminals {
         Ok(())
     }
 
-    pub fn open(&mut self, cfg: &Config, account: &Account, cwd: &Path, owner: Option<u64>) -> Result<(), String> {
-        let policy = sandbox::policy(cfg, account, cwd, &[]);
+    /// `dirs`: the folders its tab was given besides its own (/add-dir), in its sandbox too.
+    pub fn open(&mut self, cfg: &Config, account: &Account, cwd: &Path, dirs: &[String], owner: Option<u64>) -> Result<(), String> {
+        let policy = sandbox::policy(cfg, account, cwd, dirs);
         if policy.is_some() && !sandbox::available() {
             return Err(format!("{}'s terminals run sandboxed, but bubblewrap (bwrap) isn't installed", account.name));
         }
@@ -646,7 +656,7 @@ impl Terminals {
         let l = launch(cfg, account, cwd, policy.as_ref(), door.as_ref(), &user_shell());
         let cell = (self.cell.0.round().max(1.0) as u16, self.cell.1.round().max(1.0) as u16);
         let mut sh = Shell::start(owner, account.clone(), cwd.to_path_buf(), l, self.size, cell, self.wake.clone()).map_err(|e| format!("the shell didn't start: {e}"))?;
-        sh.door = door;
+        (sh.door, sh.dirs) = (door, dirs.to_vec());
         self.tabs.push(sh);
         self.group = owner;
         self.focus(self.tabs.len() - 1);
@@ -691,10 +701,11 @@ impl Terminals {
         }
     }
 
-    /// Show tab `owner`'s terminals, the one used last in front; whether it has any.
-    pub fn show(&mut self, owner: Option<u64>) -> bool {
+    /// Show tab `owner`'s terminals, the one used last that has its added folders (`dirs`) in
+    /// front; whether there's one.
+    pub fn show(&mut self, owner: Option<u64>, dirs: &[String]) -> bool {
         self.group = owner;
-        match self.mine().max_by_key(|&i| self.tabs[i].used) {
+        match self.mine().filter(|&i| self.tabs[i].reaches(dirs)).max_by_key(|&i| self.tabs[i].used) {
             Some(i) => {
                 self.focus(i);
                 true
@@ -708,7 +719,7 @@ impl Terminals {
         match front.and_then(|id| self.tabs.iter().position(|t| t.id == id)) {
             Some(i) => self.current = i,
             None => {
-                self.show(self.group);
+                self.show(self.group, &[]);
             }
         }
     }
@@ -1040,10 +1051,10 @@ impl Terminals {
     }
 
     /// Put `cmd` at the prompt of one of tab `owner`'s terminals, the one used last that isn't
-    /// running a program, and bring it to the front: pasted once its shell is ready, never run
+    /// running a program and has the tab's added folders (`dirs`), and bring it to the front: pasted once its shell is ready, never run
     /// (Enter is yours). False: none of them is free (open one, then put).
-    pub fn put(&mut self, owner: Option<u64>, cmd: &str) -> bool {
-        let free = self.tabs.iter().enumerate().filter(|(_, t)| t.owner == owner && !t.exited && t.running().is_none()).max_by_key(|(_, t)| t.used).map(|(i, _)| i);
+    pub fn put(&mut self, owner: Option<u64>, dirs: &[String], cmd: &str) -> bool {
+        let free = self.tabs.iter().enumerate().filter(|(_, t)| t.owner == owner && !t.exited && t.reaches(dirs) && t.running().is_none()).max_by_key(|(_, t)| t.used).map(|(i, _)| i);
         let Some(i) = free else { return false };
         self.group = owner;
         self.focus(i);
@@ -1056,9 +1067,9 @@ impl Terminals {
     }
 
     /// Run `text` in shell `id` (a macro's step), once it's ready, and bring it to the front.
-    /// False: it's gone, or busy with a program.
-    pub fn run_in(&mut self, id: u64, text: &str) -> bool {
-        let Some(i) = self.tabs.iter().position(|t| t.id == id && !t.exited && t.running().is_none() && t.queued.is_none()) else { return false };
+    /// False: it's gone, busy with a program, or lacks one of the tab's added folders (`dirs`).
+    pub fn run_in(&mut self, id: u64, dirs: &[String], text: &str) -> bool {
+        let Some(i) = self.tabs.iter().position(|t| t.id == id && !t.exited && t.reaches(dirs) && t.running().is_none() && t.queued.is_none()) else { return false };
         self.group = self.tabs[i].owner;
         self.focus(i);
         let t = &mut self.tabs[i];
@@ -1535,6 +1546,52 @@ mod tests {
         s
     }
 
+    /// A work tab's terminal, in a real sandbox: a folder the tab was given (/add-dir) is there
+    /// with what's in it, and one opened before that isn't used for it any more.
+    #[test]
+    fn a_sandboxed_terminal_has_the_folders_its_tab_was_given() {
+        if !sandbox::available() {
+            return;
+        }
+        let name = format!("crud-dirs-{}", std::process::id());
+        let root = std::env::temp_dir().join(&name);
+        let (cwd, repo) = (root.join("project"), root.join("repo"));
+        for d in [&cwd, &repo, &root.join("claude")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(repo.join("requirements.txt"), "x").unwrap();
+        let work = Account { name: name.clone(), config_dir: Some(root.join("claude")), work: true };
+        let mut cfg = Config::load_from(Path::new("/nonexistent/crud-code/config.json"));
+        cfg.accounts = vec![work.clone()];
+        let dirs = vec![repo.to_string_lossy().into_owned()];
+        let mut t = Terminals::new(Arc::new(|| {}));
+        (t.size, t.cell) = ((200, 12), (10.0, 20.0));
+        let list = format!("ls {} && echo se''en || echo no''ne\r", repo.display());
+        t.open(&cfg, &work, &cwd, &[], Some(1)).expect("a terminal");
+        t.text(&list);
+        assert!(until(&mut t, |t| screen(t).contains("none")), "not given it: {}", screen(&t));
+        assert!(t.show(Some(1), &[]) && !t.show(Some(1), &dirs) && !t.put(Some(1), &dirs, "ls"), "the one from before lacks it");
+        t.open(&cfg, &work, &cwd, &dirs, Some(1)).expect("a terminal");
+        t.text(&list);
+        assert!(until(&mut t, |t| screen(t).contains("requirements.txt") && screen(t).contains("seen")), "{}", screen(&t));
+        assert!(t.show(Some(1), &dirs) && t.current == 1);
+        drop(t);
+        // (The shells are still ending: one may write there once more.)
+        for _ in 0..50 {
+            std::thread::sleep(Duration::from_millis(20));
+            if std::fs::remove_dir_all(&root).is_ok() && !root.exists() {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            if !root.exists() {
+                break;
+            }
+        }
+        let _ = std::fs::remove_dir_all(format!("/tmp/crud-code-{}/{name}", sandbox::uid()));
+        if let Some(r) = std::env::var_os("XDG_RUNTIME_DIR") {
+            let _ = std::fs::remove_dir_all(Path::new(&r).join("crud-code/accounts").join(&name));
+        }
+    }
+
     #[test]
     fn a_root_command_asked_in_a_tab_says_how_it_ended_there() {
         let (personal, _) = accounts();
@@ -1564,7 +1621,7 @@ mod tests {
         let l = Launch { program: "/bin/sh".into(), args: vec![], sandboxed: false, dir: None, remote: false };
         let sh = Shell::start(Some(7), personal.clone(), dir.clone(), l, (60, 10), (10, 20), Arc::new(|| {})).expect("a shell");
         t.tabs.push(sh);
-        assert!(t.show(Some(7)) && t.has(Some(7)) && !t.has(Some(8)) && !t.has(None));
+        assert!(t.show(Some(7), &[]) && t.has(Some(7)) && !t.has(Some(8)) && !t.has(None));
         assert_eq!(t.shown().unwrap().running(), None, "at its prompt");
         t.text("printf '\\033[31mred\\033[0m %s\\n' \"$PWD\"\r");
         assert!(until(&mut t, |t| screen(t).contains(&format!("red {}", dir.display()))), "{}", screen(&t));
@@ -1638,7 +1695,7 @@ mod tests {
         let mut t = Terminals::new(Arc::new(|| {}));
         let (a1, a2, b, home) = (shell(&mut t, Some(1)), shell(&mut t, Some(1)), shell(&mut t, Some(2)), shell(&mut t, None));
         // Tab 1's: two, the last used in front; Ctrl+Tab goes round those two only.
-        assert!(t.show(Some(1)));
+        assert!(t.show(Some(1), &[]));
         let front = t.shown().unwrap().id;
         t.cycle(false);
         assert_ne!(t.shown().unwrap().id, front);
@@ -1648,9 +1705,9 @@ mod tests {
         let used = t.shown().unwrap().id;
         assert!([a1, a2].contains(&used));
         // Tab 2's: its one; back on tab 1, the one used last there.
-        assert!(t.show(Some(2)));
+        assert!(t.show(Some(2), &[]));
         assert_eq!(t.shown().unwrap().id, b);
-        assert!(t.show(Some(1)));
+        assert!(t.show(Some(1), &[]));
         assert_eq!(t.shown().unwrap().id, used);
         // The strip shows tab 1's, not the others'.
         let mut f = crate::desk::test_fonts();
@@ -1665,9 +1722,9 @@ mod tests {
         assert!(!t.has(Some(1)) && t.shown().is_none());
         assert_eq!(t.tabs.iter().map(|s| s.id).collect::<Vec<_>>(), vec![b, home]);
         // Yours in your home folder are their own.
-        assert!(t.show(None));
+        assert!(t.show(None, &[]));
         assert_eq!(t.shown().unwrap().id, home);
-        assert!(!t.show(Some(9)) && t.shown().is_none(), "a tab with none");
+        assert!(!t.show(Some(9), &[]) && t.shown().is_none(), "a tab with none");
     }
 
     #[test]
@@ -1703,7 +1760,7 @@ mod tests {
         sh.idle = vec!["bash".into()];
         t.tabs.push(sh);
         // Put as soon as it's there: it waits for the prompt, then two lines go in whole.
-        assert!(t.put(Some(5), "echo o''ne\necho t''wo"));
+        assert!(t.put(Some(5), &[], "echo o''ne\necho t''wo"));
         assert!(t.waiting() || screen(&t).contains("echo o''ne"));
         assert!(until(&mut t, |t| !t.waiting() && screen(t).contains("echo t''wo")), "{}", screen(&t));
         std::thread::sleep(Duration::from_millis(300));
@@ -1723,8 +1780,8 @@ mod tests {
         // Busy with a program: not that one (the window starts another).
         t.text("sleep 30\r");
         assert!(until(&mut t, |t| t.running_in(Some(5)).as_deref() == Some("sleep")));
-        assert!(!t.put(Some(5), "ls"), "no free terminal");
-        assert!(!t.put(Some(6), "ls"), "another tab's aren't used");
+        assert!(!t.put(Some(5), &[], "ls"), "no free terminal");
+        assert!(!t.put(Some(6), &[], "ls"), "another tab's aren't used");
         t.key(Key::Char('c'), ctrl());
         // A program that doesn't take pastes whole: one line is typed in (no Enter); several
         // aren't, and the strip says why.
@@ -1732,10 +1789,10 @@ mod tests {
         let mut cat = Shell::start(Some(8), personal, dir, l, (60, 12), (10, 20), Arc::new(|| {})).expect("cat");
         cat.born -= READY;
         t.tabs.push(cat);
-        assert!(t.put(Some(8), "one line"));
+        assert!(t.put(Some(8), &[], "one line"));
         assert!(!t.waiting());
         assert!(until(&mut t, |t| screen(t).contains("one line")), "{}", screen(&t));
-        assert!(t.put(Some(8), "a\nb"));
+        assert!(t.put(Some(8), &[], "a\nb"));
         assert!(!t.waiting() && t.warning(), "refused, and said");
         assert!(!screen(&t).lines().any(|l| l.trim_end() == "a"));
     }
@@ -1750,7 +1807,7 @@ mod tests {
         // Started as "bash … -i": the shell is named by its program.
         sh.idle = vec!["bash".into()];
         t.tabs.push(sh);
-        t.show(Some(3));
+        t.show(Some(3), &[]);
         assert!(until(&mut t, |t| t.shown().unwrap().running().is_none()), "at its prompt");
         t.text("sleep 30\r");
         assert!(until(&mut t, |t| t.running_in(Some(3)).as_deref() == Some("sleep")), "sleep runs in front");
