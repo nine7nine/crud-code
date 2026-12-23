@@ -793,7 +793,7 @@ fn main() {
                 Some(Page::File(f, _)) => f.animating(),
                 Some(Page::Git(g)) => g.animating(),
                 // (A warning in its strip goes after a moment.)
-                Some(Page::Terminal) => app.terms.warning(),
+                Some(Page::Terminal) => app.terms.warning() || app.terms.drag_scrolling(),
                 None => false,
             }
             // (A command waiting for its new shell's prompt.)
@@ -832,6 +832,10 @@ fn main() {
             app.dirty = true;
         }
         app.glide_on(Instant::now());
+        // (A terminal's selection held past its edge keeps scrolling.)
+        if matches!(app.page, Some(Page::Terminal)) && app.terms.drag_on(Instant::now()) {
+            app.dirty = true;
+        }
         if a.snapshot.is_some() {
             // Snapshots wait for the engine's handshake, so the header shows real data, and with
             // --send for the turn to end or stop on a question.

@@ -248,6 +248,9 @@ pub struct Shell {
 /// it's ready by taking pastes whole.
 const READY: Duration = Duration::from_millis(1500);
 
+/// How often a selection held past the screen's edge scrolls it a row (the conversation's pace).
+const EDGE_STEP: Duration = Duration::from_millis(30);
+
 /// Whether a command needs a terminal: it asks for a password (sudo, su, ssh…), or is a program
 /// you work in (an editor, a pager, top). Typed with `!`, it goes to the tab's terminal instead.
 pub fn needs_terminal(cmd: &str) -> bool {
@@ -543,6 +546,9 @@ pub struct Terminals {
     /// A mouse button held over the screen: reported to the program (its number), or selecting.
     held: Option<u8>,
     selecting: bool,
+    /// A selection held past the screen's top (-1) or bottom (1): it keeps scrolling that way,
+    /// a row each [`EDGE_STEP`] (since the time kept).
+    drag_edge: (i32, Instant),
     /// The last cell a held or moving pointer was reported at.
     last_cell: Option<(usize, usize)>,
     /// The scrollbar as last drawn, in cells (none: no scrollback), and how it's drawn (the
@@ -611,6 +617,7 @@ impl Terminals {
             strip: Vec::new(),
             held: None,
             selecting: false,
+            drag_edge: (0, Instant::now()),
             last_cell: None,
             bar: None,
             bar_lit: Lit::Rest,
@@ -1133,7 +1140,10 @@ impl Terminals {
             self.owed = rest;
             true
         } else {
-            sh.scroll_by(rows)
+            let went = sh.scroll_by(rows);
+            // (A selection being dragged follows: the pointer is over another row now.)
+            self.extend();
+            went
         }
     }
 
@@ -1223,16 +1233,11 @@ impl Terminals {
         let g = self.group;
         let Some(sh) = self.tabs.get_mut(self.current).filter(|t| t.owner == g) else { return };
         if selecting && held {
-            // Past the screen's edges: its first or last row.
-            let (row, col, side) = cell.unwrap_or_else(|| {
-                let below = y >= self.at.1;
-                (if below { self.size.1 as i32 - 1 } else { 0 }, if below { self.size.0 - 1 } else { 0 }, if below { Side::Right } else { Side::Left })
-            });
-            let mut t = sh.term.lock();
-            let off = t.grid().display_offset() as i32;
-            if let Some(s) = t.selection.as_mut() {
-                s.update(Point::new(Line(row - off), Column(col)), side);
+            let edge = self.edge_at(y);
+            if edge != self.drag_edge.0 {
+                self.drag_edge = (edge, Instant::now());
             }
+            self.extend();
             return;
         }
         let mode = sh.mode();
@@ -1251,6 +1256,68 @@ impl Terminals {
         }
     }
 
+    /// Which edge of the screen `y` is past: its top (-1, the strip too), its bottom (1), or none.
+    fn edge_at(&self, y: f32) -> i32 {
+        if y < self.at.1 {
+            -1
+        } else if y >= self.at.1 + self.size.1 as f32 * self.cell.1 {
+            1
+        } else {
+            0
+        }
+    }
+
+    /// The selection being dragged, to the cell under the pointer (past the screen's edges: its
+    /// first or last row), wherever its scrollback is now.
+    fn extend(&mut self) {
+        if !self.selecting {
+            return;
+        }
+        let (x, y) = self.pointer;
+        let (row, col, side) = self.cell_at(x, y).unwrap_or_else(|| {
+            let below = y >= self.at.1;
+            (if below { self.size.1 as i32 - 1 } else { 0 }, if below { self.size.0 - 1 } else { 0 }, if below { Side::Right } else { Side::Left })
+        });
+        let g = self.group;
+        let Some(sh) = self.tabs.get_mut(self.current).filter(|t| t.owner == g) else { return };
+        let mut t = sh.term.lock();
+        let off = t.grid().display_offset() as i32;
+        if let Some(s) = t.selection.as_mut() {
+            s.update(Point::new(Line(row - off), Column(col)), side);
+        }
+    }
+
+    /// Whether a selection is held past an edge (frames keep coming while it is).
+    pub fn drag_scrolling(&self) -> bool {
+        self.selecting && self.drag_edge.0 != 0
+    }
+
+    /// A frame of a selection held past an edge: its scrollback a row further that way (each
+    /// [`EDGE_STEP`]), the selection with it. True if it moved.
+    pub fn drag_on(&mut self, now: Instant) -> bool {
+        let (edge, last) = self.drag_edge;
+        if !self.selecting || edge == 0 || now.duration_since(last) < EDGE_STEP {
+            return false;
+        }
+        self.drag_edge.1 = now;
+        let g = self.group;
+        let Some(sh) = self.tabs.get_mut(self.current).filter(|t| t.owner == g) else { return false };
+        if sh.mode().intersects(TermMode::MOUSE_MODE) || sh.mode().contains(TermMode::ALT_SCREEN) {
+            return false;
+        }
+        sh.frac = 0.0;
+        {
+            let mut t = sh.term.lock();
+            let (off, most) = (t.grid().display_offset(), t.grid().history_size());
+            if (edge < 0 && off >= most) || (edge > 0 && off == 0) {
+                return false;
+            }
+            t.scroll_display(Scroll::Delta(-edge));
+        }
+        self.extend();
+        true
+    }
+
     /// A mouse button up: a report's release, or the end of a selection (its text, for the
     /// primary selection).
     pub fn release(&mut self, x: f32, y: f32) -> Option<String> {
@@ -1267,6 +1334,7 @@ impl Terminals {
             }
             return None;
         }
+        self.drag_edge.0 = 0;
         if !std::mem::take(&mut self.selecting) {
             return None;
         }
@@ -1590,6 +1658,48 @@ mod tests {
         if let Some(r) = std::env::var_os("XDG_RUNTIME_DIR") {
             let _ = std::fs::remove_dir_all(Path::new(&r).join("crud-code/accounts").join(&name));
         }
+    }
+
+    /// A selection dragged past the screen's top keeps scrolling its scrollback up and takes the
+    /// rows it passes; the wheel while selecting moves its end with it.
+    #[test]
+    fn a_selection_dragged_past_the_edge_or_wheeled_scrolls_with_it() {
+        let (personal, _) = accounts();
+        let mut t = Terminals::new(Arc::new(|| {}));
+        let l = Launch { program: "/bin/sh".into(), args: vec![], sandboxed: false, dir: None, remote: false };
+        t.tabs.push(Shell::start(Some(7), personal, std::env::temp_dir(), l, (60, 10), (10, 20), Arc::new(|| {})).expect("a shell"));
+        assert!(t.show(Some(7), &[]));
+        t.text("PS1='> '; i=0; while [ $i -lt 90 ]; do echo \"row $i\"; i=$((i+1)); done; echo done\r");
+        let mut g = Grid::new(12, 60);
+        t.draw(&mut g, (0.0, 0.0), (10.0, 20.0), (0xd0d0d0, 0x101218), true);
+        // (Its prompt after the rows is printed too: output landing in a selection clears it.)
+        assert!(until(&mut t, |t| screen(t).lines().any(|l| l.trim_end() == "done") && screen(t).lines().any(|l| l.trim_end() == ">")), "{}", screen(&t));
+        std::thread::sleep(Duration::from_millis(100));
+        t.pump();
+        let top = t.at.1;
+        let offset = |t: &Terminals| t.shown().unwrap().term.lock().grid().display_offset();
+        // Held on the screen's last row, then dragged above its top: it scrolls a row a step.
+        assert!(t.press(5.0, top + 9.5 * 20.0, 1, 1, Mods::default()));
+        t.motion(5.0, top - 10.0, true);
+        assert!(t.drag_scrolling());
+        let start = Instant::now();
+        for n in 1..=20 {
+            assert!(t.drag_on(start + EDGE_STEP * n), "step {n}");
+        }
+        assert!(!t.drag_on(start + EDGE_STEP * 20), "not before the next step");
+        assert_eq!(offset(&t), 20);
+        let text = t.release(5.0, top - 10.0).expect("selected");
+        assert!(!t.drag_scrolling());
+        let first = text.lines().next().unwrap_or("");
+        assert!(text.lines().count() >= 25 && first.starts_with("row "), "{text}");
+        // Back on the screen, the wheel while selecting: the end follows the rows under it.
+        assert!(t.press(5.0, top + 0.5 * 20.0, 1, 1, Mods::default()));
+        t.motion(5.0, top + 5.5 * 20.0, true);
+        assert!(!t.drag_scrolling(), "on the screen: no edge");
+        let before = t.selected().unwrap_or_default().lines().count();
+        assert!(t.scroll_by(-8.0, -8.0, 5.0, top + 5.5 * 20.0));
+        let after = t.release(5.0, top + 5.5 * 20.0).unwrap_or_default().lines().count();
+        assert_eq!(after, before + 8, "8 rows more");
     }
 
     #[test]
