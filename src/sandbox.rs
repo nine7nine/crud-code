@@ -500,6 +500,7 @@ mod tests {
             background_memory: false,
             keep_running: true,
             session_names: true,
+            agent_views: false,
             sessions_tab: false,
             opens_on_sessions: false,
             remotes: Vec::new(),

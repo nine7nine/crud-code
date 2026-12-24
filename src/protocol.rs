@@ -15,11 +15,15 @@ pub fn control(id: &str, request: Value) -> Value {
 
 /// The handshake, naming the MCP servers Crud-Code serves in-process (`--mcp-config` declares them
 /// as `{"type": "sdk"}`); their JSON-RPC arrives as `mcp_message` control requests.
-/// `hooks`: the hook events Crud-Code answers itself (`hook_callback` requests).
-pub fn initialize_with(id: &str, sdk_servers: &[&str], hooks: Value) -> Value {
+/// `hooks`: the hook events Crud-Code answers itself (`hook_callback` requests). `agents_text`:
+/// what agents say and think is sent too, not only their tool calls.
+pub fn initialize_with(id: &str, sdk_servers: &[&str], hooks: Value, agents_text: bool) -> Value {
     let mut r = json!({"subtype": "initialize", "hooks": hooks});
     if !sdk_servers.is_empty() {
         r["sdkMcpServers"] = json!(sdk_servers);
+    }
+    if agents_text {
+        r["forwardSubagentText"] = json!(true);
     }
     control(id, r)
 }
@@ -226,6 +230,8 @@ pub struct PermissionRequest {
     pub input: Value,
     pub description: String,
     pub suggestions: Vec<Suggestion>,
+    /// The agent that asks (its id), if it isn't Claude itself.
+    pub agent: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -262,9 +268,11 @@ pub enum Msg {
     Titled(String),
     /// A message that didn't come from this window: typed in the Claude app or on claude.ai
     /// (Remote Control; `peer` None), or sent by another Claude session (`peer`: its name).
+    /// `report_of`: one of the conversation's own agents (its id) that ended, with its report.
     Elsewhere {
         peer: Option<String>,
         text: String,
+        report_of: Option<String>,
     },
     /// Remote Control's connection: "ready", "connected", "reconnecting", "failed", …
     Bridge(String),
@@ -314,14 +322,17 @@ pub enum Msg {
     },
     /// Tokens in context after an API call (input incl. cache, plus output).
     ContextTokens(u64),
-    /// A complete assistant message's content blocks (text, thinking, tool_use).
+    /// A complete assistant message's content blocks (text, thinking, tool_use). An agent's names
+    /// it (`agent`: its id) and the call that first started it (`parent`).
     Assistant {
         content: Vec<Value>,
         parent: Option<String>,
+        agent: Option<String>,
     },
     ToolResults {
         results: Vec<ToolResult>,
         parent: Option<String>,
+        agent: Option<String>,
     },
     Permission(PermissionRequest),
     Result {
@@ -458,7 +469,7 @@ pub fn parse(v: Value) -> Msg {
                 _ => Msg::Other,
             }
         }
-        "assistant" => Msg::Assistant { content: v["message"]["content"].as_array().cloned().unwrap_or_default(), parent: parent(&v) },
+        "assistant" => Msg::Assistant { content: v["message"]["content"].as_array().cloned().unwrap_or_default(), parent: parent(&v), agent: s(&v, "agent_id") },
         "user" => {
             let results = v["message"]["content"]
                 .as_array()
@@ -475,7 +486,11 @@ pub fn parse(v: Value) -> Msg {
                 })
                 .unwrap_or_default();
             if !results.is_empty() {
-                return Msg::ToolResults { results, parent: parent(&v) };
+                return Msg::ToolResults { results, parent: parent(&v), agent: s(&v, "agent_id") };
+            }
+            // What an agent is told: it's shown from its task's start.
+            if parent(&v).is_some() {
+                return Msg::Other;
             }
             // Messages from elsewhere come back as replays that say where they came from (our own
             // come back with no origin).
@@ -488,8 +503,12 @@ pub fn parse(v: Value) -> Msg {
                     _ => String::new(),
                 };
                 return match o.get("kind").and_then(Value::as_str) {
-                    Some("peer") => Msg::Elsewhere { peer: Some(s(o, "name").unwrap_or_else(|| "another session".into())), text: s(o, "body").unwrap_or_else(plain) },
-                    Some("human") => Msg::Elsewhere { peer: None, text: plain() },
+                    Some("peer") => Msg::Elsewhere {
+                        peer: Some(s(o, "name").unwrap_or_else(|| "another session".into())),
+                        text: s(o, "body").unwrap_or_else(plain),
+                        report_of: s(o, "from").filter(|_| o["handback"] == true),
+                    },
+                    Some("human") => Msg::Elsewhere { peer: None, text: plain(), report_of: None },
                     _ => Msg::Other,
                 };
             }
@@ -530,6 +549,7 @@ pub fn parse(v: Value) -> Msg {
                 input: r.get("input").cloned().unwrap_or_else(|| json!({})),
                 description: s(r, "description").unwrap_or_default(),
                 suggestions,
+                agent: s(r, "agent_id"),
             })
         }
         "control_response" => {
@@ -676,7 +696,7 @@ mod tests {
             r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"Denied by user","is_error":true,"tool_use_id":"t1"}]},"parent_tool_use_id":null}"#,
         )
         .unwrap();
-        let Msg::ToolResults { results, parent } = parse(v) else { panic!() };
+        let Msg::ToolResults { results, parent, .. } = parse(v) else { panic!() };
         assert!(results[0].is_error && results[0].text == "Denied by user" && parent.is_none());
         // A screenshot: its text, and its picture ("TWFu" is "Man").
         let v: Value = serde_json::from_str(r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t2","content":[{"type":"text","text":"shot"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"TWFu"}}]}]}}"#).unwrap();
@@ -705,7 +725,49 @@ mod tests {
         let r = mcp_reply("m7", json!({"jsonrpc": "2.0", "id": 3, "result": {}}));
         assert_eq!(r["response"]["request_id"], "m7");
         assert_eq!(r["response"]["response"]["mcp_response"]["id"], 3);
-        assert_eq!(initialize_with("i", &["crud"], json!({}))["request"]["sdkMcpServers"][0], "crud");
-        assert!(initialize_with("i", &[], json!({}))["request"].get("sdkMcpServers").is_none());
+        assert_eq!(initialize_with("i", &["crud"], json!({}), false)["request"]["sdkMcpServers"][0], "crud");
+        assert!(initialize_with("i", &[], json!({}), false)["request"].get("sdkMcpServers").is_none());
+    }
+
+    #[test]
+    fn agents_words_are_asked_for_only_when_shown() {
+        assert_eq!(initialize_with("i", &[], json!({}), true)["request"]["forwardSubagentText"], true);
+        assert!(initialize_with("i", &[], json!({}), false)["request"].get("forwardSubagentText").is_none());
+    }
+
+    #[test]
+    fn an_agents_messages_say_whose_they_are() {
+        // (As Claude Code 2.1.354 sends them.)
+        let of = |v: Value| match parse(v) {
+            Msg::Assistant { parent, agent, .. } | Msg::ToolResults { parent, agent, .. } => (parent, agent),
+            _ => panic!("not an agent's message"),
+        };
+        let (call, id) = (Some("call1".to_string()), Some("a1".to_string()));
+        let said = json!({"type": "assistant", "parent_tool_use_id": "call1", "agent_id": "a1", "message": {"content": [{"type": "text", "text": "hi"}]}});
+        assert_eq!(of(said), (call.clone(), id.clone()));
+        let got = json!({"type": "user", "parent_tool_use_id": "call1", "agent_id": "a1", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}});
+        assert_eq!(of(got), (call, id));
+        assert_eq!(of(json!({"type": "assistant", "parent_tool_use_id": null, "message": {"content": []}})), (None, None));
+        // What it's told isn't the user's, nor a command's output.
+        let told =
+            json!({"type": "user", "parent_tool_use_id": "call1", "agent_id": "a1", "message": {"content": [{"type": "text", "text": "Look for <local-command-stdout>x</local-command-stdout>"}]}});
+        assert!(matches!(parse(told), Msg::Other));
+        // Its report when it ends, and another session's message.
+        let peer = |origin: Value| match parse(json!({"type": "user", "isReplay": true, "message": {"content": "…"}, "origin": origin})) {
+            Msg::Elsewhere { peer, text, report_of } => (peer.unwrap(), text, report_of),
+            _ => panic!("not a message from elsewhere"),
+        };
+        let report = json!({"kind": "peer", "from": "a1", "senderTaskId": "a1", "handback": true, "handbackReportText": "done", "name": "alpha probe", "body": "[Subagent hand-back] done"});
+        assert_eq!(peer(report), ("alpha probe".into(), "[Subagent hand-back] done".into(), Some("a1".into())));
+        assert_eq!(peer(json!({"kind": "peer", "from": "s1", "name": "docs", "body": "hello"})), ("docs".into(), "hello".into(), None));
+    }
+
+    #[test]
+    fn a_permission_request_names_the_agent_that_asks() {
+        let asks = |agent: Value| match parse(json!({"type": "control_request", "request_id": "r1", "request": {"subtype": "can_use_tool", "tool_name": "Write", "input": {}, "agent_id": agent}})) {
+            Msg::Permission(p) => p.agent,
+            _ => panic!("not a permission request"),
+        };
+        assert_eq!((asks(json!("a1")), asks(Value::Null)), (Some("a1".into()), None));
     }
 }

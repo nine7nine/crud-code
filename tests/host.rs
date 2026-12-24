@@ -747,3 +747,38 @@ fn ask_tab_reaches_a_tab_here_with_its_files_and_hands_one_it_hasnt_to_the_windo
     let why = tool_result(&said, a).unwrap();
     assert!(why.contains("Open ones: “teams”") && why.ends_with("and none is.)"), "{why}");
 }
+
+#[test]
+fn a_window_opened_late_has_its_agents_chats() {
+    let Some(mut rig) = Rig::new("agents") else { return };
+    let cfg = rig.root.join("home/.config/crud-code");
+    std::fs::create_dir_all(&cfg).unwrap();
+    rig.start();
+    let (mut a, _) = rig.window();
+    let tab = a.ask(json!({"op": "new", "account": "", "cwd": rig.proj}))["tab"].as_u64().unwrap();
+    // The setting is turned on there with the tab open: its engine's next start takes it.
+    std::fs::write(cfg.join("config.json"), r#"{"agent_views": true}"#).unwrap();
+    a.send(json!({"op": "restart", "tab": tab, "resume": null, "fork": false}));
+    a.ask(json!({"op": "attach", "tab": tab, "from": 0}));
+    a.send(json!({"op": "send", "tab": tab, "line": message("agents")}));
+    let line = |v: &Value, f: &dyn Fn(&Value) -> bool| v["ev"] == "log" && v["lines"].as_array().is_some_and(|l| l.iter().any(|e| f(&e["o"])));
+    // One asks to write a file, saying which agent it is; allowed, both go on to their reports.
+    let asks = a.until("the agent's question", |v| line(v, &|o| o["request"]["subtype"] == "can_use_tool"));
+    let asked = asks["lines"].as_array().unwrap().iter().find(|e| e["o"]["request"]["subtype"] == "can_use_tool").unwrap()["o"].clone();
+    assert!(asked["request"]["agent_id"].as_str().is_some_and(|id| !id.is_empty()));
+    a.send(json!({"op": "send", "tab": tab, "line": {"type": "control_response", "response": {"subtype": "success", "request_id": asked["request_id"], "response": {"behavior": "allow"}}}}));
+    let back = |v: &Value, what: &str| line(v, &|o| o["origin"]["handback"] == true && o["origin"]["name"] == what);
+    a.both("both reports", |v| back(v, "Find the callers"), |v| back(v, "Write the test"));
+    // A window that opens the tab now is sent all of it: who the agents are, what each did, and
+    // what it said (asked of the engine because this computer's agent_views is on).
+    let (mut b, _) = rig.window();
+    let log = b.ask(json!({"op": "attach", "tab": tab, "from": 0}));
+    let lines: Vec<&Value> = log["lines"].as_array().unwrap().iter().map(|e| &e["o"]).collect();
+    let started: Vec<(&str, &str)> = lines.iter().filter(|o| o["subtype"] == "task_started").map(|o| (o["task_id"].as_str().unwrap(), o["description"].as_str().unwrap())).collect();
+    assert_eq!(started.iter().map(|s| s.1).collect::<Vec<_>>(), ["Find the callers", "Write the test", "Read history.rs"]);
+    for (id, what) in started {
+        let did = |kind: &str| lines.iter().any(|o| o["agent_id"] == id && o["message"]["content"][0]["type"] == kind);
+        assert!(did("tool_use") && did("tool_result"), "{what}");
+        assert_eq!(did("text"), what != "Read history.rs", "{what}: what it says");
+    }
+}
