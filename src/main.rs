@@ -13,6 +13,7 @@
 //!   CRUD_SHADOW=0: no KWin window shadow.  Accounts: ~/.config/crud-code/config.json (config.rs).
 
 mod about;
+mod agents;
 mod ask;
 mod bars;
 mod bench;
@@ -819,9 +820,9 @@ fn main() {
                 app.dirty = true;
             } else if app.page.is_none()
                 && let Some(p) = app.panes.get_mut(app.current)
-                && p.cache_tick()
+                && (p.cache_tick() | p.agents_tick())
             {
-                // The footer's prompt cache time: a minute less (or gone).
+                // The footer's prompt cache time: a minute less (or gone); the agents' times.
                 app.dirty = true;
             }
         }
@@ -926,7 +927,7 @@ fn main() {
             // CRUD_BROWSE=<folder>: the last files shown go there; CRUD_BROWSE_SCROLL=<px>: along;
             // CRUD_MOUSE=<x,y>: the pointer there.
             if let Some(p) = app.panes.get_mut(app.current)
-                && let Some(b) = p.s.blocks.iter_mut().rev().find(|b| b.browse.is_some())
+                && let Some(b) = p.blocks_mut().iter_mut().rev().find(|b| b.browse.is_some())
             {
                 if let Some(dir) = std::env::var_os("CRUD_BROWSE").map(PathBuf::from)
                     && b.browse.as_ref().is_some_and(|x| !x.whole || x.dir.as_deref() != Some(dir.as_path()))
@@ -1218,9 +1219,9 @@ fn main() {
                     let bands = p.bands().to_vec();
                     // (Drawn with their rows.)
                     let gy = gy - p.sheet().map_or(0.0, |s| (s.1 * cell.1).round());
-                    app.pic_hits = pics::draw_bands(&mut r, &mut d, &mut app.pics, &bands, &p.s.blocks, (gx, gy), cell);
-                    (app.browse_hits, app.strips) = browse::draw(&mut r, &mut d, &mut app.pics, &bands, &mut p.s.blocks, (gx, gy), cell, app.mouse);
-                    (app.panel_hits, app.refit) = panel::draw(&mut r, &mut d, &bands, &p.s.blocks, (gx, gy), cell, app.mouse, panel::zoom(app.font_pt));
+                    app.pic_hits = pics::draw_bands(&mut r, &mut d, &mut app.pics, &bands, p.blocks(), (gx, gy), cell);
+                    (app.browse_hits, app.strips) = browse::draw(&mut r, &mut d, &mut app.pics, &bands, p.blocks_mut(), (gx, gy), cell, app.mouse);
+                    (app.panel_hits, app.refit) = panel::draw(&mut r, &mut d, &bands, p.blocks(), (gx, gy), cell, app.mouse, panel::zoom(app.font_pt));
                     // A panel needs other rows than it was given: laid out again, drawn again.
                     app.dirty |= app.refit;
                 }
@@ -1417,6 +1418,7 @@ fn prepare(s: &mut Session, cfg: &config::Config) {
     s.about_tool = true;
     s.suggestions = cfg.prompt_suggestions;
     s.session_names = cfg.session_names;
+    s.agent_views = cfg.agent_views;
     s.usage = cfg.usage_settings();
     s.extra_ok = cfg.extra_usage_ok(&s.account.name);
     s.set_tools_off(&cfg.tools_off);
@@ -2200,7 +2202,7 @@ impl App {
                     // A copy button: the table or report on the clipboard, formatted (HTML, and
                     // plain text for what can't take it) or as Markdown; the button says so a moment.
                     if let panel::Act::Copy(_) = h.act {
-                        match panel::copy(&self.panes[cur].s.blocks, &h) {
+                        match panel::copy(self.panes[cur].blocks(), &h) {
                             Some(copy::Clip::Rich { html, plain }) => {
                                 if !clipboard_rich(html, plain.clone()) {
                                     let _ = self.clipboard.set_clipboard_text(&plain);
@@ -2211,29 +2213,29 @@ impl App {
                             }
                             None => {}
                         }
-                        panel::act(&self.panes[cur].s.blocks, &h);
+                        panel::act(self.panes[cur].blocks(), &h);
                         self.panes[cur].redraw_until = Some(Instant::now() + copy::COPIED_FOR);
                         self.dirty = true;
                         return;
                     }
                     // A link in it: the page in the browser.
                     if let panel::Act::Link(_) = h.act {
-                        if let Some(url) = panel::link(&self.panes[cur].s.blocks, &h) {
+                        if let Some(url) = panel::link(self.panes[cur].blocks(), &h) {
                             platform::open(std::ffi::OsStr::new(&url));
                         }
                         return;
                     }
                     // A place in it: its file, at the line.
                     if let panel::Act::Place(..) = h.act {
-                        let s = &self.panes[cur].s;
-                        if let Some((path, line)) = panel::place(&s.blocks, &h, &s.cwd) {
+                        let p = &self.panes[cur];
+                        if let Some((path, line)) = panel::place(p.blocks(), &h, &p.s.cwd) {
                             self.view_file(cur, &path, line, false);
                         }
                         return;
                     }
                     let (row, _) = self.cell_at(x, y);
                     self.panes[cur].hold_row(row);
-                    panel::act(&self.panes[cur].s.blocks, &h);
+                    panel::act(self.panes[cur].blocks(), &h);
                     self.dirty = true;
                 }
                 return;
@@ -2246,7 +2248,7 @@ impl App {
             }
             Input::Wheel { across, x, y, .. } if across != 0.0 && self.strips.iter().any(|s| s.r.contains(x, y)) => {
                 if let Some(s) = self.strips.iter().find(|s| s.r.contains(x, y)).copied() {
-                    browse::scroll(&mut self.panes[cur].s.blocks, &self.strips, s.block, across * 3.0 * self.fonts.m.cw as f32);
+                    browse::scroll(self.panes[cur].blocks_mut(), &self.strips, s.block, across * 3.0 * self.fonts.m.cw as f32);
                 }
                 return;
             }
@@ -2278,7 +2280,7 @@ impl App {
                 let list = self.panel_hits.iter().find(|h| matches!(h.act, panel::Act::Scroll(_)) && h.r.contains(x, y)).copied();
                 let up = if self.cfg.reverse_scroll { -lines } else { lines };
                 if let Some(h) = list.filter(|_| !on)
-                    && panel::scroll(&self.panes[cur].s.blocks, &h, up)
+                    && panel::scroll(self.panes[cur].blocks(), &h, up)
                 {
                     self.wheel_acc = 0.0;
                     self.dirty = true;
@@ -2327,7 +2329,7 @@ impl App {
     /// A click in files shown: a folder goes there; a file shows (a picture here, others in
     /// their usual apps); ‹ › scroll.
     fn browse_act(&mut self, tab: usize, h: browse::Hit) {
-        let Some(b) = self.panes.get_mut(tab).and_then(|p| p.s.blocks.get_mut(h.block)) else { return };
+        let Some(b) = self.panes.get_mut(tab).and_then(|p| p.blocks_mut().get_mut(h.block)) else { return };
         let folders = b.browse.as_ref().map_or(0, |x| x.folders.len());
         match h.act {
             browse::Act::Go(dir) => browse::go(b, &dir),
@@ -2354,7 +2356,7 @@ impl App {
             }
             browse::Act::Page(way) => {
                 if let Some(s) = self.strips.iter().find(|s| s.block == h.block).copied() {
-                    browse::scroll(&mut self.panes[tab].s.blocks, &self.strips, h.block, way as f32 * browse::page(&s));
+                    browse::scroll(self.panes[tab].blocks_mut(), &self.strips, h.block, way as f32 * browse::page(&s));
                 }
             }
         }
@@ -2541,13 +2543,13 @@ impl App {
         let Some(p) = self.panes.get(tab) else { return };
         // A file's preview: a picture Crud-Code shows itself here, others in their usual apps
         // ("+N" over files: their folder).
-        if let Some(q) = p.s.blocks.get(block).and_then(|b| b.pics.get(n))
+        if let Some(q) = p.blocks().get(block).and_then(|b| b.pics.get(n))
             && matches!(q.src, pics::Src::Away(_))
             && crate::thumbs::whole(q).is_none()
         {
             return;
         }
-        if let Some(q) = p.s.blocks.get(block).and_then(|b| b.pics.get(n))
+        if let Some(q) = p.blocks().get(block).and_then(|b| b.pics.get(n))
             && let pics::Src::Thumb(path) = &q.src
             && (more || crate::thumbs::whole(q).is_none())
         {
@@ -3735,7 +3737,7 @@ impl App {
             (BarId::List(block, k), _) => {
                 let by = (offset - b.offset) / self.cs();
                 if let Some(p) = self.panes.get(self.current) {
-                    panel::drag(&p.s.blocks, block, k, by);
+                    panel::drag(p.blocks(), block, k, by);
                 }
             }
             (BarId::Shell, _) => self.terms.scroll_to(offset),
@@ -4062,6 +4064,7 @@ impl App {
                 p.s.session_names = self.cfg.session_names;
                 self.dirty = true;
             }
+            p.s.agent_views = self.cfg.agent_views;
             p.s.usage = self.cfg.usage_settings();
             p.s.extra_ok = self.cfg.extra_usage_ok(&p.s.account.name);
             p.s.set_tools_off(&self.cfg.tools_off);
