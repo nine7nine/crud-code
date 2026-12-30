@@ -5251,7 +5251,12 @@ impl Pane {
                     Err(e) => Job::Said(Kind::Error, format!("Its sessions couldn't be listed: {e}")),
                 });
             }
-            "/rename" if self.engine_has("/rename") && !self.s.session_id.is_empty() => return false,
+            // The engine's, before the first message too, and while it starts (it reads it once it's up).
+            "/rename" if self.engine_has("/rename") || (self.s.alive && self.s.init.is_none()) => {
+                // (It's the later of the two, if --name's is still to be given.)
+                self.pending_name = None;
+                return false;
+            }
             "/rename" => {
                 if self.s.session_id.is_empty() {
                     self.note(Kind::Sys, "no active session yet — send a message first, then /rename <name>");
@@ -7760,6 +7765,27 @@ mod tests {
         });
         let glints: Vec<_> = glints.collect();
         assert!(!glints.is_empty() && glints.len() < 40 && glints.iter().all(|sh| sh.lift == 0.0), "{}", glints.len());
+    }
+
+    #[test]
+    fn a_conversation_can_be_named_before_its_first_message() {
+        let account = crate::config::Account { name: "personal".into(), config_dir: Some("/nonexistent".into()), work: false };
+        // What the engine is sent, by what it has said of its commands (None: nothing yet).
+        let sent = |commands: Option<&[&str]>| {
+            let mut s = Session::new(account.clone(), "/tmp".into(), "true".into(), std::sync::Arc::new(|| {}));
+            (s.alive, s.sink) = (true, Some(Vec::new()));
+            s.init = commands.map(|c| crate::protocol::InitReply { commands: c.iter().map(|c| (c.to_string(), String::new())).collect(), ..Default::default() });
+            let mut p = Pane::bare(s, std::sync::Arc::new(|| {}));
+            p.pending_name = Some("from --name".into());
+            p.run_line("/rename install guide");
+            let said = p.s.sink.iter().flatten().filter(|v| v["type"] == "user").map(|v| v["message"]["content"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+            (said, p.pending_name)
+        };
+        let named = (vec!["/rename install guide".to_string()], None);
+        assert_eq!(sent(Some(&["rename"])), named, "and --name's, still to be given, doesn't undo it");
+        assert_eq!(sent(None), named, "typed while the engine starts");
+        // One without /rename: it's named here, once it has an id.
+        assert_eq!(sent(Some(&["compact"])), (vec![], Some("from --name".into())));
     }
 
     #[test]
