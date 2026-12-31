@@ -221,7 +221,7 @@ impl Sec {
             Sec::Tools => "Crud-Code's own tools for Claude: each shows you something the terminal can't, or does here what would take Claude several steps.",
             Sec::Macros => "Each macro is a name and its own steps: /crud <name> runs them in order.",
             Sec::Usage => "What Claude Code spends of the plan, in every account's tabs.",
-            Sec::Behaviour => "Closing the window, the tabs' names, the New tab page, the mouse, notifications and sleep.",
+            Sec::Behaviour => "Closing the window, the tabs' names, agents, the New tab page, the mouse, notifications and sleep.",
             Sec::Appearance => "The window's look.",
             Sec::Files => "The files behind these pages. Every write keeps the previous version as .bak.",
         }
@@ -2496,6 +2496,14 @@ impl Settings {
             "Name tabs after their session",
             "session_names: a session named with /rename shows that name on its tab and in the sidebar. One without a name, or with this off, shows its folder's.",
             vec![Widget::Toggle { on, act: Act::Usage("session_names") }],
+        ));
+        v.push(Row::gap());
+        v.push(Row::heading("Agents"));
+        let on = self.raw_get(&["agent_views"]).and_then(Value::as_bool).unwrap_or(false);
+        v.push(Row::control(
+            "Agents in chats of their own",
+            "agent_views: what an agent does and says is in its own chat, not the main one. Switch with the rows under the prompt, or /tasks. What they say comes from an engine's next start (Ctrl+Shift+R); on another computer, if this is on there too.",
+            vec![Widget::Toggle { on, act: Act::Usage("agent_views") }],
         ));
         v.push(Row::gap());
         v.push(Row::heading("New tab page"));
@@ -5722,6 +5730,7 @@ pub(crate) fn check_config(v: &Value) -> Result<(), String> {
     is("keep_awake", Value::is_boolean)?;
     is("auto_continue", Value::is_boolean)?;
     is("session_names", Value::is_boolean)?;
+    is("agent_views", Value::is_boolean)?;
     is("sessions_tab", Value::is_boolean)?;
     is("page_opens_on", |v| matches!(v.as_str(), Some("folders" | "sessions")))?;
     is("tools", |t| t.as_object().is_some_and(|t| t.values().all(Value::is_boolean)))?;
@@ -6018,6 +6027,7 @@ mod tests {
             background_memory: false,
             keep_running: true,
             session_names: true,
+            agent_views: false,
             sessions_tab: false,
             opens_on_sessions: false,
             remotes: Vec::new(),
@@ -6533,6 +6543,30 @@ mod tests {
     }
 
     #[test]
+    fn agents_chats_are_switched_in_behaviour() {
+        let (_t, mut s) = setup("agent-views");
+        let shown = |s: &Settings| {
+            s.rows_behaviour()
+                .iter()
+                .flat_map(|r| &r.widgets)
+                .find_map(|w| match w {
+                    Widget::Toggle { on, act: Act::Usage("agent_views") } => Some(*on),
+                    _ => None,
+                })
+                .expect("a switch for it")
+        };
+        assert!(!shown(&s), "off unless turned on");
+        let fx = s.run(Act::Usage("agent_views"), How::Toggle(true));
+        assert!(fx.config_changed, "the tabs take it up right away");
+        assert!(shown(&s) && s.cfg.agent_views);
+        let v: Value = serde_json::from_str(&fs::read_to_string(&s.paths.config).unwrap()).unwrap();
+        assert_eq!(v["agent_views"], json!(true));
+        s.run(Act::Usage("agent_views"), How::Toggle(false));
+        assert!(!shown(&s) && !s.cfg.agent_views);
+        assert!(check_config(&json!({"agent_views": "yes"})).is_err() && check_config(&json!({"agent_views": true})).is_ok());
+    }
+
+    #[test]
     fn the_sessions_tab_is_switched_in_behaviour_and_opens_first_unless_not() {
         let (_t, mut s) = setup("sessions-tab");
         // (The switch, and the choice of tab to open on if it's there.)
@@ -6848,6 +6882,7 @@ mod tests {
             background_memory: false,
             keep_running: true,
             session_names: true,
+            agent_views: false,
             sessions_tab: false,
             opens_on_sessions: false,
             remotes: Vec::new(),

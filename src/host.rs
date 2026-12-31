@@ -805,6 +805,8 @@ impl Host {
                     t.log.clear();
                     others = t.subs.iter().copied().filter(|&s| s != c).collect();
                 }
+                // (What its agents say is asked of the engine as it starts.)
+                t.s.agent_views = crate::config::Config::load().agent_views;
                 t.s.start(resume, fork);
                 for s in others {
                     self.say(s, &json!({"ev": "switched", "tab": tab}));

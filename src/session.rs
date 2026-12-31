@@ -10,6 +10,7 @@ use std::time::Instant;
 
 use serde_json::Value;
 
+use crate::agents::Relay;
 use crate::config::Account;
 use crate::engine::{Engine, Ev, SpawnOpts, Waker};
 pub use crate::ipc::Event;
@@ -98,10 +99,19 @@ fn first_line(t: &str) -> String {
     if l.chars().count() > 140 { format!("{}…", l.chars().take(139).collect::<String>()) } else { l.to_string() }
 }
 
-/// A permission request as a notification: what Claude wants to do.
-fn perm_notice(p: &protocol::PermissionRequest) -> (String, String) {
-    let get = |k: &str| p.input.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+/// A permission request in the footer.
+fn ask_word(p: &PermissionRequest) -> &'static str {
     match p.tool.as_str() {
+        "ExitPlanMode" => "plan ready",
+        "AskUserQuestion" => "question for you",
+        _ => "permission?",
+    }
+}
+
+/// A permission request as a notification: what Claude (or its agent `who`) wants to do.
+fn perm_notice(p: &protocol::PermissionRequest, who: Option<&str>) -> (String, String) {
+    let get = |k: &str| p.input.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    let (title, line) = match p.tool.as_str() {
         "AskUserQuestion" => {
             let q = p.input.get("questions").and_then(Value::as_array).and_then(|a| a.first()).and_then(|q| q.get("question")).and_then(Value::as_str).unwrap_or("");
             ("Claude is asking".into(), first_line(q))
@@ -117,7 +127,8 @@ fn perm_notice(p: &protocol::PermissionRequest) -> (String, String) {
             };
             (format!("Allow {tool}?"), first_line(&what))
         }
-    }
+    };
+    (who.map(|w| format!("{w}: ")).unwrap_or_default() + &title, line)
 }
 
 /// The permission modes Shift+Tab cycles through; auto only where the model supports it, bypass
@@ -286,6 +297,21 @@ pub fn tab_call(args: &Value) -> Result<(String, String, Vec<String>, bool), Str
         return Err(format!("{} files is too many at once (at most {}): send an archive", files.len(), crate::share::MOST_FILES));
     }
     Ok((tab, task, files, args["background"].as_bool().unwrap_or(false)))
+}
+
+/// What Claude is asked, to pass `text` on to its agent `a`.
+fn relay_text(a: &crate::agents::Agent, text: &str) -> String {
+    format!("I'm looking at your agent \"{}\" ({}). Pass this on to it with SendMessage, word for word, and don't do anything else:\n\n{text}", a.name(), a.id)
+}
+
+/// The tool an agent ends with: its report (`message`) to whoever started it.
+const HANDBACK: &str = "SubagentHandback";
+
+/// Why a SendMessage didn't get there, if it didn't: it says so in its answer, which isn't
+/// always an error.
+fn not_sent(r: &protocol::ToolResult) -> Option<String> {
+    let said: Value = serde_json::from_str(&r.text).unwrap_or_default();
+    (r.is_error || said["success"] == false).then(|| first_line(said["message"].as_str().unwrap_or(&r.text)))
 }
 
 /// A tool's result that keeps its call's input: a Read's or Bash's path or command picks the
@@ -587,8 +613,11 @@ pub struct Session {
     pub turn_started: Option<Instant>,
     pub turn_bytes: usize,
     pub think_est: f64,
+    /// The question that's up, and those asked meanwhile (agents work side by side): each gets
+    /// its turn.
     pub perm: Option<PermissionRequest>,
     pub perm_sel: usize,
+    pub asks: VecDeque<PermissionRequest>,
 
     // Usage, as the engine reports it (no tokens read, no usage endpoint).
     pub context_tokens: u64,
@@ -647,6 +676,10 @@ pub struct Session {
     pub prefill: Option<String>,
     /// Tasks running in the background, as the engine last listed them.
     pub tasks: Vec<Task>,
+    /// The conversation's agents, running or not.
+    pub agents: crate::agents::Agents,
+    /// What an agent does and says goes to its own chat (the `agent_views` setting), not here.
+    pub agent_views: bool,
     /// The command running in the foreground (task id, tool use id): what Ctrl+B moves.
     pub foreground: Option<(String, String)>,
     /// Ids of tasks that ran in the background (their end gets a note; a foreground one's
@@ -798,6 +831,7 @@ impl Session {
             think_est: 0.0,
             perm: None,
             perm_sel: 0,
+            asks: VecDeque::new(),
             context_tokens: 0,
             cache_from: None,
             overage: false,
@@ -827,6 +861,8 @@ impl Session {
             rewind_info: None,
             prefill: None,
             tasks: Vec::new(),
+            agents: Default::default(),
+            agent_views: false,
             foreground: None,
             backgrounded: HashSet::new(),
             side_history: Vec::new(),
@@ -991,9 +1027,12 @@ impl Session {
             Some("control_response") => {
                 let id = v["response"]["request_id"].as_str().unwrap_or("");
                 if self.perm.as_ref().is_some_and(|p| p.request_id == id) {
-                    self.perm = None;
-                    self.status = "responding".into();
+                    self.status = self.after_ask();
                 }
+                self.keep_asks(|_, p| p.request_id != id);
+            }
+            Some("control_request") if v["request"]["subtype"] == "stop_task" => {
+                self.no_asks_of(v["request"]["task_id"].as_str().unwrap_or(""));
             }
             // (So a host turns it on again when it starts the engine again, or hands it over.)
             Some("control_request") if v["request"]["subtype"] == "remote_control" => {
@@ -1001,10 +1040,10 @@ impl Session {
             }
             Some("control_request") if v["request"]["subtype"] == "interrupt" => {
                 self.busy = false;
-                self.perm = None;
                 self.cur_text = None;
                 self.cur_think = None;
                 self.status = "interrupted".into();
+                self.keep_asks(Session::outlasts);
             }
             _ => {}
         }
@@ -1017,9 +1056,14 @@ impl Session {
         self.in_flight = 0;
         self.tools_listed = false;
         self.perm = None;
+        self.asks.clear();
         self.cur_text = None;
         self.cur_think = None;
         self.queue.clear();
+        // (What the old one was to pass on to an agent, and won't.)
+        for w in self.agents.list.iter_mut().flat_map(|a| &mut a.waiting) {
+            w.read = !self.waiting.iter().any(|x| x.uuid == w.uuid);
+        }
         // A new engine never got them: back to the input box.
         for w in std::mem::take(&mut self.waiting) {
             self.put_back.push((w.text, w.images));
@@ -1027,6 +1071,7 @@ impl Session {
         for b in &mut self.blocks {
             b.queued = false;
         }
+        self.agents_untold();
     }
 
     fn tool_off(&self, name: &str) -> bool {
@@ -1437,11 +1482,58 @@ impl Session {
         }
     }
 
-    pub fn push(&mut self, mut b: Block) -> usize {
+    /// Every chat's blocks, the main one's first.
+    fn all_blocks(&self) -> impl Iterator<Item = &Block> {
+        self.blocks.iter().chain(self.agents.list.iter().flat_map(|a| &a.blocks))
+    }
+
+    /// A chat's blocks: an agent's (its id), or the main one's (None, or an agent not known).
+    pub fn chat(&self, agent: Option<&str>) -> &[Block] {
+        self.blocks_at(agent.and_then(|id| self.agents.find(Some(id), None)))
+    }
+
+    pub fn chat_mut(&mut self, agent: Option<&str>) -> &mut Vec<Block> {
+        self.blocks_at_mut(agent.and_then(|id| self.agents.find(Some(id), None)))
+    }
+
+    /// The agent (its place in `agents`) whose own chat a message of the engine's goes to. None:
+    /// the main chat, for Claude's own, an agent's not known, and every one with `agent_views` off.
+    fn agent_at(&self, agent: Option<&str>, parent: Option<&str>) -> Option<usize> {
+        self.agents.find(agent, parent).filter(|_| self.agent_views)
+    }
+
+    fn blocks_at(&self, at: Option<usize>) -> &Vec<Block> {
+        at.map_or(&self.blocks, |i| &self.agents.list[i].blocks)
+    }
+
+    fn blocks_at_mut(&mut self, at: Option<usize>) -> &mut Vec<Block> {
+        match at {
+            Some(i) => &mut self.agents.list[i].blocks,
+            None => &mut self.blocks,
+        }
+    }
+
+    /// What the tool call `id`, in chat `at`, was given.
+    fn call_input(&self, at: Option<usize>, id: &str) -> Option<&Value> {
+        self.blocks_at(at).iter().rev().find(|t| t.kind == Kind::Tool && t.tool_use_id.as_deref() == Some(id)).and_then(|t| t.input.as_ref())
+    }
+
+    /// The result of tool use `id`, in whichever chat it is.
+    fn result_mut(&mut self, id: &str) -> Option<&mut Block> {
+        let agents = self.agents.list.iter_mut().flat_map(|a| a.blocks.iter_mut().rev());
+        self.blocks.iter_mut().rev().chain(agents).find(|b| b.kind == Kind::Result && b.tool_use_id.as_deref() == Some(id))
+    }
+
+    pub fn push(&mut self, b: Block) -> usize {
+        self.push_at(None, b)
+    }
+
+    fn push_at(&mut self, at: Option<usize>, mut b: Block) -> usize {
         b.at = b.at.or_else(|| Some(jiff::Timestamp::now().as_second()));
-        self.blocks.push(b);
         self.version += 1;
-        self.blocks.len() - 1
+        let blocks = self.blocks_at_mut(at);
+        blocks.push(b);
+        blocks.len() - 1
     }
 
     pub fn note(&mut self, kind: Kind, text: impl Into<String>) {
@@ -1509,6 +1601,7 @@ impl Session {
         }
         self.engine = None;
         self.engine_gen += 1;
+        self.agents.engine_gone(crate::agents::now_ms());
         // What the engine this replaces was asked, it can't answer now.
         self.pending.clear();
         self.end_tagged("the work session's engine restarted before it answered");
@@ -1586,7 +1679,7 @@ impl Session {
                     serde_json::json!({"UserPromptSubmit": [{"hookCallbackIds": [MAP_HOOK]}], "SessionStart": [{"hookCallbackIds": [MAP_HOOK]}]})
                 };
                 let servers: &[&str] = if self.edit_on { &[HANDOFF_SERVER, crate::crudedit::SERVER] } else { &[HANDOFF_SERVER] };
-                self.send(&protocol::initialize_with(&id, servers, hooks));
+                self.send(&protocol::initialize_with(&id, servers, hooks, self.agent_views));
                 // Usage and context before the first message, not after it.
                 self.request(Req::Usage { show: false });
                 self.request(Req::Context { show: false, memory: false });
@@ -1615,6 +1708,7 @@ impl Session {
         self.name = None;
         self.titled = None;
         self.blocks = blocks;
+        self.forget_agents();
         self.writing.clear();
         self.reindex();
         self.context_tokens = 0;
@@ -1670,8 +1764,8 @@ impl Session {
     }
 
     pub fn reindex(&mut self) {
-        self.seen_tools = self.blocks.iter().filter_map(|b| b.tool_use_id.clone()).collect();
-        self.tool_names = self.blocks.iter().filter(|b| b.kind == Kind::Tool).filter_map(|b| Some((b.tool_use_id.clone()?, b.tool.clone()?))).collect();
+        self.seen_tools = self.all_blocks().filter_map(|b| b.tool_use_id.clone()).collect();
+        self.tool_names = self.all_blocks().filter(|b| b.kind == Kind::Tool).filter_map(|b| Some((b.tool_use_id.clone()?, b.tool.clone()?))).collect();
         let reads: HashMap<String, Value> =
             self.blocks.iter().filter(|b| b.kind == Kind::Tool && keeps_input(b.tool.as_deref())).filter_map(|b| Some((b.tool_use_id.clone()?, b.input.clone()?))).collect();
         for b in &mut self.blocks {
@@ -1740,6 +1834,7 @@ impl Session {
         self.name = None;
         self.titled = None;
         self.blocks.clear();
+        self.forget_agents();
         self.writing.clear();
         self.seen_tools.clear();
         self.tool_names.clear();
@@ -1800,11 +1895,13 @@ impl Session {
                     self.events.push((Event::Ask(None), true));
                     self.pending.clear();
                     self.reset_turns();
+                    self.agents.engine_gone(crate::agents::now_ms());
                     self.alive = true;
                     self.status = "starting".into();
                 }
                 Ev::Switched => {
                     self.blocks.clear();
+                    self.forget_agents();
                     self.writing.clear();
                     self.seen_tools.clear();
                     self.tool_names.clear();
@@ -1831,7 +1928,7 @@ impl Session {
                     }
                 }
                 Ev::Files(id, browse, pics) => {
-                    if let Some(b) = self.blocks.iter_mut().rev().find(|b| b.kind == Kind::Result && b.tool_use_id.as_deref() == Some(id.as_str())) {
+                    if let Some(b) = self.result_mut(&id) {
                         b.pics = pics;
                         b.browse = browse.map(Box::new);
                         self.version += 1;
@@ -1863,7 +1960,8 @@ impl Session {
     /// lookup to find the other projects it works in.
     fn places(&self) -> Vec<String> {
         let mut texts: Vec<&str> = Vec::new();
-        for b in self.blocks.iter().rev().take(400) {
+        let agents = self.agents.list.iter().rev().flat_map(|a| a.blocks.iter().rev().take(100));
+        for b in self.blocks.iter().rev().take(400).chain(agents) {
             match (&b.kind, &b.input) {
                 (Kind::User, _) => texts.push(&b.text),
                 (Kind::Tool, Some(Value::Object(o))) => {
@@ -1880,6 +1978,21 @@ impl Session {
             }
         }
         crate::codemap::places(texts.into_iter())
+    }
+
+    /// What was worked on since the last compaction (or the conversation's start), its agents'
+    /// work included.
+    fn worked(&self) -> crate::codemap::Worked {
+        let own = &self.blocks[self.compacted_at.min(self.blocks.len())..];
+        let since = own.first().and_then(|b| b.at);
+        let agents = self.agents.list.iter().flat_map(|a| &a.blocks).filter(|b| since.is_some() && b.at >= since);
+        let mut calls: Vec<&Block> = own.iter().filter(|b| b.kind == Kind::Tool).collect();
+        let mut theirs = agents.filter(|b| b.kind == Kind::Tool).peekable();
+        if theirs.peek().is_some() {
+            calls.extend(theirs);
+            calls.sort_by_key(|b| b.at);
+        }
+        crate::codemap::worked(calls.into_iter().filter_map(|b| Some((b.tool.as_deref()?, b.input.as_ref()?))))
     }
 
     /// A hook Crud-Code registered, run: project memory's card at the conversation's first
@@ -1899,10 +2012,7 @@ impl Session {
             return;
         }
         self.map_due = false;
-        let worked = (source == "compact").then(|| {
-            let from = self.compacted_at.min(self.blocks.len());
-            crate::codemap::worked(self.blocks[from..].iter().filter(|b| b.kind == Kind::Tool).filter_map(|b| Some((b.tool.as_deref()?, b.input.as_ref()?))))
-        });
+        let worked = (source == "compact").then(|| self.worked());
         let (scope, check) = (self.map_scope(), crate::checks::get("", &self.cwd));
         let (tx, rx) = std::sync::mpsc::channel();
         let wake = self.wake.clone();
@@ -2582,9 +2692,11 @@ impl Session {
         if let Some(l) = self.log.as_mut() {
             l.push(serde_json::json!({"closed": code, "stderr": tail}));
         }
+        self.agents.engine_gone(crate::agents::now_ms());
         self.alive = false;
         self.busy = false;
         self.perm = None;
+        self.asks.clear();
         self.status = "engine exited".into();
         let why = tail.iter().rev().find(|l| !l.trim().is_empty()).cloned().unwrap_or_default();
         let code = code.map(|c| format!(" (exit {c})")).unwrap_or_default();
@@ -2592,6 +2704,9 @@ impl Session {
     }
 
     fn apply(&mut self, m: Msg) {
+        if let Msg::System { subtype, raw } = &m {
+            self.agents.system(subtype, raw);
+        }
         match m {
             Msg::InitReply(r) => {
                 // Project memory's map, ready before the first prompt asks for it.
@@ -2667,6 +2782,9 @@ impl Session {
             }
             Msg::ControlReply { request_id, body } => self.reply(&request_id, body),
             Msg::Echo(uuid) => {
+                for w in self.agents.list.iter_mut().flat_map(|a| &mut a.waiting) {
+                    w.read |= w.uuid == uuid;
+                }
                 // A waiting message taken in: it joins the conversation here, where Claude read it.
                 if let Some(at) = self.waiting.iter().position(|w| w.uuid == uuid) {
                     let w = self.waiting.remove(at);
@@ -2685,7 +2803,9 @@ impl Session {
                     }
                 }
             }
-            Msg::Elsewhere { peer, text } => {
+            // An agent's report is the end of its own chat already: Claude reads it, and answers.
+            Msg::Elsewhere { report_of: Some(id), .. } if self.agent_at(Some(&id), None).is_some() => {}
+            Msg::Elsewhere { peer, text, .. } => {
                 let (head, title) = match &peer {
                     Some(name) => (format!("⇄ from {name}"), format!("Message from {name}")),
                     None => ("⇱ from the Claude app".to_string(), "Message from the Claude app".to_string()),
@@ -2709,10 +2829,10 @@ impl Session {
             }
             Msg::Cancelled(id) => {
                 if self.perm.as_ref().is_some_and(|p| p.request_id == id) {
-                    self.perm = None;
-                    self.status = "responding".into();
+                    self.status = self.after_ask();
                     self.note(Kind::Sys, "⎿ Answered elsewhere (Remote Control).");
                 }
+                self.keep_asks(|_, p| p.request_id != id);
             }
             // The engine's own /rename (and the name of a conversation resumed).
             Msg::Titled(t) => {
@@ -2807,10 +2927,25 @@ impl Session {
             Msg::InputDelta { bytes, parent: None } => self.turn_bytes += bytes,
             Msg::InputDelta { .. } => {}
             Msg::ContextTokens(t) => self.context_tokens = t,
-            Msg::Assistant { content, parent } => self.assistant(content, parent),
-            Msg::ToolResults { results, parent } => {
+            Msg::Assistant { content, parent, agent } => match self.agent_at(agent.as_deref(), parent.as_deref()) {
+                Some(i) => self.agent_said(i, content),
+                None => self.assistant(content, parent),
+            },
+            Msg::ToolResults { results, parent, agent } => {
+                let at = self.agent_at(agent.as_deref(), parent.as_deref());
                 for r in results {
                     let tool = self.tool_names.get(&r.tool_use_id).cloned();
+                    // (Its report, handed over: said already, as its last words.)
+                    if at.is_some() && tool.as_deref() == Some(HANDBACK) && !r.is_error {
+                        continue;
+                    }
+                    if tool.as_deref() == Some("SendMessage")
+                        && let Some(why) = not_sent(&r)
+                        && let Some(to) = self.call_input(at, &r.tool_use_id).and_then(|c| c["to"].as_str())
+                        && let Some(i) = self.agent_at(Some(to), None)
+                    {
+                        self.push_at(Some(i), Block::new(Kind::Error, format!("⎿ It didn't get this: {why}")));
+                    }
                     let mut b = Block::new(Kind::Result, r.text);
                     b.pics = r.pics;
                     b.is_error = r.is_error;
@@ -2818,8 +2953,7 @@ impl Session {
                     // Files shown with show_files: to browse.
                     // (Not for a tab running on another computer: these would be this one's files.)
                     if b.pics.is_empty() && !b.is_error && self.hosted != Some(false) && matches!(tool.as_deref(), Some("Read" | "Write" | crate::thumbs::SHOW_TOOL)) {
-                        let call = self.blocks.iter().rev().find(|t| t.kind == Kind::Tool && t.tool_use_id.as_deref() == Some(r.tool_use_id.as_str()));
-                        match (tool.as_deref(), call.and_then(|t| t.input.as_ref())) {
+                        match (tool.as_deref(), self.call_input(at, &r.tool_use_id)) {
                             (Some(crate::thumbs::SHOW_TOOL), Some(input)) => {
                                 let (br, pics) = crate::browse::open(input);
                                 b.pics = pics;
@@ -2830,10 +2964,9 @@ impl Session {
                         }
                     }
                     // What a display tool's call worked out, for its result to show.
-                    if let (Some(t), Some(input)) =
-                        (tool.as_deref(), self.blocks.iter().rev().find(|t| t.kind == Kind::Tool && t.tool_use_id.as_deref() == Some(r.tool_use_id.as_str())).and_then(|t| t.input.as_ref()))
-                    {
-                        b.panel = self.panels.remove(&crate::panel::key(t, input));
+                    if let (Some(t), Some(input)) = (tool.as_deref(), self.call_input(at, &r.tool_use_id)) {
+                        let key = crate::panel::key(t, input);
+                        b.panel = self.panels.remove(&key);
                     }
                     // A host tab's: the files it shows, for windows on other computers to show.
                     if let Some(l) = self.log.as_mut()
@@ -2860,12 +2993,13 @@ impl Session {
                     // A Read's or Bash's result keeps the call's input: its path (or command) picks
                     // the highlighting. Answers to Claude's questions find their chips in it.
                     if keeps_input(tool.as_deref()) {
-                        b.input = self.blocks.iter().rev().find(|t| t.kind == Kind::Tool && t.tool_use_id.as_deref() == Some(r.tool_use_id.as_str())).and_then(|t| t.input.clone());
+                        b.input = self.call_input(at, &r.tool_use_id).cloned();
                     }
                     b.tool = tool;
                     b.tool_use_id = Some(r.tool_use_id);
-                    b.parent = parent.clone();
-                    self.push(b);
+                    // (In its own chat it's no other's line.)
+                    b.parent = parent.clone().filter(|_| at.is_none());
+                    self.push_at(at, b);
                 }
             }
             Msg::Mcp { request_id, server, message } => self.mcp(request_id, server, message),
@@ -2883,15 +3017,8 @@ impl Session {
                 {
                     self.push(Block::new(Kind::Assistant, format!("Plan\n\n{plan}")));
                 }
-                self.status = match p.tool.as_str() {
-                    "ExitPlanMode" => "plan ready".into(),
-                    "AskUserQuestion" => "question for you".into(),
-                    _ => "permission?".into(),
-                };
-                self.notice = Some(perm_notice(&p));
-                self.perm = Some(p);
-                self.perm_sel = 0;
-                self.attention = true;
+                self.asks.push_back(p);
+                self.next_ask();
             }
             Msg::Result { cost, duration_ms, is_error, subtype, text, context_window, session_id } => {
                 self.drop_unwritten();
@@ -2914,19 +3041,20 @@ impl Session {
                     // An interrupted turn's result; the message sent after it is still running.
                     return;
                 }
+                self.agents_untold();
                 if !self.waiting.is_empty() {
                     // It ended before Claude read what was typed: the engine runs a turn for that.
                     self.cur_text = None;
                     self.cur_think = None;
-                    self.perm = None;
                     self.status = "requesting".into();
+                    self.keep_asks(Session::outlasts);
                     return;
                 }
                 self.busy = false;
-                self.perm = None;
                 self.cur_text = None;
                 self.cur_think = None;
                 self.status = "idle".into();
+                self.keep_asks(Session::outlasts);
                 self.cache_from = Some(now_secs());
                 self.nudge();
                 // A handoff's turn whose agents still work in the background: its answer waits.
@@ -3028,8 +3156,12 @@ impl Session {
                         self.foreground = None;
                     }
                     if self.backgrounded.remove(id) {
-                        let what = raw.get("summary").and_then(Value::as_str).filter(|x| !x.is_empty()).unwrap_or("A background task");
-                        let secs = raw.get("duration_ms").and_then(Value::as_f64).map(|ms| format!(" · {}", human_secs(ms / 1000.0))).unwrap_or_default();
+                        // (An agent by its name: its summary is its last words, or a note to Claude. And
+                        // its time is under `usage`.)
+                        let summary = raw.get("summary").and_then(Value::as_str).filter(|x| !x.is_empty());
+                        let what = self.agents.get(id).map(|a| a.name()).or(summary).unwrap_or("A background task");
+                        let ms = raw.get("duration_ms").or_else(|| raw.pointer("/usage/duration_ms")).and_then(Value::as_f64);
+                        let secs = ms.map(|ms| format!(" · {}", human_secs(ms / 1000.0))).unwrap_or_default();
                         let (word, kind) = match raw.get("status").and_then(Value::as_str).unwrap_or("") {
                             "completed" => ("finished", Kind::Sys),
                             "stopped" | "killed" => ("stopped", Kind::Sys),
@@ -3039,7 +3171,8 @@ impl Session {
                         self.note(kind, format!("⎿ Background: “{what}” {word}{secs}"));
                     }
                 }
-                "hook_started" => {
+                // (With no turn running it's a background agent's: the tab is as idle as it was.)
+                "hook_started" if self.busy || self.init.is_none() => {
                     let name = raw.get("hook_name").and_then(Value::as_str).unwrap_or("hook");
                     self.status = format!("hook: {name}");
                     self.version += 1;
@@ -3074,6 +3207,7 @@ impl Session {
                     if !id.is_empty() && !self.seen_tools.insert(id.clone()) {
                         continue;
                     }
+                    self.agent_told(&c, parent.is_none());
                     // Shown while it was written: now whole.
                     if let Some(k) = self.writing.iter().position(|w| *w == id) {
                         self.writing.remove(k);
@@ -3089,15 +3223,7 @@ impl Session {
                         }
                         continue;
                     }
-                    let name = c.get("name").and_then(Value::as_str).unwrap_or("tool").to_string();
-                    self.tool_names.insert(id.clone(), name.clone());
-                    let mut b = Block::new(Kind::Tool, name.clone());
-                    b.tool = Some(name);
-                    b.tool_use_id = Some(id);
-                    b.input = c.get("input").cloned();
-                    if b.tool.as_deref() == Some("Edit") {
-                        b.line = b.input.as_ref().and_then(crate::markup::edit_start_line);
-                    }
+                    let mut b = self.called(id, &c);
                     b.parent = parent.clone();
                     self.push(b);
                     if parent.is_none() {
@@ -3118,19 +3244,124 @@ impl Session {
         }
     }
 
+    /// A tool call's block (`c`: the call, whole), its name kept for its result.
+    fn called(&mut self, id: String, c: &Value) -> Block {
+        let name = c.get("name").and_then(Value::as_str).unwrap_or("tool").to_string();
+        self.tool_names.insert(id.clone(), name.clone());
+        let mut b = Block::new(Kind::Tool, name.clone());
+        b.tool = Some(name);
+        b.tool_use_id = Some(id);
+        b.input = c.get("input").cloned();
+        if b.tool.as_deref() == Some("Edit") {
+            b.line = b.input.as_ref().and_then(crate::markup::edit_start_line);
+        }
+        b
+    }
+
+    /// Agent `i`'s message, in its own chat: whole, as the engine streams only Claude's own.
+    fn agent_said(&mut self, i: usize, content: Vec<Value>) {
+        for c in content {
+            let text = |k: &str| c.get(k).and_then(Value::as_str).unwrap_or("");
+            let b = match text("type") {
+                "text" => Block::new(Kind::Assistant, text("text")),
+                "thinking" => Block::new(Kind::Thinking, text("thinking")),
+                "tool_use" => {
+                    let id = text("id").to_string();
+                    if !id.is_empty() && !self.seen_tools.insert(id.clone()) {
+                        continue;
+                    }
+                    self.agent_told(&c, false);
+                    let b = self.called(id, &c);
+                    // How it ends: its report to whoever started it.
+                    match c.pointer("/input/message").and_then(Value::as_str) {
+                        Some(report) if b.tool.as_deref() == Some(HANDBACK) => Block::new(Kind::Assistant, report),
+                        _ => b,
+                    }
+                }
+                _ => continue,
+            };
+            if !b.text.is_empty() {
+                self.push_at(Some(i), b);
+            }
+        }
+    }
+
     // ------------------------------------------------------------------------ user actions ---
 
-    /// Send a message, or queue it until the running turn ends.
-    pub fn submit(&mut self, text: &str, images: Vec<Image>) {
-        self.submit_tagged(text, images, 0);
+    /// Tell agent `id` something. Claude Code takes messages to agents from Claude only, so it's
+    /// asked to pass it on; until it does, it waits in the agent's chat. False: nobody to tell (no
+    /// such agent, or no engine).
+    pub fn tell_agent(&mut self, id: &str, text: &str) -> bool {
+        let Some(i) = self.agents.find(Some(id), None).filter(|_| self.alive) else { return false };
+        let asked = relay_text(&self.agents.list[i], text);
+        let uuid = self.submit(&asked, Vec::new());
+        self.agents.list[i].waiting.push(Relay { text: text.to_string(), uuid, read: false });
+        true
+    }
+
+    /// Another conversation: its agents are none of these. (A message for one that Claude hasn't
+    /// read comes back to the input box: as it was typed.)
+    fn forget_agents(&mut self) {
+        for i in 0..self.waiting.len() {
+            let text = std::mem::take(&mut self.waiting[i].text);
+            self.waiting[i].text = self.untell(text).1;
+        }
+        self.agents = Default::default();
+    }
+
+    /// A message come back to the input box: as it was typed, and the agent it was for, if it was
+    /// for one (who isn't told now).
+    pub fn untell(&mut self, text: String) -> (Option<String>, String) {
+        for a in &mut self.agents.list {
+            if let Some(k) = a.waiting.iter().position(|w| relay_text(a, &w.text) == text) {
+                return (Some(a.id.clone()), a.waiting.remove(k).text);
+            }
+        }
+        (None, text)
+    }
+
+    /// An agent is sent a message (`c`: the call), by Claude or by another agent: it's in its
+    /// chat, and what waited there for Claude to pass on no longer does.
+    fn agent_told(&mut self, c: &Value, by_claude: bool) {
+        let text = |k: &str| c["input"].get(k).and_then(Value::as_str);
+        let (Some("SendMessage"), Some(to), Some(message)) = (c["name"].as_str(), text("to"), text("message")) else { return };
+        let Some(i) = self.agent_at(Some(to), None) else { return };
+        if by_claude {
+            let a = &self.agents.list[i];
+            let same = a.waiting.iter().position(|w| w.text.trim() == message.trim());
+            // (Claude may have put it another way: the oldest it has read, then.)
+            if let Some(k) = same.or_else(|| a.waiting.iter().position(|w| w.read)) {
+                self.agents.list[i].waiting.remove(k);
+            }
+        }
+        self.push_at(Some(i), Block::new(Kind::User, message));
+    }
+
+    /// A turn ended: what Claude read and didn't pass on won't be, and that agent's chat says so.
+    fn agents_untold(&mut self) {
+        for i in 0..self.agents.list.len() {
+            let a = &self.agents.list[i];
+            let (due, lost): (Vec<Relay>, Vec<Relay>) = a.waiting.iter().cloned().partition(|w| !w.read);
+            self.agents.list[i].waiting = due;
+            for w in lost {
+                self.push_at(Some(i), Block::new(Kind::Sys, format!("⎿ Claude didn't pass this on: “{}”. The main chat has why.", w.text)));
+            }
+        }
+    }
+
+    /// Send a message, or queue it until the running turn ends. Its uuid: the engine echoes that
+    /// once it's read.
+    pub fn submit(&mut self, text: &str, images: Vec<Image>) -> String {
+        self.submit_tagged(text, images, 0)
     }
 
     /// `submit`, marking the turn so its end shows up in `tagged_done` (a handoff's task).
-    pub fn submit_tagged(&mut self, text: &str, images: Vec<Image>, tag: u64) {
+    pub fn submit_tagged(&mut self, text: &str, images: Vec<Image>, tag: u64) -> String {
         self.cancel_continue();
         self.suggestion = None;
         let mut b = Block::new(Kind::User, text);
-        b.uuid = Some(protocol::new_uuid());
+        let uuid = protocol::new_uuid();
+        b.uuid = Some(uuid.clone());
         if !images.is_empty() {
             b.text.push_str(&image_note(text, images.len()));
             b.pics = images.iter().filter_map(|im| crate::pics::Pic::base64(&im.data)).collect();
@@ -3139,25 +3370,24 @@ impl Session {
         // Typed during a turn: sent now, for Claude's next step. (Handoff tasks wait for the
         // turn's end, their answer being a turn's reply; so do commands.)
         if self.busy && tag == 0 && self.alive && !text.trim_start().starts_with('/') {
-            let uuid = b.uuid.clone().unwrap_or_default();
             let mut msg = protocol::user_message(text, &images, &uuid);
             msg["priority"] = serde_json::json!("next");
             if self.send(&msg) {
-                self.waiting.push(Waiting { uuid, text: text.to_string(), images });
+                self.waiting.push(Waiting { uuid: uuid.clone(), text: text.to_string(), images });
                 self.version += 1;
-                return;
+                return uuid;
             }
         }
         if self.busy || self.held() {
             b.queued = true;
             let i = self.push(b);
             self.queue.push_back((text.to_string(), images, i, tag));
-            return;
+            return uuid;
         }
-        let uuid = b.uuid.clone().unwrap_or_default();
         self.push(b);
         self.cur_tag = tag;
         self.dispatch(text, &images, &uuid);
+        uuid
     }
 
     fn dispatch(&mut self, text: &str, images: &[Image], uuid: &str) {
@@ -3192,10 +3422,10 @@ impl Session {
         let id = self.id("int");
         self.send(&protocol::interrupt(&id));
         self.note(Kind::Sys, "⎿ interrupted: sending now");
-        self.perm = None;
         self.cur_text = None;
         self.cur_think = None;
         self.status = "requesting".into();
+        self.keep_asks(Session::outlasts);
         self.version += 1;
         true
     }
@@ -3213,10 +3443,11 @@ impl Session {
             self.note(Kind::Sys, "⎿ interrupted");
         }
         self.busy = false;
-        self.perm = None;
+        self.agents_untold();
         self.cur_text = None;
         self.cur_think = None;
         self.status = "interrupted".into();
+        self.keep_asks(Session::outlasts);
         self.version += 1;
     }
 
@@ -3268,8 +3499,57 @@ impl Session {
             protocol::allow(&p.request_id, &p.input, std::slice::from_ref(s))
         };
         self.send(&msg);
-        self.status = if opt == last { "denied".into() } else { "responding".into() };
+        self.status = if opt == last && self.busy { "denied".into() } else { self.after_ask() };
+        self.next_ask();
         self.version += 1;
+    }
+
+    /// The agent a question is of, by name (none: Claude's own).
+    pub fn who_asks(&self, p: &PermissionRequest) -> Option<&str> {
+        self.agents.get(p.agent.as_deref()?).map(crate::agents::Agent::name)
+    }
+
+    /// The next question goes up, if none is.
+    fn next_ask(&mut self) {
+        if self.perm.is_none()
+            && let Some(p) = self.asks.pop_front()
+        {
+            self.status = ask_word(&p).into();
+            self.notice = Some(perm_notice(&p, self.who_asks(&p)));
+            self.perm = Some(p);
+            self.perm_sel = 0;
+            self.attention = true;
+        }
+    }
+
+    /// Only the questions `still` says so of are still asked: the next one goes up if the one
+    /// that was isn't.
+    fn keep_asks(&mut self, still: impl Fn(&Session, &PermissionRequest) -> bool) {
+        let asks = std::mem::take(&mut self.asks);
+        self.asks = asks.into_iter().filter(|p| still(self, p)).collect();
+        self.perm = self.perm.take().filter(|p| still(self, p));
+        match &self.perm {
+            Some(p) => self.status = ask_word(p).into(),
+            None => self.next_ask(),
+        }
+    }
+
+    /// Agent `id` is stopped: its questions go with it.
+    fn no_asks_of(&mut self, id: &str) {
+        self.keep_asks(|_, p| p.agent.as_deref() != Some(id));
+    }
+
+    /// Whether a question is still asked when Claude's turn is over: a background agent's is (or
+    /// that of an agent it waits for), as the agent goes on.
+    fn outlasts(&self, p: &PermissionRequest) -> bool {
+        let up = |id: &&str| self.agents.get(id).and_then(|a| a.under.as_deref());
+        std::iter::successors(p.agent.as_deref(), up).take(8).any(|id| self.backgrounded.contains(id))
+    }
+
+    /// What the footer says once a question is answered: with no turn running it was an agent's,
+    /// and the tab is as idle as it was.
+    fn after_ask(&self) -> String {
+        if self.busy { "responding" } else { "idle" }.into()
     }
 
     /// /tasks: a background task's output so far (it arrives as a note).
@@ -3404,6 +3684,7 @@ impl Session {
     }
 
     pub fn stop_task(&mut self, id: &str) {
+        self.no_asks_of(id);
         self.request(Req::StopTask { id: id.to_string() });
     }
 
@@ -3474,7 +3755,8 @@ impl Session {
     pub fn answer_input(&mut self, input: Value) {
         let Some(p) = self.perm.take() else { return };
         self.send(&protocol::allow(&p.request_id, &input, &[]));
-        self.status = "responding".into();
+        self.status = self.after_ask();
+        self.next_ask();
         self.version += 1;
     }
 
@@ -3482,7 +3764,8 @@ impl Session {
     pub fn refuse(&mut self, why: &str) {
         let Some(p) = self.perm.take() else { return };
         self.send(&protocol::deny(&p.request_id, why));
-        self.status = "responding".into();
+        self.status = self.after_ask();
+        self.next_ask();
         self.version += 1;
     }
 
@@ -3943,7 +4226,11 @@ mod tests {
         (call.tool, call.tool_use_id, call.input) = (Some(crate::sanitizer::TOOL.into()), Some("toolu_9".into()), Some(args));
         s.blocks.push(call);
         s.tool_names.insert("toolu_9".into(), crate::sanitizer::TOOL.into());
-        s.apply(Msg::ToolResults { results: vec![protocol::ToolResult { tool_use_id: "toolu_9".into(), text: "Shown to the user".into(), is_error: false, pics: Vec::new() }], parent: None });
+        s.apply(Msg::ToolResults {
+            results: vec![protocol::ToolResult { tool_use_id: "toolu_9".into(), text: "Shown to the user".into(), is_error: false, pics: Vec::new() }],
+            parent: None,
+            agent: None,
+        });
         // (A guess at the next prompt is kept only when asked for, and not mid-turn.)
         s.apply(Msg::Suggestion("run it again".into()));
         assert_eq!(s.suggestion, None, "not asked for");
@@ -4633,6 +4920,544 @@ mod tests {
         feed(&mut s, json!({"type":"system","subtype":"hook_response","hook_name":"PreToolUse:Bash","output":"blocked rm -rf\n","exit_code":2,"outcome":"error"}));
         assert_eq!(s.blocks.last().unwrap().text, "PreToolUse:Bash hook failed (exit 2): blocked rm -rf");
         assert_eq!(human_secs(185.0), "3m 5s");
+    }
+
+    #[test]
+    fn a_background_agents_end_is_noted_by_its_name() {
+        // What Claude Code 2.1.354 sends: its summary is a note to Claude, its time under `usage`.
+        let mut s = session();
+        feed(&mut s, json!({"type":"system","subtype":"task_started","task_id":"a1","tool_use_id":"tu1","description":"alpha probe","is_backgrounded":true,"task_type":"local_agent"}));
+        let summary = "This agent's report was delivered to you as a message from \"a1\" (its SubagentHandback call). Read it there; it is not repeated here.\n";
+        feed(
+            &mut s,
+            json!({"type":"system","subtype":"task_notification","task_id":"a1","tool_use_id":"tu1","description":"alpha probe","status":"completed","summary":summary,"usage":{"total_tokens":36689,"tool_uses":5,"duration_ms":49902}}),
+        );
+        assert_eq!(s.blocks.last().unwrap().text, "⎿ Background: “alpha probe” finished · 49.9s");
+        // One that just ends has no description there, and its last words as the summary.
+        feed(&mut s, json!({"type":"system","subtype":"task_started","task_id":"a2","tool_use_id":"tu3","description":"beta probe","is_backgrounded":true,"task_type":"local_agent"}));
+        feed(&mut s, json!({"type":"system","subtype":"task_notification","task_id":"a2","status":"completed","summary":"Wrote c.txt, as asked.","usage":{"duration_ms":19500}}));
+        assert_eq!(s.blocks.last().unwrap().text, "⎿ Background: “beta probe” finished · 19.5s");
+        // A command's end says what it always did.
+        feed(&mut s, json!({"type":"system","subtype":"task_started","task_id":"b1","tool_use_id":"tu2","description":"cargo test","is_backgrounded":true,"task_type":"local_bash"}));
+        feed(&mut s, json!({"type":"system","subtype":"task_notification","task_id":"b1","status":"failed","summary":"Run the tests (exit 1)","duration_ms":2000}));
+        assert_eq!(s.blocks.last().unwrap().text, "⎿ Background: “Run the tests (exit 1)” failed · 2.0s");
+    }
+
+    #[test]
+    fn a_conversations_agents_stop_with_its_engine_and_go_with_it() {
+        use crate::agents::State;
+        let start = |s: &mut Session| {
+            feed(s, json!({"type":"system","subtype":"task_started","task_id":"a1","tool_use_id":"tu1","description":"alpha probe","is_backgrounded":true,"task_type":"local_agent","prompt":"Go."}));
+            assert_eq!(s.agents.list.last().map(|a| a.state), Some(State::Running));
+        };
+        // Its engine started again on the same conversation: they're still to be read.
+        let mut s = session();
+        s.blocked = Some("no engine in a test".into());
+        start(&mut s);
+        s.restart();
+        assert_eq!(s.agents.list.iter().map(|a| a.state).collect::<Vec<_>>(), [State::Stopped]);
+        // Another conversation has its own.
+        start(&mut s);
+        s.clear();
+        assert!(s.agents.list.is_empty());
+        start(&mut s);
+        s.resume("other".into(), false, Vec::new());
+        assert!(s.agents.list.is_empty());
+    }
+
+    /// A conversation whose Claude started two background agents: "alpha probe" (a1, by call1) and
+    /// "beta probe" (a2, by call2).
+    fn with_agents(views: bool) -> Session {
+        let mut s = sinking();
+        s.agent_views = views;
+        for (id, call, what) in [("a1", "call1", "alpha probe"), ("a2", "call2", "beta probe")] {
+            let prompt = format!("Do the {what}.");
+            let input = json!({"description": what, "prompt": prompt, "run_in_background": true});
+            feed(&mut s, json!({"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":call,"name":"Agent","input":input}]}}));
+            feed(&mut s, json!({"type":"system","subtype":"task_started","task_id":id,"tool_use_id":call,"description":what,"is_backgrounded":true,"task_type":"local_agent","prompt":prompt}));
+            feed(&mut s, json!({"type":"user","parent_tool_use_id":null,"message":{"content":[{"type":"tool_result","tool_use_id":call,"content":"Async agent launched successfully."}]}}));
+        }
+        s
+    }
+
+    /// Agent `id` (started by `call`) says or does `c`, as Claude Code 2.1.354 sends it.
+    fn agent_does(s: &mut Session, (id, call): (&str, &str), c: Value) {
+        feed(s, json!({"type":"assistant","parent_tool_use_id":call,"agent_id":id,"message":{"content":[c]}}));
+    }
+
+    fn agent_runs(s: &mut Session, who: (&str, &str), tool_use: &str, tool: &str, input: Value) {
+        agent_does(s, who, json!({"type":"tool_use","id":tool_use,"name":tool,"input":input}));
+    }
+
+    fn agent_gets(s: &mut Session, (id, call): (&str, &str), tool_use: &str, text: &str) {
+        feed(s, json!({"type":"user","parent_tool_use_id":call,"agent_id":id,"message":{"content":[{"type":"tool_result","tool_use_id":tool_use,"content":text}]}}));
+    }
+
+    fn shown(b: &[Block]) -> Vec<(Kind, &str)> {
+        b.iter().map(|b| (b.kind, b.text.as_str())).collect()
+    }
+
+    const ALPHA: (&str, &str) = ("a1", "call1");
+    const BETA: (&str, &str) = ("a2", "call2");
+
+    #[test]
+    fn an_agents_work_goes_to_its_own_chat() {
+        let mut s = with_agents(true);
+        let main = s.blocks.len();
+        s.status = "idle".into();
+        agent_does(&mut s, ALPHA, json!({"type":"thinking","thinking":""}));
+        agent_does(&mut s, ALPHA, json!({"type":"thinking","thinking":"One at a time."}));
+        agent_does(&mut s, ALPHA, json!({"type":"text","text":"I'll start."}));
+        agent_runs(&mut s, ALPHA, "t1", "Bash", json!({"command": "echo a1"}));
+        agent_gets(&mut s, ALPHA, "t1", "a1");
+        let its = s.chat(Some("a1"));
+        assert_eq!(shown(its), [(Kind::User, "Do the alpha probe."), (Kind::Thinking, "One at a time."), (Kind::Assistant, "I'll start."), (Kind::Tool, "Bash"), (Kind::Result, "a1")]);
+        // Drawn there as a conversation's own, the result as its command's.
+        assert!(its.iter().all(|b| b.parent.is_none() && b.at.is_some()));
+        assert_eq!((its[4].tool.as_deref(), &its[4].input), (Some("Bash"), &Some(json!({"command": "echo a1"}))));
+        // The main chat has the calls that started them, and is as idle as it was.
+        assert_eq!((s.blocks.len(), s.status.as_str()), (main, "idle"));
+        assert_eq!(s.blocks.iter().filter(|b| b.kind == Kind::Tool).map(|b| b.text.as_str()).collect::<Vec<_>>(), ["Agent", "Agent"]);
+        assert_eq!((s.chat(None).len(), s.chat(Some("nobody")).len()), (main, main));
+    }
+
+    #[test]
+    fn with_agent_views_off_nothing_moves() {
+        let mut s = with_agents(false);
+        let main = s.blocks.len();
+        agent_does(&mut s, ALPHA, json!({"type":"text","text":"I'll start."}));
+        agent_runs(&mut s, ALPHA, "t1", "Bash", json!({"command": "echo a1"}));
+        agent_gets(&mut s, ALPHA, "t1", "a1");
+        assert_eq!(shown(&s.blocks[main..]), [(Kind::Tool, "Bash"), (Kind::Result, "a1")]);
+        assert!(s.blocks[main..].iter().all(|b| b.parent.as_deref() == Some("call1")), "a line of the call's, as before");
+    }
+
+    #[test]
+    fn an_unknown_agents_work_stays_in_the_main_chat() {
+        // (An older Claude Code, or a window whose tab's log no longer has its start.)
+        let mut s = with_agents(true);
+        let main = s.blocks.len();
+        agent_runs(&mut s, ("a9", "call9"), "t1", "Bash", json!({"command": "echo a1"}));
+        agent_gets(&mut s, ("a9", "call9"), "t1", "a1");
+        assert_eq!(shown(&s.blocks[main..]), [(Kind::Tool, "Bash"), (Kind::Result, "a1")]);
+        assert!(s.blocks[main..].iter().all(|b| b.parent.as_deref() == Some("call9")));
+    }
+
+    #[test]
+    fn two_agents_at_once_keep_to_their_own() {
+        let mut s = with_agents(true);
+        let main = s.blocks.len();
+        agent_runs(&mut s, ALPHA, "t1", "Bash", json!({"command": "echo a1"}));
+        agent_runs(&mut s, BETA, "t2", "Bash", json!({"command": "echo b1"}));
+        agent_gets(&mut s, BETA, "t2", "b1");
+        // One of them starts an agent too: its work isn't either's.
+        agent_runs(&mut s, BETA, "call3", "Agent", json!({"description": "gamma probe", "prompt": "Go."}));
+        feed(&mut s, json!({"type":"system","subtype":"task_started","task_id":"a3","tool_use_id":"call3","description":"gamma probe","parent_task_id":"a2","task_type":"local_agent","prompt":"Go."}));
+        agent_runs(&mut s, ("a3", "call3"), "t3", "Bash", json!({"command": "echo c1"}));
+        agent_gets(&mut s, ("a3", "call3"), "t3", "c1");
+        agent_gets(&mut s, ALPHA, "t1", "a1");
+        let tail = |id: &str| shown(&s.chat(Some(id))[1..]);
+        assert_eq!(tail("a1"), [(Kind::Tool, "Bash"), (Kind::Result, "a1")]);
+        assert_eq!(tail("a2"), [(Kind::Tool, "Bash"), (Kind::Result, "b1"), (Kind::Tool, "Agent")]);
+        assert_eq!(tail("a3"), [(Kind::Tool, "Bash"), (Kind::Result, "c1")]);
+        assert_eq!(s.blocks.len(), main);
+    }
+
+    #[test]
+    fn an_agents_result_finds_its_call_after_the_transcript_is_read_back() {
+        let mut s = with_agents(true);
+        agent_runs(&mut s, ALPHA, "t1", "Bash", json!({"command": "echo a1"}));
+        // (The main chat's blocks replaced: the tools' index is made again.)
+        s.splice_front(0, vec![Block::new(Kind::User, "from before")]);
+        agent_gets(&mut s, ALPHA, "t1", "a1");
+        agent_runs(&mut s, ALPHA, "t1", "Bash", json!({"command": "echo a1"}));
+        let its = s.chat(Some("a1"));
+        assert_eq!(shown(&its[1..]), [(Kind::Tool, "Bash"), (Kind::Result, "a1")], "a call sent twice is shown once");
+        assert_eq!(its[2].tool.as_deref(), Some("Bash"));
+    }
+
+    #[test]
+    fn what_an_agent_shows_is_in_its_chat() {
+        let mut s = with_agents(true);
+        let input = json!({"nodes": ["one"]});
+        agent_runs(&mut s, ALPHA, "t1", crate::tree::TOOL, input.clone());
+        s.panels.insert(crate::panel::key(crate::tree::TOOL, &input), Arc::new(crate::panel::Panel::Tree(crate::tree::Tree::new(&input))));
+        agent_gets(&mut s, ALPHA, "t1", "Shown.");
+        assert!(s.chat(Some("a1")).last().unwrap().panel.is_some());
+        assert!(s.blocks.iter().all(|b| b.panel.is_none()));
+        // A host's files for a result: in the chat the result is in.
+        agent_gets(&mut s, BETA, "t2", "Shown.");
+        assert_eq!(s.result_mut("t2").map(|b| b.text.clone()).as_deref(), Some("Shown."));
+        assert!(s.result_mut("t9").is_none());
+    }
+
+    #[test]
+    fn a_hand_back_is_the_agents_last_word_not_a_message() {
+        let report = json!({"type":"user","isReplay":true,"message":{"content":"…"},"origin":{"kind":"peer","from":"a1","handback":true,"name":"alpha probe","body":"All four ran."}});
+        let mut s = with_agents(true);
+        let main = s.blocks.len();
+        agent_runs(&mut s, ALPHA, "t1", "SubagentHandback", json!({"message": "All four ran."}));
+        agent_gets(&mut s, ALPHA, "t1", "Delivered.");
+        feed(&mut s, report.clone());
+        assert_eq!(shown(&s.chat(Some("a1"))[1..]), [(Kind::Assistant, "All four ran.")]);
+        assert_eq!((s.blocks.len(), s.notice.is_some(), s.attention), (main, false, false), "Claude reads it, and answers for it");
+        // Another session's message is one still, as is the report of an agent that has no chat here.
+        for other in [json!({"kind":"peer","from":"s1","name":"docs","body":"hello"}), json!({"kind":"peer","from":"a9","handback":true,"name":"old probe","body":"done"})] {
+            let said = format!("⇄ from {}: {}", other["name"].as_str().unwrap(), other["body"].as_str().unwrap());
+            feed(&mut s, json!({"type":"user","isReplay":true,"message":{"content":"…"},"origin":other}));
+            assert_eq!(s.blocks.last().unwrap().text, said);
+        }
+        let mut s = with_agents(false);
+        feed(&mut s, report);
+        assert_eq!(s.blocks.last().unwrap().text, "⇄ from alpha probe: All four ran.", "as before");
+    }
+
+    const RELAY: &str = "I'm looking at your agent \"alpha probe\" (a1). Pass this on to it with SendMessage, word for word, and don't do anything else:\n\nalso check the docs";
+
+    /// Claude sends agent `to` a message.
+    fn claude_tells(s: &mut Session, id: &str, to: &str, message: &str) {
+        feed(s, json!({"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":id,"name":"SendMessage","input":{"to":to,"summary":"…","message":message}}]}}));
+    }
+
+    fn turn_ends(s: &mut Session) {
+        feed(s, json!({"type":"result","subtype":"success","is_error":false,"result":"Passed on.","session_id":"s"}));
+    }
+
+    /// Claude takes in the last message sent: the engine echoes it.
+    fn claude_reads(s: &mut Session) {
+        let sent = s.sink.iter().flatten().rfind(|v| v["type"] == "user").unwrap();
+        let echo = json!({"type":"user","isReplay":true,"uuid":sent["uuid"],"message":sent["message"]});
+        feed(s, echo);
+    }
+
+    /// What agent `id` hasn't been passed yet.
+    fn unpassed<'a>(s: &'a Session, id: &str) -> Vec<&'a str> {
+        s.agents.get(id).unwrap().waiting.iter().map(|w| w.text.as_str()).collect()
+    }
+
+    #[test]
+    fn a_message_to_an_agent_goes_through_claude() {
+        let mut s = with_agents(true);
+        assert!(s.tell_agent("a1", "also check the docs"));
+        let sent = s.sink.as_ref().unwrap().iter().rfind(|v| v["type"] == "user").unwrap();
+        assert_eq!(sent["message"]["content"], RELAY);
+        assert_eq!(unpassed(&s, "a1"), ["also check the docs"]);
+        assert!(s.busy, "a turn of Claude's");
+        assert!(!s.tell_agent("a9", "anyone?"));
+        // No engine: nothing's sent, and nothing waits.
+        s.alive = false;
+        assert!(!s.tell_agent("a2", "hello?") && s.agents.get("a2").unwrap().waiting.is_empty());
+    }
+
+    #[test]
+    fn it_waits_until_claude_passes_it_on() {
+        let mut s = with_agents(true);
+        feed(&mut s, json!({"type":"system","subtype":"task_updated","task_id":"a1","patch":{"status":"completed","end_time":1_i64}}));
+        s.tell_agent("a1", "also check the docs");
+        // (The call as it's written, then whole.)
+        feed(&mut s, json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_start","content_block":{"type":"tool_use","id":"t1","name":"SendMessage"}}}));
+        assert_eq!(s.agents.get("a1").unwrap().waiting.len(), 1);
+        claude_tells(&mut s, "t1", "a1", "also check the docs");
+        let a = s.agents.get("a1").unwrap();
+        assert!(a.waiting.is_empty());
+        assert_eq!(shown(&a.blocks[1..]), [(Kind::User, "also check the docs")]);
+        // It had ended, and starts again with that: said once.
+        feed(&mut s, json!({"type":"system","subtype":"task_started","task_id":"a1","tool_use_id":"t1","description":"alpha probe","task_type":"local_agent","prompt":"also check the docs"}));
+        turn_ends(&mut s);
+        let a = s.agents.get("a1").unwrap();
+        assert_eq!((a.state, a.blocks.len()), (crate::agents::State::Running, 2));
+    }
+
+    #[test]
+    fn what_claude_tells_an_agent_shows_in_its_chat() {
+        let mut s = with_agents(true);
+        claude_tells(&mut s, "t1", "a1", "Look in src too.");
+        claude_tells(&mut s, "t1", "a1", "Look in src too.");
+        claude_tells(&mut s, "t2", "somebody-else", "Hello.");
+        // An agent can write to another.
+        agent_runs(&mut s, ALPHA, "t3", "SendMessage", json!({"to": "a2", "message": "I have src."}));
+        assert_eq!(shown(&s.chat(Some("a1"))[1..]), [(Kind::User, "Look in src too."), (Kind::Tool, "SendMessage")]);
+        assert_eq!(shown(&s.chat(Some("a2"))[1..]), [(Kind::User, "I have src.")]);
+    }
+
+    #[test]
+    fn another_message_to_an_agent_leaves_what_waits() {
+        let mut s = with_agents(true);
+        s.busy = true;
+        s.tell_agent("a1", "also check the docs");
+        let waits = |s: &Session| unpassed(s, "a1").len();
+        // Claude's own, before it has read that; then another agent's.
+        claude_tells(&mut s, "t1", "a1", "Look in src too.");
+        assert_eq!(waits(&s), 1);
+        claude_reads(&mut s);
+        agent_runs(&mut s, BETA, "t2", "SendMessage", json!({"to": "a1", "message": "I have src."}));
+        assert_eq!(waits(&s), 1);
+        // Claude has read it, and puts it its own way.
+        claude_tells(&mut s, "t3", "a1", "Please check the docs as well.");
+        assert_eq!(waits(&s), 0);
+    }
+
+    #[test]
+    fn a_message_claude_doesnt_pass_on_says_so() {
+        let mut s = with_agents(true);
+        s.tell_agent("a1", "also check the docs");
+        claude_reads(&mut s);
+        // Typed while Claude works: it's still on its way when that turn ends.
+        s.tell_agent("a1", "and the tests");
+        turn_ends(&mut s);
+        assert_eq!(unpassed(&s, "a1"), ["and the tests"]);
+        assert_eq!(shown(&s.chat(Some("a1"))[1..]), [(Kind::Sys, "⎿ Claude didn't pass this on: “also check the docs”. The main chat has why.")]);
+        // Read, and its turn stopped.
+        claude_reads(&mut s);
+        s.interrupt();
+        assert!(unpassed(&s, "a1").is_empty());
+        assert!(s.chat(Some("a1")).last().unwrap().text.contains("and the tests"));
+        // The engine it was sent to is gone, read or not.
+        s.tell_agent("a1", "and the README");
+        s.reset_turns();
+        assert!(unpassed(&s, "a1").is_empty() && s.put_back.is_empty());
+        assert!(s.chat(Some("a1")).last().unwrap().text.contains("and the README"));
+    }
+
+    #[test]
+    fn a_turn_of_the_engines_own_isnt_the_messages() {
+        // An agent ended (its engine started again, say): Claude Code runs a turn to tell Claude, and
+        // the message typed meanwhile is read in the next one.
+        let mut s = with_agents(true);
+        s.tell_agent("a1", "are you there?");
+        turn_ends(&mut s);
+        assert_eq!((unpassed(&s, "a1"), s.chat(Some("a1")).len()), (vec!["are you there?"], 1));
+        claude_reads(&mut s);
+        claude_tells(&mut s, "t1", "a1", "are you there?");
+        turn_ends(&mut s);
+        assert_eq!(shown(&s.chat(Some("a1"))[1..]), [(Kind::User, "are you there?")]);
+    }
+
+    #[test]
+    fn a_message_an_agent_never_got_says_so() {
+        // (As Claude Code 2.1.354 answers: no error, though it wasn't sent. Then a call refused.)
+        let gone = json!({"success": false, "message": "Agent \"a1\" could not be resumed: No transcript found for agent ID: a1.\nMore."}).to_string();
+        for (said, is_error, why) in [(gone.as_str(), false, "Agent \"a1\" could not be resumed: No transcript found for agent ID: a1."), ("Denied by user", true, "Denied by user")] {
+            let mut s = with_agents(true);
+            claude_tells(&mut s, "t1", "a1", "also check the docs");
+            feed(
+                &mut s,
+                json!({"type":"user","parent_tool_use_id":null,"message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":said}],"is_error":is_error}]}}),
+            );
+            let note = format!("⎿ It didn't get this: {why}");
+            assert_eq!(shown(&s.chat(Some("a1"))[1..]), [(Kind::User, "also check the docs"), (Kind::Error, note.as_str())]);
+        }
+        // One that got there has nothing to add; nor does one to somebody else.
+        let mut s = with_agents(true);
+        let sent = json!({"success": true, "message": "Message queued for delivery to a1 at its next tool round."}).to_string();
+        for (id, to, said) in [("t1", "a1", &sent), ("t2", "somebody-else", &gone)] {
+            claude_tells(&mut s, id, to, "also check the docs");
+            feed(&mut s, json!({"type":"user","parent_tool_use_id":null,"message":{"content":[{"type":"tool_result","tool_use_id":id,"content":said}]}}));
+        }
+        assert_eq!((s.chat(Some("a1")).len(), s.chat(Some("a2")).len()), (2, 1));
+    }
+
+    #[test]
+    fn a_message_taken_back_is_as_it_was_typed() {
+        let mut s = with_agents(true);
+        s.busy = true;
+        s.tell_agent("a1", "also check the docs");
+        assert_eq!(s.waiting.last().map(|w| w.text.as_str()), Some(RELAY));
+        // A restart: what the old engine hadn't read comes back to the box, and waits no more.
+        s.blocked = Some("no engine in a test".into());
+        s.reset_turns();
+        assert_eq!(s.put_back.len(), 1);
+        let text = s.put_back.remove(0).0;
+        assert_eq!(s.untell(text), (Some("a1".into()), "also check the docs".into()));
+        let a = s.agents.get("a1").unwrap();
+        assert!(a.waiting.is_empty() && a.blocks.len() == 1);
+        assert_eq!(s.untell("anything else".into()), (None, "anything else".into()));
+        // Another conversation, whose agents aren't these: still what was typed.
+        for leave in [Session::clear as fn(&mut Session), |s| s.resume("s2".into(), false, Vec::new())] {
+            let mut s = with_agents(true);
+            s.busy = true;
+            s.submit("and hurry", Vec::new());
+            s.tell_agent("a1", "also check the docs");
+            s.blocked = Some("no engine in a test".into());
+            leave(&mut s);
+            s.reset_turns();
+            assert_eq!(s.put_back.iter().map(|b| b.0.as_str()).collect::<Vec<_>>(), ["and hurry", "also check the docs"]);
+        }
+    }
+
+    #[test]
+    fn what_agents_worked_on_is_the_conversations_work() {
+        for views in [false, true] {
+            let mut s = with_agents(views);
+            agent_runs(&mut s, ALPHA, "t1", "Edit", json!({"file_path": "/srv/other/one.rs", "old_string": "a", "new_string": "b"}));
+            agent_runs(&mut s, BETA, "t2", "Read", json!({"file_path": "/srv/other/two.rs"}));
+            // For lookup to find the other projects it works in, and for Claude after a compaction.
+            assert!(["/srv/other/one.rs", "/srv/other/two.rs"].iter().all(|p| s.places().iter().any(|x| x == p)), "agent_views {views}");
+            assert_eq!(s.worked().files, ["/srv/other/two.rs", "/srv/other/one.rs"], "agent_views {views}");
+        }
+    }
+
+    #[test]
+    fn work_without_agents_stays_in_the_order_it_was_done() {
+        let mut s = sinking();
+        // (A call read back from a transcript may have no time.)
+        for (id, path, at) in [("t1", "/srv/one.rs", Some(5)), ("t2", "/srv/two.rs", None)] {
+            feed(
+                &mut s,
+                json!({"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":id,"name":"Edit","input":{"file_path":path,"old_string":"a","new_string":"b"}}]}}),
+            );
+            s.blocks.last_mut().unwrap().at = at;
+        }
+        assert_eq!(s.worked().files, ["/srv/two.rs", "/srv/one.rs"]);
+    }
+
+    /// Claude (or its agent `who`) asks to write a file.
+    fn asks(s: &mut Session, request: &str, who: Option<&str>) {
+        feed(s, json!({"type":"control_request","request_id":request,"request":{"subtype":"can_use_tool","tool_name":"Write","input":{"file_path":"c.txt"},"agent_id":who}}));
+    }
+
+    /// The question that's up.
+    fn asked(s: &Session) -> &str {
+        s.perm.as_ref().map_or("", |p| &p.request_id)
+    }
+
+    #[test]
+    fn questions_asked_at_once_are_all_asked() {
+        let mut s = with_agents(true);
+        turn_ends(&mut s);
+        for (request, who) in [("p1", "a1"), ("p2", "a2"), ("p3", "a1"), ("p4", "a2")] {
+            asks(&mut s, request, Some(who));
+        }
+        assert_eq!(asked(&s), "p1");
+        s.perm_sel = 1;
+        s.answer(0);
+        assert_eq!((asked(&s), s.perm_sel, s.status.as_str()), ("p2", 0, "permission?"));
+        // One answered in the Claude app while it waits its turn; and the one that's up.
+        feed(&mut s, json!({"type":"control_cancel_request","request_id":"p3"}));
+        assert_eq!(asked(&s), "p2");
+        feed(&mut s, json!({"type":"control_cancel_request","request_id":"p2"}));
+        assert_eq!((asked(&s), s.status.as_str()), ("p4", "permission?"));
+        s.answer(0);
+        assert_eq!((asked(&s), s.status.as_str()), ("", "idle"));
+        let answers = s.sink.iter().flatten().filter(|v| v["type"] == "control_response").map(|v| v["response"]["request_id"].as_str().unwrap()).collect::<Vec<_>>();
+        assert_eq!(answers, ["p1", "p4"]);
+    }
+
+    #[test]
+    fn denying_an_agent_leaves_an_idle_tab_idle() {
+        let mut s = with_agents(true);
+        turn_ends(&mut s);
+        for (request, busy, status) in [("p1", false, "idle"), ("p2", true, "denied")] {
+            asks(&mut s, request, Some("a1"));
+            s.busy = busy;
+            s.answer(1);
+            assert_eq!(s.status, status);
+        }
+    }
+
+    #[test]
+    fn a_question_says_whose_it_is() {
+        let mut s = with_agents(true);
+        for (who, title) in [(Some("a1"), "alpha probe: Allow Write?"), (None, "Allow Write?"), (Some("a9"), "Allow Write?")] {
+            asks(&mut s, "p1", who);
+            assert_eq!(s.notice.take(), Some((title.into(), "c.txt".into())));
+            s.answer(0);
+        }
+    }
+
+    #[test]
+    fn a_window_opened_late_asks_what_isnt_answered() {
+        // (It reads the tab's log: what the engine said, and what windows sent it.)
+        let mut s = with_agents(true);
+        for (request, who) in [("p1", "a1"), ("p2", "a2"), ("p3", "a1")] {
+            asks(&mut s, request, Some(who));
+        }
+        let answer = |id: &str| protocol::allow(id, &json!({}), &[]);
+        s.took_sent(&answer("p2"));
+        assert_eq!(asked(&s), "p1");
+        s.took_sent(&answer("p1"));
+        assert_eq!(asked(&s), "p3");
+        // Another window stopped the agent that asks.
+        s.took_sent(&protocol::control("r1", json!({"subtype": "stop_task", "task_id": "a1"})));
+        assert_eq!(asked(&s), "");
+    }
+
+    #[test]
+    fn a_background_agents_question_outlasts_claudes_turn() {
+        for end in [turn_ends as fn(&mut Session), Session::interrupt] {
+            let mut s = with_agents(true);
+            s.busy = true;
+            // Claude's own, up; an agent's of the turn's (Claude waits for it); a background one's, and
+            // that of an agent it waits for.
+            feed(&mut s, json!({"type":"system","subtype":"task_started","task_id":"a3","tool_use_id":"call3","description":"look","is_backgrounded":false,"task_type":"local_agent"}));
+            feed(
+                &mut s,
+                json!({"type":"system","subtype":"task_started","task_id":"a4","tool_use_id":"call4","description":"inner","is_backgrounded":false,"parent_task_id":"a1","task_type":"local_agent"}),
+            );
+            for (request, who) in [("p0", None), ("p1", Some("a3")), ("p2", Some("a1")), ("p3", Some("a4"))] {
+                asks(&mut s, request, who);
+            }
+            end(&mut s);
+            assert_eq!((asked(&s), s.status.as_str()), ("p2", "permission?"));
+            // It's up already as the next turn ends.
+            s.perm_sel = 1;
+            end(&mut s);
+            assert_eq!((asked(&s), s.perm_sel, s.status.as_str()), ("p2", 1, "permission?"));
+            s.answer(0);
+            assert_eq!(asked(&s), "p3");
+        }
+        // A new engine wasn't asked any of it.
+        let mut s = with_agents(true);
+        asks(&mut s, "p1", Some("a1"));
+        asks(&mut s, "p2", Some("a2"));
+        s.reset_turns();
+        s.next_ask();
+        assert_eq!(asked(&s), "");
+    }
+
+    #[test]
+    fn stopping_an_agent_takes_its_questions_away() {
+        let mut s = with_agents(true);
+        turn_ends(&mut s);
+        for (request, who) in [("p1", "a1"), ("p2", "a2"), ("p3", "a1")] {
+            asks(&mut s, request, Some(who));
+        }
+        s.stop_task("a1");
+        assert_eq!(asked(&s), "p2");
+        // The engine cancels them itself: that's no answer from elsewhere.
+        let n = s.blocks.len();
+        feed(&mut s, json!({"type":"control_cancel_request","request_id":"p1"}));
+        feed(&mut s, json!({"type":"control_cancel_request","request_id":"p3"}));
+        assert_eq!((asked(&s), s.blocks.len()), ("p2", n));
+        s.answer(0);
+        assert_eq!(asked(&s), "");
+    }
+
+    #[test]
+    fn answering_an_agent_leaves_an_idle_tab_idle() {
+        let mut s = with_agents(true);
+        for (busy, after) in [(false, "idle"), (true, "responding")] {
+            s.busy = busy;
+            asks(&mut s, "p1", Some("a1"));
+            assert_eq!(s.status, "permission?");
+            s.answer(0);
+            assert_eq!(s.status, after);
+        }
+    }
+
+    #[test]
+    fn an_agents_hooks_leave_an_idle_tab_idle() {
+        let mut s = session();
+        feed(&mut s, json!({"type":"system","subtype":"hook_started","hook_name":"SessionStart:startup"}));
+        assert_eq!(s.status, "hook: SessionStart:startup", "as it starts");
+        feed(&mut s, json!({"type":"control_response","response":{"subtype":"success","request_id":"i","response":{"commands":[],"claude_code_version":"x"}}}));
+        assert_eq!(s.status, "idle");
+        // No turn runs: the hook is a background agent's.
+        feed(&mut s, json!({"type":"system","subtype":"hook_started","hook_name":"PostToolUse:Bash"}));
+        assert_eq!(s.status, "idle");
+        s.busy = true;
+        feed(&mut s, json!({"type":"system","subtype":"hook_started","hook_name":"PostToolUse:Bash"}));
+        assert_eq!(s.status, "hook: PostToolUse:Bash");
     }
 
     #[test]

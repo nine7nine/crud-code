@@ -31,6 +31,9 @@ desktop app. Written in Rust on SDL3, with OpenGL (or Vulkan), on Wayland.
   - a search of past conversations.
 - **Scratch chats:** each runs in a throwaway folder that's deleted on close, unless you `/keep`
   it. Claude can hand a task to one and get its answer back.
+- **Agents' chats** (off at first; Settings → Behaviour): what each of Claude's agents reads,
+  writes and says goes to a chat of its own, and the main one stays Claude's. Rows under the input
+  box switch between them, as does `/tasks`; what you type in an agent's chat Claude passes on to it.
 - **Other computers:** tabs that run on another of your computers over SSH and keep running when
   this one closes or loses its connection. Their files, git, terminals and panels are that
   computer's. Crud-Code finds a computer again when its address changes.

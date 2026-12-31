@@ -216,6 +216,11 @@ impl Editor {
         }
     }
 
+    /// Going through earlier messages (↑ ↓).
+    pub fn browsing(&self) -> bool {
+        self.hist_pos < self.history.len()
+    }
+
     /// Sent messages, oldest first (for /rewind and Ctrl+R).
     pub fn history(&self) -> &[String] {
         &self.history

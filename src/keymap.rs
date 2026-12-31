@@ -41,6 +41,7 @@ static WRITING: Section = Section {
         (&["Shift+Enter", "Alt+Enter", "Ctrl+J"], "a new line (or end the line with \\ and press Enter)"),
         (&["↑ ↓", "Ctrl+P", "Ctrl+N"], "earlier messages, from the first or last line"),
         (&["Ctrl+R"], "search the messages you sent"),
+        (&["↓"], "on an empty prompt, with agents at work: to their rows (Enter shows one's chat, Esc there comes back)"),
         (&["Tab"], "complete a command or a file name from the list"),
         (&["/"], "commands, at the start (/help lists them)"),
         (&["@"], "a file, for Claude to read"),
@@ -107,7 +108,7 @@ static LISTS: Section = Section {
         (&["← →", "Shift+Tab"], "Claude's questions: between the questions"),
         (&["F"], "in /resume: open a copy, the original left as it was"),
         (&["Space", "Del"], "in /mcp: turn a server on or off"),
-        (&["Del"], "in /tasks: stop that task"),
+        (&["Del"], "in /tasks, or on an agent's row under the prompt: stop it"),
     ],
 };
 

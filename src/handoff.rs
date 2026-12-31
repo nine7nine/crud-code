@@ -1134,7 +1134,7 @@ mod tests {
         assert!(matches!(panes[0].s.events.as_slice(), [(crate::ipc::Event::Opened(t), false)] if *t == to), "the asking tab's told it's open");
         panes[0].s.events.clear();
         // It waits for the user: the tab that asked says so, once (it shows it if it's in front).
-        let perm = crate::protocol::PermissionRequest { request_id: "p1".into(), tool: "Bash".into(), input: json!({}), description: String::new(), suggestions: Vec::new() };
+        let perm = crate::protocol::PermissionRequest { request_id: "p1".into(), tool: "Bash".into(), input: json!({}), description: String::new(), suggestions: Vec::new(), agent: None };
         panes[1].s.perm = Some(perm);
         h.pump(&cfg, &mut panes, &[]);
         h.pump(&cfg, &mut panes, &[]);

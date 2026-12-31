@@ -9,6 +9,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
 
+use crate::agents::{Agent, State};
 use crate::ask;
 use crate::config::tilde;
 use crate::editor::{Edit, Editor};
@@ -115,7 +116,7 @@ enum ChoiceKind {
     RewindHow,
     /// /retry: undo the files the reply changed too, or not.
     RetryHow,
-    /// /tasks: Enter shows a task's output, Del stops it.
+    /// /tasks: Enter shows a command's output or goes to an agent's chat, Del stops it.
     Tasks,
     /// /memory: the memory files Claude reads; Enter opens one.
     Memory,
@@ -281,6 +282,8 @@ struct Geo {
     run_btns: Vec<(i32, i32, i32, std::sync::Arc<str>)>,
     /// Blocks' pictures on screen, for the window to draw over their rows.
     bands: Vec<crate::pics::Band>,
+    /// The rows under the prompt, to switch chats: each one's chat.
+    chats: Vec<(i32, Chat)>,
 }
 
 /// What a pane asks of the window.
@@ -472,6 +475,29 @@ struct BashDone {
     ok: bool,
 }
 
+/// What the view of one chat is made of: where it is, what's open in it, and its layout. The chat
+/// shown has these in the pane's own fields; the others' are kept until they're shown again.
+#[derive(Default)]
+struct ChatView {
+    scroll: usize,
+    expand: bool,
+    expanded: std::collections::HashSet<usize>,
+    anchor: Option<Anchor>,
+    hold: u8,
+    starts: Vec<usize>,
+    stale: bool,
+    laid_w: i32,
+    cache: Vec<Option<Cached>>,
+    view: Vec<ViewRef>,
+}
+
+/// A chat of a tab: an agent's (its id), or the main one.
+type Chat = Option<String>;
+
+/// A key that comes this soon after it answered a question is the same press, held or doubled (a
+/// held key starts to repeat after 600 ms or so): it doesn't answer the next in line too.
+const SAME_PRESS: Duration = Duration::from_millis(700);
+
 pub struct Pane {
     /// Stable for the tab's life (handoffs refer to tabs by it).
     pub id: u64,
@@ -506,6 +532,14 @@ pub struct Pane {
     /// current.
     pub macros: Vec<(String, String)>,
     pub ed: Editor,
+    /// The agent whose chat is shown (its id); None: the main one.
+    showing: Chat,
+    /// The other chats looked at, as they were left.
+    views: std::collections::HashMap<Chat, ChatView>,
+    /// The keyboard is on the rows under the prompt: the chat it's at.
+    rows_sel: Option<Chat>,
+    /// The rows as last drawn: each chat, and its seconds.
+    chats_were: Vec<(Chat, i64)>,
     scroll: usize,
     expand: bool,
     /// Blocks expanded one at a time (a click on their "… +N lines").
@@ -588,6 +622,8 @@ pub struct Pane {
     chord: Option<Instant>,
     /// Ctrl+X Ctrl+K pressed once: again soon stops the background agents.
     kill_at: Option<Instant>,
+    /// When a key answered a question and the next in line went up (SAME_PRESS).
+    next_up: Option<Instant>,
     /// What a pending permission would do (the diff, the file, the command), keyed by request
     /// and width.
     perm_preview: Option<(String, i32, Vec<Line>)>,
@@ -599,6 +635,11 @@ pub struct Pane {
     /// How its scrollbar is drawn (the window says: under the pointer, held).
     pub bar_lit: crate::scroll::Lit,
     wake: Waker,
+}
+
+/// "12s", "4m 05s": a time that ticks.
+fn clock(secs: u64) -> String {
+    if secs >= 60 { format!("{}m {:02}s", secs / 60, secs % 60) } else { format!("{secs}s") }
 }
 
 pub(crate) fn fmt_k(n: f64) -> String {
@@ -1140,6 +1181,10 @@ impl Pane {
             macros: Vec::new(),
             s,
             ed: Editor::new(),
+            showing: None,
+            views: Default::default(),
+            rows_sel: None,
+            chats_were: Vec::new(),
             scroll: 0,
             expand: false,
             expanded: std::collections::HashSet::new(),
@@ -1186,6 +1231,7 @@ impl Pane {
             stash: None,
             chord: None,
             kill_at: None,
+            next_up: None,
             perm_preview: None,
             geo: Geo::default(),
             frac: 0.0,
@@ -1195,9 +1241,101 @@ impl Pane {
         }
     }
 
+    /// Show an agent's chat (by its id), or the main one: None, or an agent that has none here.
+    /// Each stays where it was.
+    pub fn show(&mut self, agent: Option<&str>) {
+        let to = agent.filter(|id| self.s.agent_views && self.s.agents.get(id).is_some()).map(String::from);
+        if to == self.showing {
+            return;
+        }
+        self.swap_view(to);
+        // What pointed into the one that was shown.
+        self.sel = Selection::default();
+        self.find = None;
+        self.arrivals = None;
+        (self.hover_link, self.hover_copy) = (None, None);
+        self.frac = 0.0;
+    }
+
+    /// The view of chat `to` in the pane's fields, and the one there now put by.
+    fn swap_view(&mut self, to: Option<String>) {
+        let mut v = self.views.remove(&to).unwrap_or_default();
+        std::mem::swap(&mut self.scroll, &mut v.scroll);
+        std::mem::swap(&mut self.expand, &mut v.expand);
+        std::mem::swap(&mut self.expanded, &mut v.expanded);
+        std::mem::swap(&mut self.anchor, &mut v.anchor);
+        std::mem::swap(&mut self.hold, &mut v.hold);
+        std::mem::swap(&mut self.starts, &mut v.starts);
+        std::mem::swap(&mut self.stale, &mut v.stale);
+        std::mem::swap(&mut self.laid_w, &mut v.laid_w);
+        std::mem::swap(&mut self.cache, &mut v.cache);
+        std::mem::swap(&mut self.view, &mut v.view);
+        self.views.insert(std::mem::replace(&mut self.showing, to), v);
+    }
+
+    /// Whether Esc now goes back to the main chat: an agent's is shown, and there's nothing else
+    /// for Esc to close, clear or answer first.
+    fn esc_goes_back(&self) -> bool {
+        self.showing.is_some()
+            && self.ed.is_empty()
+            && self.images.is_empty()
+            && matches!(self.ed.vim_mode(), None | Some("NORMAL"))
+            && self.ed.rsearch().is_none()
+            && self.s.perm.is_none()
+            && self.handoff.is_none()
+            && self.overlay.is_none()
+            && self.menu.is_none()
+            && self.find.is_none()
+            && self.rows_sel.is_none()
+            && self.sending.is_none()
+    }
+
+    /// The agent whose chat is shown, if one is.
+    pub fn showing(&self) -> Option<&crate::agents::Agent> {
+        self.s.agents.get(self.showing.as_deref()?)
+    }
+
+    /// The chat shown: what the numbers of drawn blocks count in.
+    pub fn blocks(&self) -> &[Block] {
+        self.s.chat(self.showing.as_deref())
+    }
+
+    /// The chats to switch between, how far in each is: the main one, then its agents' (none
+    /// there, or `agent_views` off: nothing to switch).
+    fn chats(&self, now_ms: i64) -> Vec<(Chat, usize)> {
+        let agents = if self.s.agent_views { self.s.agents.rows(self.showing.as_deref(), now_ms) } else { Vec::new() };
+        let main = (!agents.is_empty()).then_some((None, 0));
+        main.into_iter().chain(agents.into_iter().map(|(a, depth)| (Some(a.id.clone()), depth))).collect()
+    }
+
+    /// Whether the agents' times, or which are in the rows, have changed since this was last
+    /// asked: checked while idle, so they go on with nothing else happening.
+    pub fn agents_tick(&mut self) -> bool {
+        let now = crate::agents::now_ms();
+        let secs = |c: &Chat| c.as_deref().and_then(|id| self.s.agents.get(id)).map_or(0, |a| a.millis(now) / 1000);
+        let is: Vec<(Chat, i64)> = self
+            .chats(now)
+            .into_iter()
+            .map(|(c, _)| {
+                let s = secs(&c);
+                (c, s)
+            })
+            .collect();
+        let moved = is != self.chats_were;
+        self.chats_were = is;
+        moved
+    }
+
+    pub fn blocks_mut(&mut self) -> &mut Vec<Block> {
+        self.s.chat_mut(self.showing.as_deref())
+    }
+
     /// Lay every block out again (the theme changed how they look).
     pub fn relayout(&mut self) {
         self.cache.clear();
+        for v in self.views.values_mut() {
+            v.cache.clear();
+        }
     }
 
     /// `/send`: the message goes to another tab (main and the handoffs ask where).
@@ -1215,8 +1353,14 @@ impl Pane {
     }
 
     pub fn note(&mut self, kind: Kind, text: impl Into<String>) {
+        let text = text.into();
+        // It's in the main chat: an agent's, if that's shown, stays where it is, and what it says
+        // passes by.
+        if self.showing.is_some() {
+            self.toast_for(text.lines().next().unwrap_or_default(), Duration::from_secs(4));
+        }
         self.s.note(kind, text);
-        self.scroll = 0;
+        *self.views.get_mut(&None).map_or(&mut self.scroll, |main| &mut main.scroll) = 0;
     }
 
     pub fn toast(&mut self, t: impl Into<String>) {
@@ -1231,6 +1375,12 @@ impl Pane {
     /// Take in what the engine and any `!` commands produced. True if anything changed.
     pub fn pump(&mut self) -> bool {
         let mut changed = self.s.pump();
+        // The agent shown went (with its conversation, or the setting): the main chat.
+        if self.showing.is_some() && (!self.s.agent_views || self.showing().is_none()) {
+            self.show(None);
+            changed = true;
+        }
+        self.views.retain(|id, _| id.as_deref().is_none_or(|id| self.s.agents.get(id).is_some()));
         // Auto-continue, once the plan's limit has reset.
         changed |= self.s.tick();
         // A worktree tab's header: how it stands, at the start and after each turn.
@@ -1259,7 +1409,13 @@ impl Pane {
         // Withdrawn messages (Esc, ↑, a restart) come back to the input box.
         let back = std::mem::take(&mut self.s.put_back);
         if !back.is_empty() {
-            for (text, images) in back {
+            let back: Vec<_> = back.into_iter().map(|(text, images)| (self.s.untell(text), images)).collect();
+            // An empty box: with the chat it was typed in (the main one, if they weren't all of one).
+            if self.ed.is_empty() {
+                let chat = back[0].0.0.as_deref();
+                self.show(chat.filter(|_| back.iter().all(|b| b.0.0.as_deref() == chat)));
+            }
+            for ((_, text), images) in back {
                 if !self.ed.is_empty() {
                     self.ed.paste("\n");
                 }
@@ -1329,6 +1485,7 @@ impl Pane {
         }
         // A rewound conversation: its blocks went, and the prompt is back to edit.
         if let Some(t) = self.s.prefill.take() {
+            self.show(None);
             self.cache.clear();
             self.expanded.clear();
             self.sel = Selection::default();
@@ -1544,6 +1701,13 @@ impl Pane {
     /// the end and the whole share keep their layout, and everything that pointed at a block (what
     /// is open, where the view is anchored) moves with it.
     fn took_transcript(&mut self, blocks: Vec<Block>, more: bool) {
+        // (All of it is the main chat's: on its view, if an agent's is shown.)
+        if let Some(agent) = self.showing.clone() {
+            self.swap_view(None);
+            self.took_transcript(blocks, more);
+            self.swap_view(Some(agent));
+            return;
+        }
         let n = self.front.take().unwrap_or(0).min(self.s.blocks.len());
         let same = |a: &Block, b: &Block| a.kind == b.kind && a.text == b.text && a.tool_use_id == b.tool_use_id;
         let k = self.s.blocks[..n].iter().rev().zip(blocks.iter().rev()).take_while(|(a, b)| same(a, b)).count();
@@ -1620,7 +1784,7 @@ impl Pane {
     /// Note how much of the block Claude is writing has come, and when (for the fade-in).
     fn note_arrivals(&mut self, now: Instant) {
         let i = self.s.blocks.len().wrapping_sub(1);
-        let streaming = self.s.busy && !self.calm() && self.s.blocks.get(i).is_some_and(|b| matches!(b.kind, Kind::Assistant | Kind::Thinking));
+        let streaming = self.s.busy && self.showing.is_none() && !self.calm() && self.s.blocks.get(i).is_some_and(|b| matches!(b.kind, Kind::Assistant | Kind::Thinking));
         if !streaming {
             self.arrivals = None;
             return;
@@ -1661,7 +1825,7 @@ impl Pane {
     // ------------------------------------------------------------------------------ drawing ---
 
     fn block_key(&self, i: usize, w: i32) -> (CacheKey, bool) {
-        let b = &self.s.blocks[i];
+        let b = &self.blocks()[i];
         let ex = self.expand || self.expanded.contains(&i);
         // (Files shown to browse: how many, which a folder gone to changes.)
         let shown = b.browse.as_ref().map_or(0, |x| x.len(b.pics.len()) + 1);
@@ -1672,9 +1836,10 @@ impl Pane {
     }
 
     /// Whether block `i` is Claude's words coming in now (the turn's last block, a reply or its
-    /// thinking): it only grows until the next block starts or the turn ends.
+    /// thinking): it only grows until the next block starts or the turn ends. (An agent's come
+    /// whole.)
     fn growing(&self, i: usize) -> bool {
-        self.s.busy && i + 1 == self.s.blocks.len() && matches!(self.s.blocks[i].kind, Kind::Assistant | Kind::Thinking)
+        self.s.busy && self.showing.is_none() && i + 1 == self.s.blocks.len() && matches!(self.s.blocks[i].kind, Kind::Assistant | Kind::Thinking)
     }
 
     fn fresh(&self, i: usize, w: i32) -> bool {
@@ -1697,8 +1862,9 @@ impl Pane {
                 c.grown.get_or_insert_default();
                 self.cache[i] = Some(c);
             } else {
-                let b = &self.s.blocks[i];
-                self.cache[i] = Some(Cached::new(b, key, markup::block_lines_on(b, w, ex, self.s.account.is_work()), None));
+                let b = &self.blocks()[i];
+                let laid = Cached::new(b, key, markup::block_lines_on(b, w, ex, self.s.account.is_work()), None);
+                self.cache[i] = Some(laid);
             }
         }
         self.cache[i].as_ref().map_or(0, |c| c.lines.len())
@@ -1709,7 +1875,7 @@ impl Pane {
     /// until the few milliseconds each frame spends catching up. So a resize, or opening a long
     /// transcript, costs what a screenful does — as a terminal's reflow does.
     fn layout_blocks(&mut self, w: i32, body: usize, budget: std::time::Duration) {
-        let n = self.s.blocks.len();
+        let n = self.blocks().len();
         if n < self.cache.len() {
             // A new transcript (resume, /clear): block numbers mean other blocks now.
             self.cache.clear();
@@ -1776,14 +1942,17 @@ impl Pane {
             prev_tool = if c.kind == Kind::Tool { c.tool } else { 0 };
         }
         // What was typed during the turn and isn't read yet: last, until Claude takes it in.
-        self.waiting_lines = self
-            .s
-            .waiting
+        // (An agent's: until Claude passes it on.)
+        let waiting: Vec<(&str, usize)> = match self.showing() {
+            Some(a) => a.waiting.iter().map(|w| (w.text.as_str(), 0)).collect(),
+            None => self.s.waiting.iter().map(|m| (m.text.as_str(), m.images.len())).collect(),
+        };
+        self.waiting_lines = waiting
             .iter()
-            .map(|m| {
-                let mut b = Block::new(Kind::User, m.text.clone());
-                if !m.images.is_empty() {
-                    b.text.push_str(&format!("  [{} image{}]", m.images.len(), if m.images.len() > 1 { "s" } else { "" }));
+            .map(|&(text, images)| {
+                let mut b = Block::new(Kind::User, text);
+                if images > 0 {
+                    b.text.push_str(&format!("  [{images} image{}]", if images > 1 { "s" } else { "" }));
                 }
                 b.queued = true;
                 markup::block_lines(&b, w, false)
@@ -1873,7 +2042,7 @@ impl Pane {
         let Some(f) = self.find.as_mut() else { return };
         let q: Vec<char> = f.query.chars().map(fold).collect();
         let was = f.cur.and_then(|c| Some((*f.at.get(c)?, f.hits.get(c)?.1)));
-        let n = self.s.blocks.len();
+        let n = self.s.chat(self.showing.as_deref()).len();
         if f.found_for.as_deref() != Some(f.query.as_str()) || f.by_block.len() > n {
             let on = f.by_block.len() <= n && f.found_for.as_deref().is_some_and(|o| !o.is_empty() && f.query.starts_with(o));
             if on {
@@ -1946,7 +2115,7 @@ impl Pane {
     /// Every picture the conversation shows, in order: what it is, its block and place there.
     pub fn pictures(&self) -> Vec<(crate::pics::Pic, String, usize, usize)> {
         let mut out = Vec::new();
-        for (bi, b) in self.s.blocks.iter().enumerate() {
+        for (bi, b) in self.blocks().iter().enumerate() {
             let what = match b.kind {
                 Kind::User if !b.queued => "Attached to your message".to_string(),
                 Kind::Result if !crate::markup::result_hidden(b) => match (b.tool.as_deref(), b.input.as_ref().and_then(|i| i.get("file_path")).and_then(Value::as_str)) {
@@ -2031,7 +2200,14 @@ impl Pane {
         self.set_grid_size(w, h);
         let asking = self.s.perm.is_some() || self.ask.is_some() || self.handoff.is_some();
         let sl_n = if footer && h >= 16 && !asking { self.sl.rows.len().min(crate::statusline::MAX_ROWS).min((h / 6) as usize) as i32 } else { 0 };
-        let ib_bot = (if footer { r_footer - sl_n } else { h - 1 }) - 1 - bx;
+        // Between the two, the chats to switch between, when Claude has agents.
+        let now_ms = crate::agents::now_ms();
+        let chats = self.chats(now_ms);
+        let ag_n = if footer && h >= 16 && !asking { (chats.len() as i32).min(5).min(h / 5) } else { 0 };
+        if ag_n == 0 || !self.ed.is_empty() || self.rows_sel.as_ref().is_some_and(|c| !chats.iter().any(|(x, _)| x == c)) {
+            self.rows_sel = None;
+        }
+        let ib_bot = (if footer { r_footer - sl_n - ag_n } else { h - 1 }) - 1 - bx;
         let maxin = (ib_bot - top_rsv - 1).max(1);
         in_rows = in_rows.min(maxin);
         let i_bot = ib_bot;
@@ -2235,7 +2411,7 @@ impl Pane {
             }
             if let (Some((f, tz)), ViewRef::Line(bi, 0)) = (&stamps, self.view[li])
                 && line.code.is_none()
-                && let Some(b) = self.s.blocks.get(bi)
+                && let Some(b) = self.blocks().get(bi)
                 && matches!(b.kind, Kind::User | Kind::Assistant)
                 && let Some(at) = b.at
             {
@@ -2371,6 +2547,19 @@ impl Pane {
         // ---- body / input divider ----
         if r_status >= 0 {
             hline(g, r_status, COL_SEP);
+            // An agent's chat: whose, how it stands, and the way back.
+            if let Some(a) = self.showing() {
+                let state = a.state.word();
+                let took = clock(a.millis(now_ms) as u64 / 1000);
+                let mut x = 2;
+                let back = if self.esc_goes_back() { " · esc: back " } else { " " };
+                for (t, col, bold) in [(format!(" {}", a.name()), COL_BRAND, true), (format!(" · {state} · {took}"), COL_DIM, false), (back.into(), COL_HINT, false)] {
+                    g.set_fg(col);
+                    g.set_styles(if bold { BOLD } else { 0 });
+                    x += g.put_cols_yx(r_status, x, w - 4 - x, &t);
+                }
+                g.set_styles(0);
+            }
         }
 
         // ---- permission box ----
@@ -2566,7 +2755,7 @@ impl Pane {
             if text.is_empty() && self.images.is_empty() {
                 g.set_fg(COL_HINT);
                 let room = content_w - lm - 3;
-                match self.s.suggestion.as_deref().filter(|_| !self.s.busy && !perm) {
+                match self.s.suggestion.as_deref().filter(|_| !self.s.busy && !perm && self.showing.is_none()) {
                     // Claude's guess at what's next: Tab takes it.
                     Some(guess) => {
                         const TAKE: &str = "  tab";
@@ -2577,8 +2766,12 @@ impl Pane {
                         g.set_styles(0);
                     }
                     None => {
+                        let to;
                         let hint = if self.stash.is_some() {
                             "ctrl+s brings back what you stashed"
+                        } else if let Some(a) = self.showing().filter(|_| !perm) {
+                            to = format!("message {}: Claude passes it on", a.name());
+                            &to
                         } else if self.s.busy && !perm {
                             "type to tell Claude now: it reads it at its next step"
                         } else {
@@ -2616,8 +2809,7 @@ impl Pane {
             let wk = working_now(&mut self.working, &self.s, now);
             let el = now.saturating_duration_since(turn.unwrap_or(wk.since));
             let t = now.saturating_duration_since(wk.since).as_secs_f64();
-            let secs = el.as_secs();
-            let tm = if secs >= 60 { format!("{}m {:02}s", secs / 60, secs % 60) } else { format!("{secs}s") };
+            let tm = clock(el.as_secs());
             let stall = wk.stall(now);
             let toks = (self.s.turn_bytes as f64 / 3.6).max(self.s.think_est);
             let dt = now.saturating_duration_since(std::mem::replace(&mut wk.drawn, now)).as_secs_f64();
@@ -2695,7 +2887,9 @@ impl Pane {
             }
             let edit = if self.s.waiting.is_empty() { "" } else { " · ↑ to edit what you sent" };
             let (front, back) = ("  (", format!(" to interrupt{edit})"));
-            for (s, bold) in [(front, false), ("esc", true), (back.as_str(), false)] {
+            // (From an agent's chat, Esc goes back to the main one.)
+            let keys = if self.showing.is_none() { &[(front, false), ("esc", true), (back.as_str(), false)][..] } else { &[] };
+            for &(s, bold) in keys {
                 g.set_styles(if bold { BOLD } else { 0 });
                 g.set_fg(if bold { 0xc4c4cc } else { 0x9a9aa2 });
                 left -= g.put_cols_yx(spin_top, -1, left, s);
@@ -2729,6 +2923,12 @@ impl Pane {
                     }
                 }
             }
+        }
+
+        // ---- the chats to switch between ----
+        self.geo.chats.clear();
+        if ag_n > 0 {
+            self.draw_chats(g, &chats, (r_footer - sl_n - ag_n, ag_n as usize), w, now_ms);
         }
 
         // ---- status line ----
@@ -2804,7 +3004,7 @@ impl Pane {
         {
             g.set_styles(0);
             // Dim while the keyboard is elsewhere.
-            if self.keys_elsewhere {
+            if self.keys_elsewhere || self.rows_sel.is_some() {
                 g.set_fg(0xc7d0e0);
                 g.set_bg(0x3a4050);
             } else {
@@ -2813,6 +3013,50 @@ impl Pane {
             }
             g.put_char_yx(y, x, ch);
             g.set_bg_default();
+        }
+    }
+
+    /// The rows under the prompt (`n` of them, from row `top`): the main chat and its agents, what
+    /// each is doing and for how long.
+    fn draw_chats(&mut self, g: &mut Grid, chats: &[(Chat, usize)], (top, n): (i32, usize), w: i32, now_ms: i64) {
+        // The one the keyboard's at is in view, else the one shown.
+        let keep = self.rows_sel.as_ref().unwrap_or(&self.showing);
+        let from = chats.iter().position(|(c, _)| c == keep).map_or(0, |i| (i + 1).saturating_sub(n));
+        for (k, (chat, depth)) in chats.iter().skip(from).take(n).enumerate() {
+            let y = top + k as i32;
+            self.geo.chats.push((y, chat.clone()));
+            let a = chat.as_deref().and_then(|id| self.s.agents.get(id));
+            let (shown, sel) = (*chat == self.showing, self.rows_sel.as_ref() == Some(chat));
+            if sel {
+                g.panel(pill(y, 1, y + 1, w - 1, COL_OV_SELBG));
+            }
+            let mut end = a.map_or(String::new(), |a| {
+                let took = clock(a.millis(now_ms) as u64 / 1000);
+                if a.state == State::Running { took } else { format!("{} · {took}", a.state.word()) }
+            });
+            if k + 1 == n && chats.len() > n {
+                let gap = if end.is_empty() { "" } else { "   " };
+                end = format!("{end}{gap}+{} more", chats.len() - n);
+            }
+            let end_x = w - 2 - str_width(&end);
+            g.set_bg_default();
+            g.set_fg(match a.map(|a| a.state) {
+                _ if sel => 0xffffff,
+                Some(State::Failed) => COL_ERR,
+                Some(State::Done) => COL_OK,
+                Some(State::Stopped) => COL_DIM,
+                _ => COL_BRAND,
+            });
+            let mut x = 2 + 2 * *depth as i32;
+            x += g.put_cols_yx(y, x, end_x - x, if shown { "● " } else { "○ " });
+            g.set_fg(if sel || shown { 0xffffff } else { COL_OV_ITEM });
+            x += g.put_cols_yx(y, x, end_x - 2 - x, a.map_or("main", |a| a.name())) + 2;
+            let dim = if sel { 0xdce6f7 } else { COL_DIM };
+            g.set_fg(dim);
+            if let Some(a) = a.filter(|_| x < end_x - 2) {
+                g.put_cols_yx(y, x, end_x - 2 - x, &a.doing);
+            }
+            g.put_cols_yx(y, end_x, w - 2 - end_x, &end);
         }
     }
 
@@ -2838,10 +3082,12 @@ impl Pane {
                     let input = a.answered_input(&p.input);
                     self.s.answer_input(input);
                 }
+                self.next_up = self.s.perm.is_some().then(Instant::now);
             }
             ask::Step::Dismiss => {
                 self.ask = None;
                 self.s.refuse(ask::DISMISSED);
+                self.next_up = self.s.perm.is_some().then(Instant::now);
             }
         }
     }
@@ -2895,7 +3141,9 @@ impl Pane {
             "▌ Ready to code? Review the plan above.".to_string()
         } else {
             let what = if p.description.is_empty() { perm_what(&p.tool, &p.input) } else { p.description.clone() };
-            format!("▌ Allow {}?  {what}", p.tool)
+            // (An agent asks: which one.)
+            let who = self.s.who_asks(p).map(|w| format!("{w}: ")).unwrap_or_default();
+            format!("▌ {who}Allow {}?  {what}", p.tool)
         };
         Some(PromptView { key: p.request_id.clone(), question, options: self.s.perm_options(), sel: self.s.perm_sel, colours: PERM_COLOURS, tall: p.tool == "ExitPlanMode", ..Default::default() })
     }
@@ -3691,6 +3939,7 @@ impl Pane {
             return fx;
         }
         self.sel.on = false;
+        self.rows_sel = None;
         let r = self.ed.insert(t);
         if r != Edit::Unhandled {
             self.menu_update();
@@ -3851,7 +4100,9 @@ impl Pane {
                 }
                 Overlay::Choice { kind: ChoiceKind::Mcp, .. } if k == Key::Del => self.mcp_toggle_sel(),
                 Overlay::Choice { kind: ChoiceKind::Tasks, items, sel, .. } if k == Key::Del => {
-                    if let Some((label, id)) = items.get(*sel).cloned() {
+                    // (One that ended has nothing to stop.)
+                    let over = |id: &str| self.s.agents.get(id).is_some_and(|a| a.state != State::Running);
+                    if let Some((label, id)) = items.get(*sel).filter(|(_, id)| !over(id)).cloned() {
                         self.s.stop_task(&id);
                         self.overlay = None;
                         self.note(Kind::Sys, format!("⎿ Stopping “{}”…", label.split(" · ").next().unwrap_or("")));
@@ -3916,6 +4167,10 @@ impl Pane {
             }
             return fx;
         }
+        if matches!(k, Key::Enter | Key::Esc) && self.s.perm.is_some() && self.next_up.is_some_and(|t| t.elapsed() < SAME_PRESS) {
+            self.next_up = Some(Instant::now());
+            return fx;
+        }
         // Claude's questions.
         self.sync_ask();
         if let Some(a) = &mut self.ask {
@@ -3941,11 +4196,10 @@ impl Pane {
             match k {
                 Key::Up => self.s.perm_sel = (self.s.perm_sel + n - 1) % n,
                 Key::Down | Key::Tab => self.s.perm_sel = (self.s.perm_sel + 1) % n,
-                Key::Enter => {
-                    let sel = self.s.perm_sel;
-                    self.s.answer(sel);
+                Key::Enter | Key::Esc => {
+                    self.s.answer(if k == Key::Esc { n - 1 } else { self.s.perm_sel });
+                    self.next_up = self.s.perm.is_some().then(Instant::now);
                 }
-                Key::Esc => self.s.answer(n - 1),
                 _ => {}
             }
             return fx;
@@ -4144,6 +4398,7 @@ impl Pane {
                     && self.ed.is_empty()
                     && self.images.is_empty()
                     && !self.s.busy
+                    && self.showing.is_none()
                     && let Some(guess) = self.s.suggestion.take()
                 {
                     self.ed.paste(&guess);
@@ -4155,8 +4410,51 @@ impl Pane {
             }
             _ => {}
         }
+        // On the rows under the prompt: ↑ ↓ along them, Enter shows one, Del stops its agent.
+        // Anything else is the prompt's.
+        if let Some(at) = self.rows_sel.take()
+            && m == Mods::default()
+            && let chats = self.chats(crate::agents::now_ms())
+            && let Some(i) = chats.iter().position(|(c, _)| *c == at)
+        {
+            match k {
+                Key::Up => self.rows_sel = i.checked_sub(1).map(|i| chats[i].0.clone()),
+                Key::Down => self.rows_sel = Some(chats[(i + 1).min(chats.len() - 1)].0.clone()),
+                Key::Enter => self.show(at.as_deref()),
+                Key::Esc => {}
+                Key::Del => {
+                    if let Some(a) = at.as_deref().and_then(|id| self.s.agents.get(id)).filter(|a| a.state == State::Running) {
+                        let (id, said) = (a.id.clone(), format!("Stopping “{}”…", a.name()));
+                        self.s.stop_task(&id);
+                        self.toast(said);
+                    }
+                    self.rows_sel = Some(at);
+                }
+                _ => {}
+            }
+            if matches!(k, Key::Up | Key::Down | Key::Enter | Key::Esc | Key::Del) {
+                return fx;
+            }
+        }
+        // ↓ on an empty prompt (and not on the way back through earlier messages): to them.
+        if k == Key::Down
+            && m == Mods::default()
+            && self.ed.is_empty()
+            && self.images.is_empty()
+            && !self.ed.browsing()
+            && self.ed.rsearch().is_none()
+            && let Some((_, first)) = self.geo.chats.first()
+        {
+            self.rows_sel = Some(first.clone());
+            return fx;
+        }
         // ↑ on an empty input while something typed during the turn is unread: take it back.
         if k == Key::Up && m == Mods::default() && self.ed.is_empty() && self.images.is_empty() && self.s.withdraw_last() {
+            return fx;
+        }
+        // (Before the box, whose vim keys keep Esc.)
+        if k == Key::Esc && self.esc_goes_back() {
+            self.show(None);
             return fx;
         }
         match self.ed.key(k, m) {
@@ -4167,9 +4465,11 @@ impl Pane {
             }
             Edit::Unhandled => {
                 if k == Key::Esc {
-                    if self.s.busy {
+                    // (In an agent's chat it stops nothing.)
+                    let main = self.showing.is_none();
+                    if main && self.s.busy {
                         self.s.interrupt();
-                    } else if self.s.cancel_continue() {
+                    } else if main && self.s.cancel_continue() {
                         self.note(Kind::Sys, "⏸ Not carrying on by itself this time: send something when you're ready.");
                     } else if !self.ed.is_empty() || !self.images.is_empty() {
                         // Cleared into the history: ↑ brings it back.
@@ -4246,6 +4546,11 @@ impl Pane {
                 }
                 if self.overlay.is_some() || self.s.perm.is_some() || self.handoff.is_some() {
                     self.sel.on = false;
+                    return fx;
+                }
+                if let Some(chat) = self.chat_at(row).cloned() {
+                    self.rows_sel = None;
+                    self.show(chat.as_deref());
                     return fx;
                 }
                 if self.ed.rsearch().is_none() && row >= self.geo.in_top && row <= self.geo.in_bot {
@@ -4388,7 +4693,7 @@ impl Pane {
         }
         let ViewRef::Line(b, k) = *self.view.get(li)? else { return None };
         let line = self.view_line(ViewRef::Line(b, k))?;
-        let blk = self.s.blocks.get(b)?;
+        let blk = self.blocks().get(b)?;
         let open = self.expand || self.expanded.contains(&b);
         if !open && line.text().trim_start().starts_with("… +") && line.text().contains("to expand") {
             return Some((vec![b], true));
@@ -4397,7 +4702,7 @@ impl Pane {
         if k == 0 && blk.kind == Kind::Tool && !self.expand {
             let mut v = vec![b];
             if let Some(id) = blk.tool_use_id.as_deref()
-                && let Some(r) = self.s.blocks.iter().enumerate().skip(b + 1).find(|(_, x)| x.kind == Kind::Result && x.tool_use_id.as_deref() == Some(id))
+                && let Some(r) = self.blocks().iter().enumerate().skip(b + 1).find(|(_, x)| x.kind == Kind::Result && x.tool_use_id.as_deref() == Some(id))
             {
                 v.push(r.0);
             }
@@ -4444,7 +4749,7 @@ impl Pane {
 
     /// The pointer for a cell: a hand over things that click, an I-beam over text.
     pub fn pointer(&self, row: i32, col: i32) -> Pointer {
-        if self.geo.click.get(row.max(0) as usize).is_some_and(|c| c.is_some()) {
+        if self.geo.click.get(row.max(0) as usize).is_some_and(|c| c.is_some()) || self.overlay.is_none() && self.chat_at(row).is_some() {
             return Pointer::Hand;
         }
         if self.copy_btn_at(row, col).is_some() || self.run_btn_at(row, col).is_some() {
@@ -4462,6 +4767,11 @@ impl Pane {
         let in_body = row >= self.geo.hdr && row < self.geo.hdr + self.geo.body;
         let in_input = row >= self.geo.in_top && row <= self.geo.in_bot;
         if in_body || in_input { Pointer::Text } else { Pointer::Arrow }
+    }
+
+    /// The chat whose row (under the prompt) is at `row`.
+    fn chat_at(&self, row: i32) -> Option<&Chat> {
+        self.geo.chats.iter().find(|(y, _)| *y == row).map(|(_, c)| c)
     }
 
     /// A screen cell → (view line, column, inside the transcript).
@@ -4663,6 +4973,21 @@ impl Pane {
             self.overlay = Some(Overlay::Quit { sel: 0 });
             return;
         }
+        if let Some(a) = self.showing().filter(|_| self.sending.is_none() && !text.starts_with(['/', '!', '#'])) {
+            let id = a.id.clone();
+            if !self.images.is_empty() {
+                self.toast("Pictures can't go to an agent");
+                self.ed.set(&text);
+            } else if !self.s.tell_agent(&id, &text) {
+                self.note(Kind::Error, "no engine running (Ctrl+Shift+R restarts it)");
+                self.show(None);
+            }
+            return;
+        }
+        // The rest is the conversation's, as is what comes of it. (/copy and /tasks aren't.)
+        if !matches!(first, "/copy" | "/tasks" | "/bashes") {
+            self.show(None);
+        }
         if !text.starts_with('/')
             && !text.trim().is_empty()
             && let Some(m) = self.sending.take()
@@ -4705,6 +5030,8 @@ impl Pane {
     /// A line as if typed here and Enter pressed (a macro's step), what you'd typed kept.
     pub fn run_line(&mut self, line: &str) -> Fx {
         let mut fx = Fx::default();
+        // (It's for Claude, whichever agent's chat is shown.)
+        self.show(None);
         let (kept, at) = (self.ed.text().to_string(), self.ed.cursor());
         let images = std::mem::take(&mut self.images);
         self.ed.set(line);
@@ -4928,7 +5255,7 @@ impl Pane {
                     });
                 }
             }
-            "/copy" => match self.s.blocks.iter().rev().find(|b| b.kind == Kind::Assistant) {
+            "/copy" => match self.blocks().iter().rev().find(|b| b.kind == Kind::Assistant) {
                 Some(b) if !b.text.is_empty() => {
                     let n = b.text.chars().count();
                     fx.copy = Some(b.text.clone());
@@ -5233,11 +5560,16 @@ impl Pane {
                 }
             }
             "/tasks" | "/bashes" => {
-                if self.s.tasks.is_empty() {
+                let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+                // Agents' chats to go to, too: of those Claude waits for, and of those that ended
+                // (the latest first).
+                let views = self.s.agent_views;
+                let mut agents: Vec<&Agent> = self.s.agents.list.iter().filter(|a| views && !self.s.tasks.iter().any(|t| t.id == a.id)).collect();
+                agents.sort_by_key(|a| std::cmp::Reverse(a.ended.unwrap_or(i64::MAX)));
+                if self.s.tasks.is_empty() && agents.is_empty() {
                     self.note(Kind::Sys, "Nothing is running in the background.");
                 } else {
-                    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
-                    let items = self
+                    let mut items: Vec<(String, String)> = self
                         .s
                         .tasks
                         .iter()
@@ -5251,7 +5583,12 @@ impl Pane {
                             (format!("{} · {kind}{age}", t.description), t.id.clone())
                         })
                         .collect();
-                    self.overlay = Some(Overlay::Choice { kind: ChoiceKind::Tasks, title: "background tasks · enter: output so far · del: stop".into(), items, sel: 0 });
+                    items.extend(agents.iter().map(|a| {
+                        let state = if a.state == State::Running { String::new() } else { format!(" · {}", a.state.word()) };
+                        (format!("{} · agent{state} · {}", a.name(), crate::session::human_secs(a.millis(now) as f64 / 1000.0)), a.id.clone())
+                    }));
+                    let title = if views { "tasks · enter: an agent's chat, or a command's output so far · del: stop" } else { "background tasks · enter: output so far · del: stop" };
+                    self.overlay = Some(Overlay::Choice { kind: ChoiceKind::Tasks, title: title.into(), items, sel: 0 });
                 }
             }
             "/cost" => {
@@ -5517,7 +5854,19 @@ impl Pane {
                     self.overlay = Some(Overlay::Choice { kind: ChoiceKind::RewindHow, title: format!("rewind to before “{one}”"), items: self.rewind_items(), sel: 0 });
                 }
             }
-            ChoiceKind::Tasks => self.s.task_output(&value),
+            ChoiceKind::Tasks if self.s.agent_views && self.s.agents.get(&value).is_some() => {
+                self.show(Some(&value));
+                return None;
+            }
+            // (Claude Code gives a command's output, not an agent's.)
+            ChoiceKind::Tasks if self.s.tasks.iter().any(|t| t.id == value && t.kind.ends_with("agent")) => {
+                self.note(Kind::Sys, "What an agent does can have a chat of its own, to open from here: turn on “Agents in chats of their own” in Settings › Behaviour.");
+            }
+            // It comes as a note, in the main chat.
+            ChoiceKind::Tasks => {
+                self.show(None);
+                self.s.task_output(&value);
+            }
             ChoiceKind::Mcp => match self.mcp_status(&value).as_str() {
                 "needs-auth" => self.s.mcp_auth(&value),
                 "disabled" => self.s.mcp_toggle(&value, true),
@@ -5732,7 +6081,10 @@ pub(crate) const HELP: &str = "Crud-Code — keys & modes   (f1 or ctrl+/ shows 
   /send [@who]    send a message to another tab, any account (@work, @personal, @2); the reply
                   comes back here; you're asked before it goes and before Claude gets the reply
   /remote-control [off]  use this tab from the Claude app or claude.ai; Claude here reaches your other devices
-  /btw question   ask on the side: the answer doesn't join the conversation   ·   /tasks
+  /btw question   ask on the side: the answer doesn't join the conversation
+  /tasks          what runs in the background, and Claude's agents: enter shows a command's output or an
+                  agent's chat, del stops it (Settings › Behaviour gives agents chats of their own;
+                  ↓ on an empty prompt goes to them, esc in one comes back)
   /memory         the memory files Claude reads, and what each costs   ·   /context  what fills the context
   /mcp            MCP servers: enter reconnects or signs in, space turns one on/off · /mcp add …  claude mcp
   /context 150k   this tab's limit: the engine compacts before it (100k or more); under 100k you're
@@ -6588,6 +6940,573 @@ mod tests {
         p.prompt_hover = None;
         p.handoff.as_mut().unwrap().sel = 2;
         assert_eq!(colours(&p), tint_colours(None));
+    }
+
+    #[test]
+    fn a_permission_names_the_agent_that_asks() {
+        let account = crate::config::Account { name: "personal".into(), config_dir: Some("/nonexistent".into()), work: false };
+        let s = Session::new(account, "/tmp".into(), "true".into(), std::sync::Arc::new(|| {}));
+        let mut p = Pane::bare(s, std::sync::Arc::new(|| {}));
+        p.s.agents.system("task_started", &json!({"task_id": "a1", "tool_use_id": "call1", "task_type": "local_agent", "description": "alpha probe"}));
+        let mut asked = |agent: Option<&str>| {
+            let agent = agent.map(String::from);
+            p.s.perm = Some(crate::protocol::PermissionRequest {
+                request_id: "p1".into(),
+                tool: "Write".into(),
+                input: json!({"file_path": "c.txt"}),
+                description: String::new(),
+                suggestions: Vec::new(),
+                agent,
+            });
+            p.prompt_view().unwrap().question
+        };
+        assert_eq!(asked(Some("a1")), "▌ alpha probe: Allow Write?  c.txt", "first: a long command would push it out");
+        assert_eq!((asked(None).as_str(), asked(Some("a9")).as_str()), ("▌ Allow Write?  c.txt", "▌ Allow Write?  c.txt"));
+    }
+
+    /// A tab whose Claude was asked "go", said "On it.", and has two agents at work: "alpha probe"
+    /// (a1) and "beta probe" (a2).
+    fn with_agents() -> Pane {
+        let account = crate::config::Account { name: "personal".into(), config_dir: Some("/nonexistent".into()), work: false };
+        let mut s = Session::new(account, "/tmp".into(), "true".into(), std::sync::Arc::new(|| {}));
+        s.agent_views = true;
+        s.sink = Some(Vec::new());
+        s.alive = true;
+        s.push(Block::new(Kind::User, "go"));
+        s.push(Block::new(Kind::Assistant, "On it."));
+        for (id, call, what) in [("a1", "call1", "alpha probe"), ("a2", "call2", "beta probe")] {
+            s.agents.system(
+                "task_started",
+                &json!({"task_id": id, "tool_use_id": call, "task_type": "local_agent", "description": what, "subagent_type": "general-purpose", "prompt": format!("Do the {what}.")}),
+            );
+        }
+        Pane::bare(s, std::sync::Arc::new(|| {}))
+    }
+
+    /// What `p` shows on a screen of 24 rows by 100.
+    fn drawn(p: &mut Pane) -> String {
+        let mut g = Grid::new(24, 100);
+        p.draw(&mut g, Instant::now());
+        screen(&g, 24, 100).join("\n")
+    }
+
+    #[test]
+    fn an_agents_chat_shows_only_its_own() {
+        let mut p = with_agents();
+        p.s.chat_mut(Some("a1")).push(Block::new(Kind::Assistant, "Looking at it now."));
+        let main = drawn(&mut p);
+        assert!(main.contains("On it.") && !main.contains("Looking at it now.") && !main.contains("esc: back"), "{main}");
+        p.show(Some("a1"));
+        assert_eq!(p.showing().map(|a| a.description.as_str()), Some("alpha probe"));
+        let its = drawn(&mut p);
+        assert!(its.contains("Do the alpha probe.") && its.contains("Looking at it now.") && !its.contains("On it."), "{its}");
+        // Whose it is, how it stands, and the way back, on the line over the input box.
+        let line = its.lines().find(|l| l.contains("alpha probe · running · ")).unwrap_or_else(|| panic!("{its}"));
+        assert!(line.contains("esc: back"), "{line}");
+        // What's typed and unread, and Claude's own words coming in, are the main chat's.
+        p.s.waiting.push(crate::session::Waiting { uuid: "u".into(), text: "and hurry".into(), images: Vec::new() });
+        assert!(!drawn(&mut p).contains("and hurry"));
+        p.show(None);
+        assert!(p.showing().is_none());
+        assert!(drawn(&mut p).contains("and hurry"));
+        // One that isn't there, or with the setting off: the main chat.
+        p.show(Some("a9"));
+        assert!(p.showing().is_none());
+        p.s.agent_views = false;
+        p.show(Some("a1"));
+        assert!(p.showing().is_none());
+    }
+
+    #[test]
+    fn each_chat_keeps_its_place() {
+        let mut p = with_agents();
+        for i in 0..60 {
+            p.s.push(Block::new(Kind::Assistant, format!("main line {i}")));
+            p.s.chat_mut(Some("a1")).push(Block::new(Kind::Assistant, format!("agent line {i}")));
+        }
+        let top = |p: &mut Pane| drawn(p).lines().find_map(|l| l.find(" line ").map(|_| l.trim().to_string())).unwrap();
+        drawn(&mut p);
+        p.scroll = 40;
+        p.expanded.insert(1);
+        let was = top(&mut p);
+        p.show(Some("a1"));
+        assert!(drawn(&mut p).contains("agent line 59"), "at its end, not where the main chat was");
+        assert!(p.expanded.is_empty());
+        p.scroll = 10;
+        let its = top(&mut p);
+        // More comes in both, and each is where it was.
+        p.s.push(Block::new(Kind::Assistant, "main line 60"));
+        p.s.chat_mut(Some("a1")).push(Block::new(Kind::Assistant, "agent line 60"));
+        p.show(None);
+        assert_eq!(top(&mut p), was);
+        assert!(p.expanded.contains(&1));
+        p.show(Some("a1"));
+        assert_eq!(top(&mut p), its);
+        // A note in the main chat is for when that's next shown: at its end.
+        p.note(Kind::Sys, "said meanwhile");
+        assert_eq!(top(&mut p), its);
+        p.show(None);
+        assert!(drawn(&mut p).contains("said meanwhile"));
+    }
+
+    #[test]
+    fn esc_leaves_an_agents_chat_and_the_turn_goes_on() {
+        let mut p = with_agents();
+        p.s.busy = true;
+        p.show(Some("a1"));
+        assert!(!drawn(&mut p).contains("to interrupt"), "Esc doesn't, here");
+        p.ed.paste("half a thought");
+        let stops = |p: &Pane| p.s.sink.as_ref().unwrap().iter().filter(|v| v["request"]["subtype"] == "interrupt").count();
+        // What's typed goes first (↑ brings it back), then the chat.
+        p.key(Key::Esc, Mods::default());
+        assert_eq!((p.ed.text(), p.showing().is_some(), stops(&p)), ("", true, 0));
+        p.key(Key::Esc, Mods::default());
+        assert_eq!((p.showing().is_some(), p.s.busy, stops(&p)), (false, true, 0));
+        assert!(drawn(&mut p).contains("to interrupt"));
+        p.key(Key::Esc, Mods::default());
+        assert_eq!((p.s.busy, stops(&p)), (false, 1));
+    }
+
+    #[test]
+    fn esc_leaves_an_agents_chat_with_vim_keys_too() {
+        let mut p = with_agents();
+        p.ed.set_vim(true);
+        p.show(Some("a1"));
+        let mut esc = || {
+            p.key(Key::Esc, Mods::default());
+            (p.ed.vim_mode(), p.showing().is_some())
+        };
+        // Out of insert mode first, then out of the chat.
+        assert_eq!([esc(), esc()], [(Some("NORMAL"), true), (Some("NORMAL"), false)]);
+    }
+
+    #[test]
+    fn the_way_back_is_said_only_when_esc_is_it() {
+        let mut p = with_agents();
+        p.show(Some("a1"));
+        let mut said = |set: fn(&mut Pane), unset: fn(&mut Pane)| {
+            set(&mut p);
+            let is = drawn(&mut p).contains("esc: back");
+            unset(&mut p);
+            assert!(drawn(&mut p).contains("esc: back"));
+            is
+        };
+        assert!(said(|_| (), |_| ()));
+        assert!(!said(|p| p.ed.set("half a thought"), |p| p.ed.clear()), "Esc clears it");
+        assert!(!said(|p| p.s.perm = Some(question("p1")), |p| p.s.perm = None), "Esc denies");
+        assert!(!said(|p| p.find = Some(Find::default()), |p| p.find = None), "Esc closes it");
+        assert!(!said(|p| p.rows_sel = Some(None), |p| p.rows_sel = None), "Esc leaves the rows");
+        assert!(!said(|p| p.ed.set_vim(true), |p| p.ed.set_vim(false)), "Esc ends insert mode");
+    }
+
+    /// Claude's question `id`, whether it can write a file.
+    fn question(id: &str) -> crate::protocol::PermissionRequest {
+        crate::protocol::PermissionRequest { request_id: id.into(), tool: "Write".into(), input: json!({"file_path": "c.txt"}), description: String::new(), suggestions: Vec::new(), agent: None }
+    }
+
+    #[test]
+    fn a_key_held_or_pressed_twice_answers_one_question() {
+        for (k, said) in [(Key::Enter, "allow"), (Key::Esc, "deny")] {
+            let mut p = with_agents();
+            p.s.perm = Some(question("p1"));
+            p.s.asks.push_back(question("p2"));
+            let answers = |p: &Pane| {
+                let sent = p.s.sink.iter().flatten().filter(|v| v["type"] == "control_response");
+                sent.map(|v| format!("{} {}", v["response"]["request_id"].as_str().unwrap(), v["response"]["response"]["behavior"].as_str().unwrap())).collect::<Vec<_>>()
+            };
+            // Held: it comes again and again. The next question hasn't been read yet.
+            for _ in 0..5 {
+                p.key(k, Mods::default());
+            }
+            assert_eq!(answers(&p), [format!("p1 {said}")]);
+            // Each of those starts the wait again.
+            p.next_up = p.next_up.map(|t| t - SAME_PRESS);
+            p.key(k, Mods::default());
+            assert_eq!(answers(&p), [format!("p1 {said}"), format!("p2 {said}")]);
+        }
+    }
+
+    #[test]
+    fn a_macros_line_is_for_claude_whatever_chat_is_shown() {
+        let mut p = with_agents();
+        p.show(Some("a1"));
+        p.run_line("run the tests");
+        assert!(p.showing().is_none() && p.s.agents.get("a1").unwrap().waiting.is_empty());
+        let sent = p.s.sink.iter().flatten().rfind(|v| v["type"] == "user").unwrap();
+        assert_eq!(sent["message"]["content"], "run the tests");
+    }
+
+    #[test]
+    fn a_note_made_while_an_agent_is_shown_is_said_there() {
+        let mut p = with_agents();
+        p.note(Kind::Sys, "said in main");
+        assert!(p.toast.is_none());
+        p.show(Some("a1"));
+        p.note(Kind::Error, "couldn't do it\nand why");
+        assert_eq!(p.toast.as_ref().map(|t| t.0.as_str()), Some("couldn't do it"));
+        assert_eq!(p.s.blocks.last().unwrap().text, "couldn't do it\nand why", "the whole of it's in the main chat");
+    }
+
+    #[test]
+    fn a_message_come_back_is_with_the_chat_it_was_for() {
+        /// What was sent last comes back unread.
+        fn back(p: &mut Pane) {
+            let w = p.s.waiting.pop().unwrap();
+            p.s.put_back.push((w.text, w.images));
+            p.pump();
+        }
+        let shown = |p: &Pane| (p.showing().map(|a| a.id.clone()), p.ed.text().to_string());
+        let mut p = with_agents();
+        p.s.busy = true;
+        // An agent's, while the main chat is shown; and Claude's, while an agent's is.
+        p.s.tell_agent("a1", "also check the docs");
+        back(&mut p);
+        assert_eq!(shown(&p), (Some("a1".into()), "also check the docs".into()));
+        p.ed.clear();
+        p.s.submit("and hurry", Vec::new());
+        back(&mut p);
+        assert_eq!(shown(&p), (None, "and hurry".into()));
+        // Something's typed already: it's for the chat that's shown.
+        p.show(Some("a2"));
+        p.s.tell_agent("a1", "also check the docs");
+        back(&mut p);
+        assert_eq!(shown(&p), (Some("a2".into()), "and hurry\nalso check the docs".into()));
+    }
+
+    #[test]
+    fn a_transcript_read_back_while_an_agent_is_shown_leaves_both_right() {
+        let mut p = with_agents();
+        p.front = Some(2);
+        drawn(&mut p);
+        p.expanded.insert(1);
+        p.show(Some("a1"));
+        drawn(&mut p);
+        let blocks = ["earlier", "and then", "go", "On it."].map(|t| Block::new(if t == "go" { Kind::User } else { Kind::Assistant }, t)).to_vec();
+        p.took_transcript(blocks, false);
+        assert_eq!(p.showing().map(|a| a.id.as_str()), Some("a1"));
+        assert!(p.expanded.is_empty() && drawn(&mut p).contains("Do the alpha probe."));
+        p.show(None);
+        assert_eq!(p.expanded.iter().copied().collect::<Vec<_>>(), [3], "“On it.”, where it is now");
+        let main = drawn(&mut p);
+        assert!(["earlier", "and then", "On it."].iter().all(|t| main.contains(t)), "{main}");
+    }
+
+    #[test]
+    fn find_and_copy_are_of_the_chat_shown() {
+        let mut p = with_agents();
+        p.s.chat_mut(Some("a1")).push(Block::new(Kind::Assistant, "A needle, and a needle."));
+        let found = |p: &mut Pane| {
+            p.find = Some(Find { query: "needle".into(), ..Find::default() });
+            drawn(p);
+            p.find.take().unwrap().hits.len()
+        };
+        assert_eq!(found(&mut p), 0);
+        let mut fx = Fx::default();
+        p.show(Some("a1"));
+        assert_eq!(found(&mut p), 2);
+        p.command("/copy", &mut fx);
+        assert_eq!(fx.copy.as_deref(), Some("A needle, and a needle."));
+        assert!(p.showing().is_some());
+        p.show(None);
+        p.command("/copy", &mut fx);
+        assert_eq!(fx.copy.as_deref(), Some("On it."));
+    }
+
+    #[test]
+    fn an_agent_gone_leaves_the_main_chat() {
+        let mut p = with_agents();
+        for off in [|p: &mut Pane| p.s.agents = Default::default(), |p: &mut Pane| p.s.agent_views = false] {
+            p = with_agents();
+            p.show(Some("a1"));
+            drawn(&mut p);
+            off(&mut p);
+            assert!(p.pump(), "drawn again");
+            assert!(p.showing().is_none() && drawn(&mut p).contains("On it."));
+        }
+        // Shown again, it starts afresh.
+        p.s.agent_views = true;
+        p.show(Some("a1"));
+        assert!(drawn(&mut p).contains("Do the alpha probe."));
+    }
+
+    #[test]
+    fn a_panel_in_an_agents_chat_takes_its_own_clicks() {
+        let mut p = with_agents();
+        let mut shown = Block::new(Kind::Result, "Shown.");
+        shown.tool = Some(crate::tree::TOOL.into());
+        shown.panel = Some(Arc::new(crate::panel::Panel::Tree(crate::tree::Tree::new(&json!({"nodes": ["one", "two"]})))));
+        p.s.chat_mut(Some("a1")).push(shown);
+        drawn(&mut p);
+        assert!(p.bands().is_empty());
+        p.show(Some("a1"));
+        drawn(&mut p);
+        // (A click names the block by its number, in the chat it was drawn from.)
+        let b = p.bands().first().expect("the panel's rows").block;
+        assert!(p.blocks()[b].panel.is_some());
+    }
+
+    /// The engine asked to `what` (a control request's subtype): the task each names.
+    fn asked_of(p: &Pane, what: &str) -> Vec<String> {
+        p.s.sink.iter().flatten().filter(|v| v["request"]["subtype"] == what).map(|v| v["request"]["task_id"].as_str().unwrap_or("").to_string()).collect()
+    }
+
+    fn task(id: &str, kind: &str, what: &str) -> crate::session::Task {
+        crate::session::Task { id: id.into(), kind: kind.into(), description: what.into(), started: 0 }
+    }
+
+    /// Agent `id` ended with `status`, 12 seconds in and `ago` seconds ago.
+    fn end_agent(p: &mut Pane, id: &str, status: &str, ago: i64) {
+        let now = crate::agents::now_ms();
+        p.s.agents.system("task_updated", &json!({"task_id": id, "patch": {"status": status, "end_time": now - ago * 1000}}));
+        let a = p.s.agents.list.iter_mut().find(|a| a.id == id).unwrap();
+        a.started = now - (ago + 12) * 1000;
+    }
+
+    #[test]
+    fn tasks_enter_goes_to_the_agent() {
+        let mut p = with_agents();
+        p.s.tasks = vec![task("b1", "local_bash", "Run the tests"), task("a1", "local_agent", "alpha probe"), task("a2", "local_agent", "beta probe")];
+        p.command("/tasks", &mut Fx::default());
+        p.key(Key::Down, Mods::default());
+        p.key(Key::Enter, Mods::default());
+        assert_eq!(p.showing().map(|a| a.id.as_str()), Some("a1"));
+        assert!(p.overlay.is_none() && asked_of(&p, "get_task_output").is_empty());
+    }
+
+    #[test]
+    fn tasks_enter_on_a_shell_still_shows_its_output() {
+        let mut p = with_agents();
+        p.s.tasks = vec![task("b1", "local_bash", "Run the tests")];
+        p.show(Some("a1"));
+        p.command("/tasks", &mut Fx::default());
+        p.key(Key::Enter, Mods::default());
+        assert_eq!(asked_of(&p, "get_task_output"), ["b1"]);
+        assert!(p.showing().is_none(), "it comes as a note in the main chat");
+    }
+
+    #[test]
+    fn tasks_lists_ended_agents_after_running_work() {
+        let labels = |p: &Pane| match &p.overlay {
+            Some(Overlay::Choice { items, .. }) => items.iter().map(|(l, _)| l.clone()).collect::<Vec<_>>(),
+            _ => Vec::new(),
+        };
+        let mut p = with_agents();
+        p.s.tasks = vec![task("b1", "local_bash", "Run the tests")];
+        end_agent(&mut p, "a1", "failed", 90);
+        // (Claude waits for beta: it's no background task, but it can be gone to.)
+        p.command("/tasks", &mut Fx::default());
+        let is = labels(&p);
+        assert_eq!((is.len(), is[0].as_str(), is[2].as_str()), (3, "Run the tests · shell", "alpha probe · agent · failed · 12.0s"));
+        assert!(is[1].starts_with("beta probe · agent · "), "{is:?}");
+        // The latest to end first; and with nothing else, the list is of them.
+        p.s.tasks.clear();
+        end_agent(&mut p, "a2", "completed", 60);
+        p.command("/tasks", &mut Fx::default());
+        assert_eq!(labels(&p), ["beta probe · agent · finished · 12.0s", "alpha probe · agent · failed · 12.0s"]);
+        // There's nothing to stop.
+        p.key(Key::Del, Mods::default());
+        assert!(p.overlay.is_some() && asked_of(&p, "stop_task").is_empty());
+        p.key(Key::Enter, Mods::default());
+        assert_eq!(p.showing().map(|a| a.id.as_str()), Some("a2"));
+    }
+
+    #[test]
+    fn with_agent_views_off_tasks_says_where_to_turn_it_on() {
+        let mut p = with_agents();
+        p.s.agent_views = false;
+        end_agent(&mut p, "a2", "completed", 60);
+        p.s.tasks = vec![task("a1", "local_agent", "alpha probe")];
+        p.command("/tasks", &mut Fx::default());
+        assert!(matches!(&p.overlay, Some(Overlay::Choice { items, .. }) if items.len() == 1), "what's running, as before");
+        p.key(Key::Enter, Mods::default());
+        assert!(p.showing().is_none() && asked_of(&p, "get_task_output").is_empty());
+        assert!(p.s.blocks.last().unwrap().text.contains("Settings › Behaviour"));
+    }
+
+    #[test]
+    fn down_on_an_empty_prompt_goes_to_the_agents() {
+        let mut p = with_agents();
+        let main = drawn(&mut p);
+        assert!(["● main", "○ alpha probe", "○ beta probe"].iter().all(|r| main.contains(r)), "{main}");
+        let keys = |p: &mut Pane, ks: &[Key]| ks.iter().for_each(|k| _ = p.key(*k, Mods::default()));
+        keys(&mut p, &[Key::Down, Key::Down, Key::Enter]);
+        assert_eq!(p.showing().map(|a| a.id.as_str()), Some("a1"));
+        assert!(p.rows_sel.is_none() && drawn(&mut p).contains("● alpha probe"));
+        // Up from the first is the prompt again; so is Esc, which leaves no chat then.
+        keys(&mut p, &[Key::Down, Key::Up]);
+        assert!(p.rows_sel.is_none());
+        keys(&mut p, &[Key::Down, Key::Esc]);
+        assert!(p.rows_sel.is_none() && p.showing().is_some());
+        // Del stops an agent at work, and is nothing for the main chat or one that ended.
+        end_agent(&mut p, "a2", "completed", 1);
+        keys(&mut p, &[Key::Down, Key::Del, Key::Down, Key::Del, Key::Down, Key::Del, Key::Down]);
+        assert_eq!(asked_of(&p, "stop_task"), ["a1"]);
+        assert_eq!(p.rows_sel, Some(Some("a2".into())), "the last one's the last");
+        // Enter on the first: the main chat.
+        keys(&mut p, &[Key::Up, Key::Up, Key::Enter]);
+        assert!(p.showing().is_none());
+    }
+
+    #[test]
+    fn down_while_going_through_history_stays_there() {
+        let mut p = with_agents();
+        p.ed.load_history(vec!["one".into(), "two".into()]);
+        drawn(&mut p);
+        let mut at = |k: Key| {
+            p.key(k, Mods::default());
+            (p.ed.text().to_string(), p.rows_sel.is_some())
+        };
+        assert_eq!([Key::Up, Key::Up, Key::Down, Key::Down].map(&mut at), [("two", false), ("one", false), ("two", false), ("", false)].map(|(t, r)| (t.to_string(), r)));
+        assert_eq!(at(Key::Down), (String::new(), true), "past the newest: the rows");
+    }
+
+    #[test]
+    fn a_click_on_a_row_shows_that_chat() {
+        let mut p = with_agents();
+        let row = |p: &mut Pane, what: &str| drawn(p).lines().position(|l| l.contains(what)).unwrap() as i32;
+        let y = row(&mut p, "○ beta probe");
+        assert!(matches!(p.pointer(y, 6), Pointer::Hand));
+        p.mouse(Mouse::Press { clicks: 1 }, y, 6);
+        assert_eq!(p.showing().map(|a| a.id.as_str()), Some("a2"));
+        let y = row(&mut p, "○ main");
+        p.mouse(Mouse::Press { clicks: 1 }, y, 6);
+        assert!(p.showing().is_none());
+    }
+
+    #[test]
+    fn typing_on_the_rows_goes_to_the_prompt() {
+        let mut p = with_agents();
+        drawn(&mut p);
+        p.key(Key::Down, Mods::default());
+        p.text("hi");
+        assert_eq!((p.ed.text(), p.rows_sel.is_none()), ("hi", true));
+        // With something typed, ↓ is the box's.
+        p.key(Key::Down, Mods::default());
+        assert!(p.rows_sel.is_none());
+    }
+
+    #[test]
+    fn the_rows_give_way_in_a_short_window_and_to_questions() {
+        let mut p = with_agents();
+        let mut g = Grid::new(15, 100);
+        p.draw(&mut g, Instant::now());
+        assert!(!screen(&g, 15, 100).join("\n").contains("beta probe"));
+        p.key(Key::Down, Mods::default());
+        assert!(p.rows_sel.is_none(), "nothing to go to");
+        assert!(drawn(&mut p).contains("beta probe"));
+        p.key(Key::Down, Mods::default());
+        p.s.perm = Some(crate::protocol::PermissionRequest {
+            request_id: "p1".into(),
+            tool: "Write".into(),
+            input: json!({"file_path": "c.txt"}),
+            description: String::new(),
+            suggestions: Vec::new(),
+            agent: None,
+        });
+        assert!(!drawn(&mut p).contains("beta probe") && p.rows_sel.is_none());
+    }
+
+    #[test]
+    fn more_agents_than_rows_scroll() {
+        let mut p = with_agents();
+        for i in 3..13 {
+            p.s.agents.system("task_started", &json!({"task_id": format!("a{i}"), "tool_use_id": format!("call{i}"), "task_type": "local_agent", "description": format!("probe {i}")}));
+        }
+        // Four rows of thirteen on a screen of 24.
+        let s = drawn(&mut p);
+        assert!(s.contains("● main") && s.contains("probe 3") && !s.contains("probe 4") && s.contains("+9 more"), "{s}");
+        for _ in 0..13 {
+            p.key(Key::Down, Mods::default());
+        }
+        let s = drawn(&mut p);
+        assert!(s.contains("probe 12") && !s.contains("● main") && s.contains("+9 more"), "{s}");
+        // The chat shown is in view when the keyboard isn't there.
+        p.key(Key::Enter, Mods::default());
+        assert!(drawn(&mut p).contains("● probe 12"));
+    }
+
+    #[test]
+    fn with_agent_views_off_the_screen_is_as_it_was() {
+        let mut with = with_agents();
+        with.s.agent_views = false;
+        let mut without = with_agents();
+        without.s.agents = Default::default();
+        assert_eq!(drawn(&mut with), drawn(&mut without));
+        assert!(!with.agents_tick());
+        with.key(Key::Down, Mods::default());
+        assert!(with.rows_sel.is_none());
+    }
+
+    #[test]
+    fn the_rows_times_go_on_while_nothing_else_happens() {
+        let mut p = with_agents();
+        p.agents_tick();
+        assert!(!p.agents_tick());
+        p.s.agents.list[0].started -= 1000;
+        assert!(p.agents_tick(), "a second more");
+        // Ended and gone from the rows: drawn once more, then still.
+        for id in ["a1", "a2"] {
+            end_agent(&mut p, id, "completed", 31);
+        }
+        assert!(p.agents_tick() && !p.agents_tick());
+    }
+
+    #[test]
+    fn typing_in_an_agents_chat_messages_it() {
+        let mut p = with_agents();
+        p.show(Some("a1"));
+        assert!(drawn(&mut p).contains("message alpha probe"), "{}", drawn(&mut p));
+        p.text("also check the docs");
+        p.key(Key::Enter, Mods::default());
+        assert_eq!(p.s.agents.get("a1").unwrap().waiting[0].text, "also check the docs");
+        assert!(p.ed.is_empty() && p.showing().is_some());
+        // It's in the agent's chat; the main one has what Claude was asked.
+        assert!(drawn(&mut p).contains("also check the docs"));
+        assert!(p.s.blocks.last().unwrap().text.starts_with("I'm looking at your agent"));
+        // With no engine: said in the main chat, as for any message.
+        p.s.alive = false;
+        p.text("hello?");
+        p.key(Key::Enter, Mods::default());
+        assert!(p.showing().is_none() && p.s.blocks.last().unwrap().text.contains("no engine"));
+    }
+
+    #[test]
+    fn commands_in_an_agents_chat_are_the_conversations() {
+        let mut p = with_agents();
+        for line in ["/cost", "!true", "/an-engines-own"] {
+            p.show(Some("a1"));
+            assert!(p.showing().is_some());
+            p.text(line);
+            p.menu = None;
+            p.key(Key::Enter, Mods::default());
+            assert!(p.showing().is_none(), "{line}: what it says is in the main chat");
+            assert!(p.s.agents.get("a1").unwrap().waiting.is_empty(), "{line}");
+            p.s.busy = false;
+        }
+    }
+
+    #[test]
+    fn a_picture_for_an_agent_stays_in_the_box() {
+        let mut p = with_agents();
+        p.show(Some("a1"));
+        p.images.push(Image { media_type: "image/png".into(), data: "AAAA".into() });
+        p.ed.paste("[Image #1] like this");
+        p.key(Key::Enter, Mods::default());
+        assert_eq!((p.ed.text(), p.images.len()), ("[Image #1] like this", 1));
+        assert!(p.toast.as_ref().is_some_and(|(t, _)| t.contains("Pictures")));
+        assert!(p.s.agents.get("a1").unwrap().waiting.is_empty() && p.s.sink.as_ref().unwrap().is_empty());
+    }
+
+    #[test]
+    fn claudes_guess_at_whats_next_is_for_the_main_chat() {
+        let mut p = with_agents();
+        p.s.suggestion = Some("commit it".into());
+        p.show(Some("a1"));
+        assert!(!drawn(&mut p).contains("commit it"));
+        p.key(Key::Tab, Mods::default());
+        assert!(p.ed.is_empty());
+        p.show(None);
+        assert!(drawn(&mut p).contains("commit it"));
     }
 
     #[test]

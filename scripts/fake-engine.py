@@ -6,6 +6,10 @@ picks a scene by its first word:
   ask    two questions (a single choice with a preview, and a multi-select)
   ask1   one question
   tasks  a background shell task that keeps running, then a hook's output
+  agents two agents at work in the background over FAKE_SLOW seconds, one of which starts an agent
+         of its own and asks to write a file; what they say is sent only to a client that asked for
+         it (forwardSubagentText), as the real one does. A message for one, as Crud-Code words
+         it, is passed on
   slow   a command that runs FAKE_SLOW seconds (2 by default)
   quiet  a few words, then nothing for FAKE_SLOW seconds with no tool running (a stalled model)
   stream a long Markdown reply streamed a few words at a time over FAKE_SLOW seconds (as a real
@@ -345,6 +349,133 @@ MCP = [
 ]
 
 
+# The "agents" scene: the agents at work, by id (as background_tasks_changed lists them), and
+# every one there was.
+AGENTS = {}
+AGENTS_ALL = {}
+# The client asked for what agents say (initialize's forwardSubagentText), not only their tools.
+AGENTS_TEXT = {"on": False}
+# Permission an agent waits for: request id → what gets the answer.
+AGENT_ASKS = {}
+
+
+def now():
+    t = time.time()
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(t)) + f".{int(t * 1000) % 1000:03d}Z"
+
+
+class FakeAgent:
+    """One of Claude's agents, as the engine tells of it."""
+
+    def __init__(self, what, under=None):
+        self.id, self.call, self.what, self.under = "a" + uuid.uuid4().hex[:16], "toolu_fake_" + uuid.uuid4().hex[:8], what, under
+        self.began = time.time()
+        AGENTS_ALL[self.id] = self
+
+    def message(self, kind, content):
+        out({"type": kind, "uuid": str(uuid.uuid4()), "session_id": SESSION, "parent_tool_use_id": self.call, "agent_id": self.id, "message": {"role": kind, "content": content}})
+
+    def start(self, prompt, call=None):
+        """Started by the call shown (another one than its first, when it's sent a message)."""
+        call = call or self.call
+        self.began = time.time()
+        AGENTS[self.id] = {"task_id": self.id, "task_type": "local_agent", "subagent_type": "general-purpose", "description": self.what, "start_time": int(self.began * 1000)}
+        system("background_tasks_changed", tasks=list(AGENTS.values()))
+        kw = {"parent_task_id": self.under.id} if self.under else {}
+        system("task_started", task_id=self.id, tool_use_id=call, description=self.what, subagent_type="general-purpose", is_backgrounded=True,
+               spawn_depth=2 if self.under else 1, task_type="local_agent", prompt=prompt, written_at=now(), **kw)
+
+    def says(self, text):
+        if AGENTS_TEXT["on"]:
+            self.message("assistant", [{"type": "text", "text": text}])
+
+    def runs(self, name, given, got, doing, ask=False, wait=0.0, tid=None):
+        """A tool call, what it's doing as the task's progress, and its result `wait` seconds on."""
+        tid = tid or "toolu_fake_" + uuid.uuid4().hex[:8]
+        self.message("assistant", [{"type": "tool_use", "id": tid, "name": name, "input": given}])
+        system("task_progress", task_id=self.id, tool_use_id=self.call, description=doing, last_tool_name=name, written_at=now())
+        no = False
+        if ask:
+            rid, answer = "fake-" + uuid.uuid4().hex[:6], threading.Event()
+            AGENT_ASKS[rid] = said = {"answer": answer}
+            out({"type": "control_request", "request_id": rid, "request": {"subtype": "can_use_tool", "tool_name": name, "input": given, "tool_use_id": tid, "agent_id": self.id}})
+            answer.wait()
+            no = said.get("behavior") != "allow"
+        time.sleep(wait)
+        self.message("user", [{"type": "tool_result", "tool_use_id": tid, "content": "Denied by user" if no else got, "is_error": no}])
+
+    def ends(self, report):
+        """Its report to whoever started it, and its end; Claude reads the report as a turn."""
+        tid = "toolu_fake_" + uuid.uuid4().hex[:8]
+        self.message("assistant", [{"type": "tool_use", "id": tid, "name": "SubagentHandback", "input": {"message": report}}])
+        self.message("user", [{"type": "tool_result", "tool_use_id": tid, "content": "Report delivered."}])
+        AGENTS.pop(self.id, None)
+        system("task_updated", task_id=self.id, patch={"status": "completed", "end_time": int(time.time() * 1000)}, written_at=now())
+        system("task_notification", task_id=self.id, tool_use_id=self.call, description=self.what, status="completed",
+               summary="This agent's report was delivered to you as a message.", usage={"duration_ms": int((time.time() - self.began) * 1000)}, written_at=now())
+        system("background_tasks_changed", tasks=list(AGENTS.values()))
+        if not self.under:
+            out({"type": "user", "isReplay": True, "uuid": str(uuid.uuid4()), "session_id": SESSION, "parent_tool_use_id": None,
+                 "origin": {"kind": "peer", "from": self.id, "senderTaskId": self.id, "handback": True, "handbackReportText": report, "name": self.what, "body": "[Subagent hand-back] " + report},
+                 "message": {"role": "user", "content": report}})
+            out({"type": "stream_event", "session_id": SESSION, "event": {"type": "message_start", "message": {}}, "parent_tool_use_id": None})
+            assistant([{"type": "text", "text": f"“{self.what}” is back: {report}"}])
+            result("done")
+
+
+def agents_turn(home):
+    """The "agents" turn: two started in the background, and the turn ends; they go on."""
+    a, b = FakeAgent("Find the callers"), FakeAgent("Write the test")
+    asked = {a: "Find every caller of parse_iso.", b: "Write a test for parse_iso."}
+    for x, prompt in asked.items():
+        assistant([{"type": "tool_use", "id": x.call, "name": "Agent", "input": {"description": x.what, "subagent_type": "general-purpose", "prompt": prompt, "run_in_background": True}}])
+        x.start(prompt)
+        out({"type": "user", "session_id": SESSION, "parent_tool_use_id": None, "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": x.call, "content": f"Async agent launched successfully.\nagentId: {x.id}"}]}})
+    assistant([{"type": "text", "text": "Two agents are on it; I'll tell you what they find."}])
+    result("done")
+    step = float(os.environ.get("FAKE_SLOW", "2")) / 4
+
+    def callers():
+        a.says("I'll search the sources first.")
+        a.runs("Bash", {"command": "grep -rn parse_iso src", "description": "Find parse_iso"}, "src/protocol.rs:72:pub fn parse_iso\nsrc/history.rs:311: parse_iso(at)", "Running grep -rn parse_iso src", wait=step)
+        c = FakeAgent("Read history.rs", under=a)
+        a.runs("Agent", {"description": c.what, "prompt": "Read src/history.rs."}, "Async agent launched successfully.", "Read history.rs", tid=c.call)
+        c.start("Read src/history.rs.")
+        c.runs("Bash", {"command": "wc -l src/history.rs"}, "1702 src/history.rs", "Running wc -l src/history.rs", wait=step)
+        c.ends("It parses each message's time.")
+        a.says("One caller: **src/history.rs**, for a message's time.")
+        a.ends("One caller, in src/history.rs.")
+
+    def test():
+        b.says("The test goes beside the function.")
+        b.runs("Write", {"file_path": home + "/parse_test.rs", "content": "#[test]\nfn iso() {}\n"}, "File created successfully.", "Writing parse_test.rs", ask=True, wait=step)
+        b.ends("The test is written.")
+
+    for f in (callers, test):
+        threading.Thread(target=f, daemon=True).start()
+
+
+def pass_on(text):
+    """A message for an agent, that Claude passes on with SendMessage: one at work answers, one
+    that ended starts again with it."""
+    x = next((a for i, a in AGENTS_ALL.items() if f"({i})" in text), None)
+    said = text.split("\n\n", 1)[-1]
+    if not x:
+        assistant([{"type": "text", "text": "There's no such agent."}])
+        result("done")
+        return
+    tid, again = "toolu_fake_" + uuid.uuid4().hex[:8], x.id not in AGENTS
+    assistant([{"type": "tool_use", "id": tid, "name": "SendMessage", "input": {"to": x.id, "summary": "from the user", "message": said}}])
+    if again:
+        x.start(said, call=tid)
+    out({"type": "user", "session_id": SESSION, "parent_tool_use_id": None, "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tid, "content": "Message sent."}]}})
+    assistant([{"type": "text", "text": "Passed on."}])
+    result("done")
+    x.says(f"Got it: {said}")
+    if again:
+        threading.Timer(float(os.environ.get("FAKE_SLOW", "2")) / 4, x.ends, ["Done that too."]).start()
+
+
 def main():
     pending = {}
     tokens = 0
@@ -373,6 +504,7 @@ def main():
             sub = m["request"].get("subtype")
             if sub == "initialize":
                 import os
+                AGENTS_TEXT["on"] = m["request"].get("forwardSubagentText") is True
                 ok(m["request_id"], {"commands": [], "models": [], "account": {"subscriptionType": os.environ.get("FAKE_PLAN", "Claude Max")}, "claude_code_version": "fake",
                                      "remote_control_available": rc_available(), "remote_control_auto_enable": os.environ.get("FAKE_RC_AUTO") == "1"})
             elif sub == "remote_control":
@@ -459,6 +591,11 @@ def main():
                 assistant([{"type": "text", "text": "It's shown above."}])
                 result("done")
                 continue
+            said = AGENT_ASKS.pop(r.get("request_id"), None)
+            if said:
+                said["behavior"] = r.get("response", {}).get("behavior")
+                said["answer"].set()
+                continue
             tid = pending.pop(r.get("request_id"), None)
             if tid:
                 answered(tid, r.get("response", {}))
@@ -478,6 +615,11 @@ def main():
                 ask(QUESTIONS[:1], pending)
             elif word == "tasks":
                 tasks()
+            elif word == "agents":
+                agents_turn(os.getcwd())
+            elif text.startswith("I'm looking at your agent"):
+                out({"type": "user", "session_id": SESSION, "isReplay": True, "uuid": m.get("uuid"), "message": m["message"]})
+                pass_on(text)
             elif word == "limit":
                 import time as _t
                 out({"type": "rate_limit_event", "session_id": SESSION, "rate_limit_info": {"status": "rejected", "resetsAt": int(_t.time()) + 7200, "rateLimitType": "five_hour"}})
