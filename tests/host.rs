@@ -782,3 +782,53 @@ fn a_window_opened_late_has_its_agents_chats() {
         assert_eq!(did("text"), what != "Read history.rs", "{what}: what it says");
     }
 }
+
+/// A tab's log entries in a line from its host (a log event, or an attach's answer).
+fn entries(v: &Value, tab: u64) -> Vec<Value> {
+    if v["ev"] == "log" && v["tab"].as_u64() != Some(tab) {
+        return Vec::new();
+    }
+    v["lines"].as_array().cloned().unwrap_or_default()
+}
+
+/// A conversation another program has (a Claude Code in a terminal): a host tab resumed on it
+/// follows it rather than starting a second Claude on it, its windows sent what it says as
+/// it's written, and once that program ends the tab carries on with it.
+#[test]
+fn a_conversation_running_elsewhere_is_followed_not_run_twice() {
+    let Some(mut rig) = Rig::new("elsewhere") else { return };
+    let out = Command::new("sh").args(["-c", "sleep 60 >/dev/null 2>&1 & echo $!"]).output().unwrap();
+    let pid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+    let home = rig.root.join("home");
+    std::fs::create_dir_all(home.join(".claude/sessions")).unwrap();
+    std::fs::write(home.join(format!(".claude/sessions/{pid}.json")), json!({"pid": pid, "sessionId": "abc", "entrypoint": "cli", "kind": "interactive"}).to_string()).unwrap();
+    rig.start();
+    let (mut w, _) = rig.window();
+    let tab = w.ask(json!({"op": "new", "account": "", "cwd": rig.proj, "resume": "abc"}))["tab"].as_u64().unwrap();
+    let log = w.ask(json!({"op": "attach", "tab": tab, "from": 0}));
+    let watching = |v: &Value| entries(v, tab).iter().any(|e| e["watch"]["pid"].as_u64() == Some(pid as u64));
+    if !watching(&log) {
+        w.until("it said it's following", watching);
+    }
+    let t = w.tabs().into_iter().find(|t| t["tab"] == tab).unwrap();
+    assert!(t["pid"].as_u64().is_none_or(|p| p == 0), "no engine of its own: {t}");
+    // What it says next, sent as it's written.
+    let saved = std::fs::read_dir(home.join(".claude/projects")).unwrap().next().unwrap().unwrap().path().join("abc.jsonl");
+    let said = json!({"type": "assistant", "uuid": "a2", "parentUuid": "a1", "message": {"role": "assistant", "content": [{"type": "text", "text": "and more"}]}});
+    let mut f = std::fs::OpenOptions::new().append(true).open(&saved).unwrap();
+    f.write_all(format!("{said}\n").as_bytes()).unwrap();
+    w.until("the line it wrote", |v| entries(v, tab).iter().any(|e| e["w"].as_array().is_some_and(|w| w.iter().any(|l| l[1].as_str().is_some_and(|s| s.contains("and more"))))));
+    // It ends there: following stops and the tab's engine starts on it.
+    let _ = Command::new("kill").arg(pid.to_string()).status();
+    w.until("following stopped", |v| entries(v, tab).iter().any(|e| e.get("watch").is_some_and(Value::is_null)));
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let t = w.tabs().into_iter().find(|t| t["tab"] == tab).unwrap();
+        if t["pid"].as_u64().is_some_and(|p| p > 0) {
+            assert_eq!(t["session"], "abc");
+            break;
+        }
+        assert!(std::time::Instant::now() < end, "its engine started: {t}");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}

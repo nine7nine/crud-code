@@ -955,6 +955,7 @@ impl Host {
                 // What it said so far (its title, for windows that open it later): read off the
                 // loop, put in front once it's in.
                 Some(id) => {
+                    s.follow_from = hist.as_ref().map(|h| h.1);
                     s.resume(id, false, Vec::new());
                     if let Some(path) = st.map(|st| st.path) {
                         let (tx, wake) = (self.tx.clone(), self.wake.clone());
@@ -1075,6 +1076,8 @@ impl Host {
         // (Its handoffs are handed over here, where it runs: `pump`.)
         s.log = Some(Vec::new());
         s.resume_at = resume_at;
+        // (Running in another program here: followed from where the history windows get ends.)
+        s.follow_from = hist.as_ref().map(|h| h.1);
         match making {
             Some((top, name, path)) => s.start_making_worktree(&top, &name, &path),
             None => s.start(resume, fork),
@@ -1794,6 +1797,10 @@ impl Remote {
             r.last = n;
             let ev = if let Some(o) = e.get("o") {
                 Ev::Line(o.clone())
+            } else if let Some(w) = e.get("watch") {
+                Ev::Watch(w.as_object().map(|o| (o.get("pid").and_then(Value::as_u64).unwrap_or(0) as u32, o.get("what").and_then(Value::as_str).unwrap_or("elsewhere").to_string())))
+            } else if let Some(w) = e.get("w").and_then(Value::as_array) {
+                Ev::Followed(w.iter().filter_map(|x| Some((x[0].as_u64()?, x[1].as_str()?.as_bytes().to_vec()))).collect())
             } else if let Some(i) = e.get("i") {
                 if e["by"].as_u64().is_some_and(|b| mine.contains(&b)) {
                     continue;

@@ -152,6 +152,11 @@ pub enum Ev {
     Sent(Value),
     /// A host tab's engine started again.
     Restart,
+    /// A host tab's conversation is running in another program there, followed (its process,
+    /// and where it runs), or no longer (None).
+    Watch(Option<(u32, String)>),
+    /// The lines a host tab follows (each with where it starts in the transcript).
+    Followed(Vec<(u64, Vec<u8>)>),
     /// Another window put a host tab on another conversation: what's shown goes, and the
     /// history is read again.
     Switched,

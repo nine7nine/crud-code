@@ -477,8 +477,13 @@ fn tail_of(path: &Path, tail: u64, least: u64) -> Option<Vec<Block>> {
 
 /// The blocks of the transcript's lines from byte `from` (a line's start) on.
 fn load_from(path: &Path, from: u64) -> Vec<Block> {
+    loader_from(path, from).0.blocks
+}
+
+/// load_from's loader, as it was at the end, and where the last whole line read ends.
+fn loader_from(path: &Path, from: u64) -> (Loader, u64) {
     // Read and parsed in pieces at once; then, in file order, the chain of messages and the blocks.
-    let (pieces, _) = in_pieces(path, from, read_entry);
+    let (pieces, end) = in_pieces(path, from, read_entry);
     let mut kept: Vec<(u64, Value)> = Vec::new();
     let mut parents: HashMap<String, Option<String>> = HashMap::new();
     let mut leaf: Option<String> = None;
@@ -514,7 +519,77 @@ fn load_from(path: &Path, from: u64) -> Vec<Block> {
         l.at = at;
         l.entry(&v);
     }
-    l.blocks
+    (l, end)
+}
+
+/// A transcript followed as it grows, as a conversation running in another program is: the
+/// lines added since it was last read, as the blocks they make (carrying on from those before).
+pub struct Follower {
+    l: Loader,
+    /// Where the next read starts: after the last whole line read.
+    pub at: u64,
+}
+
+impl Follower {
+    /// The transcript read whole now (its blocks), to be followed from its end. Off the window's
+    /// thread: a long one takes a while.
+    pub fn start(path: &Path) -> (Vec<Block>, Follower) {
+        let (mut l, at) = loader_from(path, 0);
+        let blocks = std::mem::take(&mut l.blocks);
+        (blocks, Follower { l, at })
+    }
+
+    /// One that follows the transcript at `path` (None: lines handed to it from elsewhere, whose
+    /// pictures can't be read back) from byte `at`, what's before it shown already (`before`:
+    /// what its tool calls were, for their results).
+    pub fn from(path: Option<&Path>, at: u64, before: &[Block]) -> Follower {
+        let mut l = Loader { path: path.map(Arc::from), ..Loader::default() };
+        l.tools = before.iter().filter(|b| b.kind == Kind::Tool).filter_map(|b| Some((b.tool_use_id.clone()?, b.tool.clone()?))).collect();
+        Follower { l, at }
+    }
+
+    /// Whole lines that were added, each with where it starts: the blocks they make.
+    pub fn take(&mut self, lines: &[(u64, Vec<u8>)]) -> Vec<Block> {
+        let mut items = Vec::new();
+        for (at, line) in lines {
+            read_entry(&mut items, *at, line);
+            self.at = self.at.max(at + line.len() as u64 + 1);
+        }
+        for item in items {
+            if let Item::Entry { at, v: Some(v), .. } = item {
+                self.l.at = at;
+                self.l.entry(&v);
+            }
+        }
+        std::mem::take(&mut self.l.blocks)
+    }
+
+    /// The whole lines the file at `path` has from byte `at` on (at most about `most` bytes of
+    /// them, and always one), each with where it starts. A line still being written waits.
+    pub fn read_new(path: &Path, at: u64, most: u64) -> Vec<(u64, Vec<u8>)> {
+        let Ok(mut f) = File::open(path) else { return Vec::new() };
+        if f.seek(SeekFrom::Start(at)).is_err() {
+            return Vec::new();
+        }
+        let mut r = BufReader::new(f);
+        let (mut out, mut pos, mut got) = (Vec::new(), at, 0u64);
+        loop {
+            let mut line = Vec::new();
+            match r.read_until(b'\n', &mut line) {
+                Ok(n) if n > 0 && line.last() == Some(&b'\n') => {
+                    line.pop();
+                    out.push((pos, line));
+                    pos += n as u64;
+                    got += n as u64;
+                    if got >= most {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        out
+    }
 }
 
 /// A transcript line, as loading needs it.

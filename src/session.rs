@@ -99,6 +99,85 @@ fn first_line(t: &str) -> String {
     if l.chars().count() > 140 { format!("{}…", l.chars().take(139).collect::<String>()) } else { l.to_string() }
 }
 
+/// A conversation running in another program, as a tab follows it.
+pub struct Watch {
+    pub pid: u32,
+    /// Where: "in a terminal", "in another program".
+    pub what: String,
+    /// What the thread reading its transcript brings (a window's tab, or a host's).
+    rx: Option<std::sync::mpsc::Receiver<Followed>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// A host tab's window: what the lines its host sends make.
+    follower: Option<crate::history::Follower>,
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// What following a transcript brings.
+enum Followed {
+    /// All it holds, as it begins.
+    Whole(Vec<Block>),
+    /// What was added since.
+    Blocks(Vec<Block>),
+    /// What was added, as its lines (each with where it starts), for a host's windows.
+    Lines(Vec<(u64, Vec<u8>)>),
+    /// The program running it ended.
+    Ended,
+}
+
+/// How often a transcript followed is looked at again.
+const FOLLOW_EVERY: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// Follow the transcript at `path` (from byte `from`, else from its start, read whole first)
+/// while process `pid` runs: what it makes, or its lines (`lines_only`), down `tx`.
+fn follow(path: &std::path::Path, from: Option<u64>, lines_only: bool, pid: u32, stop: &std::sync::atomic::AtomicBool, tx: &std::sync::mpsc::Sender<Followed>, wake: &Waker) {
+    use std::sync::atomic::Ordering;
+    let send = |f: Followed| {
+        let ok = tx.send(f).is_ok();
+        wake();
+        ok
+    };
+    let (mut follower, mut at) = match from {
+        Some(at) => (None, at),
+        None if lines_only => (None, std::fs::metadata(path).map_or(0, |m| m.len())),
+        None => {
+            let (blocks, f) = crate::history::Follower::start(path);
+            let at = f.at;
+            if !send(Followed::Whole(blocks)) {
+                return;
+            }
+            (Some(f), at)
+        }
+    };
+    loop {
+        // (Its last lines once it has ended too.)
+        let running = crate::running::running(pid);
+        let lines = crate::history::Follower::read_new(path, at, 4 << 20);
+        if let Some((last, line)) = lines.last() {
+            at = last + line.len() as u64 + 1;
+            let f = match follower.as_mut() {
+                Some(f) => Followed::Blocks(f.take(&lines)),
+                None => Followed::Lines(lines),
+            };
+            if !send(f) {
+                return;
+            }
+        }
+        if !running {
+            send(Followed::Ended);
+            return;
+        }
+        std::thread::sleep(FOLLOW_EVERY);
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+    }
+}
+
 /// A permission request in the footer.
 fn ask_word(p: &PermissionRequest) -> &'static str {
     match p.tool.as_str() {
@@ -721,6 +800,13 @@ pub struct Session {
     pub door: Option<crate::door::Door>,
     /// Why the engine may not start (a work account that should be sandboxed, without bwrap).
     pub blocked: Option<String>,
+    /// Its conversation is running in another program: followed here as it goes, never a
+    /// second engine on it (`start` finds so). It ends when that program does, and the tab
+    /// carries on with it.
+    pub watching: Option<Watch>,
+    /// A host's tab resumed: where its history (sent to windows on its own) ends, for following
+    /// to start there.
+    pub follow_from: Option<u64>,
     sandbox_said: bool,
     /// `ask_work` and `ask_scratch` calls for the window to handle.
     pub mcp_calls: Vec<McpCall>,
@@ -884,6 +970,8 @@ impl Session {
             sandbox: None,
             door: None,
             blocked: None,
+            watching: None,
+            follow_from: None,
             sandbox_said: false,
             mcp_calls: Vec::new(),
             engine_gen: 0,
@@ -985,6 +1073,11 @@ impl Session {
 
     /// The host: a line a window sent, to the engine as it is (and in the log as theirs).
     pub fn forward(&mut self, v: Value, by: u64) {
+        // (A message, as its conversation runs in another program: it doesn't go, and the tab
+        // follows that instead; its windows hear so.)
+        if v["type"] == "user" && self.elsewhere_now() {
+            return;
+        }
         self.took_sent(&v);
         if let Some(e) = self.engine.as_mut() {
             e.send(&v);
@@ -993,6 +1086,131 @@ impl Session {
             l.push(serde_json::json!({"i": v, "by": by}));
         }
         self.version += 1;
+    }
+
+    /// Follow conversation `id`, running in another program (`e`): what's shown is its
+    /// transcript as it grows (a host's tab: its lines, for its windows to show).
+    fn watch(&mut self, id: String, e: crate::running::Elsewhere) {
+        self.engine = None;
+        self.engine_gen += 1;
+        self.agents.engine_gone(crate::agents::now_ms());
+        self.pending.clear();
+        (self.alive, self.busy) = (false, false);
+        self.session_id = id.clone();
+        self.status = format!("running {} (pid {})", e.what, e.pid);
+        if let Some(l) = self.log.as_mut() {
+            l.push(serde_json::json!({"watch": {"pid": e.pid, "what": e.what}}));
+        }
+        let path = self.account.projects_dir(&self.cwd).join(format!("{id}.jsonl"));
+        // A host's tab sends its windows the lines; a window's own shows what they make.
+        let from = self.follow_from.take();
+        let lines_only = self.log.is_some();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (halt, wake, pid) = (stop.clone(), self.wake.clone(), e.pid);
+        let _ = std::thread::Builder::new().name("follow".into()).spawn(move || follow(&path, from, lines_only, pid, &halt, &tx, &wake));
+        self.watching = Some(Watch { pid: e.pid, what: e.what.to_string(), rx: Some(rx), stop, follower: None });
+        self.version += 1;
+    }
+
+    /// Not following any more (an engine of its own starts, or the tab closes).
+    fn end_watch(&mut self) {
+        if self.watching.take().is_some()
+            && let Some(l) = self.log.as_mut()
+        {
+            l.push(serde_json::json!({"watch": null}));
+        }
+    }
+
+    /// Whether its conversation is running in another program now: followed already, or found
+    /// so as a message is about to go (one started there again while this tab's engine waited):
+    /// then it's followed, its engine stopped. A host's tab: its host knows.
+    pub fn elsewhere_now(&mut self) -> bool {
+        if self.watching.is_some() {
+            return true;
+        }
+        if self.link().is_some() || self.session_id.is_empty() {
+            return false;
+        }
+        match crate::running::elsewhere(&self.account, &self.session_id) {
+            Some(e) => {
+                let id = self.session_id.clone();
+                self.watch(id, e);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// What following has brought: true if anything changed.
+    fn pump_watch(&mut self) -> bool {
+        let Some(w) = self.watching.as_mut() else { return false };
+        let Some(rx) = w.rx.as_ref() else { return false };
+        let got: Vec<Followed> = rx.try_iter().collect();
+        if got.is_empty() {
+            return false;
+        }
+        for f in got {
+            match f {
+                Followed::Whole(blocks) => {
+                    self.blocks = blocks;
+                    self.forget_agents();
+                    self.reindex();
+                }
+                Followed::Blocks(blocks) => {
+                    for b in blocks {
+                        self.push(b);
+                    }
+                }
+                Followed::Lines(lines) => {
+                    if let Some(l) = self.log.as_mut() {
+                        let lines: Vec<Value> = lines.into_iter().map(|(at, line)| serde_json::json!([at, String::from_utf8_lossy(&line)])).collect();
+                        l.push(serde_json::json!({"w": lines}));
+                    }
+                }
+                Followed::Ended => self.watch_ended(),
+            }
+        }
+        self.version += 1;
+        true
+    }
+
+    /// The program it was running in ended: the tab carries on with the conversation.
+    fn watch_ended(&mut self) {
+        self.end_watch();
+        self.note(Kind::Sys, "⎿ It ended there: this tab carries on with it.");
+        let id = self.session_id.clone();
+        self.start(Some(id), false);
+    }
+
+    /// A host tab's window: what its host says of following (`watch`: where it runs; None:
+    /// no longer), and the lines it follows.
+    fn hosted_watch(&mut self, watch: Option<(u32, String)>) {
+        match watch {
+            Some((pid, what)) => {
+                // (A message sent as it was found running there didn't go.)
+                if self.busy {
+                    self.busy = false;
+                    self.note(Kind::Error, format!("⎿ Not sent: it's running {what} (pid {pid})."));
+                }
+                self.status = format!("running {what} (pid {pid})");
+                let follower = crate::history::Follower::from(None, 0, &self.blocks);
+                self.watching = Some(Watch { pid, what, rx: None, stop: Default::default(), follower: Some(follower) });
+            }
+            None => {
+                if self.watching.take().is_some() {
+                    self.status = "idle".into();
+                }
+            }
+        }
+        self.version += 1;
+    }
+
+    fn hosted_lines(&mut self, lines: Vec<(u64, Vec<u8>)>) {
+        let Some(f) = self.watching.as_mut().and_then(|w| w.follower.as_mut()) else { return };
+        for b in f.take(&lines) {
+            self.push(b);
+        }
     }
 
     /// A line someone else sent this tab's engine (another window, or the host): what it
@@ -1599,6 +1817,15 @@ impl Session {
             l.restart(resume.as_deref(), fork);
             return;
         }
+        // Running in another program already: followed, not taken on by a second engine (two
+        // writing one conversation tangle it). A copy of it is a conversation of its own.
+        if let Some(id) = resume.as_deref().filter(|_| !fork)
+            && let Some(e) = crate::running::elsewhere(&self.account, id)
+        {
+            self.watch(id.to_string(), e);
+            return;
+        }
+        self.end_watch();
         self.engine = None;
         self.engine_gen += 1;
         self.agents.engine_gone(crate::agents::now_ms());
@@ -1864,7 +2091,7 @@ impl Session {
 
     /// Handle everything the engine has sent. True if anything changed.
     pub fn pump(&mut self) -> bool {
-        let jobs = self.finish_jobs();
+        let jobs = self.finish_jobs() | self.pump_watch();
         let Some(e) = self.engine.as_ref() else { return jobs };
         let evs = e.drain();
         if evs.is_empty() {
@@ -1879,6 +2106,8 @@ impl Session {
                     self.apply(protocol::parse(v));
                 }
                 Ev::Sent(v) => self.took_sent(&v),
+                Ev::Watch(w) => self.hosted_watch(w),
+                Ev::Followed(lines) => self.hosted_lines(lines),
                 Ev::Link(up) => {
                     self.status = if !up {
                         "reconnecting"
@@ -4920,6 +5149,86 @@ mod tests {
         feed(&mut s, json!({"type":"system","subtype":"hook_response","hook_name":"PreToolUse:Bash","output":"blocked rm -rf\n","exit_code":2,"outcome":"error"}));
         assert_eq!(s.blocks.last().unwrap().text, "PreToolUse:Bash hook failed (exit 2): blocked rm -rf");
         assert_eq!(human_secs(185.0), "3m 5s");
+    }
+
+    /// A process that isn't this one's (its parent gone, it's taken in elsewhere): another
+    /// program, as far as a tab can tell.
+    fn not_ours() -> u32 {
+        let out = std::process::Command::new("sh").args(["-c", "sleep 60 >/dev/null 2>&1 & echo $!"]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()
+    }
+
+    fn kill(pid: u32) {
+        let _ = std::process::Command::new("kill").arg(pid.to_string()).status();
+    }
+
+    fn pumped(s: &mut Session, done: impl Fn(&Session) -> bool) -> bool {
+        let end = Instant::now() + std::time::Duration::from_secs(10);
+        while Instant::now() < end {
+            s.pump();
+            if done(s) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        false
+    }
+
+    /// Resumed while another program runs it: followed, never a second engine. What it says
+    /// shows as it comes, a message from here doesn't go, and once that program ends the tab
+    /// carries on with the conversation.
+    #[test]
+    fn a_conversation_running_elsewhere_is_followed_then_taken_on() {
+        let root = std::env::temp_dir().join(format!("crud-follow-{}", std::process::id()));
+        let (claude, cwd) = (root.join("claude"), root.join("proj"));
+        for d in [claude.join("sessions"), cwd.clone()] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let account = Account { name: "personal".into(), config_dir: Some(claude.clone()), work: false };
+        let saved = account.projects_dir(&cwd);
+        std::fs::create_dir_all(&saved).unwrap();
+        let line = |kind: &str, n: u32, text: &str| match kind {
+            "user" => json!({"type": "user", "uuid": format!("u{n}"), "parentUuid": null, "message": {"role": "user", "content": text}}).to_string() + "\n",
+            _ => json!({"type": "assistant", "uuid": format!("a{n}"), "parentUuid": format!("u{n}"), "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}}).to_string() + "\n",
+        };
+        let path = saved.join("s1.jsonl");
+        std::fs::write(&path, line("user", 1, "first") + &line("assistant", 1, "one")).unwrap();
+        let pid = not_ours();
+        std::fs::write(claude.join("sessions/9.json"), json!({"pid": pid, "sessionId": "s1", "entrypoint": "cli", "kind": "interactive"}).to_string()).unwrap();
+        let mut s = Session::new(account, cwd, "true".into(), Arc::new(|| {}));
+        s.start(Some("s1".into()), false);
+        assert!(s.watching.is_some() && s.engine.is_none(), "followed, no engine of its own");
+        assert_eq!(s.status, format!("running in a terminal (pid {pid})"));
+        assert!(pumped(&mut s, |s| s.blocks.iter().any(|b| b.kind == Kind::Assistant && b.text == "one")), "what it said before");
+        assert!(s.elsewhere_now(), "a message from here doesn't go");
+        // What it says next, as it's written.
+        let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        std::io::Write::write_all(&mut f, (line("user", 2, "second") + &line("assistant", 2, "two")).as_bytes()).unwrap();
+        assert!(pumped(&mut s, |s| s.blocks.iter().any(|b| b.text == "two")), "{:?}", s.blocks.iter().map(|b| &b.text).collect::<Vec<_>>());
+        assert_eq!(s.blocks.iter().filter(|b| b.text == "one").count(), 1, "nothing twice");
+        // It ends there: this tab takes the conversation on.
+        kill(pid);
+        assert!(pumped(&mut s, |s| s.watching.is_none()), "it ended");
+        assert!(s.blocks.iter().any(|b| b.text.contains("It ended there")));
+        assert!(s.engine.is_some() && s.session_id == "s1", "an engine of its own, on it");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A host tab's window: following as its host says, the lines it sends shown as they make
+    /// blocks; a message sent just as it was found running elsewhere is said not to have gone.
+    #[test]
+    fn a_host_tabs_window_follows_what_its_host_sends() {
+        let mut s = Session::new(Account { name: "personal".into(), config_dir: None, work: false }, "/tmp".into(), "true".into(), Arc::new(|| {}));
+        s.blocks.push(Block::new(Kind::User, "first"));
+        s.busy = true;
+        s.hosted_watch(Some((7, "in a terminal".into())));
+        assert!(s.watching.is_some() && !s.busy && s.status == "running in a terminal (pid 7)");
+        assert!(s.blocks.last().is_some_and(|b| b.kind == Kind::Error && b.text.contains("Not sent")));
+        let said = json!({"type": "assistant", "uuid": "a1", "parentUuid": "u1", "message": {"role": "assistant", "content": [{"type": "text", "text": "two"}]}}).to_string();
+        s.hosted_lines(vec![(100, said.into_bytes())]);
+        assert_eq!(s.blocks.last().map(|b| b.text.as_str()), Some("two"));
+        s.hosted_watch(None);
+        assert!(s.watching.is_none() && s.status == "idle");
     }
 
     #[test]

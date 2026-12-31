@@ -3473,7 +3473,9 @@ impl Pane {
         let bg = format!("⧗ {} in background", s.tasks.len());
         // Held at the plan's limit (no extra usage), until it resets.
         let held = s.held_until.filter(|_| s.held() && !s.busy).map(|t| format!("held until {}", crate::session::local_clock(t)));
-        let status = if !s.alive {
+        let status = if s.watching.is_some() {
+            s.status.as_str()
+        } else if !s.alive {
             "no engine"
         } else if let Some(h) = &held {
             h.as_str()
@@ -3488,7 +3490,7 @@ impl Pane {
             0x5fd7d7
         } else if status == "idle" {
             COL_OK
-        } else if !s.alive {
+        } else if !s.alive && s.watching.is_none() {
             COL_ERR
         } else {
             0x5fd7d7
@@ -5010,6 +5012,14 @@ impl Pane {
             return;
         }
         if text.starts_with('/') && self.command(&text, fx) {
+            return;
+        }
+        // Its conversation running in another program: nothing goes to it from here (the text
+        // stays in the box). /fork makes this tab a copy to talk to.
+        if self.s.elsewhere_now() {
+            self.ed.set(&text);
+            let w = self.s.watching.as_ref().map(|w| format!("{} (pid {})", w.what, w.pid)).unwrap_or_default();
+            self.toast_for(format!("It's running {w}: shown here as it goes. /fork makes this tab a copy to talk to."), Duration::from_secs(6));
             return;
         }
         // Only the images still in the text (one whose placeholder was deleted isn't sent).

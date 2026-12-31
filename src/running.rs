@@ -432,3 +432,102 @@ mod tests {
         assert!(parse_live(0, "").is_empty());
     }
 }
+
+/// A conversation running in a program other than this one (not one of its own engines, nor its
+/// tabs'): its process, and what kind of program it is.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Elsewhere {
+    pub pid: u32,
+    pub what: &'static str,
+}
+
+/// Where conversation `session` of `account` is running outside this program, if it is. Claude
+/// Code keeps a file for each running session in the account's `sessions` folder; its process
+/// must still be alive (a session killed leaves its file behind), and not this program's own.
+/// A few small files: cheap enough to ask as a tab starts an engine on a conversation.
+pub fn elsewhere(account: &Account, session: &str) -> Option<Elsewhere> {
+    elsewhere_in(&account.dir().join("sessions"), session, std::process::id())
+}
+
+fn elsewhere_in(dir: &std::path::Path, session: &str, me: u32) -> Option<Elsewhere> {
+    if session.is_empty() {
+        return None;
+    }
+    for e in std::fs::read_dir(dir).ok()?.flatten() {
+        if !e.file_name().as_encoded_bytes().ends_with(b".json") {
+            continue;
+        }
+        let Ok(v) = std::fs::read(e.path()).map(|b| serde_json::from_slice::<Value>(&b).unwrap_or_default()) else { continue };
+        let pid = v.get("pid").and_then(Value::as_u64).and_then(|p| u32::try_from(p).ok()).unwrap_or(0);
+        if v.get("sessionId").and_then(Value::as_str) != Some(session) || pid == 0 || !alive(pid) || descends(pid, me) {
+            continue;
+        }
+        let what = if v.get("entrypoint").and_then(Value::as_str) == Some("cli") { "in a terminal" } else { "in another program" };
+        return Some(Elsewhere { pid, what });
+    }
+    None
+}
+
+/// A process's state and parent, from /proc/<pid>/stat (after its name, which can hold anything).
+fn stat(pid: u32) -> Option<(char, u32)> {
+    let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let mut rest = s.get(s.rfind(')')? + 1..)?.split_whitespace();
+    let state = rest.next()?.chars().next()?;
+    Some((state, rest.next()?.parse().ok()?))
+}
+
+/// Running (not a zombie that has ended, waiting to be reaped).
+pub fn running(pid: u32) -> bool {
+    alive(pid)
+}
+
+fn alive(pid: u32) -> bool {
+    stat(pid).is_some_and(|(st, _)| !matches!(st, 'Z' | 'X' | 'x'))
+}
+
+/// Whether `pid` is `me` or was started by it, however far down.
+fn descends(pid: u32, me: u32) -> bool {
+    let mut p = pid;
+    for _ in 0..64 {
+        if p == me {
+            return true;
+        }
+        match stat(p) {
+            Some((_, parent)) if parent > 1 && parent != p => p = parent,
+            _ => return false,
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod elsewhere_tests {
+    use super::*;
+
+    /// A session file names a conversation and its process: elsewhere while that's alive and
+    /// not this program's; a file left by a session that ended, or one of ours, isn't.
+    #[test]
+    fn a_conversation_runs_elsewhere_while_another_live_process_has_it() {
+        let dir = std::env::temp_dir().join(format!("crud-elsewhere-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut other = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let write = |name: &str, pid: u32, session: &str, entry: &str| {
+            std::fs::write(dir.join(name), serde_json::json!({"pid": pid, "sessionId": session, "entrypoint": entry, "kind": "interactive"}).to_string()).unwrap();
+        };
+        write("1.json", other.id(), "s1", "cli");
+        write("2.json", 999_999_999, "s2", "sdk-cli");
+        std::fs::write(dir.join("3.abc.key"), "x").unwrap();
+        // (Started by this test: ours, unless "we" are someone else.)
+        assert_eq!(elsewhere_in(&dir, "s1", 1), Some(Elsewhere { pid: other.id(), what: "in a terminal" }));
+        assert_eq!(elsewhere_in(&dir, "s1", std::process::id()), None, "one of ours");
+        assert_eq!(elsewhere_in(&dir, "s2", 1), None, "its process is gone");
+        assert_eq!(elsewhere_in(&dir, "s3", 1), None);
+        assert_eq!(elsewhere_in(&dir, "", 1), None);
+        other.kill().unwrap();
+        // Ended but not reaped yet: a zombie isn't running it.
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(elsewhere_in(&dir, "s1", 1), None, "it ended");
+        other.wait().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

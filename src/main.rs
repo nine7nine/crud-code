@@ -1545,8 +1545,8 @@ struct App {
     host_rx: std::sync::mpsc::Receiver<HostDone>,
     /// Tabs to move onto this computer's host (true) or back (false) once their turn ends.
     moving: Vec<(u64, bool)>,
-    /// Sessions running elsewhere here, copied into a tab from the sidebar: their tabs (clicked
-    /// again, that tab).
+    /// Sessions running elsewhere here, opened in a tab from the sidebar (followed live while
+    /// they run there): their tabs (clicked again, that tab).
     copied: std::collections::HashMap<String, u64>,
     /// How other computers reach this one, and when that was looked at (while Settings › Hosts
     /// is open).
@@ -5022,7 +5022,7 @@ impl App {
                         Some(i) => self.switch(i),
                         None => {
                             let n = self.panes.len();
-                            self.open_copy(account, cwd, &id);
+                            self.open_resumed(account, cwd, &id);
                             if let Some(p) = self.panes.get(n) {
                                 self.copied.insert(id, p.id);
                             }

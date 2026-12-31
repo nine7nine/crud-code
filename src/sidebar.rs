@@ -1,7 +1,7 @@
 //! The sidebar: every tab, then the Claude sessions running on this computer outside them, in one
 //! list. ☰ beside the tabs (or Ctrl+Shift+B) opens it: the tabs go into ☰, then it slides in and
 //! the window grows by its width, so the conversation keeps its size (a maximized window can't
-//! grow: the conversation makes room). A click goes to a tab, or opens a copy of a running session
+//! grow: the conversation makes room). A click goes to a tab, or follows a running session live
 //! in a new tab; its edge drags it wider or narrower, and the width it's left at is kept for next
 //! time (`sidebar.json` in the state folder: remembered, not a setting).
 //!
@@ -129,7 +129,7 @@ pub enum Act {
     Terminal(usize),
     /// The new-tab launcher.
     New,
-    /// A session running on this computer (its `running::key`): a copy in a new tab.
+    /// A session running on this computer (its `running::key`): followed live in a new tab.
     Here(u64),
     /// A host's tab not open here (its host's index, its id there): opened in a new tab.
     HostTab(usize, u64),
