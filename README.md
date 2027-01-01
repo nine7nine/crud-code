@@ -34,6 +34,8 @@ desktop app. Written in Rust on SDL3, with OpenGL (or Vulkan), on Wayland.
 - **Agents' chats** (off at first; Settings → Behaviour): what each of Claude's agents reads,
   writes and says goes to a chat of its own, and the main one stays Claude's. Rows under the input
   box switch between them, as does `/tasks`; what you type in an agent's chat Claude passes on to it.
+- **Folded commands** (off at first; Settings → Behaviour): each command Claude runs in two rows,
+  opened with a click, and an arrow to fold and open it instead of the dot.
 - **Other computers:** tabs that run on another of your computers over SSH and keep running when
   this one closes or loses its connection. Their files, git, terminals and panels are that
   computer's. Crud-Code finds a computer again when its address changes.

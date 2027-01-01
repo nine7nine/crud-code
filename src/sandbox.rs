@@ -501,6 +501,8 @@ mod tests {
             keep_running: true,
             session_names: true,
             agent_views: false,
+            command_arrows: false,
+            fold_commands: false,
             sessions_tab: false,
             opens_on_sessions: false,
             remotes: Vec::new(),

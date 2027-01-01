@@ -497,21 +497,47 @@ impl Out {
     }
     /// "… +N lines  (ctrl-o to expand)"
     fn more(&mut self, n: usize) {
-        self.text(&format!("… +{n} line{}  (ctrl-o to expand)", if n == 1 { "" } else { "s" }), Sty::new(COL_DIM).ital());
+        self.text(&more_text(n), Sty::new(COL_DIM).ital());
     }
+    /// The same on one row after `row`, without the key where that doesn't fit.
+    fn more_row(&mut self, mut row: Vec<Cell>, n: usize) {
+        let (sty, text) = (Sty::new(COL_DIM).ital(), more_text(n));
+        let fits = cells_width(&row) + cells_width(&cells_of(&text, sty)) <= self.avail(0);
+        row.extend(cells_of(if fits { &text } else { text.split("  ").next().unwrap_or("") }, sty));
+        cut_row(&mut row, self.avail(0), false);
+        self.put(&[], &[], &row, None, None);
+    }
+}
+
+fn more_text(n: usize) -> String {
+    format!("… +{n} line{}  (ctrl-o to expand)", if n == 1 { "" } else { "s" })
 }
 
 // ---------------------------------------------------------------------------------- blocks ---
 
+/// How a block is shown.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Show {
+    /// Collapsed tool output in full (Ctrl+O).
+    pub expand: bool,
+    /// In a `work` account's tab: your messages in its colour (as its logo), not the blue.
+    pub work: bool,
+    /// A command, its call or its result, folded: a row for each.
+    pub fold: bool,
+    /// A command's call starts with an arrow (▸ folded, ▾ open), not a dot.
+    pub arrow: bool,
+}
+
 /// The rows block `b` draws at `width` columns; `expand` (Ctrl+O) shows collapsed tool output in
 /// full. Empty: the block isn't shown (TodoWrite's result, a subagent's tool results, …).
 pub fn block_lines(b: &Block, width: i32, expand: bool) -> Vec<Line> {
-    block_lines_on(b, width, expand, false)
+    block_lines_on(b, width, Show { expand, ..Default::default() })
 }
 
-/// The same in a `work` account's tab: your messages in its colour (as its logo), not the blue.
-pub fn block_lines_on(b: &Block, width: i32, expand: bool, work: bool) -> Vec<Line> {
-    let (mark, you) = if work { (COL_WORK, COL_USER_WORK) } else { (COL_BRAND, COL_USER) };
+/// The same, shown as `show` has it.
+pub fn block_lines_on(b: &Block, width: i32, show: Show) -> Vec<Line> {
+    let expand = show.expand;
+    let (mark, you) = if show.work { (COL_WORK, COL_USER_WORK) } else { (COL_BRAND, COL_USER) };
     let mut o = Out::new(width);
     match b.kind {
         Kind::User => {
@@ -549,12 +575,24 @@ pub fn block_lines_on(b: &Block, width: i32, expand: bool, work: bool) -> Vec<Li
             o.lead("✻ ", Sty::new(COL_BRAND).bold());
             markdown(&mut o, &b.text, Sty::new(FG_THINKING).ital());
         }
-        Kind::Tool => tool(&mut o, b, expand),
+        // (An agent's call in the main chat has both rows to itself.)
+        Kind::Tool if show.fold && b.parent.is_some() => {
+            let whole = block_lines_on(b, width, Show { fold: false, ..show });
+            if whole.len() <= 2 {
+                return whole;
+            }
+            tool(&mut o, b, show);
+        }
+        Kind::Tool => tool(&mut o, b, show),
         Kind::Result => {
             if result_hidden(b) {
                 return Vec::new();
             }
-            result(&mut o, b, expand);
+            if show.fold {
+                folded_result(&mut o, b);
+            } else {
+                result(&mut o, b, expand);
+            }
         }
         Kind::Sys => markdown(&mut o, &b.text, Sty::new(FG_SYS)),
         Kind::Error => {
@@ -652,6 +690,33 @@ pub fn result_hidden(b: &Block) -> bool {
         // (A file written that has a preview shows it.)
         Some("Edit" | "MultiEdit" | "Write" | "NotebookEdit") => !b.is_error && b.pics.is_empty(),
         _ => false,
+    }
+}
+
+/// A folded command's result: what it said, if the command is a line and that's a row. Else the
+/// one row that says how much is folded away, the command's other lines counted.
+fn folded_result(o: &mut Out, b: &Block) {
+    let cmd = b.input.as_ref().and_then(|i| i.get("command")).and_then(Value::as_str).unwrap_or("");
+    let more_cmd = cmd.trim().lines().count().saturating_sub(1);
+    let mut whole = Out::new(o.w);
+    result(&mut whole, b, false);
+    while whole.lines.len() > 1 && whole.lines.last().is_some_and(|l| l.text().trim().is_empty()) {
+        whole.lines.pop();
+    }
+    if more_cmd == 0 && whole.lines.len() == 1 || !b.pics.is_empty() {
+        *o = whole;
+        return;
+    }
+    o.lead("  ⎿  ", Sty::new(COL_DIM));
+    let failed = cells_of(if b.is_error { "failed  " } else { "" }, Sty::new(DEL_GUT));
+    o.more_row(failed, more_cmd + b.text.trim_end().lines().count());
+}
+
+/// `row` cut to `w` columns, ending "…" (`more`: even if it fits, as there's more of it).
+fn cut_row(row: &mut Vec<Cell>, w: i32, more: bool) {
+    if more || cells_width(row) > w {
+        while cells_width(row) >= w && row.pop().is_some() {}
+        row.push(('…', Sty::new(COL_DIM)));
     }
 }
 
@@ -833,7 +898,8 @@ fn json_start(v: &Value, limit: usize) -> String {
     String::from_utf8_lossy(&w.0).into_owned()
 }
 
-fn tool(o: &mut Out, b: &Block, expand: bool) {
+fn tool(o: &mut Out, b: &Block, show: Show) {
+    let expand = show.expand;
     let name = b.tool.clone().unwrap_or_else(|| b.text.clone());
     static NULL: Value = Value::Null;
     let input = b.input.as_ref().unwrap_or(&NULL);
@@ -843,12 +909,19 @@ fn tool(o: &mut Out, b: &Block, expand: bool) {
     let brand = if st { Sty::new(0xffffff).bold() } else { Sty::new(COL_BRAND).bold() };
     let arg = Sty::new(FG_ARG);
     let dim = Sty::new(COL_DIM);
-    o.lead(if nested { "  ⎿ " } else { "● " }, if st { Sty::new(COL_OK) } else { brand });
+    let mark = match (nested, show.arrow, show.fold) {
+        (true, ..) => "  ⎿ ",
+        (_, false, _) => "● ",
+        (_, _, true) => "▸ ",
+        (_, _, false) => "▾ ",
+    };
+    o.lead(mark, if st { Sty::new(COL_OK) } else { brand });
     let mut head: Vec<Cell> = Vec::new();
     let mut more_head: Vec<Vec<Cell>> = Vec::new();
     // A command's rows: what's before the command on each ("$ ", "Bash(", the later lines' indent)
     // and the stock look's closing ")" aren't copied, so a copy is the command as it ran.
     let (mut head_pre, mut more_pre, mut closed) = (0, 0, false);
+    let mut folded_lines = 0;
     let named = |head: &mut Vec<Cell>, label: &str, rest: &str| {
         push(head, label, brand);
         if st {
@@ -863,7 +936,7 @@ fn tool(o: &mut Out, b: &Block, expand: bool) {
     match name.as_str() {
         "Bash" => {
             let cmd = s("command");
-            let lines: Vec<&str> = cmd.lines().collect();
+            let lines: Vec<&str> = if show.fold { cmd.trim().lines().collect() } else { cmd.lines().collect() };
             if st {
                 push(&mut head, "Bash", brand);
                 push(&mut head, "(", arg);
@@ -875,7 +948,13 @@ fn tool(o: &mut Out, b: &Block, expand: bool) {
             let (mut hl, mut hl_doc) = (HlState::default(), HlState::default());
             // Inside a heredoc: (its end marker, its language).
             let mut doc: Option<(String, Lang)> = None;
-            let shown = if expand { lines.len() } else { 3 };
+            let shown = if show.fold {
+                1
+            } else if expand {
+                lines.len()
+            } else {
+                3
+            };
             for (k, l) in lines.iter().enumerate().take(shown) {
                 let cells = match &doc {
                     Some((end, _)) if l.trim() == end => {
@@ -900,9 +979,13 @@ fn tool(o: &mut Out, b: &Block, expand: bool) {
                     more_head.push(r);
                 }
             }
-            if lines.len() > shown {
+            if show.fold && (lines.len() > 1 || cells_width(&head) + i32::from(st) > o.avail(0)) {
+                // (How much more there is, its result's row says.)
+                cut_row(&mut head, o.avail(0), true);
+                folded_lines = lines.len().saturating_sub(1);
+            } else if lines.len() > shown {
                 let n = lines.len() - shown;
-                more_head.push(cells_of(&format!("  … +{n} line{}  (ctrl-o to expand)", if n == 1 { "" } else { "s" }), dim.ital()));
+                more_head.push(cells_of(&format!("  {}", more_text(n)), dim.ital()));
             } else if st {
                 push(more_head.last_mut().unwrap_or(&mut head), ")", arg);
                 closed = true;
@@ -1010,6 +1093,10 @@ fn tool(o: &mut Out, b: &Block, expand: bool) {
         if closed && k + 1 == n {
             close(o);
         }
+    }
+    // (An agent's call in the main chat has no result there to say it.)
+    if nested && folded_lines > 0 {
+        o.more_row(cells_of("  ", arg), folded_lines);
     }
     // (Still being written: its name for now.)
     if nested || b.input.is_none() {
@@ -3853,7 +3940,7 @@ mod tests {
                         }
                         b.text = text[..at].to_string();
                         grow_lines(&b, width, &mut lines, &mut grown);
-                        assert_eq!(lines, block_lines_on(&b, width, false, false), "{kind:?} at {at} of {text:?}, width {width}");
+                        assert_eq!(lines, block_lines(&b, width, false), "{kind:?} at {at} of {text:?}, width {width}");
                     }
                     // Most of a long one is kept, not laid out again.
                     if text.matches("\n\n").count() > 3 {
@@ -3889,13 +3976,13 @@ mod tests {
     fn your_messages_take_the_logos_colour() {
         // Blue in a personal account's tab, orange in a work one's: as the logo in its header.
         let colours = |work: bool| {
-            let l = &block_lines_on(&block(Kind::User, "hello"), 40, false, work)[0];
+            let l = &block_lines_on(&block(Kind::User, "hello"), 40, Show { work, ..Default::default() })[0];
             let fgs = |t: &str| l.spans.iter().filter(|s| s.text.contains(t)).map(|s| s.fg).collect::<Vec<_>>();
             (fgs(">"), fgs("hello"))
         };
         assert_eq!(colours(false), (vec![COL_BRAND], vec![COL_USER]));
         assert_eq!(colours(true), (vec![COL_WORK], vec![COL_USER_WORK]));
-        assert_eq!(block_lines(&block(Kind::User, "hello"), 40, false), block_lines_on(&block(Kind::User, "hello"), 40, false, false));
+        assert_eq!(block_lines(&block(Kind::User, "hello"), 40, false), block_lines_on(&block(Kind::User, "hello"), 40, Show::default()));
     }
 
     #[test]

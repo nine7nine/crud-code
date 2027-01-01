@@ -156,7 +156,15 @@ impl Selection {
     }
 }
 
-type CacheKey = (usize, bool, bool, i32, bool, bool, usize, u64);
+type CacheKey = (usize, bool, bool, i32, markup::Show, bool, usize, u64);
+
+/// What a click on a row of a tool call does.
+enum Toggle {
+    /// These blocks' "… +N lines" shown, or put away again.
+    Rest(Vec<usize>, bool),
+    /// Command `id` (its blocks) folded, or opened: as ever, or with all it said (`whole`).
+    Fold { id: String, blocks: Vec<usize>, fold: bool, whole: bool },
+}
 
 /// A match in a block: its line, first column and end column.
 type Hit = (usize, i32, i32);
@@ -482,6 +490,7 @@ struct ChatView {
     scroll: usize,
     expand: bool,
     expanded: std::collections::HashSet<usize>,
+    folds: std::collections::HashMap<String, bool>,
     anchor: Option<Anchor>,
     hold: u8,
     starts: Vec<usize>,
@@ -542,6 +551,11 @@ pub struct Pane {
     chats_were: Vec<(Chat, i64)>,
     scroll: usize,
     expand: bool,
+    /// The settings of the same names: an arrow for a command's dot, and commands folded.
+    pub command_arrows: bool,
+    pub fold_commands: bool,
+    /// Commands folded or opened one at a time, by their call's id: not as the setting has them.
+    folds: std::collections::HashMap<String, bool>,
     /// Blocks expanded one at a time (a click on their "… +N lines").
     expanded: std::collections::HashSet<usize>,
     /// Keep this line where it is on the next draw (expanding or resizing moves everything).
@@ -1187,6 +1201,9 @@ impl Pane {
             chats_were: Vec::new(),
             scroll: 0,
             expand: false,
+            command_arrows: false,
+            fold_commands: false,
+            folds: std::collections::HashMap::new(),
             expanded: std::collections::HashSet::new(),
             anchor: None,
             hold: 0,
@@ -1263,6 +1280,7 @@ impl Pane {
         std::mem::swap(&mut self.scroll, &mut v.scroll);
         std::mem::swap(&mut self.expand, &mut v.expand);
         std::mem::swap(&mut self.expanded, &mut v.expanded);
+        std::mem::swap(&mut self.folds, &mut v.folds);
         std::mem::swap(&mut self.anchor, &mut v.anchor);
         std::mem::swap(&mut self.hold, &mut v.hold);
         std::mem::swap(&mut self.starts, &mut v.starts);
@@ -1824,15 +1842,34 @@ impl Pane {
 
     // ------------------------------------------------------------------------------ drawing ---
 
-    fn block_key(&self, i: usize, w: i32) -> (CacheKey, bool) {
+    /// The id of the command (one Claude runs) that block `b` is the call or the result of.
+    fn command_of(b: &Block) -> Option<&str> {
+        let is = b.tool.as_deref() == Some("Bash") && matches!(b.kind, Kind::Tool | Kind::Result);
+        b.tool_use_id.as_deref().filter(|_| is)
+    }
+
+    /// Whether command `b` has an arrow. (An agent's in the main chat hangs from its agent's line:
+    /// it has none, and only `fold_commands` folds it.)
+    fn arrow(&self, b: &Block) -> bool {
+        self.command_arrows && b.parent.is_none() && Self::command_of(b).is_some()
+    }
+
+    /// Whether block `b` is a command's that's folded: as it was left, else as the setting has it
+    /// (Ctrl+O shows all).
+    fn folded(&self, b: &Block) -> bool {
+        let Some(id) = Self::command_of(b).filter(|_| self.fold_commands || self.arrow(b)) else { return false };
+        self.folds.get(id).copied().unwrap_or(self.fold_commands && !self.expand)
+    }
+
+    fn block_key(&self, i: usize, w: i32) -> CacheKey {
         let b = &self.blocks()[i];
-        let ex = self.expand || self.expanded.contains(&i);
+        let show = markup::Show { expand: self.expand || self.expanded.contains(&i), work: self.s.account.is_work(), fold: self.folded(b), arrow: self.arrow(b) };
         // (Files shown to browse: how many, which a folder gone to changes.)
         let shown = b.browse.as_ref().map_or(0, |x| x.len(b.pics.len()) + 1);
         // (A panel as tall as what it shows: when it found it needs other rows; and one that
         // came after its result, as one typed as a command does.)
         let fit = b.panel.as_deref().map_or(0, |p| p.changes() + 1);
-        ((b.text.len(), b.queued, b.is_error, w, ex, b.input.is_some(), shown, fit), ex)
+        (b.text.len(), b.queued, b.is_error, w, show, b.input.is_some(), shown, fit)
     }
 
     /// Whether block `i` is Claude's words coming in now (the turn's last block, a reply or its
@@ -1843,14 +1880,14 @@ impl Pane {
     }
 
     fn fresh(&self, i: usize, w: i32) -> bool {
-        let (key, _) = self.block_key(i, w);
+        let key = self.block_key(i, w);
         // (Laid out a piece at a time, as it came: once it's done, laid out whole.)
         self.cache[i].as_ref().is_some_and(|c| c.key == key && (c.grown.is_some() == self.growing(i)))
     }
 
     /// Lay out block `i` if it isn't for these settings; its line count.
     fn ensure(&mut self, i: usize, w: i32) -> usize {
-        let (key, ex) = self.block_key(i, w);
+        let key = self.block_key(i, w);
         if !self.fresh(i, w) {
             if self.growing(i) {
                 // Coming in: what's settled is kept; only the rest is laid out again. (Another
@@ -1863,7 +1900,7 @@ impl Pane {
                 self.cache[i] = Some(c);
             } else {
                 let b = &self.blocks()[i];
-                let laid = Cached::new(b, key, markup::block_lines_on(b, w, ex, self.s.account.is_work()), None);
+                let laid = Cached::new(b, key, markup::block_lines_on(b, w, key.4), None);
                 self.cache[i] = Some(laid);
             }
         }
@@ -4368,6 +4405,7 @@ impl Pane {
                 Key::Char('o') => {
                     self.expand = !self.expand;
                     self.expanded.clear();
+                    self.folds.clear();
                     if self.scroll > 0 {
                         self.anchor_row(self.geo.hdr);
                     }
@@ -4634,7 +4672,7 @@ impl Pane {
                             Some((_, _, _, t)) => return Fx { open_link: Some(t.open_arg()), ..fx },
                             None => {}
                         }
-                        self.toggle_at(row);
+                        self.toggle_at(row, col);
                     } else {
                         return Fx { primary: self.selection_text(), ..fx };
                     }
@@ -4673,12 +4711,18 @@ impl Pane {
         if col >= line.width() {
             return None;
         }
-        if line.width() >= self.laid_w - 2
+        // (A folded command's row goes on nowhere, and an address it cuts isn't one.)
+        let folded = matches!(self.view.get(li), Some(ViewRef::Line(b, _)) if self.blocks().get(*b).is_some_and(|b| self.folded(b)));
+        if !folded
+            && line.width() >= self.laid_w - 2
             && let Some(next) = self.view.get(li + 1).and_then(|v| self.view_line(*v))
         {
             text.push_str(next.text().trim_start());
         }
         let sp = spans(&text).into_iter().find(|s| col >= s.c0 && col < s.c1)?;
+        if folded && text.ends_with('…') && text.chars().rev().take((line.width() - sp.c1).max(0) as usize).all(|c| matches!(c, '…' | '.' | ':')) {
+            return None;
+        }
         let target = match sp.kind {
             L::Url(u) => Target::Url(u),
             L::Path(p, n) if self.s.elsewhere() => Target::File(self.there(p.strip_prefix("./").unwrap_or(&p)), n),
@@ -4687,8 +4731,14 @@ impl Pane {
         Some((li, sp.c0, sp.c1, target))
     }
 
-    /// What clicking body row `row` would expand or collapse: (blocks, expand?).
-    fn toggle_target(&self, row: i32) -> Option<(Vec<usize>, bool)> {
+    /// The call `id` and its result, where they are.
+    fn call_blocks(&self, id: &str) -> Vec<usize> {
+        let of = |b: &Block| matches!(b.kind, Kind::Tool | Kind::Result) && b.tool_use_id.as_deref() == Some(id);
+        self.blocks().iter().enumerate().filter(|(_, b)| of(b)).map(|(i, _)| i).collect()
+    }
+
+    /// What clicking body row `row`, at `col`, would expand, collapse or fold.
+    fn toggle_target(&self, row: i32, col: i32) -> Option<Toggle> {
         let (li, _, inbody) = self.sel_hit(row, 0);
         if !inbody {
             return None;
@@ -4696,27 +4746,41 @@ impl Pane {
         let ViewRef::Line(b, k) = *self.view.get(li)? else { return None };
         let line = self.view_line(ViewRef::Line(b, k))?;
         let blk = self.blocks().get(b)?;
+        if let Some(id) = Self::command_of(blk) {
+            let (folded, call) = (self.folded(blk), blk.kind == Kind::Tool && k == 0);
+            // Folded: its call opens it, the rest opens it in full. Open: its mark folds it (not
+            // its words: a double click picks those).
+            let mark = call && col < if blk.parent.is_some() { 4 } else { 2 };
+            if folded || mark && (self.arrow(blk) || self.fold_commands) {
+                return Some(Toggle::Fold { id: id.to_string(), blocks: self.call_blocks(id), fold: !folded, whole: !call });
+            }
+        }
         let open = self.expand || self.expanded.contains(&b);
         if !open && line.text().trim_start().starts_with("… +") && line.text().contains("to expand") {
-            return Some((vec![b], true));
+            return Some(Toggle::Rest(vec![b], true));
         }
         // A tool's header (● Name …): collapses it and its result again.
         if k == 0 && blk.kind == Kind::Tool && !self.expand {
-            let mut v = vec![b];
-            if let Some(id) = blk.tool_use_id.as_deref()
-                && let Some(r) = self.blocks().iter().enumerate().skip(b + 1).find(|(_, x)| x.kind == Kind::Result && x.tool_use_id.as_deref() == Some(id))
-            {
-                v.push(r.0);
-            }
+            let v = blk.tool_use_id.as_deref().map_or_else(|| vec![b], |id| self.call_blocks(id));
             if v.iter().any(|i| self.expanded.contains(i)) {
-                return Some((v, false));
+                return Some(Toggle::Rest(v, false));
             }
         }
         None
     }
 
-    fn toggle_at(&mut self, row: i32) {
-        let Some((blocks, open)) = self.toggle_target(row) else { return };
+    fn toggle_at(&mut self, row: i32, col: i32) {
+        let Some(t) = self.toggle_target(row, col) else { return };
+        let (blocks, open, row) = match t {
+            Toggle::Rest(blocks, open) => (blocks, open, row),
+            Toggle::Fold { id, blocks, fold, whole } => {
+                self.folds.insert(id, fold);
+                // Its first row stays put, if it's in view: the rest opens under it.
+                // (One not laid out yet is at usize::MAX.)
+                let first = blocks.first().and_then(|b| self.starts.get(*b)).and_then(|li| li.checked_sub(self.geo.first)).filter(|y| *y < self.geo.body as usize);
+                (blocks, whole, first.map_or(row, |y| self.geo.hdr + y as i32))
+            }
+        };
         self.anchor_row(row);
         for b in blocks {
             if open {
@@ -4760,7 +4824,7 @@ impl Pane {
         if self.link_at(row, col).is_some() {
             return Pointer::Hand;
         }
-        if self.overlay.is_none() && self.menu.is_none() && self.toggle_target(row).is_some() {
+        if self.overlay.is_none() && self.menu.is_none() && self.toggle_target(row, col).is_some() {
             return Pointer::Hand;
         }
         if self.overlay.is_some() || self.menu.is_some() {
@@ -6979,6 +7043,313 @@ mod tests {
         assert_eq!((asked(None).as_str(), asked(Some("a9")).as_str()), ("▌ Allow Write?  c.txt", "▌ Allow Write?  c.txt"));
     }
 
+    /// A tab where Claude ran `cmd`, which said `out` (and failed, or didn't).
+    fn ran(cmd: &str, out: &str, failed: bool) -> Pane {
+        let account = crate::config::Account { name: "personal".into(), config_dir: Some("/nonexistent".into()), work: false };
+        let mut p = Pane::bare(Session::new(account, "/tmp".into(), "true".into(), std::sync::Arc::new(|| {})), std::sync::Arc::new(|| {}));
+        for (kind, text) in [(Kind::Tool, "Bash"), (Kind::Result, out)] {
+            let mut b = Block::new(kind, text);
+            (b.tool, b.tool_use_id, b.input, b.is_error) = (Some("Bash".into()), Some("t1".into()), Some(json!({"command": cmd})), failed && kind == Kind::Result);
+            p.s.blocks.push(b);
+        }
+        p
+    }
+
+    /// The conversation's rows as drawn, and where the first is.
+    fn body(p: &mut Pane) -> (Vec<String>, i32) {
+        let mut g = Grid::new(40, 70);
+        p.draw(&mut g, Instant::now());
+        let (top, n) = (p.geo.hdr, p.view.len() as i32);
+        (screen(&g, 40, 70)[top as usize..(top + n) as usize].iter().map(|l| l.trim_end().to_string()).collect(), top)
+    }
+
+    fn click(p: &mut Pane, y: i32, x: i32) {
+        p.mouse(Mouse::Press { clicks: 1 }, y, x);
+        p.mouse(Mouse::Release, y, x);
+    }
+
+    const FOUR: &str = "cargo build\ncargo test\ncargo fmt\ncargo doc";
+    const EIGHT: &str = "o1\no2\no3\no4\no5\no6\no7\no8";
+
+    #[test]
+    fn with_neither_setting_commands_are_as_they_were() {
+        let mut p = ran(FOUR, EIGHT, false);
+        let (rows, top) = body(&mut p);
+        assert_eq!(rows[0], "● $ cargo build");
+        assert_eq!(rows.iter().filter(|r| r.contains("ctrl-o to expand")).count(), 2, "{rows:?}");
+        click(&mut p, top, 0);
+        assert_eq!(body(&mut p).0, rows, "the dot does nothing");
+    }
+
+    #[test]
+    fn a_folded_command_takes_two_rows() {
+        let folded = |cmd: &str, out: &str, failed: bool| {
+            let mut p = ran(cmd, out, failed);
+            p.fold_commands = true;
+            body(&mut p).0
+        };
+        assert_eq!(folded(FOUR, EIGHT, false), ["● $ cargo build…", "  ⎿  … +11 lines  (ctrl-o to expand)"]);
+        assert_eq!(folded(FOUR, EIGHT, true)[1], "  ⎿  failed  … +11 lines  (ctrl-o to expand)", "a failure doesn't hide");
+        assert_eq!(folded("\n\nls", EIGHT, false), ["● $ ls", "  ⎿  … +8 lines  (ctrl-o to expand)"]);
+        // What fits in two rows is there whole; a long line is cut, not wrapped.
+        assert_eq!(folded("pwd", "/tmp\n", false), ["● $ pwd", "  ⎿  /tmp"]);
+        assert_eq!(folded("true", "", false), ["● $ true", "  ⎿  (no output)"]);
+        assert_eq!(folded("echo ok", "ok\n\n\n", false), ["● $ echo ok", "  ⎿  ok"]);
+        // A command's other lines are said, however little it printed.
+        assert_eq!(folded("cd x\nls", "ok", false), ["● $ cd x…", "  ⎿  … +2 lines  (ctrl-o to expand)"]);
+        let long = folded(&format!("echo {}", "x".repeat(200)), "done", false);
+        assert_eq!((long.len(), long[1].as_str()), (2, "  ⎿  done"));
+        assert!(long[0].starts_with("● $ echo xxx") && long[0].ends_with("x…"), "{long:?}");
+        assert_eq!(folded("cat x", &"y".repeat(200), false).len(), 2);
+    }
+
+    #[test]
+    fn the_arrow_folds_and_opens_its_command() {
+        let mut p = ran(FOUR, EIGHT, false);
+        p.command_arrows = true;
+        let (open, top) = body(&mut p);
+        assert_eq!(open[0], "▾ $ cargo build");
+        assert!(matches!(p.pointer(top, 0), Pointer::Hand));
+        click(&mut p, top, 0);
+        assert_eq!(body(&mut p).0, ["▸ $ cargo build…", "  ⎿  … +11 lines  (ctrl-o to expand)"]);
+        click(&mut p, top, 0);
+        assert_eq!(body(&mut p).0, open);
+        // Folded from the start: the arrow opens it, and it stays open as others come.
+        p.folds.clear();
+        p.fold_commands = true;
+        assert_eq!(body(&mut p).0.len(), 2);
+        click(&mut p, top, 0);
+        p.s.blocks.push(Block::new(Kind::Assistant, "Done."));
+        assert_eq!(body(&mut p).0[..open.len()], open);
+    }
+
+    #[test]
+    fn the_rest_of_a_folded_command_opens_in_full() {
+        for arrows in [false, true] {
+            let mut p = ran(FOUR, EIGHT, false);
+            (p.fold_commands, p.command_arrows) = (true, arrows);
+            let (folded, top) = body(&mut p);
+            click(&mut p, top + 1, 8);
+            let (rows, _) = body(&mut p);
+            assert!(rows.len() == 12 && rows[3].ends_with("cargo doc") && rows[11].ends_with("o8"), "{rows:?}");
+            // Its first row folds it again, dot or arrow.
+            click(&mut p, top, 0);
+            assert_eq!(body(&mut p).0, folded);
+        }
+    }
+
+    #[test]
+    fn ctrl_o_shows_folded_commands_too_and_folds_them_again() {
+        let mut p = ran(FOUR, EIGHT, false);
+        (p.fold_commands, p.command_arrows) = (true, true);
+        let (folded, top) = body(&mut p);
+        let o = |p: &mut Pane| p.key(Key::Char('o'), Mods { ctrl: true, ..Default::default() });
+        o(&mut p);
+        assert_eq!(body(&mut p).0.len(), 12);
+        // One can be folded meanwhile.
+        click(&mut p, top, 0);
+        assert_eq!(body(&mut p).0, folded);
+        click(&mut p, top, 0);
+        assert_eq!(body(&mut p).0.len(), 12);
+        // Back to how the setting has them, whatever was opened one at a time.
+        o(&mut p);
+        assert_eq!(body(&mut p).0, folded);
+    }
+
+    #[test]
+    fn only_claudes_commands_fold() {
+        let mut p = ran(FOUR, EIGHT, false);
+        // One of your own (`!`), with no call's id; and another tool's.
+        let mut r = Block::new(Kind::Result, EIGHT);
+        r.tool = Some("Bash".into());
+        p.s.blocks = vec![r];
+        let mut b = Block::new(Kind::Tool, "Grep");
+        (b.tool, b.tool_use_id, b.input) = (Some("Grep".into()), Some("t2".into()), Some(json!({"pattern": "x"})));
+        p.s.blocks.push(b);
+        let before = body(&mut p).0;
+        (p.fold_commands, p.command_arrows) = (true, true);
+        assert_eq!(body(&mut p).0, before);
+    }
+
+    #[test]
+    fn a_click_on_a_cut_address_opens_the_command_not_a_wrong_page() {
+        let url = "https://example.com/x";
+        for cmd in [format!("open {url}\necho hi"), format!("open {url}/{}", "a".repeat(200))] {
+            let mut p = ran(&cmd, EIGHT, false);
+            p.fold_commands = true;
+            let (_, top) = body(&mut p);
+            p.mouse(Mouse::Press { clicks: 1 }, top, 12);
+            let fx = p.mouse(Mouse::Release, top, 12);
+            assert!(fx.open_link.is_none() && body(&mut p).0.len() > 2);
+        }
+        // A path cut at its dot isn't the file with the shorter name.
+        let dir = std::env::temp_dir().join(format!("crud-cut-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let notes = dir.join("notes");
+        std::fs::write(&notes, "x").unwrap();
+        let notes = notes.to_string_lossy().into_owned();
+        // (The row is 70 columns: its lead 2, "$ " 2, and the mark 1. So the dot is its last.)
+        let mut p = ran(&format!("{} {notes}.backup.txt and more", "x".repeat(70 - 5 - 2 - notes.len())), EIGHT, false);
+        p.fold_commands = true;
+        let (rows, top) = body(&mut p);
+        let links = (0..70).filter(|x| p.link_at(top, *x).is_some()).count();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(rows[0].ends_with("notes.…") && links == 0, "{rows:?}");
+        // One that's all there is a link still.
+        let mut p = ran(&format!("open {url} now\necho hi"), EIGHT, false);
+        p.fold_commands = true;
+        let (_, top) = body(&mut p);
+        assert!(matches!(p.link_at(top, 12), Some((_, _, _, crate::links::Target::Url(u))) if u == url));
+    }
+
+    #[test]
+    fn with_the_settings_turned_off_again_nothing_stays_folded() {
+        let mut p = ran(FOUR, EIGHT, false);
+        let (before, top) = body(&mut p);
+        p.command_arrows = true;
+        body(&mut p);
+        click(&mut p, top, 0);
+        assert_eq!(body(&mut p).0.len(), 2);
+        p.command_arrows = false;
+        assert_eq!(body(&mut p).0, before);
+    }
+
+    #[test]
+    fn each_chat_has_its_own_folds() {
+        let mut p = with_agents();
+        let mut cmds = ran(FOUR, EIGHT, false).s.blocks;
+        p.s.blocks = cmds.clone();
+        cmds.iter_mut().for_each(|b| b.tool_use_id = Some("t2".into()));
+        *p.s.chat_mut(Some("a1")) = cmds;
+        p.fold_commands = true;
+        let (_, top) = body(&mut p);
+        click(&mut p, top, 0);
+        let open = body(&mut p).0;
+        assert!(open.len() > 2);
+        p.show(Some("a1"));
+        assert_eq!(body(&mut p).0.len(), 2);
+        for _ in 0..2 {
+            p.key(Key::Char('o'), Mods { ctrl: true, ..Default::default() });
+        }
+        p.show(None);
+        assert_eq!(body(&mut p).0, open, "as it was left");
+    }
+
+    #[test]
+    fn an_agents_command_in_the_main_chat_says_what_it_folds() {
+        // (Its result isn't shown there at all.)
+        let mut p = ran(FOUR, EIGHT, false);
+        p.s.blocks.iter_mut().for_each(|b| b.parent = Some("call1".into()));
+        let (before, top) = body(&mut p);
+        p.command_arrows = true;
+        body(&mut p);
+        click(&mut p, top, 2);
+        assert_eq!(body(&mut p).0, before, "no arrow, so nothing to click");
+        p.fold_commands = true;
+        assert_eq!(body(&mut p).0, ["  ⎿ $ cargo build…", "      … +3 lines  (ctrl-o to expand)"]);
+        click(&mut p, top + 1, 8);
+        assert!(body(&mut p).0.last().unwrap().ends_with("cargo doc"));
+        click(&mut p, top, 2);
+        assert_eq!(body(&mut p).0.len(), 2);
+        // Only that setting folds it: with it off it's as before, arrows or not.
+        p.fold_commands = false;
+        assert_eq!(body(&mut p).0, before);
+        // Two rows already: there whole.
+        let mut p = ran("cd x\nls", EIGHT, false);
+        p.s.blocks.iter_mut().for_each(|b| b.parent = Some("call1".into()));
+        let before = body(&mut p).0;
+        p.fold_commands = true;
+        assert_eq!((before.len(), body(&mut p).0), (2, before));
+    }
+
+    #[test]
+    fn a_folded_command_is_two_rows_at_any_width() {
+        for stock in [false, true] {
+            markup::set_stock(stock);
+            for (cmd, out) in [(FOUR, EIGHT), ("grep -n x a.rs", "12:let x = 1;"), ("grep -rn x src", "src/a.rs:12:let x = 1;"), ("echo 日本語日本語", "日本語日本語日本語"), ("ls", "")]
+            {
+                let p = ran(cmd, out, true);
+                for w in 12..90 {
+                    let n = p.s.blocks.iter().map(|b| markup::block_lines_on(b, w, markup::Show { fold: true, ..Default::default() }).len()).collect::<Vec<_>>();
+                    assert_eq!(n, [1, 1], "{cmd:?} at {w}, stock {stock}");
+                }
+            }
+            let p = ran(FOUR, EIGHT, true);
+            let note = |w: i32| markup::block_lines_on(&p.s.blocks[1], w, markup::Show { fold: true, ..Default::default() })[0].text();
+            assert_eq!([note(44), note(43), note(18)], ["  ⎿  failed  … +11 lines  (ctrl-o to expand)", "  ⎿  failed  … +11 lines", "  ⎿  failed  … +1…"]);
+            // (No narrower than anything's drawn, but it mustn't fall over.)
+            for (cmd, w) in [("", 1), ("", 3), ("\n", 6), (FOUR, 1)] {
+                markup::block_lines_on(&ran(cmd, "", false).s.blocks[0], w, markup::Show { fold: true, ..Default::default() });
+            }
+            let p = ran("pwd", "/tmp", false);
+            let row = markup::block_lines_on(&p.s.blocks[0], 40, markup::Show { fold: true, ..Default::default() })[0].text();
+            assert_eq!(row, if stock { "● Bash(pwd)" } else { "● $ pwd" });
+        }
+        markup::set_stock(false);
+    }
+
+    #[test]
+    fn an_open_command_folds_from_its_mark_so_its_words_can_be_picked() {
+        for arrows in [true, false] {
+            let mut p = ran(FOUR, EIGHT, false);
+            (p.command_arrows, p.fold_commands) = (arrows, !arrows);
+            p.folds.insert("t1".into(), false);
+            let (open, top) = body(&mut p);
+            // A double click on a word.
+            click(&mut p, top, 6);
+            p.mouse(Mouse::Press { clicks: 2 }, top, 6);
+            assert_eq!((body(&mut p).0, p.selection_text().as_deref()), (open, Some("cargo")));
+            p.mouse(Mouse::Release, top, 6);
+            assert!(matches!(p.pointer(top, 0), Pointer::Hand) && !matches!(p.pointer(top, 6), Pointer::Hand));
+            click(&mut p, top, 0);
+            assert_eq!(body(&mut p).0.len(), 2);
+        }
+    }
+
+    #[test]
+    fn a_command_opened_keeps_its_first_row_where_it_was() {
+        for (clicked, gone) in [(0, false), (1, false), (1, true)] {
+            let mut p = ran(FOUR, EIGHT, false);
+            for i in 0..60 {
+                p.s.blocks.push(Block::new(Kind::Assistant, format!("after {i}")));
+                p.s.blocks.insert(0, Block::new(Kind::Assistant, format!("before {i}")));
+            }
+            p.fold_commands = true;
+            let mut g = Grid::new(40, 70);
+            let mut rows = |p: &mut Pane| {
+                p.draw(&mut g, Instant::now());
+                screen(&g, 40, 70)
+            };
+            p.scroll = 110;
+            let at = |s: &[String], what: &str| s.iter().position(|l| l.contains(what)).map(|y| y as i32);
+            let y = at(&rows(&mut p), "$ cargo build").expect("in view");
+            // (Scrolled to where the call is just off the top, its result the first row.)
+            let y = if gone {
+                p.scroll -= (y - p.geo.hdr + 1) as usize;
+                let s = rows(&mut p);
+                assert!(at(&s, "$ cargo build").is_none());
+                at(&s, "… +11 lines").unwrap() - 1
+            } else {
+                y
+            };
+            click(&mut p, y + clicked, 8);
+            let s = rows(&mut p);
+            let (what, row) = if gone { ("o1", y + 1) } else { ("$ cargo build", y) };
+            assert_eq!(at(&s, what), Some(row), "clicked {clicked}, gone {gone}");
+        }
+    }
+
+    #[test]
+    fn a_command_at_work_folds_before_its_result() {
+        let mut p = ran(FOUR, "", false);
+        p.s.blocks.pop();
+        (p.fold_commands, p.command_arrows) = (true, true);
+        let (rows, top) = body(&mut p);
+        assert_eq!(rows, ["▸ $ cargo build…"]);
+        click(&mut p, top, 0);
+        assert!(body(&mut p).0.len() > 2);
+    }
+
     /// A tab whose Claude was asked "go", said "On it.", and has two agents at work: "alpha probe"
     /// (a1) and "beta probe" (a2).
     fn with_agents() -> Pane {
@@ -7689,7 +8060,7 @@ mod tests {
         let mut g = Grid::new(30, 60);
         let now = Instant::now();
         let reply = "First, some words.\n\n```sh\nls\n\nls -l\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nThen more words, enough of them to wrap at this width.\n\nDone.";
-        let whole = |p: &Pane| markup::block_lines_on(&p.s.blocks[1], p.laid_w, false, false);
+        let whole = |p: &Pane| markup::block_lines(&p.s.blocks[1], p.laid_w, false);
         for (k, piece) in reply.split_inclusive(' ').enumerate() {
             p.s.blocks[1].text.push_str(piece);
             p.draw(&mut g, now + Duration::from_millis(40 * k as u64));
