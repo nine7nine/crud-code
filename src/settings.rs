@@ -221,7 +221,7 @@ impl Sec {
             Sec::Tools => "Crud-Code's own tools for Claude: each shows you something the terminal can't, or does here what would take Claude several steps.",
             Sec::Macros => "Each macro is a name and its own steps: /crud <name> runs them in order.",
             Sec::Usage => "What Claude Code spends of the plan, in every account's tabs.",
-            Sec::Behaviour => "Closing the window, the tabs' names, agents, the New tab page, the mouse, notifications and sleep.",
+            Sec::Behaviour => "Closing the window, the tabs' names, agents, commands, the New tab page, the mouse, notifications and sleep.",
             Sec::Appearance => "The window's look.",
             Sec::Files => "The files behind these pages. Every write keeps the previous version as .bak.",
         }
@@ -2504,6 +2504,19 @@ impl Settings {
             "Agents in chats of their own",
             "agent_views: what an agent does and says is in its own chat, not the main one. Switch with the rows under the prompt, or /tasks. What they say comes from an engine's next start (Ctrl+Shift+R); on another computer, if this is on there too.",
             vec![Widget::Toggle { on, act: Act::Usage("agent_views") }],
+        ));
+        v.push(Row::gap());
+        v.push(Row::heading("Commands"));
+        let on = |k: &str| self.raw_get(&[k]).and_then(Value::as_bool).unwrap_or(false);
+        v.push(Row::control(
+            "Arrows to fold them",
+            "command_arrows: a command Claude runs starts with an arrow instead of a dot. Click it to fold the command and what it said to two rows, or to open them.",
+            vec![Widget::Toggle { on: on("command_arrows"), act: Act::Usage("command_arrows") }],
+        ));
+        v.push(Row::control(
+            "Folded at first",
+            "fold_commands: commands come folded to two rows. A click on one opens it, one on its dot or arrow folds it again, and Ctrl+O shows or folds all.",
+            vec![Widget::Toggle { on: on("fold_commands"), act: Act::Usage("fold_commands") }],
         ));
         v.push(Row::gap());
         v.push(Row::heading("New tab page"));
@@ -5731,6 +5744,8 @@ pub(crate) fn check_config(v: &Value) -> Result<(), String> {
     is("auto_continue", Value::is_boolean)?;
     is("session_names", Value::is_boolean)?;
     is("agent_views", Value::is_boolean)?;
+    is("command_arrows", Value::is_boolean)?;
+    is("fold_commands", Value::is_boolean)?;
     is("sessions_tab", Value::is_boolean)?;
     is("page_opens_on", |v| matches!(v.as_str(), Some("folders" | "sessions")))?;
     is("tools", |t| t.as_object().is_some_and(|t| t.values().all(Value::is_boolean)))?;
@@ -6028,6 +6043,8 @@ mod tests {
             keep_running: true,
             session_names: true,
             agent_views: false,
+            command_arrows: false,
+            fold_commands: false,
             sessions_tab: false,
             opens_on_sessions: false,
             remotes: Vec::new(),
@@ -6543,6 +6560,26 @@ mod tests {
     }
 
     #[test]
+    fn commands_arrows_and_folding_are_switched_in_behaviour() {
+        let (_t, mut s) = setup("commands");
+        for key in ["command_arrows", "fold_commands"] {
+            let shown = |s: &Settings| {
+                s.rows_behaviour().iter().flat_map(|r| &r.widgets).find_map(|w| match w {
+                    Widget::Toggle { on, act: Act::Usage(k) } if *k == key => Some(*on),
+                    _ => None,
+                })
+            };
+            assert_eq!(shown(&s), Some(false), "{key}: off unless turned on");
+            assert!(s.run(Act::Usage(key), How::Toggle(true)).config_changed);
+            assert_eq!(shown(&s), Some(true));
+            let v: Value = serde_json::from_str(&fs::read_to_string(&s.paths.config).unwrap()).unwrap();
+            assert_eq!(v[key], json!(true));
+            assert!(check_config(&json!({key: "yes"})).is_err() && check_config(&json!({key: false})).is_ok());
+        }
+        assert!(s.cfg.command_arrows && s.cfg.fold_commands);
+    }
+
+    #[test]
     fn agents_chats_are_switched_in_behaviour() {
         let (_t, mut s) = setup("agent-views");
         let shown = |s: &Settings| {
@@ -6883,6 +6920,8 @@ mod tests {
             keep_running: true,
             session_names: true,
             agent_views: false,
+            command_arrows: false,
+            fold_commands: false,
             sessions_tab: false,
             opens_on_sessions: false,
             remotes: Vec::new(),

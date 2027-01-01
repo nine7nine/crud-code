@@ -3587,6 +3587,8 @@ impl App {
             );
             self.cfg = Config::load();
             self.sync_hosts();
+            // (The tabs take it up as the window next wakes: now, if they're all idle.)
+            (self.waker)();
             let text_is = (
                 self.cfg.text_colours_dark.clone(),
                 self.cfg.text_colours_light.clone(),
@@ -4065,6 +4067,11 @@ impl App {
                 self.dirty = true;
             }
             p.s.agent_views = self.cfg.agent_views;
+            let commands = (self.cfg.command_arrows, self.cfg.fold_commands);
+            if (p.command_arrows, p.fold_commands) != commands {
+                (p.command_arrows, p.fold_commands) = commands;
+                self.dirty = true;
+            }
             p.s.usage = self.cfg.usage_settings();
             p.s.extra_ok = self.cfg.extra_usage_ok(&p.s.account.name);
             p.s.set_tools_off(&self.cfg.tools_off);

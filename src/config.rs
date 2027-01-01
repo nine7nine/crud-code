@@ -17,6 +17,8 @@
 //!   "prompt_suggestions": false,
 //!   "session_names": true,
 //!   "agent_views": false,
+//!   "command_arrows": false,
+//!   "fold_commands": false,
 //!   "sessions_tab": true,
 //!   "page_opens_on": "sessions",
 //!   "theme": "Custom",
@@ -156,6 +158,11 @@ pub struct Config {
     /// What an agent (Claude's Agent tool) reads, writes and says is in a chat of its own, not
     /// the main one (`agent_views`). Off unless turned on.
     pub agent_views: bool,
+    /// A command Claude runs starts with an arrow (▾, ▸) that folds and opens it, not a dot
+    /// (`command_arrows`). Off unless turned on.
+    pub command_arrows: bool,
+    /// Commands come folded to two rows, until opened (`fold_commands`). Off unless turned on.
+    pub fold_commands: bool,
     /// The New tab page has a Sessions tab: past conversations by name (`sessions_tab`). On
     /// unless turned off.
     pub sessions_tab: bool,
@@ -532,6 +539,8 @@ struct Raw {
     keep_running: Option<bool>,
     session_names: Option<bool>,
     agent_views: Option<bool>,
+    command_arrows: Option<bool>,
+    fold_commands: Option<bool>,
     sessions_tab: Option<bool>,
     page_opens_on: Option<String>,
     remotes: Option<Vec<String>>,
@@ -576,6 +585,8 @@ pub fn known_keys(path: &[&str]) -> Option<&'static [&'static str]> {
             "keep_running",
             "session_names",
             "agent_views",
+            "command_arrows",
+            "fold_commands",
             "sessions_tab",
             "page_opens_on",
             "remotes",
@@ -813,6 +824,8 @@ impl Config {
             keep_running: raw.keep_running.unwrap_or(true),
             session_names: raw.session_names.unwrap_or(true),
             agent_views: raw.agent_views.unwrap_or(false),
+            command_arrows: raw.command_arrows.unwrap_or(false),
+            fold_commands: raw.fold_commands.unwrap_or(false),
             sessions_tab: raw.sessions_tab.unwrap_or(true),
             opens_on_sessions: raw.sessions_tab != Some(false) && raw.page_opens_on.as_deref() != Some("folders"),
             remotes: raw.remotes.unwrap_or_default(),
@@ -910,6 +923,8 @@ mod tests {
             keep_running: true,
             session_names: true,
             agent_views: false,
+            command_arrows: false,
+            fold_commands: false,
             sessions_tab: true,
             opens_on_sessions: true,
             remotes: Vec::new(),
@@ -1024,6 +1039,21 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(got, [true, false, true]);
         assert!(known_keys(&[]).unwrap().contains(&"session_names"), "the editor knows it");
+    }
+
+    #[test]
+    fn commands_look_as_they_did_unless_asked() {
+        let dir = std::env::temp_dir().join(format!("crud-cfg-commands-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("config.json");
+        let got = ["{}", r#"{"command_arrows": true}"#, r#"{"fold_commands": true}"#].map(|text| {
+            std::fs::write(&p, text).unwrap();
+            let c = Config::load_from(&p);
+            (c.command_arrows, c.fold_commands)
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(got, [(false, false), (true, false), (false, true)]);
+        assert!(["command_arrows", "fold_commands"].iter().all(|k| known_keys(&[]).unwrap().contains(k)), "the editor knows them");
     }
 
     #[test]
